@@ -1,7 +1,10 @@
-//! Automated Output Quality Review (`review_output`) & 32×18 Tile Visual Regression Diff.
+//! Automated Output Quality Review (`review_output`), EBU R128 Audio QA Integration,
+//! and 32×18 Tile Visual Regression Diff.
 
+use crate::audio_mixer::{AudioQaMetrics, SILENCE_FLOOR_DB, measure_audio_qa, mix_timeline_audio};
 use crate::compositor::{CompositorOptions, RouteCCompositor};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use viva_effects::RgbaFrame;
 use viva_timeline::TimelineDocument;
 
@@ -20,6 +23,8 @@ pub struct QaReport {
     pub frames_sampled: usize,
     pub mean_luma: f64,
     pub issues: Vec<QaIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioQaMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,18 +34,29 @@ pub struct TileDiffRegion {
     pub mean_abs_diff: f64,
 }
 
-/// Runs Viva's automated `review_output` quality gate (black frames, frozen video spans, luminance flashes).
+/// Runs Viva's automated `review_output` quality gate (black frames, frozen video spans,
+/// luminance flashes, and ITU-R BS.1770 / EBU R128 audio loudness, true-peak, clipping & silence).
 pub fn review_timeline_output(
     compositor: &RouteCCompositor,
     doc: &TimelineDocument,
     sample_fps: f64,
+) -> QaReport {
+    review_timeline_output_with_root(compositor, doc, sample_fps, None)
+}
+
+/// Like [`review_timeline_output`], resolving `@project/...` media paths relative to `project_root`.
+pub fn review_timeline_output_with_root(
+    compositor: &RouteCCompositor,
+    doc: &TimelineDocument,
+    sample_fps: f64,
+    project_root: Option<&Path>,
 ) -> QaReport {
     let step = (1.0 / sample_fps.clamp(0.5, 30.0)).max(0.033);
     let opts = CompositorOptions {
         width: 320,
         height: 180,
         show_safe_zones: false,
-        project_root: None,
+        project_root: project_root.map(Path::to_path_buf),
     };
 
     let mut t = 0.0;
@@ -93,6 +109,16 @@ pub fn review_timeline_output(
         t += step;
     }
 
+    // Run real BS.1770 / EBU R128 Audio QA whenever active on-disk audio clips are mixed
+    let audio = match mix_timeline_audio(doc, project_root) {
+        Ok(mix) if mix.active_clips_mixed > 0 => {
+            let metrics = measure_audio_qa(&mix.samples, mix.sample_rate, mix.active_clips_mixed);
+            append_audio_qa_issues(&metrics, doc.duration, &mut issues);
+            Some(metrics)
+        }
+        _ => None,
+    };
+
     let has_errors = issues.iter().any(|i| i.severity == "error");
     QaReport {
         passed: !has_errors,
@@ -103,6 +129,63 @@ pub fn review_timeline_output(
             0.0
         },
         issues,
+        audio,
+    }
+}
+
+fn append_audio_qa_issues(metrics: &AudioQaMetrics, duration: f64, issues: &mut Vec<QaIssue>) {
+    if metrics.clipping_sample_count > 0 {
+        issues.push(QaIssue {
+            check: "audio_clipping".into(),
+            severity: "warning".into(),
+            start_sec: 0.0,
+            end_sec: duration,
+            detail: format!(
+                "{} clipped audio samples detected (sample peak {:.2} dBFS, true peak {:.2} dBTP)",
+                metrics.clipping_sample_count, metrics.sample_peak_dbfs, metrics.true_peak_dbfs
+            ),
+        });
+    }
+
+    if metrics.true_peak_dbfs > -1.0 {
+        issues.push(QaIssue {
+            check: "audio_true_peak".into(),
+            severity: "warning".into(),
+            start_sec: 0.0,
+            end_sec: duration,
+            detail: format!(
+                "True peak {:.2} dBTP exceeds EBU R128 ceiling (-1.0 dBTP)",
+                metrics.true_peak_dbfs
+            ),
+        });
+    }
+
+    if metrics.integrated_lufs > SILENCE_FLOOR_DB + 1.0
+        && (metrics.integrated_lufs > -10.0 || metrics.integrated_lufs < -28.0)
+    {
+        issues.push(QaIssue {
+            check: "audio_loudness".into(),
+            severity: "warning".into(),
+            start_sec: 0.0,
+            end_sec: duration,
+            detail: format!(
+                "Integrated loudness {:.2} LUFS outside target broadcast/web range [-28.0, -10.0] LUFS",
+                metrics.integrated_lufs
+            ),
+        });
+    }
+
+    for span in &metrics.silence_intervals {
+        issues.push(QaIssue {
+            check: "audio_silence".into(),
+            severity: "info".into(),
+            start_sec: span.start_sec,
+            end_sec: span.end_sec,
+            detail: format!(
+                "Audio silence interval {:.2}s..{:.2}s ({:.2}s below -50 dBFS)",
+                span.start_sec, span.end_sec, span.duration_sec
+            ),
+        });
     }
 }
 
