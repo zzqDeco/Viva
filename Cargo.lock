@@ -5090,6 +5090,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "image",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5101,6 +5102,7 @@ name = "viva-effects"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rayon",
  "serde",
  "serde_json",
  "viva-timeline",
@@ -5127,6 +5129,7 @@ name = "viva-timeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "hex",
  "serde",
  "serde_json",

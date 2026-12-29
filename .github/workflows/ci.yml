@@ -1,0 +1,26 @@
+name: Verify Workspace
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-macos:
+    name: Full Studio Workspace (macOS Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy & Architecture Lint Gate
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Workspace & Architecture Boundary Tests
+        run: cargo test --workspace

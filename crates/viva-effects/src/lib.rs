@@ -8,6 +8,7 @@
 pub mod catalog;
 pub mod luts;
 pub mod processor;
+pub use rayon;
 
 pub use catalog::{
     ALL_328_EFFECT_IDS, EffectCatalog, EffectCategory, EffectManifest, EffectParamKind,
