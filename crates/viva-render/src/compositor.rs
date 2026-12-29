@@ -4,6 +4,10 @@
 //! - Track 2 (macOS System `WKWebView` Deterministic Offscreen Backend): Renders `data-fc-backend="web"`
 //!   HTML/CSS/Canvas components via `viva_apple_sys::webkit_render_html_component_rgba` with `frameKey` caching.
 
+use crate::video_decoder::{
+    VideoCacheStats, VideoFrameDecoder, compute_video_source_time, is_video_file,
+    resolve_media_path,
+};
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -34,6 +38,7 @@ impl Default for CompositorOptions {
 pub struct RouteCCompositor {
     webkit_cache: Mutex<HashMap<String, RgbaFrame>>,
     image_cache: Mutex<HashMap<String, RgbaFrame>>,
+    video_decoder: VideoFrameDecoder,
 }
 
 impl Default for RouteCCompositor {
@@ -47,7 +52,20 @@ impl RouteCCompositor {
         Self {
             webkit_cache: Mutex::new(HashMap::new()),
             image_cache: Mutex::new(HashMap::new()),
+            video_decoder: VideoFrameDecoder::new(),
         }
+    }
+
+    /// Returns bounded video frame LRU cache telemetry.
+    pub fn video_cache_stats(&self) -> VideoCacheStats {
+        self.video_decoder.stats()
+    }
+
+    /// Clears internal video, image, and WebKit offscreen frame caches.
+    pub fn clear_caches(&self) {
+        self.webkit_cache.lock().clear();
+        self.image_cache.lock().clear();
+        self.video_decoder.clear_cache();
     }
 
     /// Renders one complete composited RGBA8 frame of `doc` at `time_sec`.
@@ -142,10 +160,21 @@ impl RouteCCompositor {
             ClipKind::Video {
                 src, media_start, ..
             } => {
-                if let Some(loaded) = self.try_load_local_image(src, w, h, opts) {
-                    return loaded;
+                let source_t = compute_video_source_time(clip, *media_start, local_t);
+                if let Some(resolved) = resolve_media_path(src, opts.project_root.as_deref())
+                    && resolved.exists()
+                {
+                    if is_video_file(&resolved) {
+                        if let Ok(frame) =
+                            self.video_decoder.decode_frame(&resolved, source_t, w, h)
+                        {
+                            return frame;
+                        }
+                    } else if let Some(loaded) = self.try_load_local_image(src, w, h, opts) {
+                        return loaded;
+                    }
                 }
-                render_procedural_shot(clip, src, media_start + local_t, w, h)
+                render_procedural_shot(clip, src, source_t, w, h)
             }
             ClipKind::Audio { .. } => RgbaFrame::new_solid(w, h, [0, 0, 0, 0]),
             ClipKind::Component {
@@ -216,11 +245,7 @@ impl RouteCCompositor {
         h: u32,
         opts: &CompositorOptions,
     ) -> Option<RgbaFrame> {
-        let resolved = if let Some(rel) = src.strip_prefix("@project/") {
-            opts.project_root.as_ref()?.join(rel)
-        } else {
-            std::path::PathBuf::from(src)
-        };
+        let resolved = resolve_media_path(src, opts.project_root.as_deref())?;
         if !resolved.exists() {
             return None;
         }
