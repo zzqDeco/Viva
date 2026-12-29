@@ -3,11 +3,13 @@ import AppKit
 import CoreGraphics
 import CoreImage
 import CoreVideo
+import CoreMedia
 import ImageIO
 import Metal
 import MetalFX
 import AVFoundation
 import AVFAudio
+import AudioToolbox
 import Accelerate
 import Vision
 import Speech
@@ -18,6 +20,10 @@ import CoreAI
 import FoundationModels
 import MediaIntelligence
 import WebKit
+
+private func safeDouble(_ v: Double, fallback: Double = 0.0) -> Double {
+    v.isFinite ? v : fallback
+}
 
 private func writeOut(
     _ data: Data,
@@ -487,6 +493,85 @@ public func vivaAppleSoundClassifyJson(
 
 // MARK: - 6. AVFAudio Neural Speech Synthesis (TTS)
 
+private final class VivaTtsState: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    let lock = NSLock()
+    let startSem = DispatchSemaphore(value: 0)
+    let doneSem = DispatchSemaphore(value: 0)
+    var startedOnMain = false
+    var fallbackTaken = false
+    var audioFile: AVAudioFile? = nil
+    var framesWritten: Int64 = 0
+    var writeErr: String? = nil
+    var finished = false
+
+    func markFinished() {
+        lock.lock()
+        let already = finished
+        finished = true
+        lock.unlock()
+        if !already {
+            doneSem.signal()
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        markFinished()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        markFinished()
+    }
+}
+
+private func synthesizeViaSystemSay(
+    text: String,
+    voiceName: String?,
+    outPath: String
+) -> (frames: Int64, error: String?) {
+    if FileManager.default.fileExists(atPath: outPath) {
+        try? FileManager.default.removeItem(atPath: outPath)
+    }
+    let sayExe = URL(fileURLWithPath: "/usr/bin/say")
+    func invoke(withVoice name: String?) -> Int32 {
+        let proc = Process()
+        proc.executableURL = sayExe
+        var args: [String] = []
+        if let name = name, !name.isEmpty {
+            args.append(contentsOf: ["-v", name])
+        }
+        args.append(contentsOf: [
+            "--file-format=WAVE",
+            "--data-format=LEF32@22050",
+            "-o", outPath,
+            "--", text
+        ])
+        proc.arguments = args
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+
+    var status = invoke(withVoice: voiceName)
+    if status != 0 && voiceName != nil {
+        status = invoke(withVoice: nil)
+    }
+    guard status == 0 else {
+        return (0, "system_say_failed_status_\(status)")
+    }
+    do {
+        let af = try AVAudioFile(forReading: URL(fileURLWithPath: outPath))
+        return (af.length, nil)
+    } catch {
+        return (0, "wav_verify_failed: \(error.localizedDescription)")
+    }
+}
+
 @_cdecl("viva_apple_tts_synthesize_wav")
 public func vivaAppleTtsSynthesizeWav(
     _ textPtr: UnsafePointer<UInt8>?,
@@ -502,64 +587,127 @@ public func vivaAppleTtsSynthesizeWav(
     let lang = sliceToString(langPtr, langLen)
     let outPath = sliceToString(outPathPtr, outPathLen)
 
-    let utterance = AVSpeechUtterance(string: text)
-    utterance.voice = AVSpeechSynthesisVoice(language: lang.isEmpty ? "zh-CN" : lang)
-    let synth = AVSpeechSynthesizer()
+    let targetLang = lang.isEmpty ? "zh-CN" : lang
+    let selectedVoice = AVSpeechSynthesisVoice(language: targetLang)
+        ?? AVSpeechSynthesisVoice(language: "en-US")
     let outUrl = URL(fileURLWithPath: outPath)
+    let state = VivaTtsState()
 
-    var audioFile: AVAudioFile? = nil
-    var framesWritten: Int64 = 0
-    var writeErr: String? = nil
-    var finished = false
+    let runInProcessOnMain: () -> Void = {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = selectedVoice
+        let synth = AVSpeechSynthesizer()
+        synth.delegate = state
 
-    let pump = {
         synth.write(utterance) { buffer in
             guard let pcm = buffer as? AVAudioPCMBuffer else {
-                finished = true
+                state.markFinished()
                 return
             }
             if pcm.frameLength == 0 {
-                finished = true
+                state.markFinished()
                 return
             }
+            state.lock.lock()
             do {
-                if audioFile == nil {
+                if state.audioFile == nil {
                     if FileManager.default.fileExists(atPath: outPath) {
                         try? FileManager.default.removeItem(atPath: outPath)
                     }
-                    audioFile = try AVAudioFile(
+                    state.audioFile = try AVAudioFile(
                         forWriting: outUrl,
                         settings: pcm.format.settings,
                         commonFormat: pcm.format.commonFormat,
                         interleaved: pcm.format.isInterleaved
                     )
                 }
-                try audioFile?.write(from: pcm)
-                framesWritten += Int64(pcm.frameLength)
+                try state.audioFile?.write(from: pcm)
+                state.framesWritten += Int64(pcm.frameLength)
+                state.lock.unlock()
             } catch {
-                writeErr = error.localizedDescription
-                finished = true
+                state.writeErr = error.localizedDescription
+                state.lock.unlock()
+                state.markFinished()
             }
         }
-        let deadline = Date().addingTimeInterval(20.0)
-        while !finished && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+
+        if Thread.isMainThread {
+            let deadline = Date().addingTimeInterval(20.0)
+            while Date() < deadline {
+                state.lock.lock()
+                let isDone = state.finished
+                state.lock.unlock()
+                if isDone { break }
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            state.lock.lock()
+            state.audioFile = nil
+            state.lock.unlock()
+            state.markFinished()
         }
-        audioFile = nil
     }
 
     if Thread.isMainThread {
-        pump()
+        runInProcessOnMain()
     } else {
-        DispatchQueue.main.sync(execute: pump)
+        // Probe whether the host process has an active main RunLoop (GUI app).
+        // Headless CLI / cargo test worker threads block the main thread without CFRunLoop,
+        // so fall back to macOS's native Apple Speech Synthesis service without deadlocking.
+        DispatchQueue.main.async {
+            state.lock.lock()
+            if state.fallbackTaken {
+                state.lock.unlock()
+                return
+            }
+            state.startedOnMain = true
+            state.lock.unlock()
+            state.startSem.signal()
+            runInProcessOnMain()
+        }
+
+        let mainReady = state.startSem.wait(timeout: .now() + 0.15) == .success
+        var useFallback = false
+        if !mainReady {
+            state.lock.lock()
+            if !state.startedOnMain {
+                state.fallbackTaken = true
+                useFallback = true
+            }
+            state.lock.unlock()
+        }
+
+        if useFallback {
+            let (frames, err) = synthesizeViaSystemSay(
+                text: text,
+                voiceName: selectedVoice?.name,
+                outPath: outPath
+            )
+            if let err = err {
+                return writeJsonOut(["ok": false, "error": err], code: -1, outPtr, outLen)
+            }
+            return writeJsonOut([
+                "ok": true,
+                "path": outPath,
+                "frames_written": frames
+            ], code: 0, outPtr, outLen)
+        } else {
+            _ = state.doneSem.wait(timeout: .now() + 20.0)
+        }
     }
-    if let err = writeErr {
+
+    state.lock.lock()
+    state.audioFile = nil
+    let err = state.writeErr
+    let frames = state.framesWritten
+    state.lock.unlock()
+
+    if let err = err {
         return writeJsonOut(["ok": false, "error": err], code: -1, outPtr, outLen)
     }
     return writeJsonOut([
         "ok": true,
         "path": outPath,
-        "frames_written": framesWritten
+        "frames_written": frames
     ], code: 0, outPtr, outLen)
 }
 
@@ -744,4 +892,1614 @@ public func vivaAppleWebkitRenderRgba(
     }
 
     return writeOut(output, code: statusCode, outPtr, outLen)
+}
+
+// MARK: - 9. Real Video & Audio Media Probing (`AVURLAsset`)
+
+@_cdecl("viva_apple_probe_media_json")
+public func vivaAppleProbeMediaJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        return writeJsonOut(["error": "file_not_found: \(path)"], code: -1, outPtr, outLen)
+    }
+    let url = URL(fileURLWithPath: path)
+    let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+
+    final class ProbeBox: @unchecked Sendable {
+        var durationSec: Double = 0.0
+        var width: Int = 0
+        var height: Int = 0
+        var nominalFps: Double = 0.0
+        var hasVideo: Bool = false
+        var hasAudio: Bool = false
+        var audioSampleRate: Double = 0.0
+        var audioChannels: Int = 0
+        var errText: String? = nil
+    }
+
+    let box = ProbeBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        do {
+            let dur = try await asset.load(.duration)
+            let durSec = CMTimeGetSeconds(dur)
+            if durSec.isFinite && durSec > 0 {
+                box.durationSec = durSec
+            }
+
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            if let vt = videoTracks.first {
+                box.hasVideo = true
+                let naturalSize = try await vt.load(.naturalSize)
+                let transform = try await vt.load(.preferredTransform)
+                let displaySize = naturalSize.applying(transform)
+                box.width = max(0, Int(round(abs(displaySize.width))))
+                box.height = max(0, Int(round(abs(displaySize.height))))
+
+                let fps = try await vt.load(.nominalFrameRate)
+                if fps.isFinite && fps > 0 {
+                    box.nominalFps = Double(fps)
+                } else {
+                    let minFrameDur = try await vt.load(.minFrameDuration)
+                    let mfd = CMTimeGetSeconds(minFrameDur)
+                    if mfd.isFinite && mfd > 0 {
+                        box.nominalFps = 1.0 / mfd
+                    }
+                }
+                if box.durationSec <= 0 {
+                    let tr = try await vt.load(.timeRange)
+                    let trDur = CMTimeGetSeconds(tr.duration)
+                    if trDur.isFinite && trDur > 0 {
+                        box.durationSec = trDur
+                    }
+                }
+            }
+
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            if let at = audioTracks.first {
+                box.hasAudio = true
+                let formatDescs = try await at.load(.formatDescriptions)
+                for fd in formatDescs {
+                    if let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fd) {
+                        let asbd = asbdPtr.pointee
+                        if asbd.mSampleRate.isFinite && asbd.mSampleRate > 0 {
+                            box.audioSampleRate = asbd.mSampleRate
+                        }
+                        if asbd.mChannelsPerFrame > 0 {
+                            box.audioChannels = Int(asbd.mChannelsPerFrame)
+                        }
+                        break
+                    }
+                }
+                if box.durationSec <= 0 {
+                    let tr = try await at.load(.timeRange)
+                    let trDur = CMTimeGetSeconds(tr.duration)
+                    if trDur.isFinite && trDur > 0 {
+                        box.durationSec = trDur
+                    }
+                }
+            }
+
+            if (!box.hasVideo && !box.hasAudio) || (box.hasAudio && (box.audioSampleRate <= 0 || box.audioChannels <= 0 || box.durationSec <= 0)) {
+                if let audioFile = try? AVAudioFile(forReading: url) {
+                    let fmt = audioFile.fileFormat
+                    box.hasAudio = true
+                    if box.audioSampleRate <= 0 && fmt.sampleRate.isFinite && fmt.sampleRate > 0 {
+                        box.audioSampleRate = fmt.sampleRate
+                    }
+                    if box.audioChannels <= 0 && fmt.channelCount > 0 {
+                        box.audioChannels = Int(fmt.channelCount)
+                    }
+                    if box.durationSec <= 0 && fmt.sampleRate > 0 && audioFile.length > 0 {
+                        box.durationSec = Double(audioFile.length) / fmt.sampleRate
+                    }
+                }
+            }
+
+            if !box.hasVideo && !box.hasAudio {
+                box.errText = "no_playable_video_or_audio_tracks"
+            }
+        } catch {
+            box.errText = error.localizedDescription
+        }
+        sem.signal()
+    }
+
+    if sem.wait(timeout: .now() + 20.0) == .timedOut {
+        return writeJsonOut(["error": "probe_timeout"], code: -2, outPtr, outLen)
+    }
+    if let err = box.errText {
+        return writeJsonOut(["error": err], code: -3, outPtr, outLen)
+    }
+
+    let payload: [String: Any] = [
+        "duration_sec": safeDouble(box.durationSec),
+        "width": box.width,
+        "height": box.height,
+        "nominal_fps": safeDouble(box.nominalFps),
+        "has_video": box.hasVideo,
+        "has_audio": box.hasAudio,
+        "audio_sample_rate": safeDouble(box.audioSampleRate),
+        "audio_channels": box.audioChannels
+    ]
+    return writeJsonOut(payload, code: 0, outPtr, outLen)
+}
+
+// MARK: - 10. Real Hardware Video Frame Decoding (`AVAssetImageGenerator`)
+
+@_cdecl("viva_apple_decode_video_frame_rgba")
+public func vivaAppleDecodeVideoFrameRgba(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ timeSec: Double,
+    _ maxWidth: Int32,
+    _ maxHeight: Int32,
+    _ outWidth: UnsafeMutablePointer<UInt32>,
+    _ outHeight: UnsafeMutablePointer<UInt32>,
+    _ outActualTime: UnsafeMutablePointer<Double>,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    outWidth.pointee = 0
+    outHeight.pointee = 0
+    outActualTime.pointee = 0.0
+
+    let path = sliceToString(pathPtr, pathLen)
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        return writeStringOut("file_not_found: \(path)", code: -1, outPtr, outLen)
+    }
+    let url = URL(fileURLWithPath: path)
+    let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+
+    final class FrameBox: @unchecked Sendable {
+        var cgImage: CGImage? = nil
+        var actualSec: Double = 0.0
+        var errText: String? = nil
+    }
+
+    let box = FrameBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        do {
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            guard !videoTracks.isEmpty else {
+                box.errText = "no_video_track"
+                sem.signal()
+                return
+            }
+            let dur = try await asset.load(.duration)
+            let durSec = CMTimeGetSeconds(dur)
+            var reqSec = max(0.0, timeSec.isFinite ? timeSec : 0.0)
+            if durSec.isFinite && durSec > 0.0 && reqSec >= durSec {
+                reqSec = max(0.0, durSec - 0.001)
+            }
+
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            if maxWidth > 0 || maxHeight > 0 {
+                generator.maximumSize = CGSize(
+                    width: CGFloat(max(0, maxWidth)),
+                    height: CGFloat(max(0, maxHeight))
+                )
+            }
+
+            let reqTime = CMTime(seconds: reqSec, preferredTimescale: 60000)
+            do {
+                let (img, actual) = try await generator.image(at: reqTime)
+                box.cgImage = img
+                box.actualSec = safeDouble(CMTimeGetSeconds(actual), fallback: reqSec)
+            } catch {
+                // Retry once near end-of-stream with minimal tolerance if exact PTS sits slightly before EOF.
+                if durSec.isFinite && durSec > 0 && reqSec >= max(0.0, durSec - 0.1) {
+                    generator.requestedTimeToleranceBefore = CMTime(seconds: 0.1, preferredTimescale: 600)
+                    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+                    let (img, actual) = try await generator.image(at: reqTime)
+                    box.cgImage = img
+                    box.actualSec = safeDouble(CMTimeGetSeconds(actual), fallback: reqSec)
+                } else {
+                    throw error
+                }
+            }
+        } catch {
+            box.errText = error.localizedDescription
+        }
+        sem.signal()
+    }
+
+    if sem.wait(timeout: .now() + 20.0) == .timedOut {
+        return writeStringOut("video_decode_timeout", code: -2, outPtr, outLen)
+    }
+    if let err = box.errText {
+        return writeStringOut(err, code: -3, outPtr, outLen)
+    }
+    guard let cgImg = box.cgImage else {
+        return writeStringOut("decoded_image_nil", code: -4, outPtr, outLen)
+    }
+
+    let w = cgImg.width
+    let h = cgImg.height
+    guard w > 0, h > 0 else {
+        return writeStringOut("decoded_image_empty_dimensions", code: -5, outPtr, outLen)
+    }
+
+    let byteCount = w * h * 4
+    var rgba = Data(count: byteCount)
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    var rendered = false
+    rgba.withUnsafeMutableBytes { raw in
+        if let base = raw.baseAddress,
+           let ctx = CGContext(
+               data: base,
+               width: w,
+               height: h,
+               bitsPerComponent: 8,
+               bytesPerRow: w * 4,
+               space: colorSpace,
+               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+           ) {
+            ctx.interpolationQuality = .high
+            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            rendered = true
+        }
+    }
+    guard rendered else {
+        return writeStringOut("cgcontext_creation_failed", code: -6, outPtr, outLen)
+    }
+
+    outWidth.pointee = UInt32(w)
+    outHeight.pointee = UInt32(h)
+    outActualTime.pointee = safeDouble(box.actualSec)
+    return writeOut(rgba, code: 0, outPtr, outLen)
+}
+
+// MARK: - 11. Real Audio Waveform, BS.1770 Loudness & True Peak (`AVAssetReader` + `Accelerate`)
+
+private struct DecodedAudioPCM {
+    let sampleRate: Double
+    let nativeSampleRate: Double
+    let channels: Int
+    let nativeChannels: Int
+    let durationSec: Double
+    let channelSamples: [[Float]]
+}
+
+private enum VivaAudioDecodeError: LocalizedError {
+    case fileNotFound(String)
+    case noAudioTrack
+    case readerFailed(String)
+    case timeout
+
+    var errorDescription: String? {
+        switch self {
+        case .fileNotFound(let p): return "file_not_found: \(p)"
+        case .noAudioTrack: return "no_audio_track"
+        case .readerFailed(let m): return "audio_reader_failed: \(m)"
+        case .timeout: return "audio_decode_timeout"
+        }
+    }
+}
+
+private func decodeAudioToFloatPCM(
+    url: URL,
+    targetSampleRate: Double?,
+    maxChannels: Int
+) throws -> DecodedAudioPCM {
+    guard FileManager.default.fileExists(atPath: url.path) else {
+        throw VivaAudioDecodeError.fileNotFound(url.path)
+    }
+    let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+
+    final class AudioBox: @unchecked Sendable {
+        var result: DecodedAudioPCM? = nil
+        var error: Error? = nil
+    }
+
+    let box = AudioBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        do {
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard let track = tracks.first else {
+                throw VivaAudioDecodeError.noAudioTrack
+            }
+
+            let assetDur = try await asset.load(.duration)
+            let assetDurSec = CMTimeGetSeconds(assetDur)
+
+            var nativeSR = 48000.0
+            var nativeCh = 1
+            let formatDescs = try await track.load(.formatDescriptions)
+            for fd in formatDescs {
+                if let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fd) {
+                    let asbd = asbdPtr.pointee
+                    if asbd.mSampleRate.isFinite && asbd.mSampleRate > 0 {
+                        nativeSR = asbd.mSampleRate
+                    }
+                    if asbd.mChannelsPerFrame > 0 {
+                        nativeCh = Int(asbd.mChannelsPerFrame)
+                    }
+                    break
+                }
+            }
+
+            let outCh = min(max(nativeCh, 1), max(1, maxChannels))
+            let outSR = targetSampleRate ?? nativeSR
+
+            let reader = try AVAssetReader(asset: asset)
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false,
+                AVSampleRateKey: outSR,
+                AVNumberOfChannelsKey: outCh
+            ]
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else {
+                throw VivaAudioDecodeError.readerFailed("cannot_add_track_output")
+            }
+            reader.add(output)
+            guard reader.startReading() else {
+                throw VivaAudioDecodeError.readerFailed(reader.error?.localizedDescription ?? "start_reading_failed")
+            }
+
+            var actualSR = outSR
+            var actualCh = outCh
+            var inspectedFormat = false
+            var channelSamples: [[Float]] = Array(repeating: [], count: actualCh)
+            var scratch: [Float] = []
+
+            while let sampleBuffer = output.copyNextSampleBuffer() {
+                if !inspectedFormat {
+                    if let fd = CMSampleBufferGetFormatDescription(sampleBuffer),
+                       let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fd) {
+                        let asbd = asbdPtr.pointee
+                        if asbd.mSampleRate.isFinite && asbd.mSampleRate > 0 {
+                            actualSR = asbd.mSampleRate
+                        }
+                        if asbd.mChannelsPerFrame > 0 {
+                            let newCh = Int(asbd.mChannelsPerFrame)
+                            if newCh != actualCh {
+                                actualCh = newCh
+                                channelSamples = Array(repeating: [], count: actualCh)
+                            }
+                        }
+                    }
+                    inspectedFormat = true
+                }
+
+                guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+                    continue
+                }
+                let byteLen = CMBlockBufferGetDataLength(blockBuf)
+                let floatCount = byteLen / MemoryLayout<Float>.size
+                guard floatCount > 0, actualCh > 0 else { continue }
+
+                if scratch.count < floatCount {
+                    scratch = [Float](repeating: 0, count: floatCount)
+                }
+                let copyStatus = scratch.withUnsafeMutableBytes { raw -> OSStatus in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return CMBlockBufferCopyDataBytes(
+                        blockBuf,
+                        atOffset: 0,
+                        dataLength: floatCount * MemoryLayout<Float>.size,
+                        destination: base
+                    )
+                }
+                guard copyStatus == kCMBlockBufferNoErr else { continue }
+
+                let frames = floatCount / actualCh
+                if actualCh == 1 {
+                    channelSamples[0].append(contentsOf: scratch[0..<frames])
+                } else {
+                    for c in 0..<actualCh {
+                        channelSamples[c].reserveCapacity(channelSamples[c].count + frames)
+                    }
+                    for f in 0..<frames {
+                        let baseIdx = f * actualCh
+                        for c in 0..<actualCh {
+                            channelSamples[c].append(scratch[baseIdx + c])
+                        }
+                    }
+                }
+            }
+
+            if reader.status == .failed {
+                throw VivaAudioDecodeError.readerFailed(reader.error?.localizedDescription ?? "reader_status_failed")
+            }
+
+            let frameCount = channelSamples.first?.count ?? 0
+            let durSec = frameCount > 0
+                ? Double(frameCount) / actualSR
+                : (assetDurSec.isFinite && assetDurSec > 0 ? assetDurSec : 0.0)
+
+            box.result = DecodedAudioPCM(
+                sampleRate: actualSR,
+                nativeSampleRate: nativeSR,
+                channels: actualCh,
+                nativeChannels: nativeCh,
+                durationSec: durSec,
+                channelSamples: channelSamples
+            )
+        } catch {
+            box.error = error
+        }
+        sem.signal()
+    }
+
+    if sem.wait(timeout: .now() + 30.0) == .timedOut {
+        throw VivaAudioDecodeError.timeout
+    }
+    if let err = box.error {
+        throw err
+    }
+    guard let res = box.result else {
+        throw VivaAudioDecodeError.readerFailed("empty_decode_result")
+    }
+    return res
+}
+
+private func buildFractionalDelaySincKernel(phase: Double, taps: Int = 12) -> [Float] {
+    let center = (taps / 2) - 1
+    var kernel = [Double](repeating: 0.0, count: taps)
+    var sum = 0.0
+    for p in 0..<taps {
+        let x = Double(p - center) - phase
+        let sinc: Double
+        if abs(x) < 1e-12 {
+            sinc = 1.0
+        } else {
+            let pix = Double.pi * x
+            sinc = sin(pix) / pix
+        }
+        let window = 0.5 * (1.0 - cos(2.0 * Double.pi * Double(p + 1) / Double(taps + 1)))
+        let v = sinc * window
+        kernel[p] = v
+        sum += v
+    }
+    let inv = abs(sum) > 1e-12 ? (1.0 / sum) : 1.0
+    return kernel.map { Float($0 * inv) }
+}
+
+private func computeTruePeakLinear(channels: [[Float]]) -> Double {
+    let taps = 12
+    let pad = taps / 2
+    let kernels = [
+        buildFractionalDelaySincKernel(phase: 0.25, taps: taps),
+        buildFractionalDelaySincKernel(phase: 0.50, taps: taps),
+        buildFractionalDelaySincKernel(phase: 0.75, taps: taps)
+    ]
+
+    var maxPeak: Float = 0.0
+    for ch in channels {
+        let n = ch.count
+        guard n > 0 else { continue }
+
+        var samplePeak: Float = 0.0
+        vDSP_maxmgv(ch, 1, &samplePeak, vDSP_Length(n))
+        if samplePeak > maxPeak {
+            maxPeak = samplePeak
+        }
+
+        if n >= taps {
+            var padded = [Float](repeating: 0.0, count: n + taps)
+            padded.replaceSubrange(pad..<(pad + n), with: ch)
+            var interp = [Float](repeating: 0.0, count: n)
+
+            for kernel in kernels {
+                vDSP_conv(padded, 1, kernel, 1, &interp, 1, vDSP_Length(n), vDSP_Length(taps))
+                var phasePeak: Float = 0.0
+                vDSP_maxmgv(interp, 1, &phasePeak, vDSP_Length(n))
+                if phasePeak > maxPeak {
+                    maxPeak = phasePeak
+                }
+            }
+        }
+    }
+    return Double(maxPeak)
+}
+
+private func bs1770KWeightingCoefficients(sampleRate: Double) -> [Double] {
+    if abs(sampleRate - 48000.0) <= 1.0 {
+        return [
+            // Stage 1: ITU-R BS.1770-4 pre-filter high-shelf (48 kHz)
+            1.53512485958697, -2.69169618940638, 1.19839281085285,
+            -1.69065929318241, 0.73248077421585,
+            // Stage 2: ITU-R BS.1770-4 RLB high-pass (48 kHz)
+            1.0, -2.0, 1.0,
+            -1.99004745483398, 0.99007225036621
+        ]
+    }
+    let fs = max(8000.0, sampleRate)
+    // Stage 1: High-shelf analog prototype bilinear transform
+    let db = 3.999843853973347
+    let f0Shelf = 1681.974450955533
+    let qShelf = 0.7071752369554196
+    let k1 = tan(Double.pi * f0Shelf / fs)
+    let vh = pow(10.0, db / 20.0)
+    let vb = pow(vh, 0.4996667741545416)
+    let a0Shelf = 1.0 + k1 / qShelf + k1 * k1
+    let b0Shelf = (vh + vb * k1 / qShelf + k1 * k1) / a0Shelf
+    let b1Shelf = 2.0 * (k1 * k1 - vh) / a0Shelf
+    let b2Shelf = (vh - vb * k1 / qShelf + k1 * k1) / a0Shelf
+    let a1Shelf = 2.0 * (k1 * k1 - 1.0) / a0Shelf
+    let a2Shelf = (1.0 - k1 / qShelf + k1 * k1) / a0Shelf
+
+    // Stage 2: RLB 2nd-order high-pass bilinear transform
+    let f0Hp = 38.13547087602444
+    let qHp = 0.5003270373238773
+    let k2 = tan(Double.pi * f0Hp / fs)
+    let a0Hp = 1.0 + k2 / qHp + k2 * k2
+    let a1Hp = 2.0 * (k2 * k2 - 1.0) / a0Hp
+    let a2Hp = (1.0 - k2 / qHp + k2 * k2) / a0Hp
+
+    return [
+        b0Shelf, b1Shelf, b2Shelf, a1Shelf, a2Shelf,
+        1.0, -2.0, 1.0, a1Hp, a2Hp
+    ]
+}
+
+private func computeBS1770IntegratedLufs(channels: [[Float]], sampleRate: Double) -> Double {
+    guard let n = channels.first?.count, n > 0, sampleRate > 0 else {
+        return -120.0
+    }
+    let coeffs = bs1770KWeightingCoefficients(sampleRate: sampleRate)
+    guard let setup = vDSP_biquad_CreateSetup(coeffs, 2) else {
+        return -120.0
+    }
+    defer { vDSP_biquad_DestroySetup(setup) }
+
+    var filtered: [[Float]] = []
+    filtered.reserveCapacity(channels.count)
+    for ch in channels {
+        var delay = [Float](repeating: 0.0, count: 6)
+        var out = [Float](repeating: 0.0, count: ch.count)
+        vDSP_biquad(setup, &delay, ch, 1, &out, 1, vDSP_Length(ch.count))
+        filtered.append(out)
+    }
+
+    let blockLen = max(1, Int(round(0.400 * sampleRate)))
+    let hopLen = max(1, Int(round(0.100 * sampleRate)))
+
+    if n < blockLen {
+        var energySum = 0.0
+        for ch in filtered {
+            var sq: Float = 0.0
+            vDSP_svesq(ch, 1, &sq, vDSP_Length(ch.count))
+            energySum += Double(sq) / Double(ch.count)
+        }
+        return energySum > 1e-12 ? (-0.691 + 10.0 * log10(energySum)) : -120.0
+    }
+
+    var blockEnergies: [Double] = []
+    var start = 0
+    while start + blockLen <= n {
+        var zSum = 0.0
+        for ch in filtered {
+            let sq: Float = ch.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return 0.0 }
+                var s: Float = 0.0
+                vDSP_svesq(base + start, 1, &s, vDSP_Length(blockLen))
+                return s
+            }
+            zSum += Double(sq) / Double(blockLen)
+        }
+        blockEnergies.append(zSum)
+        start += hopLen
+    }
+
+    // ITU-R BS.1770-4 Absolute Gate (-70 LUFS)
+    let absGateLinear = pow(10.0, (-70.0 + 0.691) / 10.0)
+    let absGated = blockEnergies.filter { $0 > absGateLinear }
+    guard !absGated.isEmpty else {
+        // Fallback to ungated whole-clip K-weighted energy if audio is very quiet
+        var energySum = 0.0
+        for ch in filtered {
+            var sq: Float = 0.0
+            vDSP_svesq(ch, 1, &sq, vDSP_Length(ch.count))
+            energySum += Double(sq) / Double(ch.count)
+        }
+        return energySum > 1e-12 ? (-0.691 + 10.0 * log10(energySum)) : -120.0
+    }
+
+    let meanAbsGated = absGated.reduce(0.0, +) / Double(absGated.count)
+    let relThresholdLufs = (-0.691 + 10.0 * log10(max(meanAbsGated, 1e-12))) - 10.0
+    let relGateLinear = pow(10.0, (relThresholdLufs + 0.691) / 10.0)
+
+    let relGated = absGated.filter { $0 > relGateLinear }
+    let finalBlocks = relGated.isEmpty ? absGated : relGated
+    let meanFinal = finalBlocks.reduce(0.0, +) / Double(finalBlocks.count)
+    return meanFinal > 1e-12 ? (-0.691 + 10.0 * log10(meanFinal)) : -120.0
+}
+
+private func computeSilenceSpans(
+    channels: [[Float]],
+    sampleRate: Double,
+    thresholdDb: Double,
+    minSilenceSec: Double
+) -> [[String: Any]] {
+    guard let n = channels.first?.count, n > 0, sampleRate > 0 else { return [] }
+    let frameLen = max(1, Int(round(0.020 * sampleRate)))
+    let hopLen = max(1, Int(round(0.010 * sampleRate)))
+    let chCount = Double(max(1, channels.count))
+
+    var spans: [[String: Any]] = []
+    var inSilence = false
+    var spanStartIdx = 0
+    var dbSum = 0.0
+    var dbCount = 0
+
+    var pos = 0
+    while pos < n {
+        let len = min(frameLen, n - pos)
+        var sumSq = 0.0
+        for ch in channels {
+            let sq: Float = ch.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return 0.0 }
+                var s: Float = 0.0
+                vDSP_svesq(base + pos, 1, &s, vDSP_Length(len))
+                return s
+            }
+            sumSq += Double(sq)
+        }
+        let rms = sqrt(sumSq / (Double(len) * chCount))
+        let db = rms > 1e-10 ? (20.0 * log10(rms)) : -120.0
+        let isSilent = db < thresholdDb
+
+        if isSilent {
+            if !inSilence {
+                inSilence = true
+                spanStartIdx = pos
+                dbSum = db
+                dbCount = 1
+            } else {
+                dbSum += db
+                dbCount += 1
+            }
+        } else if inSilence {
+            let startSec = Double(spanStartIdx) / sampleRate
+            let endSec = Double(pos) / sampleRate
+            let durSec = endSec - startSec
+            if durSec >= minSilenceSec {
+                spans.append([
+                    "start_sec": safeDouble(startSec),
+                    "end_sec": safeDouble(endSec),
+                    "duration_sec": safeDouble(durSec),
+                    "avg_db": safeDouble(dbCount > 0 ? dbSum / Double(dbCount) : -120.0, fallback: -120.0)
+                ])
+            }
+            inSilence = false
+        }
+        pos += hopLen
+    }
+
+    if inSilence {
+        let startSec = Double(spanStartIdx) / sampleRate
+        let endSec = Double(n) / sampleRate
+        let durSec = endSec - startSec
+        if durSec >= minSilenceSec {
+            spans.append([
+                "start_sec": safeDouble(startSec),
+                "end_sec": safeDouble(endSec),
+                "duration_sec": safeDouble(durSec),
+                "avg_db": safeDouble(dbCount > 0 ? dbSum / Double(dbCount) : -120.0, fallback: -120.0)
+            ])
+        }
+    }
+    return spans
+}
+
+@_cdecl("viva_apple_audio_waveform_loudness_json")
+public func vivaAppleAudioWaveformLoudnessJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ bucketCountRaw: Int32,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    let url = URL(fileURLWithPath: path)
+    let bucketCount = max(1, min(Int(bucketCountRaw), 16384))
+
+    do {
+        let pcm = try decodeAudioToFloatPCM(url: url, targetSampleRate: 48000.0, maxChannels: 2)
+        let n = pcm.channelSamples.first?.count ?? 0
+        guard n > 0 else {
+            return writeJsonOut(["error": "decoded_audio_empty"], code: -2, outPtr, outLen)
+        }
+
+        // Overall RMS dBFS via Accelerate vDSP_svesq
+        var totalSumSq = 0.0
+        var fileMaxPeak: Float = 0.0
+        for ch in pcm.channelSamples {
+            var sq: Float = 0.0
+            vDSP_svesq(ch, 1, &sq, vDSP_Length(ch.count))
+            totalSumSq += Double(sq)
+            var pk: Float = 0.0
+            vDSP_maxmgv(ch, 1, &pk, vDSP_Length(ch.count))
+            if pk > fileMaxPeak {
+                fileMaxPeak = pk
+            }
+        }
+        let overallRms = sqrt(totalSumSq / Double(n * max(1, pcm.channels)))
+        let rmsDbfs = overallRms > 1e-10 ? (20.0 * log10(overallRms)) : -120.0
+
+        // 4x oversampled True Peak dBFS (ITU-R BS.1770-4 style)
+        let truePeakLinear = computeTruePeakLinear(channels: pcm.channelSamples)
+        let truePeakDbfs = truePeakLinear > 1e-10 ? (20.0 * log10(truePeakLinear)) : -120.0
+
+        // K-weighted BS.1770-4 Integrated LUFS
+        let integratedLufs = computeBS1770IntegratedLufs(
+            channels: pcm.channelSamples,
+            sampleRate: pcm.sampleRate
+        )
+
+        // Waveform peak & RMS buckets via Accelerate vDSP
+        let normDenom = max(Double(fileMaxPeak), 1e-9)
+        var buckets: [[String: Any]] = []
+        buckets.reserveCapacity(bucketCount)
+        for b in 0..<bucketCount {
+            let startIdx = (b * n) / bucketCount
+            let nextIdx = ((b + 1) * n) / bucketCount
+            let endIdx = min(n, max(startIdx + 1, nextIdx))
+            let len = max(0, endIdx - startIdx)
+
+            var bucketPeak: Float = 0.0
+            var bucketSumSq = 0.0
+            if len > 0 {
+                for ch in pcm.channelSamples {
+                    ch.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return }
+                        var pk: Float = 0.0
+                        vDSP_maxmgv(base + startIdx, 1, &pk, vDSP_Length(len))
+                        if pk > bucketPeak {
+                            bucketPeak = pk
+                        }
+                        var sq: Float = 0.0
+                        vDSP_svesq(base + startIdx, 1, &sq, vDSP_Length(len))
+                        bucketSumSq += Double(sq)
+                    }
+                }
+            }
+            let bucketRms = len > 0
+                ? sqrt(bucketSumSq / Double(len * max(1, pcm.channels)))
+                : 0.0
+            let peakClamped = min(1.0, max(0.0, Double(bucketPeak)))
+            let rmsClamped = min(1.0, max(0.0, bucketRms))
+            let peakNorm = min(1.0, max(0.0, Double(bucketPeak) / normDenom))
+            let rmsNorm = min(1.0, max(0.0, bucketRms / normDenom))
+
+            buckets.append([
+                "start_sec": safeDouble(Double(startIdx) / pcm.sampleRate),
+                "end_sec": safeDouble(Double(endIdx) / pcm.sampleRate),
+                "peak": safeDouble(peakClamped),
+                "rms": safeDouble(rmsClamped),
+                "peak_norm": safeDouble(peakNorm),
+                "rms_norm": safeDouble(rmsNorm)
+            ])
+        }
+
+        // Silence spans (-45 dBFS, >= 0.25s)
+        let silenceSpans = computeSilenceSpans(
+            channels: pcm.channelSamples,
+            sampleRate: pcm.sampleRate,
+            thresholdDb: -45.0,
+            minSilenceSec: 0.25
+        )
+
+        let payload: [String: Any] = [
+            "duration_sec": safeDouble(pcm.durationSec),
+            "sample_rate": safeDouble(pcm.nativeSampleRate),
+            "channels": pcm.nativeChannels,
+            "rms_dbfs": safeDouble(rmsDbfs, fallback: -120.0),
+            "true_peak_dbfs": safeDouble(truePeakDbfs, fallback: -120.0),
+            "integrated_lufs": safeDouble(integratedLufs, fallback: -120.0),
+            "buckets": buckets,
+            "silence_spans": silenceSpans
+        ]
+        return writeJsonOut(payload, code: 0, outPtr, outLen)
+    } catch {
+        return writeJsonOut(["error": error.localizedDescription], code: -1, outPtr, outLen)
+    }
+}
+
+// MARK: - 12. Real `MetalFX` Spatial Super-Resolution + `CoreImage` Lanczos GPU Fallback
+
+@_cdecl("viva_apple_metalfx_upscale_rgba")
+public func vivaAppleMetalFxUpscaleRgba(
+    _ rgbaPtr: UnsafePointer<UInt8>?,
+    _ rgbaLen: Int,
+    _ srcW: Int32,
+    _ srcH: Int32,
+    _ dstW: Int32,
+    _ dstH: Int32,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let sw = Int(srcW)
+    let sh = Int(srcH)
+    let dw = Int(dstW)
+    let dh = Int(dstH)
+    guard sw > 0, sh > 0, dw > 0, dh > 0 else {
+        return writeStringOut("invalid_dimensions", code: -1, outPtr, outLen)
+    }
+    let expectedIn = sw * sh * 4
+    guard let srcPtr = rgbaPtr, rgbaLen == expectedIn else {
+        return writeStringOut("invalid_rgba_buffer_length", code: -2, outPtr, outLen)
+    }
+
+    // Identity fast-path
+    if sw == dw && sh == dh {
+        let copy = Data(bytes: srcPtr, count: expectedIn)
+        return writeOut(copy, code: 1, outPtr, outLen)
+    }
+
+    let device = MTLCreateSystemDefaultDevice()
+    let scaleX = Double(dw) / Double(sw)
+    let scaleY = Double(dh) / Double(sh)
+    let aspectRatioDelta = abs(scaleX - scaleY) / max(scaleX, scaleY)
+
+    // Path A: Hardware MetalFX Spatial Scaler when supported and within MetalFX bounds
+    if let dev = device,
+       MTLFXSpatialScalerDescriptor.supportsDevice(dev),
+       dw > sw, dh > sh,
+       scaleX >= 1.0, scaleX <= 4.0,
+       scaleY >= 1.0, scaleY <= 4.0,
+       aspectRatioDelta <= 0.05,
+       let queue = dev.makeCommandQueue() {
+        let desc = MTLFXSpatialScalerDescriptor()
+        desc.colorTextureFormat = .rgba8Unorm
+        desc.outputTextureFormat = .rgba8Unorm
+        desc.inputWidth = sw
+        desc.inputHeight = sh
+        desc.outputWidth = dw
+        desc.outputHeight = dh
+        desc.colorProcessingMode = .perceptual
+
+        if let scaler = desc.makeSpatialScaler(device: dev) {
+            let srcStageDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: sw,
+                height: sh,
+                mipmapped: false
+            )
+            srcStageDesc.storageMode = .shared
+            srcStageDesc.usage = [.shaderRead]
+
+            let inTexDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: sw,
+                height: sh,
+                mipmapped: false
+            )
+            inTexDesc.storageMode = .private
+            inTexDesc.usage = scaler.colorTextureUsage
+
+            let outTexDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: dw,
+                height: dh,
+                mipmapped: false
+            )
+            outTexDesc.storageMode = .private
+            outTexDesc.usage = scaler.outputTextureUsage
+
+            let dstByteCount = dw * dh * 4
+            if let srcStage = dev.makeTexture(descriptor: srcStageDesc),
+               let inTex = dev.makeTexture(descriptor: inTexDesc),
+               let outTex = dev.makeTexture(descriptor: outTexDesc),
+               let dstBuf = dev.makeBuffer(length: dstByteCount, options: .storageModeShared),
+               let cmdBuf = queue.makeCommandBuffer() {
+                srcStage.replace(
+                    region: MTLRegionMake2D(0, 0, sw, sh),
+                    mipmapLevel: 0,
+                    withBytes: srcPtr,
+                    bytesPerRow: sw * 4
+                )
+
+                if let blitIn = cmdBuf.makeBlitCommandEncoder() {
+                    blitIn.copy(
+                        from: srcStage,
+                        sourceSlice: 0,
+                        sourceLevel: 0,
+                        sourceOrigin: MTLOriginMake(0, 0, 0),
+                        sourceSize: MTLSizeMake(sw, sh, 1),
+                        to: inTex,
+                        destinationSlice: 0,
+                        destinationLevel: 0,
+                        destinationOrigin: MTLOriginMake(0, 0, 0)
+                    )
+                    blitIn.endEncoding()
+                }
+
+                scaler.colorTexture = inTex
+                scaler.outputTexture = outTex
+                scaler.inputContentWidth = sw
+                scaler.inputContentHeight = sh
+                scaler.encode(commandBuffer: cmdBuf)
+
+                if let blitOut = cmdBuf.makeBlitCommandEncoder() {
+                    blitOut.copy(
+                        from: outTex,
+                        sourceSlice: 0,
+                        sourceLevel: 0,
+                        sourceOrigin: MTLOriginMake(0, 0, 0),
+                        sourceSize: MTLSizeMake(dw, dh, 1),
+                        to: dstBuf,
+                        destinationOffset: 0,
+                        destinationBytesPerRow: dw * 4,
+                        destinationBytesPerImage: dstByteCount
+                    )
+                    blitOut.endEncoding()
+                }
+
+                cmdBuf.commit()
+                cmdBuf.waitUntilCompleted()
+
+                if cmdBuf.status == .completed && cmdBuf.error == nil {
+                    let resultData = Data(bytes: dstBuf.contents(), count: dstByteCount)
+                    return writeOut(resultData, code: 0, outPtr, outLen)
+                }
+            }
+        }
+    }
+
+    // Path B: Automatic CoreImage CILanczosScaleTransform GPU fallback on CIContext(mtlDevice:)
+    let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ciCtx: CIContext
+    if let dev = device {
+        ciCtx = CIContext(mtlDevice: dev, options: [
+            .cacheIntermediates: false,
+            .workingColorSpace: srgb,
+            .outputColorSpace: srgb
+        ])
+    } else {
+        ciCtx = CIContext(options: [.cacheIntermediates: false])
+    }
+
+    let inData = Data(bytes: srcPtr, count: expectedIn)
+    let srcCI = CIImage(
+        bitmapData: inData,
+        bytesPerRow: sw * 4,
+        size: CGSize(width: sw, height: sh),
+        format: .RGBA8,
+        colorSpace: srgb
+    )
+
+    guard let filter = CIFilter(name: "CILanczosScaleTransform") else {
+        return writeStringOut("cilanczos_filter_unavailable", code: -3, outPtr, outLen)
+    }
+    filter.setValue(srcCI.clampedToExtent(), forKey: kCIInputImageKey)
+    filter.setValue(NSNumber(value: scaleY), forKey: kCIInputScaleKey)
+    filter.setValue(NSNumber(value: scaleX / scaleY), forKey: kCIInputAspectRatioKey)
+
+    guard let scaled = filter.outputImage else {
+        return writeStringOut("cilanczos_output_nil", code: -4, outPtr, outLen)
+    }
+    let dstBounds = CGRect(x: 0, y: 0, width: dw, height: dh)
+    let cropped = scaled.cropped(to: dstBounds)
+
+    var outData = Data(count: dw * dh * 4)
+    outData.withUnsafeMutableBytes { raw in
+        if let base = raw.baseAddress {
+            ciCtx.render(
+                cropped,
+                toBitmap: base,
+                rowBytes: dw * 4,
+                bounds: dstBounds,
+                format: .RGBA8,
+                colorSpace: srgb
+            )
+        }
+    }
+    return writeOut(outData, code: 1, outPtr, outLen)
+}
+
+// MARK: - 13. Real `SFSpeechRecognizer` Transcription & Offline `Accelerate` `vDSP` VAD
+
+private func speechAuthStatusName(_ status: SFSpeechRecognizerAuthorizationStatus) -> String {
+    switch status {
+    case .notDetermined: return "not_determined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    case .authorized: return "authorized"
+    @unknown default: return "unknown"
+    }
+}
+
+@_cdecl("viva_apple_speech_transcribe_json")
+public func vivaAppleSpeechTranscribeJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ langPtr: UnsafePointer<UInt8>?,
+    _ langLen: Int,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    let langRaw = sliceToString(langPtr, langLen)
+    let lang = langRaw.isEmpty ? "en-US" : langRaw
+
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        return writeJsonOut([
+            "available": false,
+            "authorized": false,
+            "segments": [],
+            "reason": "file_not_found: \(path)"
+        ], code: 0, outPtr, outLen)
+    }
+
+    let locale = Locale(identifier: lang)
+    guard let recognizer = SFSpeechRecognizer(locale: locale) else {
+        return writeJsonOut([
+            "available": false,
+            "authorized": false,
+            "segments": [],
+            "reason": "unsupported_speech_locale: \(lang)"
+        ], code: 0, outPtr, outLen)
+    }
+
+    let available = recognizer.isAvailable
+    var authStatus = SFSpeechRecognizer.authorizationStatus()
+
+    // Only request authorization when the host bundle declares NSSpeechRecognitionUsageDescription;
+    // calling requestAuthorization without Info.plist in headless CLI / cargo test crashes via TCC.
+    let hasUsageDesc = Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil
+    if authStatus == .notDetermined && hasUsageDesc {
+        final class AuthBox: @unchecked Sendable {
+            var status: SFSpeechRecognizerAuthorizationStatus = .notDetermined
+        }
+        let ab = AuthBox()
+        let authSem = DispatchSemaphore(value: 0)
+        SFSpeechRecognizer.requestAuthorization { st in
+            ab.status = st
+            authSem.signal()
+        }
+        _ = authSem.wait(timeout: .now() + 10.0)
+        authStatus = ab.status
+    }
+
+    guard authStatus == .authorized else {
+        let statusStr = speechAuthStatusName(authStatus)
+        let detail = hasUsageDesc
+            ? "speech_recognition_authorization_\(statusStr)"
+            : "speech_recognition_authorization_\(statusStr)_headless_no_usage_description"
+        return writeJsonOut([
+            "available": available,
+            "authorized": false,
+            "segments": [],
+            "reason": detail
+        ], code: 0, outPtr, outLen)
+    }
+
+    guard available else {
+        return writeJsonOut([
+            "available": false,
+            "authorized": true,
+            "segments": [],
+            "reason": "speech_recognizer_currently_unavailable_for_\(lang)"
+        ], code: 0, outPtr, outLen)
+    }
+
+    let url = URL(fileURLWithPath: path)
+    let request = SFSpeechURLRecognitionRequest(url: url)
+    request.shouldReportPartialResults = false
+    request.addsPunctuation = true
+    if recognizer.supportsOnDeviceRecognition {
+        request.requiresOnDeviceRecognition = true
+    }
+
+    let opQueue = OperationQueue()
+    opQueue.name = "com.viva.speech.recognition"
+    opQueue.maxConcurrentOperationCount = 1
+    recognizer.queue = opQueue
+
+    final class SpeechBox: @unchecked Sendable {
+        let lock = NSLock()
+        let sem = DispatchSemaphore(value: 0)
+        var done = false
+        var segments: [[String: Any]] = []
+        var reason: String? = nil
+
+        func finish(segments: [[String: Any]], reason: String?) {
+            lock.lock()
+            let wasDone = done
+            if !wasDone {
+                self.segments = segments
+                self.reason = reason
+                self.done = true
+            }
+            lock.unlock()
+            if !wasDone {
+                sem.signal()
+            }
+        }
+    }
+
+    let box = SpeechBox()
+    let task = recognizer.recognitionTask(with: request) { result, error in
+        if let error = error {
+            box.finish(segments: [], reason: error.localizedDescription)
+            return
+        }
+        guard let result = result else { return }
+        if result.isFinal {
+            var segs: [[String: Any]] = []
+            for (idx, seg) in result.bestTranscription.segments.enumerated() {
+                let startSec = safeDouble(seg.timestamp)
+                let endSec = safeDouble(seg.timestamp + max(0.0, seg.duration))
+                segs.append([
+                    "word_id": "w_\(idx)",
+                    "text": seg.substring,
+                    "start_sec": startSec,
+                    "end_sec": endSec,
+                    "confidence": safeDouble(Double(seg.confidence))
+                ])
+            }
+            box.finish(segments: segs, reason: nil)
+        }
+    }
+
+    if box.sem.wait(timeout: .now() + 60.0) == .timedOut {
+        task.cancel()
+        box.finish(segments: [], reason: "speech_recognition_timeout")
+    }
+
+    var payload: [String: Any] = [
+        "available": true,
+        "authorized": true,
+        "segments": box.segments
+    ]
+    if let reason = box.reason {
+        payload["reason"] = reason
+    }
+    return writeJsonOut(payload, code: 0, outPtr, outLen)
+}
+
+@_cdecl("viva_apple_vad_spans_json")
+public func vivaAppleVadSpansJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ thresholdDb: Double,
+    _ minSilenceSec: Double,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    let url = URL(fileURLWithPath: path)
+    let thresh = thresholdDb.isFinite ? thresholdDb : -40.0
+    let minSil = max(0.0, minSilenceSec.isFinite ? minSilenceSec : 0.25)
+
+    do {
+        let pcm = try decodeAudioToFloatPCM(url: url, targetSampleRate: 16000.0, maxChannels: 1)
+        guard let mono = pcm.channelSamples.first, !mono.isEmpty else {
+            return writeJsonOut(["duration_sec": 0.0, "sample_rate": pcm.sampleRate, "spans": []], code: 0, outPtr, outLen)
+        }
+
+        let fs = pcm.sampleRate
+        let n = mono.count
+        let frameLen = max(16, Int(round(0.020 * fs)))
+        let hopLen = max(8, Int(round(0.010 * fs)))
+        let frameDur = Double(hopLen) / fs
+
+        struct FrameMetric {
+            let startSec: Double
+            let endSec: Double
+            let db: Double
+            let zcr: Double
+            var active: Bool
+        }
+
+        var frames: [FrameMetric] = []
+        frames.reserveCapacity((n / hopLen) + 1)
+        var workBuf = [Float](repeating: 0.0, count: frameLen)
+
+        var pos = 0
+        while pos < n {
+            let len = min(frameLen, n - pos)
+            if len < 4 { break }
+            mono.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                workBuf.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    dstBase.update(from: base + pos, count: len)
+                }
+            }
+
+            // Remove DC offset via Accelerate vDSP_meanv + vDSP_vsadd
+            var mean: Float = 0.0
+            vDSP_meanv(workBuf, 1, &mean, vDSP_Length(len))
+            var negMean = -mean
+            vDSP_vsadd(workBuf, 1, &negMean, &workBuf, 1, vDSP_Length(len))
+
+            // Frame RMS energy (dBFS) via Accelerate vDSP_svesq
+            var sumSq: Float = 0.0
+            vDSP_svesq(workBuf, 1, &sumSq, vDSP_Length(len))
+            let rms = sqrt(Double(sumSq) / Double(len))
+            let db = rms > 1e-10 ? (20.0 * log10(rms)) : -120.0
+
+            // Zero-crossing rate via Accelerate vDSP_nzcros
+            var lastIdx: vDSP_Length = 0
+            var crossings: vDSP_Length = 0
+            vDSP_nzcros(workBuf, 1, vDSP_Length(len), &lastIdx, &crossings, vDSP_Length(len))
+            let zcr = Double(crossings) / Double(max(1, len - 1))
+
+            // Primary voice-activity decision combining energy & speech-band ZCR
+            let primaryActive = (db >= thresh && zcr >= 0.004 && zcr <= 0.65) || (db >= thresh + 6.0)
+            frames.append(FrameMetric(
+                startSec: Double(pos) / fs,
+                endSec: Double(min(n, pos + len)) / fs,
+                db: db,
+                zcr: zcr,
+                active: primaryActive
+            ))
+            pos += hopLen
+        }
+
+        // Hangover / onset expansion to retain unvoiced fricatives/plosives adjacent to active speech
+        let hangoverFrames = max(1, Int(round(0.08 / frameDur)))
+        let initialActive = frames.map { $0.active }
+        for i in 0..<frames.count where !frames[i].active {
+            let f = frames[i]
+            if f.db >= (thresh - 6.0) && f.zcr >= 0.06 && f.zcr <= 0.68 {
+                let lo = max(0, i - hangoverFrames)
+                let hi = min(frames.count - 1, i + hangoverFrames)
+                if initialActive[lo...hi].contains(true) {
+                    frames[i].active = true
+                }
+            }
+        }
+
+        // Build raw spans and merge gaps shorter than min_silence_sec
+        struct RawSpan {
+            var startIdx: Int
+            var endIdx: Int
+        }
+        var rawSpans: [RawSpan] = []
+        var curStart: Int? = nil
+        for i in 0..<frames.count {
+            if frames[i].active {
+                if curStart == nil {
+                    curStart = i
+                }
+            } else if let s = curStart {
+                rawSpans.append(RawSpan(startIdx: s, endIdx: i - 1))
+                curStart = nil
+            }
+        }
+        if let s = curStart {
+            rawSpans.append(RawSpan(startIdx: s, endIdx: frames.count - 1))
+        }
+
+        var merged: [RawSpan] = []
+        for sp in rawSpans {
+            if var prev = merged.last {
+                let gap = frames[sp.startIdx].startSec - frames[prev.endIdx].endSec
+                if gap < minSil {
+                    prev.endIdx = sp.endIdx
+                    merged[merged.count - 1] = prev
+                    continue
+                }
+            }
+            merged.append(sp)
+        }
+
+        let minSpanDur = pcm.durationSec < 0.05 ? 0.0 : 0.03
+        var outSpans: [[String: Any]] = []
+        for sp in merged {
+            let startSec = frames[sp.startIdx].startSec
+            let endSec = frames[sp.endIdx].endSec
+            let durSec = endSec - startSec
+            if durSec < minSpanDur { continue }
+
+            var dbSum = 0.0
+            var peakDb = -120.0
+            var zcrSum = 0.0
+            let count = sp.endIdx - sp.startIdx + 1
+            for i in sp.startIdx...sp.endIdx {
+                dbSum += frames[i].db
+                if frames[i].db > peakDb { peakDb = frames[i].db }
+                zcrSum += frames[i].zcr
+            }
+            outSpans.append([
+                "start_sec": safeDouble(startSec),
+                "end_sec": safeDouble(endSec),
+                "duration_sec": safeDouble(durSec),
+                "avg_db": safeDouble(dbSum / Double(max(1, count)), fallback: -120.0),
+                "peak_db": safeDouble(peakDb, fallback: -120.0),
+                "avg_zcr": safeDouble(zcrSum / Double(max(1, count)))
+            ])
+        }
+
+        return writeJsonOut([
+            "duration_sec": safeDouble(pcm.durationSec),
+            "sample_rate": safeDouble(fs),
+            "spans": outSpans
+        ], code: 0, outPtr, outLen)
+    } catch {
+        return writeJsonOut(["error": error.localizedDescription, "spans": []], code: -1, outPtr, outLen)
+    }
+}
+
+// MARK: - 14. Native `AVAssetWriter` MP4 Fixture Synthesizer (for Headless Self-Tests)
+
+@_cdecl("viva_apple_write_test_mp4_json")
+public func vivaAppleWriteTestMp4Json(
+    _ outPathPtr: UnsafePointer<UInt8>?,
+    _ outPathLen: Int,
+    _ widthRaw: Int32,
+    _ heightRaw: Int32,
+    _ fpsRaw: Int32,
+    _ frameCountRaw: Int32,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let outPath = sliceToString(outPathPtr, outPathLen)
+    let w = max(64, Int(widthRaw))
+    let h = max(64, Int(heightRaw))
+    let fps = max(1, Int(fpsRaw))
+    let frameCount = max(2, Int(frameCountRaw))
+    let outUrl = URL(fileURLWithPath: outPath)
+
+    if FileManager.default.fileExists(atPath: outPath) {
+        try? FileManager.default.removeItem(at: outUrl)
+    }
+
+    do {
+        let writer = try AVAssetWriter(outputURL: outUrl, fileType: .mp4)
+
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+
+        let pixelAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: w,
+            kCVPixelBufferHeightKey as String: h,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: pixelAttrs
+        )
+        guard writer.canAdd(videoInput) else {
+            return writeJsonOut(["ok": false, "error": "cannot_add_video_input"], code: -1, outPtr, outLen)
+        }
+        writer.add(videoInput)
+
+        let sampleRate = 48000.0
+        let audioChannels = 2
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: audioChannels,
+            AVEncoderBitRateKey: 128000
+        ]
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        audioInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(audioInput) else {
+            return writeJsonOut(["ok": false, "error": "cannot_add_audio_input"], code: -2, outPtr, outLen)
+        }
+        writer.add(audioInput)
+
+        guard writer.startWriting() else {
+            return writeJsonOut(["ok": false, "error": writer.error?.localizedDescription ?? "start_writing_failed"], code: -3, outPtr, outLen)
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let videoQueue = DispatchQueue(label: "com.viva.testmp4.video")
+        let audioQueue = DispatchQueue(label: "com.viva.testmp4.audio")
+        let group = DispatchGroup()
+
+        // Encode video frames with time-varying colored quadrants
+        group.enter()
+        var frameIdx = 0
+        var videoFinished = false
+        videoInput.requestMediaDataWhenReady(on: videoQueue) {
+            if videoFinished { return }
+            while videoInput.isReadyForMoreMediaData && frameIdx < frameCount {
+                var pbOpt: CVPixelBuffer? = nil
+                let createStatus = CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    w,
+                    h,
+                    kCVPixelFormatType_32BGRA,
+                    pixelAttrs as CFDictionary,
+                    &pbOpt
+                )
+                guard createStatus == kCVReturnSuccess, let pb = pbOpt else { break }
+
+                CVPixelBufferLockBaseAddress(pb, [])
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    let bpr = CVPixelBufferGetBytesPerRow(pb)
+                    let shift = UInt8((frameIdx * 5) % 200)
+                    for y in 0..<h {
+                        let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+                        let top = y < (h / 2)
+                        for x in 0..<w {
+                            let left = x < (w / 2)
+                            let off = x * 4
+                            // BGRA byte order
+                            if top && left {
+                                row[off + 0] = 30
+                                row[off + 1] = shift
+                                row[off + 2] = 235
+                                row[off + 3] = 255
+                            } else if top && !left {
+                                row[off + 0] = 40
+                                row[off + 1] = 220
+                                row[off + 2] = shift
+                                row[off + 3] = 255
+                            } else if !top && left {
+                                row[off + 0] = 230
+                                row[off + 1] = 50
+                                row[off + 2] = shift
+                                row[off + 3] = 255
+                            } else {
+                                row[off + 0] = 20
+                                row[off + 1] = 225
+                                row[off + 2] = 235
+                                row[off + 3] = 255
+                            }
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, [])
+
+                let pts = CMTime(value: CMTimeValue(frameIdx), timescale: CMTimeScale(fps))
+                adaptor.append(pb, withPresentationTime: pts)
+                frameIdx += 1
+            }
+            if frameIdx >= frameCount && !videoFinished {
+                videoFinished = true
+                videoInput.markAsFinished()
+                group.leave()
+            }
+        }
+
+        // Encode stereo 48 kHz audio: burst 1 (440 Hz), middle silence, burst 2 (880 Hz)
+        let totalDurSec = Double(frameCount) / Double(fps)
+        let totalAudioFrames = Int(round(totalDurSec * sampleRate))
+        let chunkFrames = 1024
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(audioChannels * MemoryLayout<Float>.size),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(audioChannels * MemoryLayout<Float>.size),
+            mChannelsPerFrame: UInt32(audioChannels),
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var fmtDesc: CMAudioFormatDescription? = nil
+        CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &fmtDesc
+        )
+
+        group.enter()
+        var audioCursor = 0
+        var audioFinished = false
+        audioInput.requestMediaDataWhenReady(on: audioQueue) {
+            if audioFinished { return }
+            while audioInput.isReadyForMoreMediaData && audioCursor < totalAudioFrames {
+                let count = min(chunkFrames, totalAudioFrames - audioCursor)
+                var interleaved = [Float](repeating: 0.0, count: count * audioChannels)
+                for i in 0..<count {
+                    let t = Double(audioCursor + i) / sampleRate
+                    let rel = t / max(totalDurSec, 0.001)
+                    let sample: Float
+                    if rel < 0.30 {
+                        sample = Float(0.45 * sin(2.0 * Double.pi * 440.0 * t))
+                    } else if rel < 0.65 {
+                        sample = 0.0
+                    } else {
+                        sample = Float(0.45 * sin(2.0 * Double.pi * 880.0 * t))
+                    }
+                    interleaved[i * 2] = sample
+                    interleaved[i * 2 + 1] = sample
+                }
+
+                let byteLen = interleaved.count * MemoryLayout<Float>.size
+                var blockBuf: CMBlockBuffer? = nil
+                let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+                    allocator: kCFAllocatorDefault,
+                    memoryBlock: nil,
+                    blockLength: byteLen,
+                    blockAllocator: kCFAllocatorDefault,
+                    customBlockSource: nil,
+                    offsetToData: 0,
+                    dataLength: byteLen,
+                    flags: 0,
+                    blockBufferOut: &blockBuf
+                )
+                if allocStatus == kCMBlockBufferNoErr, let bb = blockBuf, let fd = fmtDesc {
+                    interleaved.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            CMBlockBufferReplaceDataBytes(
+                                with: base,
+                                blockBuffer: bb,
+                                offsetIntoDestination: 0,
+                                dataLength: byteLen
+                            )
+                        }
+                    }
+                    var sb: CMSampleBuffer? = nil
+                    let pts = CMTime(value: CMTimeValue(audioCursor), timescale: CMTimeScale(sampleRate))
+                    let sbStatus = CMAudioSampleBufferCreateWithPacketDescriptions(
+                        allocator: kCFAllocatorDefault,
+                        dataBuffer: bb,
+                        dataReady: true,
+                        makeDataReadyCallback: nil,
+                        refcon: nil,
+                        formatDescription: fd,
+                        sampleCount: count,
+                        presentationTimeStamp: pts,
+                        packetDescriptions: nil,
+                        sampleBufferOut: &sb
+                    )
+                    if sbStatus == noErr, let sampleBuffer = sb {
+                        audioInput.append(sampleBuffer)
+                    }
+                }
+                audioCursor += count
+            }
+            if audioCursor >= totalAudioFrames && !audioFinished {
+                audioFinished = true
+                audioInput.markAsFinished()
+                group.leave()
+            }
+        }
+
+        if group.wait(timeout: .now() + 20.0) == .timedOut {
+            writer.cancelWriting()
+            return writeJsonOut(["ok": false, "error": "asset_writer_timeout"], code: -4, outPtr, outLen)
+        }
+
+        let finishSem = DispatchSemaphore(value: 0)
+        writer.finishWriting {
+            finishSem.signal()
+        }
+        _ = finishSem.wait(timeout: .now() + 15.0)
+
+        if writer.status != .completed {
+            return writeJsonOut([
+                "ok": false,
+                "error": writer.error?.localizedDescription ?? "asset_writer_did_not_complete"
+            ], code: -5, outPtr, outLen)
+        }
+
+        return writeJsonOut([
+            "ok": true,
+            "path": outPath,
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "frames": frameCount
+        ], code: 0, outPtr, outLen)
+    } catch {
+        return writeJsonOut(["ok": false, "error": error.localizedDescription], code: -6, outPtr, outLen)
+    }
 }
