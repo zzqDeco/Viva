@@ -1,5 +1,6 @@
 //! Embedded Viva MCP Server (`viva mcp --project <DIR>`) over JSON-RPC 2.0 stdio.
 
+use crate::editorial_tools::{dispatch_editorial_tool, editorial_tool_specs, load_media_map};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,15 +34,16 @@ pub struct McpToolSpec {
 impl VivaMcpDispatcher {
     pub fn open(project_root: impl AsRef<Path>) -> Result<Self> {
         let workspace = ProjectWorkspace::init_or_open(project_root, "Viva Project")?;
+        let media_map = load_media_map(&workspace.root);
         Ok(Self {
             workspace,
-            media_map: MediaMap::demo_populated(),
+            media_map,
             compositor: RouteCCompositor::new(),
         })
     }
 
     pub fn list_tools() -> Vec<McpToolSpec> {
-        vec![
+        let mut tools = vec![
             McpToolSpec {
                 name: "get_project_context",
                 description: "Inspect Viva project paths, active HTML timeline summary, revision count, and Apple Silicon CoreAI status.",
@@ -180,7 +182,9 @@ impl VivaMcpDispatcher {
                 description: "List immutable timeline revision snapshots available for instant undo/restore.",
                 input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             },
-        ]
+        ];
+        tools.extend(editorial_tool_specs());
+        tools
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
@@ -483,9 +487,73 @@ impl VivaMcpDispatcher {
                     .collect();
                 Ok(json!({ "revisions": revs }))
             }
-            other => bail!("Unknown Viva MCP tool '{other}'"),
+            other => {
+                if let Some(res) = dispatch_editorial_tool(self, other, args) {
+                    res
+                } else {
+                    bail!("Unknown Viva MCP tool '{other}'")
+                }
+            }
         }
     }
+}
+
+/// Processes a single MCP JSON-RPC 2.0 request message, returning `None` for notifications.
+pub fn handle_mcp_jsonrpc_message(
+    dispatcher: &mut VivaMcpDispatcher,
+    msg: &Value,
+) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let req_id = msg.get("id")?.clone();
+
+    let reply = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "viva", "version": "0.1.0" }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "tools": VivaMcpDispatcher::list_tools() }
+        }),
+        "tools/call" => {
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match dispatcher.call_tool(name, &arguments) {
+                Ok(val) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
+                        "isError": false
+                    }
+                }),
+                Err(e) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("ERROR: {e:#}") }],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }),
+    };
+    Some(reply)
 }
 
 /// Runs Viva's MCP JSON-RPC 2.0 server over `stdin` / `stdout`.
@@ -503,64 +571,10 @@ pub fn run_mcp_stdio_server(project_root: &Path) -> Result<()> {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let id = msg.get("id").cloned();
-
-        // Notifications have no `id`
-        let Some(req_id) = id else {
-            continue;
-        };
-
-        let reply = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "viva", "version": "0.1.0" }
-                }
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "tools": VivaMcpDispatcher::list_tools() }
-            }),
-            "tools/call" => {
-                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match dispatcher.call_tool(name, &arguments) {
-                    Ok(val) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
-                            "isError": false
-                        }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": format!("ERROR: {e:#}") }],
-                            "isError": true
-                        }
-                    }),
-                }
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-
-        writeln!(stdout, "{}", serde_json::to_string(&reply)?)?;
-        stdout.flush()?;
+        if let Some(reply) = handle_mcp_jsonrpc_message(&mut dispatcher, &msg) {
+            writeln!(stdout, "{}", serde_json::to_string(&reply)?)?;
+            stdout.flush()?;
+        }
     }
     Ok(())
 }
