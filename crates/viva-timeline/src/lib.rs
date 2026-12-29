@@ -13,6 +13,32 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod git_pack;
+pub mod overrides_and_manifests;
+pub mod speech_editing;
+
+pub use git_pack::{
+    GitObjectType, GitPackBundle, GitPackImportReport, GitPackObject, GitPackSummary,
+    PackManifestEntry, PackManifestIndex, Sha1Hasher, UnpackedProjectBundle, git_object_id,
+    pack_project_files, read_git_pack, sha1_digest, sha1_hex, unpack_project_files, write_git_pack,
+};
+pub use overrides_and_manifests::{
+    CanvasOverrideSet, ComponentManifest, ComponentMediaSlot, ComponentResourceItem,
+    ComponentResources, ComponentScene, ComponentVariableSpec, CropInsets, SequenceAction,
+    apply_sequence_action, clear_clip_overrides, extract_clip_overrides_raw, manage_sequences,
+    parse_and_validate_canvas_overrides, parse_archived_sequences_html,
+    parse_canvas_overrides_json, parse_clip_overrides, parse_component_manifest_json,
+    parse_project_manifest_html, set_clip_overrides, validate_canvas_overrides,
+    validate_component_manifest, validate_component_manifest_in_dir,
+    validate_component_variable_values, validate_no_timeline_references,
+    write_project_manifest_html, write_project_manifest_html_with_archived,
+};
+pub use speech_editing::{
+    RetakeCandidate, RetakeGroup, SpeechCutSpan, SpeechEditReport, TakeTranscript, TranscriptWord,
+    apply_speech_word_deletions, apply_voice_ducking_to_track, compute_voice_ducking_spans,
+    detect_retake_groups,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComponentBackend {
@@ -825,6 +851,26 @@ impl TimelineDocument {
                         target_id: Some(clip.id.clone()),
                     });
                 }
+                if let Some(ref anchor_end) = clip.anchor_end
+                    && let Err(e) = WordAnchor::parse(anchor_end)
+                {
+                    diags.push(TimelineDiagnostic {
+                        code: "FC1701".to_string(),
+                        severity: DiagnosticSeverity::Error,
+                        message: e.to_string(),
+                        target_id: Some(clip.id.clone()),
+                    });
+                }
+                if let Some(raw_overrides) =
+                    overrides_and_manifests::extract_clip_overrides_raw(clip)
+                {
+                    let (_, ov_diags) =
+                        overrides_and_manifests::parse_and_validate_canvas_overrides(
+                            &raw_overrides,
+                            Some(&clip.id),
+                        );
+                    diags.extend(ov_diags);
+                }
                 for fx in &clip.effects {
                     if !effect_exists(&fx.effect_type) {
                         diags.push(TimelineDiagnostic {
@@ -880,6 +926,9 @@ impl TimelineDocument {
                 });
             }
         }
+        diags.extend(overrides_and_manifests::validate_no_timeline_references(
+            self, None,
+        ));
         diags
     }
 
@@ -1117,7 +1166,16 @@ fn format_common_clip_attrs(clip: &Clip) -> String {
         ));
     }
     if let Some(ref st) = clip.style {
-        s.push_str(&format!(" style=\"{}\"", escape_attr(st)));
+        let (clean_css, raw_overrides) = overrides_and_manifests::strip_overrides_from_style(st);
+        if let Some(css) = clean_css {
+            s.push_str(&format!(" style=\"{}\"", escape_attr(&css)));
+        }
+        if let Some(ov) = raw_overrides {
+            s.push_str(&format!(
+                " data-fc-overrides='{}'",
+                escape_single_quoted(&ov)
+            ));
+        }
     }
     s
 }
@@ -1348,7 +1406,10 @@ fn parse_section_clips(sec_body: &str) -> Result<Vec<Clip>> {
             speed_curve,
             volume_envelope,
             effects,
-            style: attrs.get("style").cloned(),
+            style: overrides_and_manifests::merge_style_and_overrides(
+                attrs.get("style").cloned(),
+                attrs.get("data-fc-overrides").cloned(),
+            ),
             kind,
         });
     }
@@ -1409,7 +1470,101 @@ impl ProjectWorkspace {
     }
 
     pub fn active_timeline_path(&self) -> PathBuf {
+        if let Ok(manifest) = self.load_manifest()
+            && let Some(seq) = manifest
+                .sequences
+                .iter()
+                .find(|s| s.is_default)
+                .or_else(|| manifest.sequences.first())
+        {
+            return self.root.join("source").join(&seq.href);
+        }
         self.root.join("source/timelines/landscape-main.html")
+    }
+
+    pub fn load_manifest(&self) -> Result<ProjectManifest> {
+        let manifest_path = self.root.join("source/flova.html");
+        let html = fs::read_to_string(&manifest_path)
+            .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
+        overrides_and_manifests::parse_project_manifest_html(&html)
+    }
+
+    pub fn save_manifest(&self, manifest: &ProjectManifest) -> Result<()> {
+        let manifest_path = self.root.join("source/flova.html");
+        let archived = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|raw| overrides_and_manifests::parse_archived_sequences_html(&raw).ok())
+            .unwrap_or_default();
+        let html =
+            overrides_and_manifests::write_project_manifest_html_with_archived(manifest, &archived);
+        fs::write(&manifest_path, html)?;
+        Ok(())
+    }
+
+    pub fn manage_sequences(&self, action: SequenceAction) -> Result<ProjectManifest> {
+        overrides_and_manifests::manage_sequences(self, action)
+    }
+
+    /// Exports `source/` files as an immutable Git `PACK` v2 binary bundle with FIPS 180-4 SHA-1
+    /// pack checksum trailer.
+    pub fn export_git_pack(&self, message: &str) -> Result<Vec<u8>> {
+        let mut files = BTreeMap::new();
+        git_pack::collect_dir_files_recursive(&self.root, &self.root.join("source"), &mut files)?;
+        git_pack::pack_project_files(&files, message)
+    }
+
+    /// Exports `source/` into a `.pack` file on disk and returns its cryptographic summary.
+    pub fn export_git_pack_file(
+        &self,
+        out_path: impl AsRef<Path>,
+        message: &str,
+    ) -> Result<GitPackSummary> {
+        let pack_bytes = self.export_git_pack(message)?;
+        let bundle = git_pack::read_git_pack(&pack_bytes)?;
+        let unpacked = git_pack::unpack_project_files(&pack_bytes)?;
+        if let Some(parent) = out_path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path.as_ref(), &pack_bytes)?;
+        Ok(GitPackSummary {
+            pack_checksum_sha1: bundle.checksum_hex(),
+            object_count: bundle.objects.len(),
+            file_count: unpacked.files.len(),
+            pack_bytes: pack_bytes.len(),
+        })
+    }
+
+    /// Verifies and imports an immutable Git `PACK` v2 bundle into this workspace.
+    pub fn import_git_pack(&self, pack_bytes: &[u8]) -> Result<GitPackImportReport> {
+        let bundle = git_pack::read_git_pack(pack_bytes)?;
+        let unpacked = git_pack::unpack_project_files(pack_bytes)?;
+        let mut restored_files = Vec::with_capacity(unpacked.files.len());
+
+        for (rel_path, content) in &unpacked.files {
+            git_pack::validate_pack_rel_path(rel_path)?;
+            let target = self.root.join(rel_path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, content)?;
+            restored_files.push(rel_path.clone());
+        }
+
+        Ok(GitPackImportReport {
+            pack_checksum_sha1: unpacked.pack_checksum_sha1,
+            message: unpacked.manifest.message,
+            restored_files,
+            object_count: bundle.objects.len(),
+        })
+    }
+
+    /// Reads, cryptographically verifies, and imports a `.pack` file from disk.
+    pub fn import_git_pack_file(&self, pack_path: impl AsRef<Path>) -> Result<GitPackImportReport> {
+        let bytes = fs::read(pack_path.as_ref())
+            .with_context(|| format!("Failed to read Git PACK {}", pack_path.as_ref().display()))?;
+        self.import_git_pack(&bytes)
     }
 
     pub fn load_active_timeline(&self) -> Result<TimelineDocument> {
@@ -1490,7 +1645,7 @@ impl ProjectWorkspace {
     }
 }
 
-fn find_tag_close(s: &str) -> Option<usize> {
+pub(crate) fn find_tag_close(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
     for (i, &b) in bytes.iter().enumerate() {
@@ -1507,7 +1662,7 @@ fn find_tag_close(s: &str) -> Option<usize> {
     None
 }
 
-fn parse_attrs(open_tag: &str) -> HashMap<String, String> {
+pub(crate) fn parse_attrs(open_tag: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let inner = open_tag
         .trim_start_matches('<')
@@ -1568,13 +1723,13 @@ fn parse_attrs(open_tag: &str) -> HashMap<String, String> {
     map
 }
 
-fn extract_between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+pub(crate) fn extract_between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let start = s.find(open)? + open.len();
     let end = s[start..].find(close)? + start;
     Some(&s[start..end])
 }
 
-fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
+pub(crate) fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
     let needle = format!("name=\"{meta_name}\"");
     let pos = html.find(&needle)?;
     let line_start = html[..pos].rfind('<')?;
@@ -1583,21 +1738,21 @@ fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
     attrs.get("content").cloned()
 }
 
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-fn escape_attr(s: &str) -> String {
+pub(crate) fn escape_attr(s: &str) -> String {
     escape_html(s).replace('"', "&quot;")
 }
 
-fn escape_single_quoted(s: &str) -> String {
+pub(crate) fn escape_single_quoted(s: &str) -> String {
     s.replace('&', "&amp;").replace('\'', "&#39;")
 }
 
-fn unescape_html(s: &str) -> String {
+pub(crate) fn unescape_html(s: &str) -> String {
     s.replace("&#39;", "'")
         .replace("&quot;", "\"")
         .replace("&lt;", "<")
