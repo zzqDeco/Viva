@@ -1,20 +1,26 @@
-//! GPUI 0.3.0 Four-Pane Native Metal NLE Studio View for Viva.
+//! GPUI 0.3.0 Four-Pane Native Metal NLE Studio Workbench for Viva.
 
+use anyhow::{Result, bail};
 use gpui::{
-    App, Context, MouseDownEvent, ObjectFit, Render, RenderImage, SharedString, Window, div, img,
-    prelude::*, px, rgb, rgba,
+    App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, RenderImage, SharedString, Window,
+    div, img, prelude::*, px, rgb,
 };
 use image::{Frame, RgbaImage};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use viva_acp::{AcpAgentDescriptor, AcpStudioClient, discover_acp_agents};
+use viva_acp::{AcpAgentDescriptor, discover_acp_agents};
 use viva_apple_sys::{CoreAiHardwareStatus, query_coreai_hardware_status};
-use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, MediaMap, global_model_catalog};
-use viva_effects::{EffectCategory, global_catalog};
+use viva_coreai::{
+    ALL_46_MODEL_IDS, CoreAiExecutionRequest, CoreAiRuntime, MediaMap, global_model_catalog,
+};
+use viva_effects::{ALL_328_EFFECT_IDS, EffectCategory, global_catalog};
 use viva_render::{
     CompositorOptions, ExportFormat, QaReport, RouteCCompositor, export_sequence,
     review_timeline_output,
@@ -23,11 +29,16 @@ use viva_timeline::{
     ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
 };
 
+use crate::chat_composer::ChatComposerState;
+use crate::inspector_view::default_param_value;
+use crate::timeline_view::{TrimDragState, format_smpte};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
     Assets,
     Effects328,
     CoreAi46,
+    Transcript,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +53,7 @@ pub enum EffectFilter {
 }
 
 impl EffectFilter {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "全部 (328)",
             Self::ColorAndOcio => "调色/Log",
@@ -54,7 +65,7 @@ impl EffectFilter {
         }
     }
 
-    fn matches(self, cat: EffectCategory) -> bool {
+    pub(crate) fn matches(self, cat: EffectCategory) -> bool {
         match self {
             Self::All => true,
             Self::ColorAndOcio => matches!(
@@ -91,35 +102,205 @@ impl EffectFilter {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmokeTestReport {
+    pub status: String,
+    pub app: String,
+    pub version: String,
+    pub timeline_errors: usize,
+    pub timeline_warnings: usize,
+    pub effects_catalog_count: usize,
+    pub coreai_models_count: usize,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub bgra_bytes: usize,
+    pub render_image_frames: usize,
+    pub bgra_channel_swap_verified: bool,
+    pub hardware_metal_device: String,
+    pub bundle_hash: String,
+}
+
+/// Headless verification pipeline for `viva-app --smoke-test` (requires zero GUI display server).
+pub fn run_smoke_test() -> Result<SmokeTestReport> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_root =
+        std::env::temp_dir().join(format!("viva-app-smoke-{}-{nanos}", std::process::id()));
+
+    let result = (|| -> Result<SmokeTestReport> {
+        let workspace = ProjectWorkspace::init_or_open(&tmp_root, "Viva Headless Smoke Test")?;
+        let doc = workspace.load_active_timeline()?;
+
+        let effects_cat = global_catalog();
+        if effects_cat.len() != 328 || ALL_328_EFFECT_IDS.len() != 328 {
+            bail!(
+                "Expected 328 effects in catalog, got {} / {}",
+                effects_cat.len(),
+                ALL_328_EFFECT_IDS.len()
+            );
+        }
+        for &fx_id in ALL_328_EFFECT_IDS {
+            if !effects_cat.contains(fx_id) {
+                bail!("Missing builtin effect '{fx_id}' in global catalog");
+            }
+        }
+
+        let models_cat = global_model_catalog();
+        if models_cat.len() != 46 || ALL_46_MODEL_IDS.len() != 46 {
+            bail!(
+                "Expected 46 CoreAI models in catalog, got {} / {}",
+                models_cat.len(),
+                ALL_46_MODEL_IDS.len()
+            );
+        }
+        for &model_id in ALL_46_MODEL_IDS {
+            if models_cat.get(model_id).is_none() {
+                bail!("Missing CoreAI model '{model_id}' in global model catalog");
+            }
+        }
+
+        let diags = doc.validate(|id| effects_cat.contains(id));
+        let timeline_errors = diags
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .count();
+        let timeline_warnings = diags
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Warning)
+            .count();
+        if timeline_errors > 0 {
+            bail!("Timeline validation failed with {timeline_errors} error(s): {diags:?}");
+        }
+
+        let compositor = RouteCCompositor::new();
+        let frame = compositor.render_frame(
+            &doc,
+            1.2,
+            &CompositorOptions {
+                width: 640,
+                height: 360,
+                show_safe_zones: true,
+                project_root: Some(workspace.root.clone()),
+            },
+        );
+        let expected_bytes = (frame.width as usize) * (frame.height as usize) * 4;
+        if frame.data.len() != expected_bytes {
+            bail!(
+                "Unexpected RGBA frame buffer size: got {}, expected {}",
+                frame.data.len(),
+                expected_bytes
+            );
+        }
+
+        let render_img = rgba_frame_to_gpui_image(&frame);
+        let render_image_frames = render_img.frame_count();
+        if render_image_frames != 1 {
+            bail!("Expected 1 frame in GPUI RenderImage, got {render_image_frames}");
+        }
+        let bgra_slice = render_img
+            .as_bytes(0)
+            .ok_or_else(|| anyhow::anyhow!("GPUI RenderImage missing frame 0 bytes"))?;
+        if bgra_slice.len() != expected_bytes {
+            bail!(
+                "Unexpected BGRA RenderImage byte count: got {}, expected {}",
+                bgra_slice.len(),
+                expected_bytes
+            );
+        }
+
+        // Verify R <-> B swap across sampled pixels
+        let mut bgra_channel_swap_verified = true;
+        for px_idx in [0_usize, 127, (frame.width * frame.height / 2) as usize] {
+            let off = px_idx * 4;
+            if off + 3 < frame.data.len() {
+                let r = frame.data[off];
+                let g = frame.data[off + 1];
+                let b = frame.data[off + 2];
+                let a = frame.data[off + 3];
+                if bgra_slice[off] != b
+                    || bgra_slice[off + 1] != g
+                    || bgra_slice[off + 2] != r
+                    || bgra_slice[off + 3] != a
+                {
+                    bgra_channel_swap_verified = false;
+                    break;
+                }
+            }
+        }
+        if !bgra_channel_swap_verified {
+            bail!("BGRA RenderImage channel swap verification failed");
+        }
+
+        let hardware_metal_device = query_coreai_hardware_status()
+            .map(|h| h.metal_device)
+            .unwrap_or_else(|_| "Headless / Software Fallback".to_string());
+
+        Ok(SmokeTestReport {
+            status: "ok".to_string(),
+            app: "viva-app".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            timeline_errors,
+            timeline_warnings,
+            effects_catalog_count: effects_cat.len(),
+            coreai_models_count: models_cat.len(),
+            frame_width: frame.width,
+            frame_height: frame.height,
+            bgra_bytes: bgra_slice.len(),
+            render_image_frames,
+            bgra_channel_swap_verified,
+            hardware_metal_device,
+            bundle_hash: doc.seal_bundle_hash(),
+        })
+    })();
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    result
+}
+
 pub struct VivaWorkbench {
-    workspace: ProjectWorkspace,
-    doc: TimelineDocument,
-    media_map: MediaMap,
-    compositor: Arc<RouteCCompositor>,
-    hardware: Option<CoreAiHardwareStatus>,
+    pub(crate) workspace: ProjectWorkspace,
+    pub(crate) doc: TimelineDocument,
+    pub(crate) media_map: MediaMap,
+    pub(crate) compositor: Arc<RouteCCompositor>,
+    pub(crate) hardware: Option<CoreAiHardwareStatus>,
 
-    left_tab: LeftTab,
-    effect_filter: EffectFilter,
-    playhead_sec: f64,
-    is_playing: bool,
-    show_safe_zones: bool,
-    timeline_px_per_sec: f32,
-    selected_clip_id: Option<String>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) chat_focus_handle: FocusHandle,
 
-    preview_image: Arc<RenderImage>,
-    pending_old_image: Option<Arc<RenderImage>>,
+    pub(crate) left_tab: LeftTab,
+    pub(crate) effect_filter: EffectFilter,
+    pub(crate) playhead_sec: f64,
+    pub(crate) is_playing: bool,
+    pub(crate) show_safe_zones: bool,
+    pub(crate) timeline_px_per_sec: f32,
+    pub(crate) selected_clip_id: Option<String>,
 
-    last_qa: Option<QaReport>,
-    status_banner: String,
+    pub(crate) ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub(crate) is_scrubbing: bool,
+    pub(crate) trim_drag: Option<TrimDragState>,
 
-    acp_agents: Vec<AcpAgentDescriptor>,
-    selected_acp_idx: usize,
-    acp_busy: bool,
-    acp_log: Vec<String>,
+    pub(crate) preview_image: Arc<RenderImage>,
+    pub(crate) pending_old_image: Option<Arc<RenderImage>>,
+
+    pub(crate) last_qa: Option<QaReport>,
+    pub(crate) status_banner: String,
+
+    pub(crate) acp_agents: Vec<AcpAgentDescriptor>,
+    pub(crate) selected_acp_idx: usize,
+    pub(crate) acp_busy: bool,
+    pub(crate) chat: ChatComposerState,
+}
+
+impl Focusable for VivaWorkbench {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl VivaWorkbench {
-    pub fn new(project_root: PathBuf, _cx: &mut Context<Self>) -> Self {
+    pub fn new(project_root: PathBuf, cx: &mut Context<Self>) -> Self {
         let workspace = ProjectWorkspace::init_or_open(&project_root, "Viva 原生剪辑演示工程")
             .expect("Failed to initialize Viva project workspace");
         let doc = workspace
@@ -141,7 +322,7 @@ impl VivaWorkbench {
         );
         let preview_image = rgba_frame_to_gpui_image(&first_frame);
 
-        let mut acp_log = vec![
+        let mut initial_notes = vec![
             format!(
                 "就绪：已加载 328 个 AE 级特效 + 46 个 Apple 原生 CoreAI 模型（{}）",
                 hardware
@@ -152,9 +333,9 @@ impl VivaWorkbench {
             format!("时间线源码：{}", workspace.active_timeline_path().display()),
         ];
         if acp_agents.is_empty() {
-            acp_log.push("未在本机 PATH 检测到外部 ACP Agent".to_string());
+            initial_notes.push("未在本机 PATH 检测到外部 ACP Agent".to_string());
         } else {
-            acp_log.push(format!(
+            initial_notes.push(format!(
                 "已发现 {} 个标准 ACP Agent（当前选中：{}）",
                 acp_agents.len(),
                 acp_agents[0].display_name
@@ -167,6 +348,8 @@ impl VivaWorkbench {
             media_map: MediaMap::demo_populated(),
             compositor,
             hardware,
+            focus_handle: cx.focus_handle(),
+            chat_focus_handle: cx.focus_handle(),
             left_tab: LeftTab::Effects328,
             effect_filter: EffectFilter::All,
             playhead_sec: 1.2,
@@ -174,19 +357,23 @@ impl VivaWorkbench {
             show_safe_zones: true,
             timeline_px_per_sec: 56.0,
             selected_clip_id: Some("shot-a".to_string()),
+            ruler_bounds: Arc::new(Mutex::new(None)),
+            is_scrubbing: false,
+            trim_drag: None,
             preview_image,
             pending_old_image: None,
             last_qa: None,
-            status_banner: "0 Errors · Timeline-as-HTML v2 Validated · Route-C Metal Ready"
-                .to_string(),
+            status_banner:
+                "0 Errors · Space 播放 · ←/→ 逐帧 · Shift+←/→ ±1s · S 分割 · ⌫ 删除 · ⌘Z 撤销"
+                    .to_string(),
             acp_agents,
             selected_acp_idx: 0,
             acp_busy: false,
-            acp_log,
+            chat: ChatComposerState::new(initial_notes),
         }
     }
 
-    fn refresh_preview(&mut self) {
+    pub(crate) fn refresh_preview(&mut self) {
         let frame = self.compositor.render_frame(
             &self.doc,
             self.playhead_sec,
@@ -202,7 +389,7 @@ impl VivaWorkbench {
         self.pending_old_image = Some(old);
     }
 
-    fn commit_doc(&mut self, msg: &str) {
+    pub(crate) fn commit_doc(&mut self, msg: &str) {
         let cat = global_catalog();
         let diags = self.doc.validate(|id| cat.contains(id));
         let err_count = diags
@@ -223,7 +410,75 @@ impl VivaWorkbench {
         self.refresh_preview();
     }
 
-    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+        self.is_playing = false;
+        self.playhead_sec = (self.playhead_sec + delta_sec).clamp(0.0, self.doc.duration);
+        self.refresh_preview();
+        cx.notify();
+    }
+
+    pub(crate) fn handle_stage_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Never intercept typing when the ACP Chat Input Box holds keyboard focus
+        if self.chat_focus_handle.is_focused(window) {
+            return;
+        }
+
+        let ks = &event.keystroke;
+        let mods = ks.modifiers;
+        let key = ks.key.as_str();
+
+        // Cmd+Z restores previous revision snapshot
+        if mods.platform && !mods.control && !mods.alt && key == "z" {
+            self.undo_last_revision(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
+
+        match key {
+            "space" => {
+                self.toggle_playback(cx);
+                cx.stop_propagation();
+            }
+            "left" => {
+                let delta = if mods.shift {
+                    -1.0
+                } else {
+                    -1.0 / self.doc.fps.max(1) as f64
+                };
+                self.step_playhead(delta, cx);
+                cx.stop_propagation();
+            }
+            "right" => {
+                let delta = if mods.shift {
+                    1.0
+                } else {
+                    1.0 / self.doc.fps.max(1) as f64
+                };
+                self.step_playhead(delta, cx);
+                cx.stop_propagation();
+            }
+            "s" if !mods.shift => {
+                self.split_selected_at_playhead(cx);
+                cx.stop_propagation();
+            }
+            "backspace" | "delete" => {
+                self.delete_selected_clip(cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         self.is_playing = !self.is_playing;
         if self.is_playing {
             cx.spawn(async move |this, cx| {
@@ -255,7 +510,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    fn split_selected_at_playhead(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn split_selected_at_playhead(&mut self, cx: &mut Context<Self>) {
         let Some(ref target_id) = self.selected_clip_id.clone() else {
             self.status_banner = "请先在时间线上点击选择一个片段".into();
             cx.notify();
@@ -264,17 +519,32 @@ impl VivaWorkbench {
         let t = self.playhead_sec;
         let mut did_split = false;
 
+        let mut used_ids: std::collections::HashSet<String> = self
+            .doc
+            .tracks
+            .iter()
+            .flat_map(|tr| tr.clips.iter().map(|c| c.id.clone()))
+            .collect();
+
         for track in &mut self.doc.tracks {
-            if track.locked {
-                continue;
-            }
             if let Some(pos) = track.clips.iter().position(|c| &c.id == target_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法分割片段", track.name);
+                    cx.notify();
+                    return;
+                }
                 let c = &track.clips[pos];
                 if t > c.start + 0.12 && t < c.end() - 0.12 {
                     let first_dur = t - c.start;
                     let second_dur = c.end() - t;
                     let mut right = c.clone();
-                    right.id = format!("{}-part2", c.id);
+                    let mut idx = 2_usize;
+                    let mut new_id = format!("{}-part{idx}", c.id);
+                    while !used_ids.insert(new_id.clone()) {
+                        idx += 1;
+                        new_id = format!("{}-part{idx}", c.id);
+                    }
+                    right.id = new_id;
                     right.start = t;
                     right.duration = second_dur;
                     match &mut right.kind {
@@ -307,19 +577,23 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    fn delete_selected_clip(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_selected_clip(&mut self, cx: &mut Context<Self>) {
         let Some(ref target_id) = self.selected_clip_id.clone() else {
             return;
         };
         let mut removed = false;
         for track in &mut self.doc.tracks {
-            if track.locked {
-                continue;
-            }
-            let before = track.clips.len();
-            track.clips.retain(|c| &c.id != target_id);
-            if track.clips.len() < before {
-                removed = true;
+            if track.clips.iter().any(|c| &c.id == target_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法删除片段", track.name);
+                    cx.notify();
+                    return;
+                }
+                let before = track.clips.len();
+                track.clips.retain(|c| &c.id != target_id);
+                if track.clips.len() < before {
+                    removed = true;
+                }
             }
         }
         if removed {
@@ -328,12 +602,13 @@ impl VivaWorkbench {
                 .retain(|tr| &tr.from != target_id && &tr.to != target_id);
             self.doc.apply_main_track_magnet();
             self.selected_clip_id = None;
+            self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
             self.commit_doc(&format!("波纹删除片段 {target_id}"));
             cx.notify();
         }
     }
 
-    fn apply_effect_to_selected(&mut self, effect_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn apply_effect_to_selected(&mut self, effect_id: &str, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
             self.status_banner = "请先在下方时间线点击选择一个片段后再添加特效".into();
             cx.notify();
@@ -344,29 +619,25 @@ impl VivaWorkbench {
         };
         let mut default_params = BTreeMap::new();
         for p in &manifest.params {
-            let v = match &p.kind {
-                viva_effects::EffectParamKind::Float { default, .. } => serde_json::json!(default),
-                viva_effects::EffectParamKind::Int { default, .. } => serde_json::json!(default),
-                viva_effects::EffectParamKind::Bool { default } => serde_json::json!(default),
-                viva_effects::EffectParamKind::ColorHex { default } => serde_json::json!(default),
-                viva_effects::EffectParamKind::Enum { default, .. } => serde_json::json!(default),
-                viva_effects::EffectParamKind::String { default } => serde_json::json!(default),
-            };
-            default_params.insert(p.name.clone(), v);
+            default_params.insert(p.name.clone(), default_param_value(&p.kind));
         }
 
         let mut attached = false;
         for track in &mut self.doc.tracks {
-            for clip in &mut track.clips {
-                if &clip.id == clip_id {
-                    clip.effects.push(EffectInstance {
-                        id: format!("fx-{}", clip.effects.len() + 1),
-                        effect_type: effect_id.to_string(),
-                        enabled: true,
-                        params: default_params.clone(),
-                    });
-                    attached = true;
+            if let Some(clip) = track.clips.iter_mut().find(|c| &c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法添加特效", track.name);
+                    cx.notify();
+                    return;
                 }
+                clip.effects.push(EffectInstance {
+                    id: format!("fx-{}", clip.effects.len() + 1),
+                    effect_type: effect_id.to_string(),
+                    enabled: true,
+                    params: default_params.clone(),
+                });
+                attached = true;
+                break;
             }
         }
         if attached {
@@ -375,43 +646,52 @@ impl VivaWorkbench {
         }
     }
 
-    fn set_selected_lut_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+    pub(crate) fn set_selected_lut_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
             return;
         };
+        let mut applied = false;
         for track in &mut self.doc.tracks {
-            for clip in &mut track.clips {
-                if &clip.id == clip_id {
-                    if let Some(lut_fx) = clip
-                        .effects
-                        .iter_mut()
-                        .find(|e| e.effect_type == "builtin.apply-color-lut@1")
-                    {
-                        lut_fx
-                            .params
-                            .insert("preset".into(), serde_json::json!(preset));
-                    } else {
-                        clip.effects.push(EffectInstance {
-                            id: format!("fx-lut-{}", clip.effects.len() + 1),
-                            effect_type: "builtin.apply-color-lut@1".into(),
-                            enabled: true,
-                            params: BTreeMap::from([("preset".into(), serde_json::json!(preset))]),
-                        });
-                    }
+            if let Some(clip) = track.clips.iter_mut().find(|c| &c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法切换 LUT", track.name);
+                    cx.notify();
+                    return;
                 }
+                if let Some(lut_fx) = clip
+                    .effects
+                    .iter_mut()
+                    .find(|e| e.effect_type == "builtin.apply-color-lut@1")
+                {
+                    lut_fx
+                        .params
+                        .insert("preset".into(), serde_json::json!(preset));
+                } else {
+                    clip.effects.push(EffectInstance {
+                        id: format!("fx-lut-{}", clip.effects.len() + 1),
+                        effect_type: "builtin.apply-color-lut@1".into(),
+                        enabled: true,
+                        params: BTreeMap::from([("preset".into(), serde_json::json!(preset))]),
+                    });
+                }
+                applied = true;
+                break;
             }
         }
-        self.commit_doc(&format!("切换相机 Log LUT 为 {preset}"));
-        cx.notify();
+        if applied {
+            self.commit_doc(&format!("切换相机 Log LUT 为 {preset}"));
+            cx.notify();
+        }
     }
 
-    fn undo_last_revision(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn undo_last_revision(&mut self, cx: &mut Context<Self>) {
         if let Ok(revs) = self.workspace.list_revisions()
             && revs.len() >= 2
         {
             let prev = &revs[revs.len() - 2];
             if let Ok(restored) = self.workspace.restore_revision(&prev.revision_id) {
                 self.doc = restored;
+                self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner =
                     format!("已回滚至快照 {} ({})", prev.revision_id, prev.message);
                 self.refresh_preview();
@@ -423,7 +703,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    fn run_export(&mut self, fmt: ExportFormat, rel_out: &str, cx: &mut Context<Self>) {
+    pub(crate) fn run_export(&mut self, fmt: ExportFormat, rel_out: &str, cx: &mut Context<Self>) {
         let dest = self.workspace.root.join("outputs").join(rel_out);
         match export_sequence(
             &self.compositor,
@@ -434,7 +714,7 @@ impl VivaWorkbench {
         ) {
             Ok(out) => {
                 self.status_banner = format!("导出成功: {}", out.output_path.display());
-                self.acp_log.push(format!(
+                self.chat.push_system(format!(
                     "导出 {:?} -> {}",
                     out.format,
                     out.output_path.display()
@@ -447,7 +727,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    fn run_coreai_demo(&mut self, model_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn run_coreai_demo(&mut self, model_id: String, cx: &mut Context<Self>) {
         let wav_out = self
             .workspace
             .root
@@ -466,115 +746,15 @@ impl VivaWorkbench {
                 let summary = serde_json::to_string(&res).unwrap_or_default();
                 let clipped: String = summary.chars().take(120).collect();
                 self.status_banner = format!("CoreAI [{model_id}] 执行完成");
-                self.acp_log.push(format!("CoreAI {model_id}: {clipped}"));
+                self.chat
+                    .push_system(format!("CoreAI {model_id}: {clipped}"));
             }
             Err(e) => {
-                self.acp_log.push(format!("CoreAI {model_id} 提示: {e}"));
+                self.chat
+                    .push_system(format!("CoreAI {model_id} 提示: {e}"));
             }
         }
         cx.notify();
-    }
-
-    fn probe_selected_acp_agent(&mut self, cx: &mut Context<Self>) {
-        if self.acp_busy || self.acp_agents.is_empty() {
-            return;
-        }
-        let agent = self.acp_agents[self.selected_acp_idx].clone();
-        self.acp_busy = true;
-        self.acp_log.push(format!(
-            "正在通过 ACP v1 握手连接 {} ...",
-            agent.display_name
-        ));
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(async {
-                        let client = AcpStudioClient::new(agent, None);
-                        client.probe_handshake().await
-                    })
-                })
-                .await;
-
-            let _ = this.update(cx, |view, cx| {
-                view.acp_busy = false;
-                match res {
-                    Ok((name, ver)) => {
-                        let msg = format!("ACP 握手成功: {name} v{ver} (protocolVersion=1)");
-                        view.status_banner = msg.clone();
-                        view.acp_log.push(msg);
-                    }
-                    Err(e) => {
-                        view.acp_log.push(format!("ACP 握手失败: {e}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn dispatch_acp_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if self.acp_busy || self.acp_agents.is_empty() {
-            return;
-        }
-        let agent = self.acp_agents[self.selected_acp_idx].clone();
-        let project_root = self.workspace.root.clone();
-        let viva_cli = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("viva")))
-            .filter(|p| p.exists());
-
-        self.acp_busy = true;
-        self.acp_log
-            .push(format!("你 -> [{}]: {}", agent.id, prompt));
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(async {
-                        let client = AcpStudioClient::new(agent, viva_cli);
-                        client
-                            .run_editing_prompt(&project_root, &prompt, |_ev| {})
-                            .await
-                    })
-                })
-                .await;
-
-            let _ = this.update(cx, |view, cx| {
-                view.acp_busy = false;
-                match outcome {
-                    Ok(rep) => {
-                        if let Ok(reloaded) = view.workspace.load_active_timeline() {
-                            view.doc = reloaded;
-                            view.refresh_preview();
-                        }
-                        let preview_txt: String = rep.reply_text.chars().take(240).collect();
-                        view.acp_log.push(format!(
-                            "[{} v{}]: {}",
-                            rep.agent_name, rep.agent_version, preview_txt
-                        ));
-                        view.status_banner =
-                            format!("ACP 回合完成 ({}) · 时间线已同步", rep.stop_reason);
-                    }
-                    Err(e) => {
-                        view.acp_log.push(format!("ACP 执行异常: {e}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 }
 
@@ -585,12 +765,39 @@ impl Render for VivaWorkbench {
         }
 
         div()
+            .id("viva-workbench-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(0x090B10))
             .text_color(rgb(0xE2E8F0))
             .text_sm()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_stage_key_down(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_global_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.handle_global_mouse_up(event, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.handle_global_mouse_up(event, cx);
+                }),
+            )
             .child(self.render_header(cx))
             .child(
                 div()
@@ -599,7 +806,7 @@ impl Render for VivaWorkbench {
                     .overflow_hidden()
                     .child(self.render_left_browser(cx))
                     .child(self.render_center_stage(cx))
-                    .child(self.render_right_inspector_and_acp(cx)),
+                    .child(self.render_right_panel(window, cx)),
             )
             .child(self.render_status_footer())
     }
@@ -687,7 +894,7 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-undo",
-                        "回退快照",
+                        "回退快照 (⌘Z)",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.undo_last_revision(cx);
@@ -725,241 +932,6 @@ impl VivaWorkbench {
                             this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
                         }),
                     )),
-            )
-    }
-
-    fn render_left_browser(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let effects_cat = global_catalog();
-        let models_cat = global_model_catalog();
-
-        let body = match self.left_tab {
-            LeftTab::Assets => {
-                let mut list = div().flex().flex_col().gap_2().p_3();
-                for asset in self.media_map.assets.values() {
-                    let span_count = asset.analyzed_spans.len();
-                    let word_count = asset.words.len();
-                    list = list.child(
-                        div()
-                            .p_2p5()
-                            .rounded_md()
-                            .bg(rgb(0x131926))
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_color(rgb(0xF1F5F9))
-                                    .child(SharedString::from(asset.display_name.clone())),
-                            )
-                            .child(div().text_xs().text_color(rgb(0x94A3B8)).child(format!(
-                                "{:.1}s · {}×{} · 逐词锚点 {} 个 · 已分析图层 {}",
-                                asset.duration_sec,
-                                asset.width.unwrap_or(1920),
-                                asset.height.unwrap_or(1080),
-                                word_count,
-                                span_count
-                            ))),
-                    );
-                }
-                list
-            }
-            LeftTab::Effects328 => {
-                let filters = [
-                    EffectFilter::All,
-                    EffectFilter::ColorAndOcio,
-                    EffectFilter::KeyingAndMatte,
-                    EffectFilter::DistortAndBlur,
-                    EffectFilter::Sim3DVr,
-                    EffectFilter::Transitions,
-                    EffectFilter::AudioDsp,
-                ];
-                let mut filter_bar = div().flex().flex_wrap().gap_1().px_3().pt_2();
-                for f in filters {
-                    let active = self.effect_filter == f;
-                    filter_bar = filter_bar.child(
-                        div()
-                            .id(SharedString::from(format!("fx-filter-{:?}", f)))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
-                            .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
-                            .text_xs()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.effect_filter = f;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(f.label()),
-                    );
-                }
-
-                let filtered: Vec<_> = effects_cat
-                    .all()
-                    .iter()
-                    .filter(|m| self.effect_filter.matches(m.category))
-                    .collect();
-
-                let mut rows = div().flex().flex_col().gap_1p5().p_3().child(
-                    div().text_xs().text_color(rgb(0x64748B)).child(format!(
-                        "当前分类共 {} 个节点（点击直接挂载到选中片段）",
-                        filtered.len()
-                    )),
-                );
-                for m in filtered {
-                    let fx_id = m.id.clone();
-                    rows = rows.child(
-                        div()
-                            .id(SharedString::from(format!("fx-item-{}", m.id)))
-                            .p_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(rgb(0x121723))
-                            .hover(|s| s.bg(rgb(0x1B2436)))
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.apply_effect_to_selected(&fx_id, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_color(rgb(0xE2E8F0))
-                                            .text_xs()
-                                            .child(SharedString::from(m.name.clone())),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(rgb(0x38BDF8)).child("+ 挂载"),
-                                    ),
-                            )
-                            .child(div().text_xs().text_color(rgb(0x64748B)).child(
-                                SharedString::from(format!(
-                                    "{} · {}",
-                                    m.id,
-                                    m.category.display_zh()
-                                )),
-                            )),
-                    );
-                }
-                div().flex().flex_col().child(filter_bar).child(rows)
-            }
-            LeftTab::CoreAi46 => {
-                let mut rows = div().flex().flex_col().gap_1p5().p_3().child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x7DD3FC))
-                        .child("全部 46 个模型已迁移至 macOS 27 原生 CoreAI / ANE（点击测试运行）"),
-                );
-                for m in models_cat.all() {
-                    let mid = m.id.clone();
-                    rows = rows.child(
-                        div()
-                            .id(SharedString::from(format!("model-{}", m.id)))
-                            .p_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(rgb(0x121723))
-                            .hover(|s| s.bg(rgb(0x1B2436)))
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.run_coreai_demo(mid.clone(), cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xF1F5F9))
-                                    .child(SharedString::from(m.display_name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x38BDF8))
-                                    .child(SharedString::from(m.apple_framework.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x64748B))
-                                    .child(SharedString::from(m.summary_zh.clone())),
-                            ),
-                    );
-                }
-                rows
-            }
-        };
-
-        div()
-            .w(px(330.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0D111A))
-            .border_r_1()
-            .border_color(rgb(0x1E293B))
-            .child(
-                div()
-                    .h(px(38.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(rgb(0x1E293B))
-                    .child(tab_btn(
-                        "tab-fx",
-                        "特效库 (328)",
-                        self.left_tab == LeftTab::Effects328,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.left_tab = LeftTab::Effects328;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "tab-ai",
-                        "CoreAI (46)",
-                        self.left_tab == LeftTab::CoreAi46,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.left_tab = LeftTab::CoreAi46;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "tab-assets",
-                        "素材地图",
-                        self.left_tab == LeftTab::Assets,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.left_tab = LeftTab::Assets;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .id("left-browser-scroll")
-                    .flex_1()
-                    .overflow_scroll()
-                    .child(body),
             )
     }
 
@@ -1010,33 +982,33 @@ impl VivaWorkbench {
                             .border_color(rgb(0x1E293B))
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_2()
                             .child(action_btn(
                                 "tr-zero",
                                 "⏮ 开头",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.is_playing = false;
                                     this.playhead_sec = 0.0;
                                     this.refresh_preview();
                                     cx.notify();
                                 }),
                             ))
                             .child(action_btn(
-                                "tr-back",
-                                "-0.5s",
+                                "tr-frame-b",
+                                "-1帧",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.playhead_sec = (this.playhead_sec - 0.5).max(0.0);
-                                    this.refresh_preview();
-                                    cx.notify();
+                                    let step = -1.0 / this.doc.fps.max(1) as f64;
+                                    this.step_playhead(step, cx);
                                 }),
                             ))
                             .child(action_btn(
                                 "tr-play",
                                 if self.is_playing {
-                                    "⏸ 暂停"
+                                    "⏸ 暂停 (Space)"
                                 } else {
-                                    "▶ 播放"
+                                    "▶ 播放 (Space)"
                                 },
                                 0x0284C7,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -1044,19 +1016,17 @@ impl VivaWorkbench {
                                 }),
                             ))
                             .child(action_btn(
-                                "tr-fwd",
-                                "+0.5s",
+                                "tr-frame-f",
+                                "+1帧",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.playhead_sec =
-                                        (this.playhead_sec + 0.5).min(this.doc.duration);
-                                    this.refresh_preview();
-                                    cx.notify();
+                                    let step = 1.0 / this.doc.fps.max(1) as f64;
+                                    this.step_playhead(step, cx);
                                 }),
                             ))
                             .child(action_btn(
                                 "tr-split",
-                                "✂ 分割片段",
+                                "✂ 分割 (S)",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.split_selected_at_playhead(cx);
@@ -1064,7 +1034,7 @@ impl VivaWorkbench {
                             ))
                             .child(action_btn(
                                 "tr-del",
-                                "🗑 波纹删除",
+                                "🗑 删除 (⌫)",
                                 0x7F1D1D,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.delete_selected_clip(cx);
@@ -1093,426 +1063,21 @@ impl VivaWorkbench {
                             ),
                     ),
             )
-            // Bottom: Multi-Track Magnetic Timeline
+            // Bottom: Interactive Multi-Track Magnetic Timeline
             .child(self.render_timeline_panel(cx))
     }
 
-    fn render_timeline_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pps = self.timeline_px_per_sec;
-        let total_secs = self.doc.duration.ceil() as u32 + 2;
-
-        // Timecode Ruler
-        let mut ruler = div()
-            .h(px(26.0))
-            .flex()
-            .items_center()
-            .bg(rgb(0x111622))
-            .border_b_1()
-            .border_color(rgb(0x1E293B));
-        for sec in 0..total_secs {
-            let jump_t = (sec as f64).min(self.doc.duration);
-            let is_near_playhead = (self.playhead_sec - sec as f64).abs() < 0.5;
-            ruler = ruler.child(
-                div()
-                    .id(SharedString::from(format!("ruler-sec-{sec}")))
-                    .w(px(pps))
-                    .h_full()
-                    .px_1()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .border_l_1()
-                    .border_color(rgb(if is_near_playhead { 0xEF4444 } else { 0x1E293B }))
-                    .bg(rgba(if is_near_playhead {
-                        0xEF444433
-                    } else {
-                        0x00000000
-                    }))
-                    .text_xs()
-                    .text_color(rgb(if is_near_playhead { 0xFCA5A5 } else { 0x64748B }))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.playhead_sec = jump_t;
-                            this.refresh_preview();
-                            cx.notify();
-                        }),
-                    )
-                    .child(format!("{sec:02}s")),
-            );
-        }
-
-        // Tracks
-        let mut tracks_col = div().flex().flex_col().gap_1p5().p_2();
-        for track in &self.doc.tracks {
-            let mut sorted_clips = track.clips.clone();
-            sorted_clips.sort_by(|a, b| {
-                a.start
-                    .partial_cmp(&b.start)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            let mut lane = div().flex().items_center().h(px(40.0));
-            let mut cursor = 0.0_f64;
-            for clip in sorted_clips {
-                if clip.start > cursor + 0.01 {
-                    let gap_w = ((clip.start - cursor) as f32 * pps).max(2.0);
-                    lane = lane.child(div().w(px(gap_w)).h_full());
-                }
-                let clip_w = (clip.duration as f32 * pps).max(28.0);
-                let is_sel = self.selected_clip_id.as_deref() == Some(clip.id.as_str());
-                let bg_hex = match &clip.kind {
-                    ClipKind::Component {
-                        composition_src, ..
-                    } => {
-                        if composition_src.contains("caption") {
-                            0x4C1D95
-                        } else {
-                            0x0369A1
-                        }
-                    }
-                    ClipKind::Video { .. } => 0x065F46,
-                    ClipKind::Image { .. } => 0x1E40AF,
-                    ClipKind::Audio { .. } => 0x78350F,
-                };
-                let cid = clip.id.clone();
-                let jump_start = clip.start + (clip.duration * 0.25).min(0.8);
-                let title = clip.label.clone().unwrap_or_else(|| clip.id.clone());
-                let badge = if !clip.effects.is_empty() {
-                    format!("{title} [FX×{}]", clip.effects.len())
-                } else if clip.anchor_start.is_some() {
-                    format!("⚓ {title}")
-                } else {
-                    title
-                };
-
-                lane = lane.child(
-                    div()
-                        .id(SharedString::from(format!("clip-box-{}", clip.id)))
-                        .w(px(clip_w))
-                        .h(px(34.0))
-                        .px_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .bg(rgb(bg_hex))
-                        .border_2()
-                        .border_color(rgb(if is_sel { 0x38BDF8 } else { 0x1E293B }))
-                        .text_xs()
-                        .text_color(rgb(0xF8FAFC))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                this.selected_clip_id = Some(cid.clone());
-                                this.playhead_sec = jump_start;
-                                this.refresh_preview();
-                                cx.notify();
-                            }),
-                        )
-                        .child(SharedString::from(badge)),
-                );
-                cursor = clip.end();
-            }
-
-            tracks_col = tracks_col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(165.0))
-                            .h(px(40.0))
-                            .px_2p5()
-                            .rounded_md()
-                            .bg(rgb(0x131926))
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .items_center()
-                            .text_xs()
-                            .text_color(rgb(0xCBD5E1))
-                            .child(SharedString::from(track.name.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(40.0))
-                            .rounded_md()
-                            .bg(rgb(0x0E131E))
-                            .child(lane),
-                    ),
-            );
-        }
-
+    fn render_right_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .h(px(250.0))
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0B0F18))
-            .border_t_1()
-            .border_color(rgb(0x1E293B))
-            .child(
-                div()
-                    .h(px(32.0))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .bg(rgb(0x111622))
-                    .border_b_1()
-                    .border_color(rgb(0x1E293B))
-                    .child(div().text_xs().text_color(rgb(0x94A3B8)).child(format!(
-                        "多轨磁性时间线 (Protocol v2 HTML) · 播放头 {:.2}s · 点击刻度尺或片段跳转",
-                        self.playhead_sec
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(action_btn(
-                                "zm-out",
-                                "缩小 -",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.timeline_px_per_sec =
-                                        (this.timeline_px_per_sec - 12.0).max(24.0);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_btn(
-                                "zm-in",
-                                "放大 +",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.timeline_px_per_sec =
-                                        (this.timeline_px_per_sec + 12.0).min(140.0);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("timeline-scroll")
-                    .flex_1()
-                    .overflow_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().pl(px(175.0)).child(ruler))
-                            .child(tracks_col),
-                    ),
-            )
-    }
-
-    fn render_right_inspector_and_acp(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_clip = self.selected_clip_id.as_ref().and_then(|id| {
-            self.doc
-                .tracks
-                .iter()
-                .flat_map(|t| t.clips.iter())
-                .find(|c| &c.id == id)
-        });
-
-        let mut inspector = div()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .border_b_1()
-            .border_color(rgb(0x1E293B));
-
-        if let Some(clip) = selected_clip {
-            inspector = inspector
-                .child(div().text_xs().text_color(rgb(0x38BDF8)).child(format!(
-                    "片段检查器 · {} ({:.2}s – {:.2}s)",
-                    clip.id,
-                    clip.start,
-                    clip.end()
-                )))
-                .child(div().text_xs().text_color(rgb(0xCBD5E1)).child(format!(
-                    "已挂载特效 ({}) · 逐词锚点: {}",
-                    clip.effects.len(),
-                    clip.anchor_start.as_deref().unwrap_or("无")
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(action_btn(
-                            "lut-apple2",
-                            "Apple Log 2",
-                            0x1E293B,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                this.set_selected_lut_preset("sdr-apple2", cx);
-                            }),
-                        ))
-                        .child(action_btn(
-                            "lut-sony",
-                            "Sony S-Log3",
-                            0x1E293B,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                this.set_selected_lut_preset("sdr-sony", cx);
-                            }),
-                        ))
-                        .child(action_btn(
-                            "lut-dlog",
-                            "DJI D-Log M",
-                            0x1E293B,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                this.set_selected_lut_preset("sdr-dlogm-pocket3", cx);
-                            }),
-                        ))
-                        .child(action_btn(
-                            "lut-clog",
-                            "Canon C-Log3",
-                            0x1E293B,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                this.set_selected_lut_preset("sdr-clog3", cx);
-                            }),
-                        )),
-                );
-
-            for fx in &clip.effects {
-                inspector = inspector.child(
-                    div()
-                        .p_1p5()
-                        .rounded_sm()
-                        .bg(rgb(0x131926))
-                        .text_xs()
-                        .text_color(rgb(0x94A3B8))
-                        .child(format!("• {} ({} 项参数)", fx.effect_type, fx.params.len())),
-                );
-            }
-        } else {
-            inspector = inspector.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x64748B))
-                    .child("未选中片段：点击下方时间线任意片段可编辑参数与相机 Log LUT"),
-            );
-        }
-
-        // ACP Agent Selector & Live Log
-        let mut agent_pills = div().flex().flex_wrap().gap_1();
-        for (idx, a) in self.acp_agents.iter().enumerate() {
-            let active = idx == self.selected_acp_idx;
-            agent_pills = agent_pills.child(
-                div()
-                    .id(SharedString::from(format!("acp-agent-{idx}")))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
-                    .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
-                    .text_xs()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.selected_acp_idx = idx;
-                            cx.notify();
-                        }),
-                    )
-                    .child(SharedString::from(a.display_name.clone())),
-            );
-        }
-
-        let mut logs = div().flex().flex_col().gap_1p5();
-        for entry in self.acp_log.iter().rev().take(12).rev() {
-            logs = logs.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x121723))
-                    .border_1()
-                    .border_color(rgb(0x1E293B))
-                    .text_xs()
-                    .text_color(rgb(0xCBD5E1))
-                    .child(SharedString::from(entry.clone())),
-            );
-        }
-
-        div()
-            .w(px(350.0))
+            .w(px(368.0))
             .h_full()
             .flex()
             .flex_col()
             .bg(rgb(0x0D111A))
             .border_l_1()
             .border_color(rgb(0x1E293B))
-            .child(inspector)
-            .child(
-                div()
-                    .flex_1()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x38BDF8))
-                                    .child("ACP AI 剪辑师面板 (纯 ACP v1 协议)"),
-                            )
-                            .child(action_btn(
-                                "btn-acp-probe",
-                                if self.acp_busy { "通信中..." } else { "测试 ACP 握手" },
-                                0x0369A1,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.probe_selected_acp_agent(cx);
-                                }),
-                            )),
-                    )
-                    .child(agent_pills)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(action_btn(
-                                "btn-acp-task1",
-                                "▶ 让 ACP Agent 审查当前 HTML 时间线并给出精剪建议",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.dispatch_acp_prompt(
-                                        "请阅读当前项目的 active HTML timeline，用中文简短总结轨道结构并给出 2 条节奏或视觉包装优化建议（先不改动文件）。".into(),
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(action_btn(
-                                "btn-acp-task2",
-                                "▶ 让 ACP Agent 为主镜头增加电影胶片颗粒特效",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.dispatch_acp_prompt(
-                                        "请调用 Viva MCP 的 apply_clip_effect（或编辑时间线 HTML）为 shot-a 增加 builtin.add-grain@1 特效并验证无错误。".into(),
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("acp-log-scroll")
-                            .flex_1()
-                            .overflow_scroll()
-                            .child(logs),
-                    ),
-            )
+            .child(self.render_clip_inspector(cx))
+            .child(self.render_acp_chat_panel(window, cx))
     }
 
     fn render_status_footer(&self) -> impl IntoElement {
@@ -1535,23 +1100,19 @@ impl VivaWorkbench {
     }
 }
 
-fn rgba_frame_to_gpui_image(frame: &viva_effects::RgbaFrame) -> Arc<RenderImage> {
+pub fn rgba_frame_to_gpui_image(frame: &viva_effects::RgbaFrame) -> Arc<RenderImage> {
     let bgra = frame.to_bgra_bytes();
     let buf = RgbaImage::from_raw(frame.width, frame.height, bgra)
         .expect("Valid BGRA dimensions for GPUI RenderImage");
     Arc::new(RenderImage::new(smallvec![Frame::new(buf)]))
 }
 
-fn format_smpte(sec: f64, fps: u32) -> String {
-    let s = sec.max(0.0);
-    let total_secs = s.floor() as u64;
-    let mins = (total_secs / 60) % 60;
-    let secs = total_secs % 60;
-    let frames = ((s.fract()) * fps.max(1) as f64).floor() as u64;
-    format!("00:{mins:02}:{secs:02}:{frames:02}")
-}
-
-fn action_btn<F>(id: &'static str, label: &'static str, bg_hex: u32, handler: F) -> impl IntoElement
+pub(crate) fn action_btn<F>(
+    id: &'static str,
+    label: &'static str,
+    bg_hex: u32,
+    handler: F,
+) -> impl IntoElement
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
@@ -1565,23 +1126,325 @@ where
         .hover(|s| s.opacity(0.85))
         .text_xs()
         .text_color(rgb(0xF8FAFC))
-        .on_mouse_down(gpui::MouseButton::Left, handler)
+        .on_mouse_down(MouseButton::Left, handler)
         .child(label)
 }
 
-fn tab_btn<F>(id: &'static str, label: &'static str, active: bool, handler: F) -> impl IntoElement
+pub(crate) fn tab_btn<F>(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    handler: F,
+) -> impl IntoElement
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
     div()
         .id(id)
-        .px_2p5()
+        .px_2()
         .py_1()
         .rounded_md()
         .cursor_pointer()
         .bg(rgb(if active { 0x1E293B } else { 0x0D111A }))
         .text_xs()
         .text_color(rgb(if active { 0x38BDF8 } else { 0x94A3B8 }))
-        .on_mouse_down(gpui::MouseButton::Left, handler)
+        .on_mouse_down(MouseButton::Left, handler)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat_composer::{ChatComposerState, ChatMessageRole};
+    use crate::inspector_view::{
+        clamp_and_step_param, excise_time_span_on_main_track, excise_transcript_observation,
+        import_local_media_file, parse_hex_color_rgb,
+    };
+    use crate::timeline_view::{
+        MIN_CLIP_DURATION_SEC, TrimEdge, compute_trimmed_clip_bounds, format_smpte, scrub_x_to_time,
+    };
+    use viva_acp::{AcpPromptResult, AcpStreamEvent};
+    use viva_effects::EffectParamKind;
+
+    #[test]
+    fn smoke_test_pipeline_passes_and_serializes_json() {
+        let report = run_smoke_test().expect("headless smoke test must pass");
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.timeline_errors, 0);
+        assert_eq!(report.effects_catalog_count, 328);
+        assert_eq!(report.coreai_models_count, 46);
+        assert_eq!(report.frame_width, 640);
+        assert_eq!(report.frame_height, 360);
+        assert_eq!(report.bgra_bytes, 640 * 360 * 4);
+        assert_eq!(report.render_image_frames, 1);
+        assert!(report.bgra_channel_swap_verified);
+
+        let serialized = serde_json::to_string(&report).expect("report serializes to JSON");
+        let parsed: SmokeTestReport =
+            serde_json::from_str(&serialized).expect("report round-trips");
+        assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn smpte_timecode_formatting_handles_fps_rollover_and_clamping() {
+        assert_eq!(format_smpte(0.0, 30), "00:00:00:00");
+        assert_eq!(format_smpte(-5.0, 30), "00:00:00:00");
+        assert_eq!(format_smpte(f64::NAN, 30), "00:00:00:00");
+        assert_eq!(format_smpte(1.5, 30), "00:00:01:15");
+        assert_eq!(format_smpte(1.5, 24), "00:00:01:12");
+        assert_eq!(format_smpte(65.25, 60), "00:01:05:15");
+        assert_eq!(format_smpte(3661.0, 30), "01:01:01:00");
+    }
+
+    #[test]
+    fn timeline_scrub_and_edge_trim_math() {
+        assert!((scrub_x_to_time(550.0, 500.0, 50.0, 15.0) - 1.0).abs() < 1e-6);
+        assert!((scrub_x_to_time(400.0, 500.0, 50.0, 15.0) - 0.0).abs() < 1e-6);
+        assert!((scrub_x_to_time(2500.0, 500.0, 50.0, 15.0) - 15.0).abs() < 1e-6);
+
+        // Left trim inward by +1.0s advances start, reduces duration, advances media_start
+        let (s, d, m) = compute_trimmed_clip_bounds(TrimEdge::Left, 2.0, 5.0, 1.0);
+        assert!((s - 3.0).abs() < 1e-6);
+        assert!((d - 4.0).abs() < 1e-6);
+        assert!((m - 1.0).abs() < 1e-6);
+
+        // Left trim beyond end clamps duration to MIN_CLIP_DURATION_SEC
+        let (s2, d2, _) = compute_trimmed_clip_bounds(TrimEdge::Left, 2.0, 5.0, 10.0);
+        assert!((d2 - MIN_CLIP_DURATION_SEC).abs() < 1e-6);
+        assert!((s2 + d2 - 7.0).abs() < 1e-6);
+
+        // Right trim cannot shrink below MIN_CLIP_DURATION_SEC
+        let (s3, d3, m3) = compute_trimmed_clip_bounds(TrimEdge::Right, 2.0, 1.0, -5.0);
+        assert!((s3 - 2.0).abs() < 1e-6);
+        assert!((d3 - MIN_CLIP_DURATION_SEC).abs() < 1e-6);
+        assert!((m3 - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transcript_sentence_excision_splits_trims_and_compacts_magnet() {
+        let mut doc = TimelineDocument::default_demo("Speech Cut Test");
+        // Demo V1 clips: shot-a [0.0..5.0], shot-b [5.0..11.5], shot-c [11.5..15.0]
+        // Excise [0.5, 4.5] inside shot-a -> leaves [0.0..0.5] and [4.5..5.0], compacted to [0.0..0.5] & [0.5..1.0],
+        // followed immediately by shot-b at 1.0..7.5 and shot-c at 7.5..11.0!
+        let outcome = excise_time_span_on_main_track(&mut doc, 0.5, 4.5);
+        assert!(outcome.changed);
+        assert_eq!(outcome.split_clips, 1);
+
+        let v1 = doc.tracks.iter().find(|t| t.id == "video-1").unwrap();
+        assert_eq!(v1.clips.len(), 4);
+        assert!((v1.clips[0].start - 0.0).abs() < 1e-6);
+        assert!((v1.clips[0].duration - 0.5).abs() < 1e-6);
+        assert!((v1.clips[1].start - 0.5).abs() < 1e-6);
+        assert!((v1.clips[1].duration - 0.5).abs() < 1e-6);
+        assert!((v1.clips[2].start - 1.0).abs() < 1e-6);
+        assert!((v1.clips[3].end() - 11.0).abs() < 1e-6);
+
+        // Verify media_start on the split right half advanced by 4.5s (1.2 + 4.5 = 5.7)
+        if let ClipKind::Video { media_start, .. } = &v1.clips[1].kind {
+            assert!((*media_start - 5.7).abs() < 1e-6);
+        } else {
+            panic!("expected video clip");
+        }
+
+        // Validate document has 0 compiler errors after excision
+        let cat = global_catalog();
+        let errs: Vec<_> = doc
+            .validate(|id| cat.contains(id))
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errs.is_empty(), "unexpected diagnostics: {errs:?}");
+    }
+
+    #[test]
+    fn transcript_observation_excision_shifts_subsequent_sentences() {
+        let mut doc = TimelineDocument::default_demo("Observation Cut");
+        let mut map = MediaMap::demo_populated();
+        assert_eq!(map.observations.len(), 2);
+
+        let res =
+            excise_transcript_observation(&mut doc, &mut map, "obs_01").expect("obs_01 exists");
+        assert!(res.changed);
+        assert_eq!(map.observations.len(), 1);
+        // obs_02 was [5.2, 11.0]; after removing 4.0s from [0.5, 4.5], it shifts to [1.2, 7.0]
+        assert_eq!(map.observations[0].id, "obs_02");
+        assert!((map.observations[0].start_sec - 1.2).abs() < 1e-6);
+        assert!((map.observations[0].end_sec - 7.0).abs() < 1e-6);
+
+        // Locked V1 prevents excision cleanly
+        if let Some(v1) = doc.tracks.iter_mut().find(|t| t.id == "video-1") {
+            v1.locked = true;
+        }
+        let locked_res =
+            excise_transcript_observation(&mut doc, &mut map, "obs_02").expect("obs_02 exists");
+        assert!(!locked_res.changed);
+        assert_eq!(map.observations.len(), 1);
+    }
+
+    #[test]
+    fn effect_parameter_clamping_and_stepping_all_kinds() {
+        // Float clamping at upper and lower bounds
+        let float_kind = EffectParamKind::Float {
+            min: -1.0,
+            max: 1.0,
+            default: 0.0,
+        };
+        let up = clamp_and_step_param(&float_kind, Some(&serde_json::json!(0.95)), 1);
+        assert_eq!(up.as_f64(), Some(1.0));
+        let down = clamp_and_step_param(&float_kind, Some(&serde_json::json!(-0.98)), -1);
+        assert_eq!(down.as_f64(), Some(-1.0));
+        let mid = clamp_and_step_param(&float_kind, Some(&serde_json::json!(0.0)), 1);
+        assert_eq!(mid.as_f64(), Some(0.1));
+
+        // Int clamping
+        let int_kind = EffectParamKind::Int {
+            min: 0,
+            max: 10,
+            default: 5,
+        };
+        assert_eq!(
+            clamp_and_step_param(&int_kind, Some(&serde_json::json!(10)), 1).as_i64(),
+            Some(10)
+        );
+        assert_eq!(
+            clamp_and_step_param(&int_kind, Some(&serde_json::json!(0)), -1).as_i64(),
+            Some(0)
+        );
+
+        // Bool toggle
+        let bool_kind = EffectParamKind::Bool { default: false };
+        assert_eq!(
+            clamp_and_step_param(&bool_kind, Some(&serde_json::json!(false)), 1).as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            clamp_and_step_param(&bool_kind, Some(&serde_json::json!(true)), 1).as_bool(),
+            Some(false)
+        );
+
+        // Enum wrap-around cycling
+        let enum_kind = EffectParamKind::Enum {
+            options: vec!["linear".into(), "smooth".into(), "cubic".into()],
+            default: "linear".into(),
+        };
+        assert_eq!(
+            clamp_and_step_param(&enum_kind, Some(&serde_json::json!("linear")), -1).as_str(),
+            Some("cubic")
+        );
+        assert_eq!(
+            clamp_and_step_param(&enum_kind, Some(&serde_json::json!("cubic")), 1).as_str(),
+            Some("linear")
+        );
+
+        // ColorHex cycling and RGB parsing
+        let col_kind = EffectParamKind::ColorHex {
+            default: "#FFFFFF".into(),
+        };
+        let next_col = clamp_and_step_param(&col_kind, Some(&serde_json::json!("#FFFFFF")), 1);
+        assert_eq!(next_col.as_str(), Some("#38BDF8"));
+        assert_eq!(parse_hex_color_rgb("#38BDF8"), 0x38BDF8);
+    }
+
+    #[test]
+    fn chat_composer_utf8_editing_and_live_acp_stream_events() {
+        let mut chat = ChatComposerState::new(vec!["init".into()]);
+        chat.insert_str("给主镜头加颗粒");
+        chat.move_left();
+        chat.move_left();
+        chat.insert_str("胶片");
+        assert_eq!(chat.input_text, "给主镜头加胶片颗粒");
+        chat.backspace();
+        assert_eq!(chat.input_text, "给主镜头加胶颗粒");
+        chat.move_end();
+        chat.insert_str(" !!");
+        let prompt = chat.take_prompt().expect("non-empty prompt");
+        assert_eq!(prompt, "给主镜头加胶颗粒 !!");
+        assert!(chat.input_text.is_empty());
+
+        // Live streaming events update assistant bubble + tool cards
+        chat.begin_assistant_stream("fx CLI");
+        chat.apply_stream_event(AcpStreamEvent::AgentConnected {
+            name: "fx".into(),
+            version: "0.0.21".into(),
+        });
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("正在分析".into()));
+        chat.apply_stream_event(AcpStreamEvent::ToolActivity(
+            "apply_clip_effect(shot-a)".into(),
+        ));
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("时间线完成。".into()));
+
+        assert!(
+            chat.messages
+                .iter()
+                .any(|m| m.role == ChatMessageRole::Tool)
+        );
+        let assistant = chat
+            .messages
+            .iter()
+            .find(|m| m.role == ChatMessageRole::Assistant)
+            .unwrap();
+        assert_eq!(assistant.body, "正在分析时间线完成。");
+        assert!(assistant.streaming);
+
+        chat.finish_assistant_stream(&AcpPromptResult {
+            agent_name: "fx".into(),
+            agent_version: "0.0.21".into(),
+            session_id: "sess_1".into(),
+            reply_text: "正在分析时间线完成。".into(),
+            stop_reason: "end_turn".into(),
+        });
+        let assistant_done = chat
+            .messages
+            .iter()
+            .find(|m| m.role == ChatMessageRole::Assistant)
+            .unwrap();
+        assert!(!assistant_done.streaming);
+    }
+
+    #[test]
+    fn local_media_import_copies_registers_and_appends_to_timeline() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-import-test-{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let src_png = tmp.join("sample-frame.png");
+        let img = RgbaImage::from_pixel(160, 90, image::Rgba([40, 120, 220, 255]));
+        img.save(&src_png).unwrap();
+
+        let mut doc = TimelineDocument::default_demo("Import Test");
+        let mut map = MediaMap::demo_populated();
+        let initial_v1_len = doc
+            .tracks
+            .iter()
+            .find(|t| t.id == "video-1")
+            .unwrap()
+            .clips
+            .len();
+
+        let info = import_local_media_file(&tmp, &mut doc, &mut map, &src_png)
+            .expect("import local PNG succeeds");
+        assert_eq!(info.media_kind, "image");
+        assert!(tmp.join("media").join("sample-frame.png").is_file());
+
+        let entry = map.assets.get(&info.asset_id).expect("asset registered");
+        assert_eq!(entry.width, Some(160));
+        assert_eq!(entry.height, Some(90));
+
+        let v1 = doc.tracks.iter().find(|t| t.id == "video-1").unwrap();
+        assert_eq!(v1.clips.len(), initial_v1_len + 1);
+        assert_eq!(v1.clips.last().unwrap().id, info.clip_id);
+
+        let cat = global_catalog();
+        let errs: Vec<_> = doc
+            .validate(|id| cat.contains(id))
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errs.is_empty(), "unexpected diagnostics: {errs:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
