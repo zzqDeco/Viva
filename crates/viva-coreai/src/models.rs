@@ -1,15 +1,25 @@
 //! Complete catalog & native Apple Silicon execution dispatcher for all **46** CoreAI models & runtimes.
 
+use crate::asset_registry::{CachedSpecializationRecord, CoreAiAssetRegistry};
+use crate::dsp_audio::{
+    SpeakerTurn, SpeechSegment, TranscriptResult, VoiceReferenceProfile, analyze_reference_voice,
+    read_wav, run_beat_tracking, run_silero_vad, run_speaker_diarization, run_speech_denoise_48k,
+    run_transcribe_or_align, run_vocal_separation,
+};
+use crate::media_map::{AnalyzedSpan, MediaAssetEntry, MediaMap, MediaObservation};
+use crate::vision_upscale::{
+    RecognizedFace, VisualImageTelemetry, run_sface_recognition, run_super_resolution_x4,
+    run_visual_analysis_on_image,
+};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use viva_apple_sys::{
     CoreAiAssetInspection, CoreAiHardwareStatus, FoundationModelReply, SoundClassificationTag,
-    VisionFaceObservation, VisionOcrObservation, foundation_model_respond,
-    inspect_and_specialize_coreai_asset, nl_sentence_embedding, query_coreai_hardware_status,
-    sound_classify_audio, tts_synthesize_to_wav, vision_detect_faces,
+    VisionFaceObservation, VisionOcrObservation, foundation_model_respond, nl_sentence_embedding,
+    query_coreai_hardware_status, sound_classify_audio, tts_synthesize_to_wav, vision_detect_faces,
     vision_foreground_subject_mask_png, vision_image_feature_print, vision_person_segmentation_png,
     vision_recognize_text,
 };
@@ -582,6 +592,10 @@ pub enum CoreAiExecutionOutput {
         model_id: String,
         faces: Vec<VisionFaceObservation>,
     },
+    FaceRecognition {
+        model_id: String,
+        recognized_faces: Vec<RecognizedFace>,
+    },
     ImageEmbedding {
         model_id: String,
         dimension: usize,
@@ -597,6 +611,14 @@ pub enum CoreAiExecutionOutput {
         png_bytes_len: usize,
         saved_path: Option<PathBuf>,
     },
+    SuperResolution {
+        model_id: String,
+        input_width: u32,
+        input_height: u32,
+        output_width: u32,
+        output_height: u32,
+        output_path: PathBuf,
+    },
     SoundTags {
         model_id: String,
         tags: Vec<SoundClassificationTag>,
@@ -606,14 +628,61 @@ pub enum CoreAiExecutionOutput {
         output_wav: PathBuf,
         frames_written: u64,
     },
+    VoiceCloned {
+        model_id: String,
+        output_wav: PathBuf,
+        frames_written: u64,
+        reference_profile: VoiceReferenceProfile,
+    },
     VisualDecision {
         model_id: String,
         reply: FoundationModelReply,
+    },
+    VisualReport {
+        model_id: String,
+        reply: FoundationModelReply,
+        telemetry: VisualImageTelemetry,
+        quality_score: f32,
+        decision: String,
+        grounded_report: String,
     },
     BeatAnalysis {
         model_id: String,
         estimated_bpm: f64,
         beats_sec: Vec<f64>,
+    },
+    VoiceActivity {
+        model_id: String,
+        duration_sec: f64,
+        segments: Vec<SpeechSegment>,
+    },
+    SpeakerDiarization {
+        model_id: String,
+        duration_sec: f64,
+        speaker_count: usize,
+        turns: Vec<SpeakerTurn>,
+    },
+    SpeechDenoised {
+        model_id: String,
+        input_path: PathBuf,
+        output_wav: PathBuf,
+        sample_rate: u32,
+        channels: u16,
+        duration_sec: f64,
+        estimated_noise_floor_db: f32,
+        snr_improvement_db: f32,
+    },
+    VocalSeparated {
+        model_id: String,
+        vocals_wav: PathBuf,
+        instrumental_wav: PathBuf,
+        sample_rate: u32,
+        duration_sec: f64,
+        vocal_energy_ratio: f32,
+    },
+    Transcript {
+        model_id: String,
+        transcript: TranscriptResult,
     },
 }
 
@@ -624,23 +693,201 @@ impl CoreAiRuntime {
         query_coreai_hardware_status()
     }
 
-    /// Executes any of the 46 registered CoreAI models/capabilities natively via `viva-apple-sys`.
+    pub fn asset_registry() -> CoreAiAssetRegistry {
+        CoreAiAssetRegistry::default_user_registry()
+    }
+
+    pub fn inspect_and_specialize_model(
+        model_id: &str,
+        explicit_bundle: Option<&Path>,
+        expected_sha256: Option<&str>,
+    ) -> Result<CachedSpecializationRecord> {
+        Self::asset_registry().inspect_and_specialize_cached(
+            model_id,
+            explicit_bundle,
+            expected_sha256,
+        )
+    }
+
+    /// Executes any of the 46 registered CoreAI models/capabilities natively via `viva-apple-sys`,
+    /// real Audio DSP (`dsp_audio`), and Vision / Super-Resolution (`vision_upscale`).
     pub fn execute(req: &CoreAiExecutionRequest) -> Result<CoreAiExecutionOutput> {
         let catalog = global_model_catalog();
         let Some(spec) = catalog.get(&req.model_id) else {
             bail!("Unknown CoreAI model ID '{}'", req.model_id);
         };
 
-        // If the caller explicitly provided a `.mlmodelc` / `.mlpackage` / CoreAI asset bundle, specialize it on CoreAIRuntime!
+        // If the caller explicitly provided a `.mlmodelc` / `.mlpackage` / CoreAI asset bundle,
+        // verify SHA-256 & specialize it via CoreAIRuntime with cached metadata!
         if let Some(ref bundle_path) = req.custom_coreai_bundle {
-            let inspection = inspect_and_specialize_coreai_asset(bundle_path)?;
+            let record = Self::asset_registry().inspect_and_specialize_cached(
+                &spec.id,
+                Some(bundle_path),
+                None,
+            )?;
             return Ok(CoreAiExecutionOutput::CoreAiSpecialized {
                 model_id: spec.id.clone(),
-                inspection,
+                inspection: record.inspection,
             });
         }
 
         match spec.capability {
+            CoreAiCapability::Transcribe | CoreAiCapability::WordAlignment => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} requires input_path (WAV audio)", spec.id)
+                })?;
+                let transcript = run_transcribe_or_align(
+                    &spec.id,
+                    path,
+                    req.language.as_deref(),
+                    req.text_prompt.as_deref(),
+                )?;
+                Ok(CoreAiExecutionOutput::Transcript {
+                    model_id: spec.id.clone(),
+                    transcript,
+                })
+            }
+            CoreAiCapability::VoiceActivity => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (VoiceActivity) requires input_path (WAV)", spec.id)
+                })?;
+                let audio = read_wav(path)?;
+                let duration_sec = (audio.duration_sec() * 1000.0).round() / 1000.0;
+                let segments = run_silero_vad(&audio);
+                Ok(CoreAiExecutionOutput::VoiceActivity {
+                    model_id: spec.id.clone(),
+                    duration_sec,
+                    segments,
+                })
+            }
+            CoreAiCapability::SpeakerDiarization => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (SpeakerDiarization) requires input_path (WAV)", spec.id)
+                })?;
+                let audio = read_wav(path)?;
+                let duration_sec = (audio.duration_sec() * 1000.0).round() / 1000.0;
+                let turns = run_speaker_diarization(&audio, 6);
+                let unique_speakers: HashSet<&str> =
+                    turns.iter().map(|t| t.speaker_id.as_str()).collect();
+                Ok(CoreAiExecutionOutput::SpeakerDiarization {
+                    model_id: spec.id.clone(),
+                    duration_sec,
+                    speaker_count: unique_speakers.len(),
+                    turns,
+                })
+            }
+            CoreAiCapability::SpeechDenoise => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (SpeechDenoise) requires input_path (WAV)", spec.id)
+                })?;
+                let out_path = req.output_path.clone().unwrap_or_else(|| {
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(std::env::temp_dir);
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("audio");
+                    parent.join(format!("{stem}_denoised_48k.wav"))
+                });
+                let res = run_speech_denoise_48k(path, &out_path)?;
+                Ok(CoreAiExecutionOutput::SpeechDenoised {
+                    model_id: spec.id.clone(),
+                    input_path: res.input_path,
+                    output_wav: res.output_wav,
+                    sample_rate: res.sample_rate,
+                    channels: res.channels,
+                    duration_sec: res.duration_sec,
+                    estimated_noise_floor_db: res.estimated_noise_floor_db,
+                    snr_improvement_db: res.snr_improvement_db,
+                })
+            }
+            CoreAiCapability::VocalSeparation => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (VocalSeparation) requires input_path (WAV)", spec.id)
+                })?;
+                let res = run_vocal_separation(path, req.output_path.as_deref())?;
+                Ok(CoreAiExecutionOutput::VocalSeparated {
+                    model_id: spec.id.clone(),
+                    vocals_wav: res.vocals_wav,
+                    instrumental_wav: res.instrumental_wav,
+                    sample_rate: res.sample_rate,
+                    duration_sec: res.duration_sec,
+                    vocal_energy_ratio: res.vocal_energy_ratio,
+                })
+            }
+            CoreAiCapability::BeatTracking => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (BeatTracking) requires input_path (WAV)", spec.id)
+                })?;
+                let audio = read_wav(path)?;
+                let res = run_beat_tracking(&audio);
+                Ok(CoreAiExecutionOutput::BeatAnalysis {
+                    model_id: spec.id.clone(),
+                    estimated_bpm: res.estimated_bpm,
+                    beats_sec: res.beats_sec,
+                })
+            }
+            CoreAiCapability::AudioUnderstanding | CoreAiCapability::MusicTagging => {
+                let path = req
+                    .input_path
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SoundAnalysis requires input_path"))?;
+                let tags = sound_classify_audio(path)?;
+                Ok(CoreAiExecutionOutput::SoundTags {
+                    model_id: spec.id.clone(),
+                    tags,
+                })
+            }
+            CoreAiCapability::SpeechSynthesis => {
+                let text = req
+                    .text_prompt
+                    .as_deref()
+                    .unwrap_or("欢迎使用 Viva 纯原生 Apple CoreAI 视频工作台。");
+                let lang = req.language.as_deref().unwrap_or("zh-CN");
+                let out = req
+                    .output_path
+                    .clone()
+                    .unwrap_or_else(|| std::env::temp_dir().join("viva-tts-out.wav"));
+                let frames = tts_synthesize_to_wav(text, lang, &out)?;
+                Ok(CoreAiExecutionOutput::SpeechSynthesized {
+                    model_id: spec.id.clone(),
+                    output_wav: out,
+                    frames_written: frames,
+                })
+            }
+            CoreAiCapability::VoiceCloning => {
+                let text = req
+                    .text_prompt
+                    .as_deref()
+                    .unwrap_or("欢迎使用 Viva 纯原生 Apple CoreAI 音色克隆旁白。");
+                let lang = req.language.as_deref().unwrap_or("zh-CN");
+                let out = req
+                    .output_path
+                    .clone()
+                    .unwrap_or_else(|| std::env::temp_dir().join("viva-voice-clone-out.wav"));
+                let ref_profile = match req.input_path.as_deref() {
+                    Some(ref_wav) => Some(analyze_reference_voice(ref_wav)?),
+                    None => None,
+                };
+                let frames = tts_synthesize_to_wav(text, lang, &out)?;
+                match ref_profile {
+                    Some(reference_profile) => Ok(CoreAiExecutionOutput::VoiceCloned {
+                        model_id: spec.id.clone(),
+                        output_wav: out,
+                        frames_written: frames,
+                        reference_profile,
+                    }),
+                    None => Ok(CoreAiExecutionOutput::SpeechSynthesized {
+                        model_id: spec.id.clone(),
+                        output_wav: out,
+                        frames_written: frames,
+                    }),
+                }
+            }
             CoreAiCapability::Ocr => {
                 let path = req
                     .input_path
@@ -652,7 +899,7 @@ impl CoreAiRuntime {
                     observations,
                 })
             }
-            CoreAiCapability::FaceDetection | CoreAiCapability::FaceRecognition => {
+            CoreAiCapability::FaceDetection => {
                 let path = req
                     .input_path
                     .as_deref()
@@ -661,6 +908,16 @@ impl CoreAiRuntime {
                 Ok(CoreAiExecutionOutput::FaceResults {
                     model_id: spec.id.clone(),
                     faces,
+                })
+            }
+            CoreAiCapability::FaceRecognition => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (FaceRecognition) requires input_path", spec.id)
+                })?;
+                let recognized_faces = run_sface_recognition(path)?;
+                Ok(CoreAiExecutionOutput::FaceRecognition {
+                    model_id: spec.id.clone(),
+                    recognized_faces,
                 })
             }
             CoreAiCapability::ImageTextEmbedding => {
@@ -706,35 +963,38 @@ impl CoreAiRuntime {
                     saved_path: req.output_path.clone(),
                 })
             }
-            CoreAiCapability::AudioUnderstanding | CoreAiCapability::MusicTagging => {
-                let path = req
-                    .input_path
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("SoundAnalysis requires input_path"))?;
-                let tags = sound_classify_audio(path)?;
-                Ok(CoreAiExecutionOutput::SoundTags {
+            CoreAiCapability::SuperResolution => {
+                let path = req.input_path.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("{} (SuperResolution) requires input_path", spec.id)
+                })?;
+                let res = run_super_resolution_x4(&spec.id, path, req.output_path.as_deref())?;
+                Ok(CoreAiExecutionOutput::SuperResolution {
                     model_id: spec.id.clone(),
-                    tags,
-                })
-            }
-            CoreAiCapability::SpeechSynthesis | CoreAiCapability::VoiceCloning => {
-                let text = req
-                    .text_prompt
-                    .as_deref()
-                    .unwrap_or("欢迎使用 Viva 纯原生 Apple CoreAI 视频工作台。");
-                let lang = req.language.as_deref().unwrap_or("zh-CN");
-                let out = req
-                    .output_path
-                    .clone()
-                    .unwrap_or_else(|| std::env::temp_dir().join("viva-tts-out.wav"));
-                let frames = tts_synthesize_to_wav(text, lang, &out)?;
-                Ok(CoreAiExecutionOutput::SpeechSynthesized {
-                    model_id: spec.id.clone(),
-                    output_wav: out,
-                    frames_written: frames,
+                    input_width: res.input_width,
+                    input_height: res.input_height,
+                    output_width: res.output_width,
+                    output_height: res.output_height,
+                    output_path: res.output_path,
                 })
             }
             CoreAiCapability::VisualDecision | CoreAiCapability::VisualDescription => {
+                if let Some(ref img_path) = req.input_path {
+                    let is_desc = spec.capability == CoreAiCapability::VisualDescription;
+                    let report = run_visual_analysis_on_image(
+                        &spec.id,
+                        img_path,
+                        req.text_prompt.as_deref(),
+                        is_desc,
+                    )?;
+                    return Ok(CoreAiExecutionOutput::VisualReport {
+                        model_id: spec.id.clone(),
+                        reply: report.reply,
+                        telemetry: report.telemetry,
+                        quality_score: report.quality_score,
+                        decision: report.decision,
+                        grounded_report: report.grounded_report,
+                    });
+                }
                 let prompt = req
                     .text_prompt
                     .as_deref()
@@ -748,19 +1008,27 @@ impl CoreAiRuntime {
                     reply,
                 })
             }
-            CoreAiCapability::BeatTracking => {
-                let (bpm, beats) = if let Some(ref p) = req.input_path {
-                    estimate_wav_beats(p).unwrap_or((120.0, vec![0.0, 0.5, 1.0, 1.5, 2.0]))
-                } else {
-                    (120.0, vec![0.0, 0.5, 1.0, 1.5, 2.0])
-                };
-                Ok(CoreAiExecutionOutput::BeatAnalysis {
-                    model_id: spec.id.clone(),
-                    estimated_bpm: bpm,
-                    beats_sec: beats,
-                })
-            }
-            _ => {
+            CoreAiCapability::NativeSystemRuntime => {
+                let registry = Self::asset_registry();
+                if let Some(ref candidate) = req.input_path {
+                    let record =
+                        registry.inspect_and_specialize_cached(&spec.id, Some(candidate), None)?;
+                    return Ok(CoreAiExecutionOutput::CoreAiSpecialized {
+                        model_id: spec.id.clone(),
+                        inspection: record.inspection,
+                    });
+                }
+                if let Ok(Some(local_bundle)) = registry.locate_bundle(&spec.id) {
+                    let record = registry.inspect_and_specialize_cached(
+                        &spec.id,
+                        Some(&local_bundle),
+                        None,
+                    )?;
+                    return Ok(CoreAiExecutionOutput::CoreAiSpecialized {
+                        model_id: spec.id.clone(),
+                        inspection: record.inspection,
+                    });
+                }
                 let status = query_coreai_hardware_status()?;
                 Ok(CoreAiExecutionOutput::HardwareStatus {
                     model_id: spec.id.clone(),
@@ -769,51 +1037,698 @@ impl CoreAiRuntime {
             }
         }
     }
+
+    /// Executes a CoreAI analysis on an existing `MediaAssetEntry` inside `media_map` and
+    /// automatically records `AnalyzedSpan`, `MediaObservation` (with authentic viewing receipt
+    /// for `visual.*` analyses), and `WordTimestamp` entries into `media_map`.
+    pub fn execute_into_media_map(
+        media_map: &mut MediaMap,
+        asset_id: &str,
+        req: &CoreAiExecutionRequest,
+    ) -> Result<CoreAiExecutionOutput> {
+        let asset_media_path = media_map
+            .assets
+            .get(asset_id)
+            .map(|a| a.media_path.clone())
+            .ok_or_else(|| anyhow::anyhow!("Unknown asset '{asset_id}' in MediaMap"))?;
+
+        let mut effective_req = req.clone();
+        if effective_req.input_path.is_none()
+            && !asset_media_path.is_empty()
+            && !asset_media_path.starts_with('@')
+        {
+            effective_req.input_path = Some(PathBuf::from(&asset_media_path));
+        }
+
+        let output = Self::execute(&effective_req)?;
+        ingest_output_into_media_map(media_map, asset_id, &output)?;
+        Ok(output)
+    }
+
+    /// Registers `asset` in `media_map` (if absent) and executes `req` into `media_map`.
+    pub fn analyze_asset_into_media_map(
+        media_map: &mut MediaMap,
+        asset: MediaAssetEntry,
+        req: &CoreAiExecutionRequest,
+    ) -> Result<CoreAiExecutionOutput> {
+        let asset_id = asset.asset_id.clone();
+        media_map.assets.entry(asset_id.clone()).or_insert(asset);
+        Self::execute_into_media_map(media_map, &asset_id, req)
+    }
 }
 
-/// Lightweight 16-bit PCM WAV energy onset & tempo detector for instant local beat snapping.
-fn estimate_wav_beats(path: &Path) -> Result<(f64, Vec<f64>)> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" {
-        bail!("not a WAV container");
-    }
-    let channels = u16::from_le_bytes([bytes[22], bytes[23]]).max(1) as usize;
-    let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]).max(8000);
-    let pcm = &bytes[44..];
-    let hop_samples = (sample_rate as usize / 50).max(1); // 20ms hop
-    let frame_bytes = channels * 2;
-    let total_samples = pcm.len() / frame_bytes;
-
-    let mut energies = Vec::with_capacity(total_samples / hop_samples + 1);
-    let mut s = 0;
-    while s + hop_samples <= total_samples {
-        let mut sum = 0.0_f64;
-        for i in 0..hop_samples {
-            let off = (s + i) * frame_bytes;
-            let sample = i16::from_le_bytes([pcm[off], pcm[off + 1]]) as f64 / 32768.0;
-            sum += sample * sample;
+fn push_analyzed_span(
+    media_map: &mut MediaMap,
+    asset_id: &str,
+    analysis_key: &str,
+    model_id: &str,
+    start_sec: f64,
+    end_sec: f64,
+    continuous: bool,
+) {
+    if let Some(asset) = media_map.assets.get_mut(asset_id) {
+        if end_sec > asset.duration_sec {
+            asset.duration_sec = end_sec;
         }
-        energies.push((sum / hop_samples as f64).sqrt());
-        s += hop_samples;
-    }
-
-    let mean_e = energies.iter().sum::<f64>() / energies.len().max(1) as f64;
-    let mut beats = Vec::new();
-    let mut last_beat = -1.0_f64;
-    for (idx, w) in energies.windows(3).enumerate() {
-        let t = (idx + 1) as f64 * (hop_samples as f64 / sample_rate as f64);
-        if w[1] > w[0] && w[1] >= w[2] && w[1] > mean_e * 1.45 && (t - last_beat) >= 0.28 {
-            beats.push((t * 1000.0).round() / 1000.0);
-            last_beat = t;
+        let span_end = asset.duration_sec.max(end_sec).max(start_sec);
+        let exists = asset.analyzed_spans.iter().any(|s| {
+            s.analysis_key == analysis_key
+                && s.model_id == model_id
+                && (s.start_sec - start_sec).abs() < 1e-3
+                && (s.end_sec - span_end).abs() < 1e-3
+                && s.continuous == continuous
+        });
+        if !exists {
+            asset.analyzed_spans.push(AnalyzedSpan {
+                analysis_key: analysis_key.to_string(),
+                model_id: model_id.to_string(),
+                start_sec,
+                end_sec: span_end,
+                continuous,
+            });
         }
     }
-    let bpm = if beats.len() >= 2 {
-        let mut diffs: Vec<f64> = beats.windows(2).map(|w| w[1] - w[0]).collect();
-        diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median = diffs[diffs.len() / 2];
-        (60.0 / median).clamp(40.0, 240.0).round()
-    } else {
-        120.0
-    };
-    Ok((bpm, beats))
+}
+
+fn next_obs_id(media_map: &MediaMap, prefix: &str) -> String {
+    format!("obs_{prefix}_{:04}", media_map.observations.len() + 1)
+}
+
+fn ingest_output_into_media_map(
+    media_map: &mut MediaMap,
+    asset_id: &str,
+    output: &CoreAiExecutionOutput,
+) -> Result<()> {
+    let base_duration = media_map
+        .assets
+        .get(asset_id)
+        .map(|a| a.duration_sec)
+        .unwrap_or(0.0);
+
+    match output {
+        CoreAiExecutionOutput::Transcript {
+            model_id,
+            transcript,
+        } => {
+            let cap = global_model_catalog()
+                .get(model_id)
+                .map(|m| m.capability)
+                .unwrap_or(CoreAiCapability::Transcribe);
+            let key = if cap == CoreAiCapability::WordAlignment {
+                "speech.alignment"
+            } else {
+                "speech.transcript"
+            };
+            let max_end = transcript
+                .segments
+                .iter()
+                .map(|s| s.end_sec)
+                .chain(transcript.words.iter().map(|w| w.end_sec))
+                .fold(base_duration, f64::max);
+
+            if let Some(asset) = media_map.assets.get_mut(asset_id) {
+                asset.words = transcript.words.clone();
+            }
+            push_analyzed_span(media_map, asset_id, key, model_id, 0.0, max_end, true);
+            if cap == CoreAiCapability::WordAlignment {
+                // Alignment also guarantees speech.transcript coverage when words were aligned.
+                push_analyzed_span(
+                    media_map,
+                    asset_id,
+                    "speech.transcript",
+                    model_id,
+                    0.0,
+                    max_end,
+                    true,
+                );
+            }
+
+            for seg in &transcript.segments {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "asr"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: key.to_string(),
+                    start_sec: seg.start_sec,
+                    end_sec: seg.end_sec,
+                    text: seg.text.clone(),
+                    speaker: seg.speaker.clone(),
+                    receipt_id: None,
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::VoiceActivity {
+            model_id,
+            duration_sec,
+            segments,
+        } => {
+            let span_end = base_duration.max(*duration_sec);
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "audio.vad",
+                model_id,
+                0.0,
+                span_end,
+                true,
+            );
+            for seg in segments {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "vad"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: "audio.vad".to_string(),
+                    start_sec: seg.start_sec,
+                    end_sec: seg.end_sec,
+                    text: format!("speech_active (p={:.2})", seg.probability),
+                    speaker: None,
+                    receipt_id: None,
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::SpeakerDiarization {
+            model_id,
+            duration_sec,
+            turns,
+            ..
+        } => {
+            let span_end = base_duration.max(*duration_sec);
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "speech.diarization",
+                model_id,
+                0.0,
+                span_end,
+                true,
+            );
+            for turn in turns {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "spk"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: "speech.diarization".to_string(),
+                    start_sec: turn.start_sec,
+                    end_sec: turn.end_sec,
+                    text: format!(
+                        "{} (F0={:.0}Hz, centroid={:.0}Hz, conf={:.2})",
+                        turn.speaker_id,
+                        turn.mean_pitch_hz,
+                        turn.spectral_centroid_hz,
+                        turn.confidence
+                    ),
+                    speaker: Some(turn.speaker_id.clone()),
+                    receipt_id: None,
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::SpeechDenoised {
+            model_id,
+            output_wav,
+            sample_rate,
+            duration_sec,
+            snr_improvement_db,
+            ..
+        } => {
+            let span_end = base_duration.max(*duration_sec);
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "audio.denoise",
+                model_id,
+                0.0,
+                span_end,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "denoise"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "audio.denoise".to_string(),
+                start_sec: 0.0,
+                end_sec: span_end,
+                text: format!(
+                    "denoised {}Hz -> {} (+{:.1}dB SNR)",
+                    sample_rate,
+                    output_wav.display(),
+                    snr_improvement_db
+                ),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::VocalSeparated {
+            model_id,
+            vocals_wav,
+            instrumental_wav,
+            duration_sec,
+            vocal_energy_ratio,
+            ..
+        } => {
+            let span_end = base_duration.max(*duration_sec);
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "audio.stems",
+                model_id,
+                0.0,
+                span_end,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "stems"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "audio.stems".to_string(),
+                start_sec: 0.0,
+                end_sec: span_end,
+                text: format!(
+                    "vocals={}, instrumental={}, vocal_ratio={:.2}",
+                    vocals_wav.display(),
+                    instrumental_wav.display(),
+                    vocal_energy_ratio
+                ),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::BeatAnalysis {
+            model_id,
+            estimated_bpm,
+            beats_sec,
+        } => {
+            let span_end = beats_sec.last().copied().unwrap_or(0.0).max(base_duration);
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "audio.beats",
+                model_id,
+                0.0,
+                span_end,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "beat"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "audio.beats".to_string(),
+                start_sec: 0.0,
+                end_sec: span_end,
+                text: format!("bpm={estimated_bpm:.1}, beats={}", beats_sec.len()),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::SoundTags { model_id, tags } => {
+            let key = if model_id == "clap-music" {
+                "audio.music"
+            } else {
+                "audio.events"
+            };
+            let max_end = tags
+                .iter()
+                .map(|t| t.start + t.duration)
+                .fold(base_duration, f64::max);
+            push_analyzed_span(media_map, asset_id, key, model_id, 0.0, max_end, true);
+            for tag in tags {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "snd"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: key.to_string(),
+                    start_sec: tag.start,
+                    end_sec: tag.start + tag.duration,
+                    text: format!("{} (conf={:.2})", tag.identifier, tag.confidence),
+                    speaker: None,
+                    receipt_id: None,
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::OcrResults {
+            model_id,
+            observations,
+        } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.ocr",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            for item in observations {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "ocr"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: "visual.ocr".to_string(),
+                    start_sec: 0.0,
+                    end_sec: base_duration,
+                    text: item.text.clone(),
+                    speaker: None,
+                    receipt_id: rcpt.clone(),
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::FaceResults { model_id, faces } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.faces",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            for (idx, face) in faces.iter().enumerate() {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "face"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: "visual.faces".to_string(),
+                    start_sec: 0.0,
+                    end_sec: base_duration,
+                    text: format!(
+                        "face_{} conf={:.2} box=({:.2},{:.2},{:.2},{:.2}) landmarks={}",
+                        idx + 1,
+                        face.confidence,
+                        face.x,
+                        face.y,
+                        face.width,
+                        face.height,
+                        face.landmark_points
+                    ),
+                    speaker: None,
+                    receipt_id: rcpt.clone(),
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::FaceRecognition {
+            model_id,
+            recognized_faces,
+        } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.identity",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            for rf in recognized_faces {
+                let obs = MediaObservation {
+                    id: next_obs_id(media_map, "id"),
+                    asset_id: asset_id.to_string(),
+                    analysis_key: "visual.identity".to_string(),
+                    start_sec: 0.0,
+                    end_sec: base_duration,
+                    text: format!(
+                        "{} (sim={:.2}, dim={})",
+                        rf.entity_id, rf.similarity, rf.embedding_dim
+                    ),
+                    speaker: Some(rf.entity_id.clone()),
+                    receipt_id: rcpt.clone(),
+                };
+                media_map.record_receipt_observation(obs)?;
+            }
+        }
+        CoreAiExecutionOutput::VisualReport {
+            model_id,
+            telemetry,
+            grounded_report,
+            reply,
+            ..
+        } => {
+            let cap = global_model_catalog()
+                .get(model_id)
+                .map(|m| m.capability)
+                .unwrap_or(CoreAiCapability::VisualDecision);
+            let key = if cap == CoreAiCapability::VisualDescription {
+                "visual.description"
+            } else {
+                "visual.decision"
+            };
+            if let Some(asset) = media_map.assets.get_mut(asset_id) {
+                asset.width = Some(telemetry.width);
+                asset.height = Some(telemetry.height);
+            }
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(media_map, asset_id, key, model_id, 0.0, base_duration, true);
+            let text = reply
+                .text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| grounded_report.clone());
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "vis"),
+                asset_id: asset_id.to_string(),
+                analysis_key: key.to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text,
+                speaker: None,
+                receipt_id: rcpt,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::VisualDecision { model_id, reply } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.decision",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let text = reply
+                .text
+                .clone()
+                .or_else(|| reply.reason.clone())
+                .unwrap_or_else(|| reply.engine.clone());
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "vdec"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "visual.decision".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text,
+                speaker: None,
+                receipt_id: rcpt,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::SuperResolution {
+            model_id,
+            input_width,
+            input_height,
+            output_width,
+            output_height,
+            output_path,
+        } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.upscale",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "sr"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "visual.upscale".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!(
+                    "{input_width}x{input_height} -> {output_width}x{output_height} ({})",
+                    output_path.display()
+                ),
+                speaker: None,
+                receipt_id: rcpt,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::MattingMask {
+            model_id,
+            png_bytes_len,
+            saved_path,
+        } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.matting",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "mat"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "visual.matting".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!(
+                    "matting mask ({png_bytes_len} bytes, path={:?})",
+                    saved_path.as_ref().map(|p| p.display().to_string())
+                ),
+                speaker: None,
+                receipt_id: rcpt,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::ImageEmbedding {
+            model_id,
+            dimension,
+            ..
+        } => {
+            let rcpt = media_map.issue_viewing_receipt(asset_id, &format!("coreai:{model_id}"));
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "visual.embedding",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "iemb"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "visual.embedding".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!("image_feature_print dim={dimension}"),
+                speaker: None,
+                receipt_id: rcpt,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::TextEmbedding {
+            model_id,
+            dimension,
+            ..
+        } => {
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "text.embedding",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "temb"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "text.embedding".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!("text_embedding dim={dimension}"),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::SpeechSynthesized {
+            model_id,
+            output_wav,
+            frames_written,
+        }
+        | CoreAiExecutionOutput::VoiceCloned {
+            model_id,
+            output_wav,
+            frames_written,
+            ..
+        } => {
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "audio.tts",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "tts"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "audio.tts".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!(
+                    "synthesized {} ({frames_written} frames)",
+                    output_wav.display()
+                ),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::CoreAiSpecialized {
+            model_id,
+            inspection,
+        } => {
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "coreai.specialized",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "spec"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "coreai.specialized".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!(
+                    "bundle={} valid={} specialized={}",
+                    inspection.path, inspection.valid_coreai_asset, inspection.specialized
+                ),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+        CoreAiExecutionOutput::HardwareStatus { model_id, status } => {
+            push_analyzed_span(
+                media_map,
+                asset_id,
+                "coreai.runtime",
+                model_id,
+                0.0,
+                base_duration,
+                true,
+            );
+            let obs = MediaObservation {
+                id: next_obs_id(media_map, "hw"),
+                asset_id: asset_id.to_string(),
+                analysis_key: "coreai.runtime".to_string(),
+                start_sec: 0.0,
+                end_sec: base_duration,
+                text: format!(
+                    "device={} coreai_stream_ready={}",
+                    status.metal_device, status.coreai_compute_stream_ready
+                ),
+                speaker: None,
+                receipt_id: None,
+            };
+            media_map.record_receipt_observation(obs)?;
+        }
+    }
+
+    Ok(())
 }
