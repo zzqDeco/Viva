@@ -6,6 +6,7 @@
 //! main-track magnetic ripple layout, word-level anchoring, and immutable revision snapshots.
 
 use anyhow::{Context, Result, bail};
+pub use flate2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};

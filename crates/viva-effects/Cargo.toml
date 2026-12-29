@@ -9,6 +9,7 @@ description = "All 328 AE-grade builtin.*@1 effects & transitions, 18 camera Log
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rayon.workspace = true
 viva-timeline.workspace = true
 
 [lints]

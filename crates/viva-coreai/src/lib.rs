@@ -4,6 +4,7 @@
 
 pub mod media_map;
 pub mod models;
+pub use image;
 
 pub use media_map::{
     AnalyzedSpan, MediaAssetEntry, MediaMap, MediaMapQuery, MediaMapQueryResult, MediaObservation,
