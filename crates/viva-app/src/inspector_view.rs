@@ -1,0 +1,1859 @@
+//! Left Browser (328 Effects, 46 CoreAI Models, Media Map + Native Local Import, Transcript Speech Cut)
+//! & Right Clip Inspector (Interactive Parameter Controls for Every EffectInstance).
+
+use anyhow::{Context as _, Result, bail};
+use gpui::{Context, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px, rgb};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use viva_coreai::{MediaAssetEntry, MediaMap, global_model_catalog};
+use viva_effects::{EffectParamKind, global_catalog};
+use viva_timeline::{Clip, ClipKind, TimelineDocument};
+
+use crate::workbench::{EffectFilter, LeftTab, VivaWorkbench, action_btn, tab_btn};
+
+pub const STUDIO_COLOR_PALETTE: &[&str] = &[
+    "#FFFFFF", "#38BDF8", "#F59E0B", "#EF4444", "#10B981", "#A855F7", "#F43F5E", "#0F172A",
+];
+
+const MIN_RETAINED_SLICE_SEC: f64 = 0.05;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExcisionOutcome {
+    pub removed_clips: usize,
+    pub split_clips: usize,
+    pub trimmed_clips: usize,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedAssetInfo {
+    pub asset_id: String,
+    pub clip_id: String,
+    pub display_name: String,
+    pub media_kind: &'static str,
+}
+
+/// Produces the canonical default JSON value for an `EffectParamKind`.
+pub fn default_param_value(kind: &EffectParamKind) -> serde_json::Value {
+    match kind {
+        EffectParamKind::Float { default, .. } => serde_json::json!(default),
+        EffectParamKind::Int { default, .. } => serde_json::json!(default),
+        EffectParamKind::Bool { default } => serde_json::json!(default),
+        EffectParamKind::ColorHex { default } => serde_json::json!(default),
+        EffectParamKind::Enum { default, .. } => serde_json::json!(default),
+        EffectParamKind::String { default } => serde_json::json!(default),
+    }
+}
+
+/// Computes a clean step size for floating-point parameters based on their `[min, max]` range.
+pub fn float_step_for_range(min: f64, max: f64) -> f64 {
+    let span = (max - min).abs();
+    if span <= 1e-9 {
+        0.0
+    } else if span <= 1.0 {
+        0.05
+    } else if span <= 5.0 {
+        0.1
+    } else if span <= 20.0 {
+        0.5
+    } else if span <= 100.0 {
+        5.0
+    } else if span <= 360.0 {
+        15.0
+    } else {
+        (span / 20.0).round().max(1.0)
+    }
+}
+
+/// Steps and clamps an effect parameter value strictly within the bounds defined by `EffectParamKind`.
+pub fn clamp_and_step_param(
+    kind: &EffectParamKind,
+    current: Option<&serde_json::Value>,
+    delta_steps: i32,
+) -> serde_json::Value {
+    match kind {
+        EffectParamKind::Float { min, max, default } => {
+            let (lo, hi) = if min <= max {
+                (*min, *max)
+            } else {
+                (*max, *min)
+            };
+            let base = current.and_then(|v| v.as_f64()).unwrap_or(*default);
+            let step = float_step_for_range(lo, hi);
+            let stepped = (base + step * delta_steps as f64).clamp(lo, hi);
+            let rounded = (stepped * 10_000.0).round() / 10_000.0;
+            serde_json::json!(rounded.clamp(lo, hi))
+        }
+        EffectParamKind::Int { min, max, default } => {
+            let (lo, hi) = if min <= max {
+                (*min, *max)
+            } else {
+                (*max, *min)
+            };
+            let base = current
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                .unwrap_or(*default);
+            let span = (hi - lo).max(0);
+            let step = if span <= 20 {
+                1
+            } else if span <= 100 {
+                5
+            } else {
+                (span / 20).max(1)
+            };
+            let stepped = base
+                .saturating_add(step.saturating_mul(delta_steps as i64))
+                .clamp(lo, hi);
+            serde_json::json!(stepped)
+        }
+        EffectParamKind::Bool { default } => {
+            let base = current.and_then(|v| v.as_bool()).unwrap_or(*default);
+            let next = if delta_steps % 2 != 0 { !base } else { base };
+            serde_json::json!(next)
+        }
+        EffectParamKind::Enum { options, default } => {
+            if options.is_empty() {
+                return serde_json::json!(default);
+            }
+            let base = current.and_then(|v| v.as_str()).unwrap_or(default.as_str());
+            let cur_idx = options.iter().position(|opt| opt == base).unwrap_or(0) as isize;
+            let len = options.len() as isize;
+            let next_idx = (cur_idx + delta_steps as isize).rem_euclid(len) as usize;
+            serde_json::json!(options[next_idx])
+        }
+        EffectParamKind::ColorHex { default } => {
+            let base = current.and_then(|v| v.as_str()).unwrap_or(default.as_str());
+            let mut palette: Vec<String> = Vec::with_capacity(STUDIO_COLOR_PALETTE.len() + 1);
+            if !STUDIO_COLOR_PALETTE
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(default))
+            {
+                palette.push(default.clone());
+            }
+            for &hex in STUDIO_COLOR_PALETTE {
+                palette.push(hex.to_string());
+            }
+            let cur_idx = palette
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(base))
+                .unwrap_or(0) as isize;
+            let next_idx =
+                (cur_idx + delta_steps as isize).rem_euclid(palette.len() as isize) as usize;
+            serde_json::json!(palette[next_idx])
+        }
+        EffectParamKind::String { default } => {
+            let base = current.and_then(|v| v.as_str()).unwrap_or(default.as_str());
+            serde_json::json!(base)
+        }
+    }
+}
+
+/// Parses `#RRGGBB` (or `RRGGBB`) hex strings into a 24-bit `0xRRGGBB` integer for GPUI `rgb()`.
+pub fn parse_hex_color_rgb(hex: &str) -> u32 {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() >= 6 {
+        u32::from_str_radix(&trimmed[..6], 16).unwrap_or(0x38BDF8)
+    } else {
+        0x38BDF8
+    }
+}
+
+fn allocate_unique_clip_id(used_ids: &mut HashSet<String>, base_id: &str, suffix: &str) -> String {
+    let candidate = format!("{base_id}-{suffix}");
+    if used_ids.insert(candidate.clone()) {
+        return candidate;
+    }
+    let mut n = 2_usize;
+    loop {
+        let next = format!("{base_id}-{suffix}{n}");
+        if used_ids.insert(next.clone()) {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+fn advance_clip_source_offset(clip: &mut Clip, timeline_delta: f64) {
+    let delta = timeline_delta.max(0.0);
+    match &mut clip.kind {
+        ClipKind::Video { media_start, .. } | ClipKind::Audio { media_start, .. } => {
+            let rate = clip.playback_rate.unwrap_or(1.0);
+            *media_start += delta * rate;
+        }
+        ClipKind::Component { playback_start, .. } => {
+            *playback_start += delta;
+        }
+        ClipKind::Image { .. } => {}
+    }
+}
+
+/// Excises the time interval `[cut_start, cut_end]` from the main video track (`main_magnet_track_id`
+/// or `"video-1"`) by splitting/trimming/removing overlapping clips, cleaning orphaned transitions,
+/// and running Main-Track Magnet ripple compaction.
+pub fn excise_time_span_on_main_track(
+    doc: &mut TimelineDocument,
+    cut_start: f64,
+    cut_end: f64,
+) -> ExcisionOutcome {
+    let mut outcome = ExcisionOutcome {
+        removed_clips: 0,
+        split_clips: 0,
+        trimmed_clips: 0,
+        changed: false,
+    };
+    if !cut_start.is_finite() || !cut_end.is_finite() || cut_end <= cut_start + 1e-4 {
+        return outcome;
+    }
+
+    let main_track_id = doc
+        .main_magnet_track_id
+        .clone()
+        .unwrap_or_else(|| "video-1".to_string());
+    let Some(track_idx) = doc.tracks.iter().position(|t| t.id == main_track_id) else {
+        return outcome;
+    };
+    if doc.tracks[track_idx].locked {
+        return outcome;
+    }
+
+    let mut used_ids: HashSet<String> = doc
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect();
+
+    let original_clips = std::mem::take(&mut doc.tracks[track_idx].clips);
+    let mut updated_clips = Vec::with_capacity(original_clips.len() + 1);
+
+    for mut clip in original_clips {
+        let c_start = clip.start;
+        let c_end = clip.end();
+
+        // Case 1: Disjoint from [cut_start, cut_end]
+        if c_end <= cut_start + 1e-6 || c_start >= cut_end - 1e-6 {
+            updated_clips.push(clip);
+            continue;
+        }
+
+        outcome.changed = true;
+
+        // Case 2: Completely covered by [cut_start, cut_end] -> drop
+        if c_start >= cut_start - 1e-6 && c_end <= cut_end + 1e-6 {
+            outcome.removed_clips += 1;
+            continue;
+        }
+
+        // Case 3: Clip strictly straddles [cut_start, cut_end] -> split into left + right
+        if c_start < cut_start && c_end > cut_end {
+            let left_dur = cut_start - c_start;
+            let right_dur = c_end - cut_end;
+
+            let mut right = clip.clone();
+            if left_dur >= MIN_RETAINED_SLICE_SEC {
+                clip.duration = left_dur;
+                updated_clips.push(clip);
+            }
+            if right_dur >= MIN_RETAINED_SLICE_SEC {
+                right.id = allocate_unique_clip_id(&mut used_ids, &right.id, "cut");
+                right.start = cut_end;
+                right.duration = right_dur;
+                advance_clip_source_offset(&mut right, cut_end - c_start);
+                updated_clips.push(right);
+            }
+            outcome.split_clips += 1;
+            continue;
+        }
+
+        // Case 4: Overlap trims the right tail of `clip`
+        if c_start < cut_start && c_end > cut_start {
+            let new_dur = cut_start - c_start;
+            if new_dur >= MIN_RETAINED_SLICE_SEC {
+                clip.duration = new_dur;
+                updated_clips.push(clip);
+                outcome.trimmed_clips += 1;
+            } else {
+                outcome.removed_clips += 1;
+            }
+            continue;
+        }
+
+        // Case 5: Overlap trims the left head of `clip`
+        let new_dur = c_end - cut_end;
+        if new_dur >= MIN_RETAINED_SLICE_SEC {
+            let trim_delta = cut_end - c_start;
+            clip.start = cut_end;
+            clip.duration = new_dur;
+            advance_clip_source_offset(&mut clip, trim_delta);
+            updated_clips.push(clip);
+            outcome.trimmed_clips += 1;
+        } else {
+            outcome.removed_clips += 1;
+        }
+    }
+
+    doc.tracks[track_idx].clips = updated_clips;
+
+    if outcome.changed {
+        let live_ids: HashSet<String> = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+            .collect();
+        doc.transitions
+            .retain(|tr| live_ids.contains(&tr.from) && live_ids.contains(&tr.to));
+        doc.apply_main_track_magnet();
+    }
+
+    outcome
+}
+
+/// Excises a `MediaObservation` sentence from V1 and shifts subsequent observations & word timestamps
+/// on the same asset so repeated speech-cut edits remain aligned with the compacted timeline.
+pub fn excise_transcript_observation(
+    doc: &mut TimelineDocument,
+    media_map: &mut MediaMap,
+    obs_id: &str,
+) -> Option<ExcisionOutcome> {
+    let obs = media_map
+        .observations
+        .iter()
+        .find(|o| o.id == obs_id)?
+        .clone();
+    let outcome = excise_time_span_on_main_track(doc, obs.start_sec, obs.end_sec);
+    if !outcome.changed {
+        return Some(outcome);
+    }
+
+    let cut_len = (obs.end_sec - obs.start_sec).max(0.0);
+    media_map.observations.retain(|o| o.id != obs_id);
+    for other in &mut media_map.observations {
+        if other.asset_id == obs.asset_id && other.start_sec >= obs.end_sec - 1e-4 {
+            other.start_sec = (other.start_sec - cut_len).max(0.0);
+            other.end_sec = (other.end_sec - cut_len).max(other.start_sec);
+        }
+    }
+    if let Some(asset) = media_map.assets.get_mut(&obs.asset_id) {
+        asset
+            .words
+            .retain(|w| w.end_sec <= obs.start_sec + 1e-4 || w.start_sec >= obs.end_sec - 1e-4);
+        for w in &mut asset.words {
+            if w.start_sec >= obs.end_sec - 1e-4 {
+                w.start_sec = (w.start_sec - cut_len).max(0.0);
+                w.end_sec = (w.end_sec - cut_len).max(w.start_sec);
+            }
+        }
+    }
+    Some(outcome)
+}
+
+/// Opens the native macOS file picker via `osascript` without any extra crate dependencies.
+pub fn pick_local_media_via_osascript() -> Result<Option<PathBuf>> {
+    let script = r#"POSIX path of (choose file with prompt "选择要导入到 Viva 时间线的本地素材 (.png/.jpg/.mp4/.mov/.wav)" of type {"public.image", "public.movie", "public.audio"})"#;
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .context("Failed to execute macOS osascript file picker")?;
+    if !output.status.success() {
+        // Exit code 1 with error -128 indicates user pressed Cancel
+        return Ok(None);
+    }
+    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if chosen.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(chosen)))
+    }
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "media".to_string()
+    } else {
+        trimmed.chars().take(28).collect()
+    }
+}
+
+/// Imports a real local media file (`.png/.jpg/.webp/.mp4/.mov/.wav/...`) into the project workspace's
+/// `media/` directory, registers it in `MediaMap`, and appends a corresponding `Clip` onto the timeline.
+pub fn import_local_media_file(
+    workspace_root: &Path,
+    doc: &mut TimelineDocument,
+    media_map: &mut MediaMap,
+    source_path: &Path,
+) -> Result<ImportedAssetInfo> {
+    if !source_path.is_file() {
+        bail!("本地素材文件不存在: {}", source_path.display());
+    }
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("imported-media")
+        .to_string();
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let media_dir = workspace_root.join("media");
+    std::fs::create_dir_all(&media_dir)?;
+
+    let mut dest_name = file_name.clone();
+    let mut dest_path = media_dir.join(&dest_name);
+    if dest_path.exists() && dest_path != source_path {
+        let stem = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media");
+        let mut idx = 2_usize;
+        loop {
+            dest_name = if ext.is_empty() {
+                format!("{stem}-{idx}")
+            } else {
+                format!("{stem}-{idx}.{ext}")
+            };
+            dest_path = media_dir.join(&dest_name);
+            if !dest_path.exists() {
+                break;
+            }
+            idx += 1;
+        }
+    }
+
+    let project_src = if dest_path == source_path || std::fs::copy(source_path, &dest_path).is_ok()
+    {
+        format!("@project/media/{dest_name}")
+    } else {
+        source_path.to_string_lossy().to_string()
+    };
+
+    let (media_kind, default_dur, dims) = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "heic" => {
+            let dims = image::image_dimensions(source_path).ok();
+            ("image", 4.0_f64, dims.or(Some((1920, 1080))))
+        }
+        "wav" | "mp3" | "m4a" | "aac" | "flac" | "aiff" | "aif" | "ogg" => ("audio", 6.0_f64, None),
+        _ => ("video", 5.0_f64, Some((1920, 1080))),
+    };
+
+    let slug = sanitize_slug(
+        source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset"),
+    );
+
+    let mut asset_id = format!("local-{slug}");
+    let mut suffix = 2_usize;
+    while media_map.assets.contains_key(&asset_id) {
+        asset_id = format!("local-{slug}-{suffix}");
+        suffix += 1;
+    }
+
+    media_map.assets.insert(
+        asset_id.clone(),
+        MediaAssetEntry {
+            asset_id: asset_id.clone(),
+            display_name: file_name.clone(),
+            media_path: project_src.clone(),
+            duration_sec: default_dur,
+            width: dims.map(|(w, _)| w),
+            height: dims.map(|(_, h)| h),
+            words: vec![],
+            analyzed_spans: vec![],
+            issued_receipts: HashSet::new(),
+        },
+    );
+
+    let clip_id = append_media_clip_to_doc(
+        doc,
+        &slug,
+        &file_name,
+        &project_src,
+        media_kind,
+        default_dur,
+    )?;
+
+    Ok(ImportedAssetInfo {
+        asset_id,
+        clip_id,
+        display_name: file_name,
+        media_kind,
+    })
+}
+
+fn append_media_clip_to_doc(
+    doc: &mut TimelineDocument,
+    slug: &str,
+    display_name: &str,
+    src: &str,
+    media_kind: &str,
+    duration: f64,
+) -> Result<String> {
+    let mut used_ids: HashSet<String> = doc
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect();
+    let clip_id = allocate_unique_clip_id(&mut used_ids, "clip", slug);
+
+    let target_track_idx = if media_kind == "audio" {
+        doc.tracks
+            .iter()
+            .position(|t| t.id == "bgm-1" && !t.locked)
+            .or_else(|| doc.tracks.iter().rposition(|t| !t.locked))
+    } else {
+        let main_id = doc
+            .main_magnet_track_id
+            .clone()
+            .unwrap_or_else(|| "video-1".to_string());
+        doc.tracks
+            .iter()
+            .position(|t| t.id == main_id && !t.locked)
+            .or_else(|| doc.tracks.iter().position(|t| !t.locked))
+    }
+    .context("所有轨道均已锁定，请先解锁至少一条轨道后再导入素材")?;
+
+    let start = doc.tracks[target_track_idx]
+        .clips
+        .iter()
+        .map(|c| c.end())
+        .fold(0.0_f64, f64::max);
+
+    let kind = match media_kind {
+        "image" => ClipKind::Image {
+            src: src.to_string(),
+        },
+        "audio" => ClipKind::Audio {
+            src: src.to_string(),
+            media_start: 0.0,
+        },
+        _ => ClipKind::Video {
+            src: src.to_string(),
+            media_start: 0.0,
+            muted: false,
+        },
+    };
+
+    doc.tracks[target_track_idx].clips.push(Clip {
+        id: clip_id.clone(),
+        label: Some(display_name.to_string()),
+        start,
+        duration,
+        playback_rate: if media_kind == "image" {
+            None
+        } else {
+            Some(1.0)
+        },
+        volume: if media_kind == "image" {
+            None
+        } else {
+            Some(1.0)
+        },
+        fade_in: None,
+        fade_out: None,
+        disabled: false,
+        link_group: None,
+        anchor_start: None,
+        anchor_end: None,
+        speed_curve: None,
+        volume_envelope: None,
+        effects: vec![],
+        style: None,
+        kind,
+    });
+
+    if doc.main_magnet_track_id.as_deref() == Some(doc.tracks[target_track_idx].id.as_str()) {
+        doc.apply_main_track_magnet();
+    } else {
+        doc.recompute_duration();
+    }
+
+    Ok(clip_id)
+}
+
+impl VivaWorkbench {
+    pub(crate) fn step_effect_param(
+        &mut self,
+        clip_id: &str,
+        fx_idx: usize,
+        param_name: &str,
+        delta_steps: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated_desc = None;
+        for track in &mut self.doc.tracks {
+            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法修改特效参数", track.name);
+                    cx.notify();
+                    return;
+                }
+                if let Some(fx) = clip.effects.get_mut(fx_idx)
+                    && let Some(manifest) = global_catalog().get(&fx.effect_type)
+                    && let Some(spec) = manifest.params.iter().find(|p| p.name == param_name)
+                {
+                    let next_val =
+                        clamp_and_step_param(&spec.kind, fx.params.get(param_name), delta_steps);
+                    fx.params.insert(param_name.to_string(), next_val.clone());
+                    updated_desc = Some(format!(
+                        "调整 {} 的 {} = {}",
+                        manifest.name, spec.label, next_val
+                    ));
+                }
+                break;
+            }
+        }
+        if let Some(msg) = updated_desc {
+            self.commit_doc(&msg);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_effect_param_value(
+        &mut self,
+        clip_id: &str,
+        fx_idx: usize,
+        param_name: &str,
+        value: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated_desc = None;
+        for track in &mut self.doc.tracks {
+            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法修改特效参数", track.name);
+                    cx.notify();
+                    return;
+                }
+                if let Some(fx) = clip.effects.get_mut(fx_idx) {
+                    fx.params.insert(param_name.to_string(), value.clone());
+                    updated_desc = Some(format!(
+                        "设置 {} 参数 {} = {}",
+                        fx.effect_type, param_name, value
+                    ));
+                }
+                break;
+            }
+        }
+        if let Some(msg) = updated_desc {
+            self.commit_doc(&msg);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_effect_enabled(
+        &mut self,
+        clip_id: &str,
+        fx_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated_desc = None;
+        for track in &mut self.doc.tracks {
+            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法切换特效", track.name);
+                    cx.notify();
+                    return;
+                }
+                if let Some(fx) = clip.effects.get_mut(fx_idx) {
+                    fx.enabled = !fx.enabled;
+                    updated_desc = Some(format!(
+                        "{}特效 {}",
+                        if fx.enabled { "启用" } else { "禁用" },
+                        fx.effect_type
+                    ));
+                }
+                break;
+            }
+        }
+        if let Some(msg) = updated_desc {
+            self.commit_doc(&msg);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remove_effect(&mut self, clip_id: &str, fx_idx: usize, cx: &mut Context<Self>) {
+        let mut removed_type = None;
+        for track in &mut self.doc.tracks {
+            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法移除特效", track.name);
+                    cx.notify();
+                    return;
+                }
+                if fx_idx < clip.effects.len() {
+                    let removed = clip.effects.remove(fx_idx);
+                    removed_type = Some(removed.effect_type);
+                }
+                break;
+            }
+        }
+        if let Some(fx_type) = removed_type {
+            self.commit_doc(&format!("从 {clip_id} 移除特效 {fx_type}"));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn excise_transcript_line(&mut self, obs_id: &str, cx: &mut Context<Self>) {
+        let Some(outcome) =
+            excise_transcript_observation(&mut self.doc, &mut self.media_map, obs_id)
+        else {
+            self.status_banner = format!("未找到口播字幕句段 {obs_id}");
+            cx.notify();
+            return;
+        };
+        if !outcome.changed {
+            self.status_banner = "该句段未与主画面轨 V1 重叠（或 V1 已锁定），未执行剔除".into();
+            cx.notify();
+            return;
+        }
+        self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
+        self.commit_doc(&format!(
+            "口播粗剪剔除 {obs_id} (分割 {} / 裁切 {} / 移除 {} · 主轨磁吸对齐)",
+            outcome.split_clips, outcome.trimmed_clips, outcome.removed_clips
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_local_media_import(&mut self, cx: &mut Context<Self>) {
+        self.status_banner = "正在打开 macOS 本地素材选择器...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { pick_local_media_via_osascript() })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match picked {
+                Ok(Some(path)) => {
+                    match import_local_media_file(
+                        &view.workspace.root,
+                        &mut view.doc,
+                        &mut view.media_map,
+                        &path,
+                    ) {
+                        Ok(info) => {
+                            view.selected_clip_id = Some(info.clip_id.clone());
+                            if let Some(clip) = view
+                                .doc
+                                .tracks
+                                .iter()
+                                .flat_map(|t| t.clips.iter())
+                                .find(|c| c.id == info.clip_id)
+                            {
+                                view.playhead_sec = (clip.start + 0.2).min(view.doc.duration);
+                            }
+                            view.chat.push_system(format!(
+                                "已导入本地素材 {} ({}) -> 片段 {}",
+                                info.display_name, info.media_kind, info.clip_id
+                            ));
+                            view.commit_doc(&format!(
+                                "导入本地素材 {} ({})",
+                                info.display_name, info.media_kind
+                            ));
+                        }
+                        Err(e) => {
+                            view.status_banner = format!("导入本地素材失败: {e}");
+                        }
+                    }
+                    cx.notify();
+                }
+                Ok(None) => {
+                    view.status_banner = "已取消导入本地素材".into();
+                    cx.notify();
+                }
+                Err(e) => {
+                    view.status_banner = format!("打开系统文件选择器失败: {e}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn append_existing_asset_to_timeline(
+        &mut self,
+        asset_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(asset) = self.media_map.assets.get(asset_id).cloned() else {
+            return;
+        };
+        let ext = Path::new(&asset.media_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let media_kind = match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" => "image",
+            "wav" | "mp3" | "m4a" | "aac" | "flac" => "audio",
+            _ => "video",
+        };
+        let slug = sanitize_slug(&asset.asset_id);
+        let dur = asset.duration_sec.clamp(1.0, 6.0);
+        match append_media_clip_to_doc(
+            &mut self.doc,
+            &slug,
+            &asset.display_name,
+            &asset.media_path,
+            media_kind,
+            dur,
+        ) {
+            Ok(clip_id) => {
+                self.selected_clip_id = Some(clip_id.clone());
+                self.commit_doc(&format!(
+                    "追加素材 {} 为片段 {}",
+                    asset.display_name, clip_id
+                ));
+            }
+            Err(e) => {
+                self.status_banner = format!("追加素材失败: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_left_browser(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let effects_cat = global_catalog();
+        let models_cat = global_model_catalog();
+
+        let body = match self.left_tab {
+            LeftTab::Assets => {
+                let mut list = div().flex().flex_col().gap_2().p_3().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x94A3B8))
+                                .child(format!("工程素材库 ({} 项)", self.media_map.assets.len())),
+                        )
+                        .child(action_btn(
+                            "btn-import-local-media",
+                            "＋ 导入本地素材",
+                            0x0284C7,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.trigger_local_media_import(cx);
+                            }),
+                        )),
+                );
+
+                for asset in self.media_map.assets.values() {
+                    let span_count = asset.analyzed_spans.len();
+                    let word_count = asset.words.len();
+                    let aid = asset.asset_id.clone();
+                    list = list.child(
+                        div()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(rgb(0x131926))
+                            .border_1()
+                            .border_color(rgb(0x1E293B))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xF1F5F9))
+                                            .text_xs()
+                                            .child(SharedString::from(asset.display_name.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("asset-add-{aid}")))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(rgb(0x1E293B))
+                                            .hover(|s| s.bg(rgb(0x0284C7)))
+                                            .text_xs()
+                                            .text_color(rgb(0x7DD3FC))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _: &MouseDownEvent, _, cx| {
+                                                        this.append_existing_asset_to_timeline(
+                                                            &aid, cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                            .child("+ 上轨"),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(rgb(0x94A3B8)).child(format!(
+                                "{:.1}s · {}×{} · 逐词锚点 {} 个 · 已分析图层 {}",
+                                asset.duration_sec,
+                                asset.width.unwrap_or(1920),
+                                asset.height.unwrap_or(1080),
+                                word_count,
+                                span_count
+                            ))),
+                    );
+                }
+                list
+            }
+            LeftTab::Transcript => {
+                let mut panel = div().flex().flex_col().gap_2().p_3().child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x7DD3FC))
+                        .child("口播文字粗剪 · 点击句子跳转预览，点击 ✂ 剔除此句自动波纹磁吸"),
+                );
+
+                let transcript_obs: Vec<_> = self
+                    .media_map
+                    .observations
+                    .iter()
+                    .filter(|o| o.analysis_key == "speech.transcript")
+                    .collect();
+
+                if transcript_obs.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(0x131926))
+                            .border_1()
+                            .border_color(rgb(0x1E293B))
+                            .text_xs()
+                            .text_color(rgb(0x64748B))
+                            .child("暂无剩余口播句段（所有演示句段已剔除或尚未识别）"),
+                    );
+                } else {
+                    for obs in transcript_obs {
+                        let jump_t = obs.start_sec;
+                        let oid = obs.id.clone();
+                        let active =
+                            self.playhead_sec >= obs.start_sec && self.playhead_sec <= obs.end_sec;
+                        let speaker = obs.speaker.as_deref().unwrap_or("Speaker");
+
+                        panel = panel.child(
+                            div()
+                                .id(SharedString::from(format!("tr-obs-{}", obs.id)))
+                                .p_2p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(if active { 0x172554 } else { 0x121826 }))
+                                .hover(|s| s.bg(rgb(0x1B263B)))
+                                .border_1()
+                                .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.playhead_sec = jump_t.clamp(0.0, this.doc.duration);
+                                        this.refresh_preview();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(rgb(0x38BDF8)).child(
+                                            SharedString::from(format!(
+                                                "{speaker} · {:.2}s – {:.2}s",
+                                                obs.start_sec, obs.end_sec
+                                            )),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("excise-{oid}")))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(rgb(0x7F1D1D))
+                                                .hover(|s| s.bg(rgb(0x991B1B)))
+                                                .text_xs()
+                                                .text_color(rgb(0xFEE2E2))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this, _: &MouseDownEvent, _, cx| {
+                                                            this.excise_transcript_line(&oid, cx);
+                                                            cx.stop_propagation();
+                                                        },
+                                                    ),
+                                                )
+                                                .child("✂ 剔除此句"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xF1F5F9))
+                                        .child(SharedString::from(obs.text.clone())),
+                                ),
+                        );
+                    }
+                }
+
+                // Word-level timestamp anchors from MediaMap assets
+                let mut words_section = div().flex().flex_wrap().gap_1();
+                let mut word_total = 0_usize;
+                for asset in self.media_map.assets.values() {
+                    for w in &asset.words {
+                        word_total += 1;
+                        let wt = w.start_sec;
+                        let wid = format!("word-chip-{}-{}", asset.asset_id, w.word_id);
+                        let is_word_active =
+                            self.playhead_sec >= w.start_sec && self.playhead_sec <= w.end_sec;
+                        words_section = words_section.child(
+                            div()
+                                .id(SharedString::from(wid))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(if is_word_active { 0x0284C7 } else { 0x161E2E }))
+                                .hover(|s| s.bg(rgb(0x1E3A5F)))
+                                .border_1()
+                                .border_color(rgb(0x1E293B))
+                                .text_xs()
+                                .text_color(rgb(if is_word_active { 0xFFFFFF } else { 0xCBD5E1 }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.playhead_sec = wt.clamp(0.0, this.doc.duration);
+                                        this.refresh_preview();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(SharedString::from(format!(
+                                    "{} ({:.1}s)",
+                                    w.text, w.start_sec
+                                ))),
+                        );
+                    }
+                }
+
+                if word_total > 0 {
+                    panel = panel
+                        .child(
+                            div()
+                                .mt_2()
+                                .text_xs()
+                                .text_color(rgb(0x94A3B8))
+                                .child(format!(
+                                    "逐词锚点 WordTimestamp ({word_total} 词，点击跳转)"
+                                )),
+                        )
+                        .child(words_section);
+                }
+
+                panel
+            }
+            LeftTab::Effects328 => {
+                let filters = [
+                    EffectFilter::All,
+                    EffectFilter::ColorAndOcio,
+                    EffectFilter::KeyingAndMatte,
+                    EffectFilter::DistortAndBlur,
+                    EffectFilter::Sim3DVr,
+                    EffectFilter::Transitions,
+                    EffectFilter::AudioDsp,
+                ];
+                let mut filter_bar = div().flex().flex_wrap().gap_1().px_3().pt_2();
+                for f in filters {
+                    let active = self.effect_filter == f;
+                    filter_bar = filter_bar.child(
+                        div()
+                            .id(SharedString::from(format!("fx-filter-{:?}", f)))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
+                            .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
+                            .text_xs()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.effect_filter = f;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(f.label()),
+                    );
+                }
+
+                let filtered: Vec<_> = effects_cat
+                    .all()
+                    .iter()
+                    .filter(|m| self.effect_filter.matches(m.category))
+                    .collect();
+
+                let mut rows = div().flex().flex_col().gap_1p5().p_3().child(
+                    div().text_xs().text_color(rgb(0x64748B)).child(format!(
+                        "当前分类共 {} 个节点（点击直接挂载到选中片段）",
+                        filtered.len()
+                    )),
+                );
+                for m in filtered {
+                    let fx_id = m.id.clone();
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("fx-item-{}", m.id)))
+                            .p_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(0x121723))
+                            .hover(|s| s.bg(rgb(0x1B2436)))
+                            .border_1()
+                            .border_color(rgb(0x1E293B))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.apply_effect_to_selected(&fx_id, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xE2E8F0))
+                                            .text_xs()
+                                            .child(SharedString::from(m.name.clone())),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(rgb(0x38BDF8)).child("+ 挂载"),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(rgb(0x64748B)).child(
+                                SharedString::from(format!(
+                                    "{} · {}",
+                                    m.id,
+                                    m.category.display_zh()
+                                )),
+                            )),
+                    );
+                }
+                div().flex().flex_col().child(filter_bar).child(rows)
+            }
+            LeftTab::CoreAi46 => {
+                let mut rows = div().flex().flex_col().gap_1p5().p_3().child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x7DD3FC))
+                        .child("全部 46 个模型已迁移至 macOS 27 原生 CoreAI / ANE（点击测试运行）"),
+                );
+                for m in models_cat.all() {
+                    let mid = m.id.clone();
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("model-{}", m.id)))
+                            .p_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(0x121723))
+                            .hover(|s| s.bg(rgb(0x1B2436)))
+                            .border_1()
+                            .border_color(rgb(0x1E293B))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.run_coreai_demo(mid.clone(), cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xF1F5F9))
+                                    .child(SharedString::from(m.display_name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x38BDF8))
+                                    .child(SharedString::from(m.apple_framework.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x64748B))
+                                    .child(SharedString::from(m.summary_zh.clone())),
+                            ),
+                    );
+                }
+                rows
+            }
+        };
+
+        div()
+            .w(px(344.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x0D111A))
+            .border_r_1()
+            .border_color(rgb(0x1E293B))
+            .child(
+                div()
+                    .h(px(40.0))
+                    .px_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(rgb(0x1E293B))
+                    .child(tab_btn(
+                        "tab-fx",
+                        "特效(328)",
+                        self.left_tab == LeftTab::Effects328,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.left_tab = LeftTab::Effects328;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "tab-ai",
+                        "CoreAI",
+                        self.left_tab == LeftTab::CoreAi46,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.left_tab = LeftTab::CoreAi46;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "tab-assets",
+                        "素材库",
+                        self.left_tab == LeftTab::Assets,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.left_tab = LeftTab::Assets;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "tab-transcript",
+                        "口播粗剪",
+                        self.left_tab == LeftTab::Transcript,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.left_tab = LeftTab::Transcript;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .id("left-browser-scroll")
+                    .flex_1()
+                    .overflow_scroll()
+                    .child(body),
+            )
+    }
+
+    pub(crate) fn render_clip_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_clip = self.selected_clip_id.as_ref().and_then(|id| {
+            self.doc
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .find(|c| &c.id == id)
+        });
+
+        let mut content = div().p_3().flex().flex_col().gap_2();
+
+        if let Some(clip) = selected_clip {
+            let clip_id = clip.id.clone();
+            content = content
+                .child(div().text_xs().text_color(rgb(0x38BDF8)).child(format!(
+                    "片段检查器 · {} ({:.2}s – {:.2}s, 时长 {:.2}s)",
+                    clip.id,
+                    clip.start,
+                    clip.end(),
+                    clip.duration
+                )))
+                .child(div().text_xs().text_color(rgb(0xCBD5E1)).child(format!(
+                    "已挂载特效 ({}) · 逐词锚点: {}",
+                    clip.effects.len(),
+                    clip.anchor_start.as_deref().unwrap_or("无")
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(action_btn(
+                            "lut-apple2",
+                            "Apple Log 2",
+                            0x1E293B,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.set_selected_lut_preset("sdr-apple2", cx);
+                            }),
+                        ))
+                        .child(action_btn(
+                            "lut-sony",
+                            "Sony S-Log3",
+                            0x1E293B,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.set_selected_lut_preset("sdr-sony", cx);
+                            }),
+                        ))
+                        .child(action_btn(
+                            "lut-dlog",
+                            "DJI D-Log M",
+                            0x1E293B,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.set_selected_lut_preset("sdr-dlogm-pocket3", cx);
+                            }),
+                        ))
+                        .child(action_btn(
+                            "lut-clog",
+                            "Canon C-Log3",
+                            0x1E293B,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.set_selected_lut_preset("sdr-clog3", cx);
+                            }),
+                        )),
+                );
+
+            let catalog = global_catalog();
+            for (fx_idx, fx) in clip.effects.iter().enumerate() {
+                let manifest = catalog.get(&fx.effect_type);
+                let fx_title = manifest
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| fx.effect_type.clone());
+                let cid_toggle = clip_id.clone();
+                let cid_remove = clip_id.clone();
+
+                let mut fx_card = div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(if fx.enabled { 0x131A29 } else { 0x0F131C }))
+                    .border_1()
+                    .border_color(rgb(if fx.enabled { 0x243047 } else { 0x1E293B }))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .text_color(rgb(if fx.enabled { 0xF1F5F9 } else { 0x64748B }))
+                                    .child(SharedString::from(fx_title)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(mini_btn(
+                                        format!("fx-en-{clip_id}-{fx_idx}"),
+                                        if fx.enabled { "开" } else { "关" },
+                                        if fx.enabled { 0x065F46 } else { 0x334155 },
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.toggle_effect_enabled(&cid_toggle, fx_idx, cx);
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        format!("fx-rm-{clip_id}-{fx_idx}"),
+                                        "×",
+                                        0x7F1D1D,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.remove_effect(&cid_remove, fx_idx, cx);
+                                        }),
+                                    )),
+                            ),
+                    );
+
+                if let Some(m) = manifest {
+                    for spec in &m.params {
+                        fx_card = fx_card.child(self.render_param_row(
+                            &clip_id,
+                            fx_idx,
+                            &spec.name,
+                            &spec.label,
+                            &spec.kind,
+                            &fx.params,
+                            cx,
+                        ));
+                    }
+                } else {
+                    for (k, v) in &fx.params {
+                        fx_card = fx_card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x94A3B8))
+                                .child(SharedString::from(format!("{k}: {v}"))),
+                        );
+                    }
+                }
+
+                content = content.child(fx_card);
+            }
+        } else {
+            content =
+                content.child(div().text_xs().text_color(rgb(0x64748B)).child(
+                    "未选中片段：点击下方时间线任意片段可实时调节所有特效参数与相机 Log LUT",
+                ));
+        }
+
+        div()
+            .id("inspector-scroll")
+            .h(px(350.0))
+            .overflow_scroll()
+            .border_b_1()
+            .border_color(rgb(0x1E293B))
+            .child(content)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_param_row(
+        &self,
+        clip_id: &str,
+        fx_idx: usize,
+        param_name: &str,
+        param_label: &str,
+        kind: &EffectParamKind,
+        params: &BTreeMap<String, serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current = params.get(param_name);
+
+        match kind {
+            EffectParamKind::Float { min, max, default } => {
+                let val = current.and_then(|v| v.as_f64()).unwrap_or(*default);
+                let ratio = if (*max - *min).abs() > 1e-6 {
+                    ((val - *min) / (*max - *min)).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let bar_w = (ratio as f32 * 96.0).max(2.0);
+                let cid_m = clip_id.to_string();
+                let cid_p = clip_id.to_string();
+                let cid_r = clip_id.to_string();
+                let pn_m = param_name.to_string();
+                let pn_p = param_name.to_string();
+                let pn_r = param_name.to_string();
+                let def_val = serde_json::json!(default);
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(SharedString::from(param_label.to_string())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x38BDF8))
+                                            .child(SharedString::from(format!("{val:.2}"))),
+                                    )
+                                    .child(mini_btn(
+                                        format!("p-sub-{clip_id}-{fx_idx}-{param_name}"),
+                                        "-",
+                                        0x1E293B,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.step_effect_param(&cid_m, fx_idx, &pn_m, -1, cx);
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        format!("p-add-{clip_id}-{fx_idx}-{param_name}"),
+                                        "+",
+                                        0x1E293B,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.step_effect_param(&cid_p, fx_idx, &pn_p, 1, cx);
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        format!("p-rst-{clip_id}-{fx_idx}-{param_name}"),
+                                        "↺",
+                                        0x161E2E,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.set_effect_param_value(
+                                                &cid_r,
+                                                fx_idx,
+                                                &pn_r,
+                                                def_val.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .h(px(3.0))
+                            .rounded_sm()
+                            .bg(rgb(0x1E293B))
+                            .child(div().w(px(bar_w)).h_full().rounded_sm().bg(rgb(0x38BDF8))),
+                    )
+            }
+            EffectParamKind::Int { default, .. } => {
+                let val = current
+                    .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                    .unwrap_or(*default);
+                let cid_m = clip_id.to_string();
+                let cid_p = clip_id.to_string();
+                let cid_r = clip_id.to_string();
+                let pn_m = param_name.to_string();
+                let pn_p = param_name.to_string();
+                let pn_r = param_name.to_string();
+                let def_val = serde_json::json!(default);
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(0x94A3B8))
+                            .child(SharedString::from(param_label.to_string())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_color(rgb(0x38BDF8))
+                                    .child(SharedString::from(format!("{val}"))),
+                            )
+                            .child(mini_btn(
+                                format!("p-isub-{clip_id}-{fx_idx}-{param_name}"),
+                                "-",
+                                0x1E293B,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.step_effect_param(&cid_m, fx_idx, &pn_m, -1, cx);
+                                }),
+                            ))
+                            .child(mini_btn(
+                                format!("p-iadd-{clip_id}-{fx_idx}-{param_name}"),
+                                "+",
+                                0x1E293B,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.step_effect_param(&cid_p, fx_idx, &pn_p, 1, cx);
+                                }),
+                            ))
+                            .child(mini_btn(
+                                format!("p-irst-{clip_id}-{fx_idx}-{param_name}"),
+                                "↺",
+                                0x161E2E,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.set_effect_param_value(
+                                        &cid_r,
+                                        fx_idx,
+                                        &pn_r,
+                                        def_val.clone(),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+            }
+            EffectParamKind::Bool { default } => {
+                let val = current.and_then(|v| v.as_bool()).unwrap_or(*default);
+                let cid_t = clip_id.to_string();
+                let pn_t = param_name.to_string();
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(0x94A3B8))
+                            .child(SharedString::from(param_label.to_string())),
+                    )
+                    .child(mini_btn(
+                        format!("p-bool-{clip_id}-{fx_idx}-{param_name}"),
+                        if val { "开启 ON" } else { "关闭 OFF" },
+                        if val { 0x0284C7 } else { 0x1E293B },
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.step_effect_param(&cid_t, fx_idx, &pn_t, 1, cx);
+                        }),
+                    ))
+            }
+            EffectParamKind::Enum { options, default } => {
+                let val = current
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default.as_str())
+                    .to_string();
+                let cid_prev = clip_id.to_string();
+                let cid_next = clip_id.to_string();
+                let pn_prev = param_name.to_string();
+                let pn_next = param_name.to_string();
+
+                let mut row = div().flex().flex_col().gap_1().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(rgb(0x94A3B8))
+                                .child(SharedString::from(param_label.to_string())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(mini_btn(
+                                    format!("p-eprev-{clip_id}-{fx_idx}-{param_name}"),
+                                    "<",
+                                    0x1E293B,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.step_effect_param(&cid_prev, fx_idx, &pn_prev, -1, cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .text_color(rgb(0x38BDF8))
+                                        .child(SharedString::from(val.clone())),
+                                )
+                                .child(mini_btn(
+                                    format!("p-enext-{clip_id}-{fx_idx}-{param_name}"),
+                                    ">",
+                                    0x1E293B,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.step_effect_param(&cid_next, fx_idx, &pn_next, 1, cx);
+                                    }),
+                                )),
+                        ),
+                );
+
+                if options.len() <= 5 {
+                    let mut pills = div().flex().flex_wrap().gap_1();
+                    for (oidx, opt) in options.iter().enumerate() {
+                        let cid_opt = clip_id.to_string();
+                        let pn_opt = param_name.to_string();
+                        let opt_val = serde_json::json!(opt);
+                        let is_active = opt == &val;
+                        pills = pills.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "p-eopt-{clip_id}-{fx_idx}-{param_name}-{oidx}"
+                                )))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(if is_active { 0x0284C7 } else { 0x161E2E }))
+                                .text_xs()
+                                .text_color(rgb(if is_active { 0xFFFFFF } else { 0x94A3B8 }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.set_effect_param_value(
+                                            &cid_opt,
+                                            fx_idx,
+                                            &pn_opt,
+                                            opt_val.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(SharedString::from(opt.clone())),
+                        );
+                    }
+                    row = row.child(pills);
+                }
+                row
+            }
+            EffectParamKind::ColorHex { default } => {
+                let val = current
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default.as_str())
+                    .to_string();
+                let swatch_rgb = parse_hex_color_rgb(&val);
+                let mut swatches = div().flex().flex_wrap().items_center().gap_1();
+                for (sidx, &hex) in STUDIO_COLOR_PALETTE.iter().enumerate() {
+                    let cid_c = clip_id.to_string();
+                    let pn_c = param_name.to_string();
+                    let c_val = serde_json::json!(hex);
+                    let is_active = val.eq_ignore_ascii_case(hex);
+                    swatches = swatches.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "p-col-{clip_id}-{fx_idx}-{param_name}-{sidx}"
+                            )))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(parse_hex_color_rgb(hex)))
+                            .border_2()
+                            .border_color(rgb(if is_active { 0x38BDF8 } else { 0x1E293B }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.set_effect_param_value(
+                                        &cid_c,
+                                        fx_idx,
+                                        &pn_c,
+                                        c_val.clone(),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    );
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(SharedString::from(param_label.to_string())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .rounded_sm()
+                                            .bg(rgb(swatch_rgb))
+                                            .border_1()
+                                            .border_color(rgb(0x475569)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0xCBD5E1))
+                                            .child(SharedString::from(val)),
+                                    ),
+                            ),
+                    )
+                    .child(swatches)
+            }
+            EffectParamKind::String { default } => {
+                let val = current
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default.as_str())
+                    .to_string();
+                let cid_r = clip_id.to_string();
+                let pn_r = param_name.to_string();
+                let def_val = serde_json::json!(default);
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(0x94A3B8))
+                            .child(SharedString::from(param_label.to_string())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_color(rgb(0xCBD5E1))
+                                    .child(SharedString::from(val)),
+                            )
+                            .child(mini_btn(
+                                format!("p-srst-{clip_id}-{fx_idx}-{param_name}"),
+                                "↺",
+                                0x161E2E,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.set_effect_param_value(
+                                        &cid_r,
+                                        fx_idx,
+                                        &pn_r,
+                                        def_val.clone(),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+            }
+        }
+    }
+}
+
+fn mini_btn<F>(id: String, label: &'static str, bg_hex: u32, handler: F) -> impl IntoElement
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    div()
+        .id(SharedString::from(id))
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(rgb(bg_hex))
+        .hover(|s| s.opacity(0.85))
+        .text_xs()
+        .text_color(rgb(0xF8FAFC))
+        .on_mouse_down(MouseButton::Left, handler)
+        .child(label)
+}
