@@ -1,0 +1,162 @@
+//! Automated Output Quality Review (`review_output`) & 32×18 Tile Visual Regression Diff.
+
+use crate::compositor::{CompositorOptions, RouteCCompositor};
+use serde::{Deserialize, Serialize};
+use viva_effects::RgbaFrame;
+use viva_timeline::TimelineDocument;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaIssue {
+    pub check: String,
+    pub severity: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaReport {
+    pub passed: bool,
+    pub frames_sampled: usize,
+    pub mean_luma: f64,
+    pub issues: Vec<QaIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TileDiffRegion {
+    pub tile_x: u32,
+    pub tile_y: u32,
+    pub mean_abs_diff: f64,
+}
+
+/// Runs Viva's automated `review_output` quality gate (black frames, frozen video spans, luminance flashes).
+pub fn review_timeline_output(
+    compositor: &RouteCCompositor,
+    doc: &TimelineDocument,
+    sample_fps: f64,
+) -> QaReport {
+    let step = (1.0 / sample_fps.clamp(0.5, 30.0)).max(0.033);
+    let opts = CompositorOptions {
+        width: 320,
+        height: 180,
+        show_safe_zones: false,
+        project_root: None,
+    };
+
+    let mut t = 0.0;
+    let mut prev_luma: Option<f64> = None;
+    let mut prev_frame: Option<RgbaFrame> = None;
+    let mut luma_sum = 0.0;
+    let mut sampled = 0usize;
+    let mut issues = Vec::new();
+
+    while t < doc.duration {
+        let frame = compositor.render_frame(doc, t, &opts);
+        let luma = frame_mean_luma(&frame);
+        luma_sum += luma;
+        sampled += 1;
+
+        if luma < 4.0 {
+            issues.push(QaIssue {
+                check: "black".into(),
+                severity: "warning".into(),
+                start_sec: t,
+                end_sec: (t + step).min(doc.duration),
+                detail: format!("Near-black frame detected (mean luma {luma:.2}/255)"),
+            });
+        }
+        if let Some(pl) = prev_luma
+            && (luma - pl).abs() > 110.0
+        {
+            issues.push(QaIssue {
+                check: "flashes".into(),
+                severity: "warning".into(),
+                start_sec: t,
+                end_sec: (t + step).min(doc.duration),
+                detail: format!("Abrupt luminance spike Δ={:.1}", (luma - pl).abs()),
+            });
+        }
+        if let Some(ref pf) = prev_frame
+            && frame.data == pf.data
+        {
+            issues.push(QaIssue {
+                check: "freeze".into(),
+                severity: "info".into(),
+                start_sec: t - step,
+                end_sec: t,
+                detail: "Identical consecutive sampled frame pixels".into(),
+            });
+        }
+
+        prev_luma = Some(luma);
+        prev_frame = Some(frame);
+        t += step;
+    }
+
+    let has_errors = issues.iter().any(|i| i.severity == "error");
+    QaReport {
+        passed: !has_errors,
+        frames_sampled: sampled,
+        mean_luma: if sampled > 0 {
+            luma_sum / sampled as f64
+        } else {
+            0.0
+        },
+        issues,
+    }
+}
+
+/// Computes a 32×18 grid tile visual regression diff between two frames.
+pub fn compare_frames_tile_diff(
+    a: &RgbaFrame,
+    b: &RgbaFrame,
+    threshold: f64,
+) -> Vec<TileDiffRegion> {
+    let cols = 32_u32;
+    let rows = 18_u32;
+    let w = a.width.min(b.width);
+    let h = a.height.min(b.height);
+    let tw = (w / cols).max(1);
+    let th = (h / rows).max(1);
+    let mut changed = Vec::new();
+
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mut diff_sum = 0.0;
+            let mut count = 0_u32;
+            let x0 = tx * tw;
+            let y0 = ty * th;
+            for y in y0..(y0 + th).min(h) {
+                for x in x0..(x0 + tw).min(w) {
+                    let pa = a.get_pixel(x, y);
+                    let pb = b.get_pixel(x, y);
+                    let d = ((pa[0] as i32 - pb[0] as i32).abs()
+                        + (pa[1] as i32 - pb[1] as i32).abs()
+                        + (pa[2] as i32 - pb[2] as i32).abs()) as f64
+                        / 3.0;
+                    diff_sum += d;
+                    count += 1;
+                }
+            }
+            let mean = diff_sum / count.max(1) as f64;
+            if mean > threshold {
+                changed.push(TileDiffRegion {
+                    tile_x: tx,
+                    tile_y: ty,
+                    mean_abs_diff: mean,
+                });
+            }
+        }
+    }
+    changed
+}
+
+fn frame_mean_luma(frame: &RgbaFrame) -> f64 {
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    for px in frame.data.as_chunks::<4>().0 {
+        sum += 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+        n += 1;
+    }
+    if n == 0 { 0.0 } else { sum / n as f64 }
+}

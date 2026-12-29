@@ -1,0 +1,242 @@
+//! `viva` — Command-Line Interface & Embedded MCP Server for Viva macOS Video Workbench.
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use viva_acp::{AcpStudioClient, discover_acp_agents, run_mcp_stdio_server};
+use viva_apple_sys::query_coreai_hardware_status;
+use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, global_model_catalog};
+use viva_effects::global_catalog;
+use viva_render::{
+    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence, review_timeline_output,
+    save_frame_png,
+};
+use viva_timeline::ProjectWorkspace;
+
+#[derive(Parser)]
+#[command(
+    name = "viva",
+    version = "0.1.0",
+    about = "Viva — Pure Rust + GPUI + Apple CoreAI Video Workbench"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Show Apple Silicon Metal, CoreAI, FoundationModels, MediaIntelligence, Vision, Speech & MetalFX status
+    Doctor,
+    /// Initialize or inspect a Viva Timeline-as-HTML v2 project folder
+    Init {
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value = "Viva Studio Project")]
+        title: String,
+    },
+    /// Run compiler-grade FC1xxx/FC2xxx lint & validation checks on the active HTML timeline
+    Validate {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Search or describe all 328 built-in AE-grade builtin.*@1 effects & transitions
+    Effects {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        describe: Option<String>,
+    },
+    /// List or execute any of the 46 Apple native CoreAI models & runtime capabilities
+    Models {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        prompt: Option<String>,
+    },
+    /// Render a Route-C composited PNG frame and run automated review_output QA
+    Review {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value_t = 1.5)]
+        time_sec: f64,
+        #[arg(long)]
+        preview_out: Option<PathBuf>,
+    },
+    /// Export the active timeline to mp4, mov, png, srt, vtt, fcpxml, otio, or jianying
+    Export {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Discover installed ACP coding agents and optionally probe their ACP v1 handshake
+    Acp {
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Run Viva's embedded MCP stdio server (automatically attached to ACP sessions)
+    Mcp {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Doctor => {
+            let hw = query_coreai_hardware_status()?;
+            let out = serde_json::json!({
+                "hardware": hw,
+                "registered_builtin_effects": global_catalog().len(),
+                "registered_coreai_models": global_model_catalog().len(),
+                "detected_acp_agents": discover_acp_agents(),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::Init { project, title } => {
+            let ws = ProjectWorkspace::init_or_open(&project, &title)?;
+            let doc = ws.load_active_timeline()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "project_root": ws.root,
+                    "active_timeline": ws.active_timeline_path(),
+                    "bundle_hash": doc.seal_bundle_hash(),
+                    "tracks": doc.tracks.len(),
+                    "duration_sec": doc.duration
+                }))?
+            );
+        }
+        Commands::Validate { project } => {
+            let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
+            let doc = ws.load_active_timeline()?;
+            let cat = global_catalog();
+            let diags = doc.validate(|id| cat.contains(id));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "bundle_hash": doc.seal_bundle_hash(),
+                    "diagnostics": diags
+                }))?
+            );
+        }
+        Commands::Effects { query, describe } => {
+            let cat = global_catalog();
+            if let Some(id) = describe {
+                let m = cat
+                    .get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("Effect '{id}' not found"))?;
+                println!("{}", serde_json::to_string_pretty(m)?);
+            } else {
+                let hits = cat.search(&query);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total_catalog": cat.len(),
+                        "matched": hits.len(),
+                        "items": hits.into_iter().take(50).collect::<Vec<_>>()
+                    }))?
+                );
+            }
+        }
+        Commands::Models {
+            run,
+            input,
+            output,
+            prompt,
+        } => {
+            if let Some(model_id) = run {
+                let res = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+                    model_id,
+                    input_path: input,
+                    output_path: output,
+                    text_prompt: prompt,
+                    language: Some("zh-CN".into()),
+                    custom_coreai_bundle: None,
+                })?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let cat = global_model_catalog();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "count": cat.len(),
+                        "models": cat.all()
+                    }))?
+                );
+            }
+        }
+        Commands::Review {
+            project,
+            time_sec,
+            preview_out,
+        } => {
+            let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
+            let doc = ws.load_active_timeline()?;
+            let comp = RouteCCompositor::new();
+            let png_path = preview_out.unwrap_or_else(|| ws.root.join("outputs/preview.png"));
+            let frame = comp.render_frame(
+                &doc,
+                time_sec,
+                &CompositorOptions {
+                    width: 1280,
+                    height: 720,
+                    show_safe_zones: true,
+                    project_root: Some(ws.root.clone()),
+                },
+            );
+            save_frame_png(&frame, &png_path)?;
+            let qa = review_timeline_output(&comp, &doc, 2.0);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "preview_png": png_path,
+                    "qa": qa
+                }))?
+            );
+        }
+        Commands::Export {
+            project,
+            format,
+            out,
+        } => {
+            let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
+            let doc = ws.load_active_timeline()?;
+            let fmt = ExportFormat::parse(&format)
+                .ok_or_else(|| anyhow::anyhow!("Unknown format '{format}'"))?;
+            let comp = RouteCCompositor::new();
+            let outcome = export_sequence(&comp, &doc, fmt, &out, Some(&ws.root))?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        Commands::Acp { probe } => {
+            let agents = discover_acp_agents();
+            let mut rows = Vec::new();
+            for a in agents {
+                let handshake = if probe {
+                    let c = AcpStudioClient::new(a.clone(), None);
+                    c.probe_handshake().await.ok()
+                } else {
+                    None
+                };
+                rows.push(serde_json::json!({
+                    "agent": a,
+                    "acp_handshake": handshake
+                }));
+            }
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        Commands::Mcp { project } => {
+            run_mcp_stdio_server(&project)?;
+        }
+    }
+    Ok(())
+}

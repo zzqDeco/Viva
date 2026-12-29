@@ -1,0 +1,15 @@
+[package]
+name = "viva-effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "All 328 AE-grade builtin.*@1 effects & transitions, 18 camera Log .cube LUTs, GPU/SIMD pixel engine, and 15-node Audio DSP engine"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+viva-timeline.workspace = true
+
+[lints]
+workspace = true

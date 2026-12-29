@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/viva-apple-sys",
+    "crates/viva-timeline",
+    "crates/viva-effects",
+    "crates/viva-coreai",
+    "crates/viva-render",
+    "crates/viva-acp",
+    "crates/viva-cli",
+    "crates/viva-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+parking_lot = "0.12"
+smallvec = "1.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "fs"] }
+clap = { version = "4.5", features = ["derive"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = "0.3.0"
+
+viva-apple-sys = { path = "crates/viva-apple-sys" }
+viva-timeline = { path = "crates/viva-timeline" }
+viva-effects = { path = "crates/viva-effects" }
+viva-coreai = { path = "crates/viva-coreai" }
+viva-render = { path = "crates/viva-render" }
+viva-acp = { path = "crates/viva-acp" }

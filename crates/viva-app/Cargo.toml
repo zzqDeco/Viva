@@ -1,0 +1,30 @@
+[package]
+name = "viva-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Viva GPUI 0.3.0 120fps Apple Metal Native Desktop Video Workbench"
+
+[[bin]]
+name = "viva-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+smallvec.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+viva-apple-sys.workspace = true
+viva-timeline.workspace = true
+viva-effects.workspace = true
+viva-coreai.workspace = true
+viva-render.workspace = true
+viva-acp.workspace = true
+
+[lints]
+workspace = true
