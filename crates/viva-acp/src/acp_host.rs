@@ -404,8 +404,8 @@ where
                 }
                 "fs/read_text_file" => {
                     if let Some(req_id) = msg.get("id") {
-                        let p =
-                            PathBuf::from(params.get("path").and_then(Value::as_str).unwrap_or(""));
+                        let raw = params.get("path").and_then(Value::as_str).unwrap_or("");
+                        let p = crate::session_pool::resolve_read_path(project_root, raw);
                         let reply = match std::fs::read_to_string(&p) {
                             Ok(content) => {
                                 json!({ "jsonrpc": "2.0", "id": req_id, "result": { "content": content } })
@@ -419,18 +419,21 @@ where
                 }
                 "fs/write_text_file" => {
                     if let Some(req_id) = msg.get("id") {
-                        let p =
-                            PathBuf::from(params.get("path").and_then(Value::as_str).unwrap_or(""));
+                        let raw = params.get("path").and_then(Value::as_str).unwrap_or("");
                         let content = params.get("content").and_then(Value::as_str).unwrap_or("");
-                        let reply = if p.starts_with(project_root) {
-                            match std::fs::write(&p, content) {
+                        let reply = match crate::session_pool::resolve_sandboxed_write_path(
+                            project_root,
+                            raw,
+                        ) {
+                            Ok(p) => match std::fs::write(&p, content) {
                                 Ok(()) => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
                                 Err(e) => {
                                     json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32002, "message": e.to_string() } })
                                 }
+                            },
+                            Err(_) => {
+                                json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32003, "message": "Write outside Viva project root refused" } })
                             }
-                        } else {
-                            json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32003, "message": "Write outside Viva project root refused" } })
                         };
                         send_json(stdin, &reply).await?;
                     }
@@ -467,7 +470,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("viva-mcp-test-proj");
         let _ = std::fs::remove_dir_all(&tmp);
         let mut mcp = VivaMcpDispatcher::open(&tmp).expect("open Viva MCP dispatcher");
-        assert_eq!(VivaMcpDispatcher::list_tools().len(), 14);
+        assert_eq!(VivaMcpDispatcher::list_tools().len(), 26);
 
         let ctx = mcp.call_tool("get_project_context", &json!({})).unwrap();
         assert_eq!(ctx["catalog_counts"]["builtin_effects"], 328);
