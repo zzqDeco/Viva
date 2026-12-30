@@ -348,13 +348,29 @@ pub fn read_wav(path: &Path) -> Result<WavAudio> {
     })
 }
 
-/// Loads audio directly from a RIFF/WAVE file, or automatically extracts the audio track from
-/// any video/audio container (`.mp4`, `.mov`, `.m4a`, `.mp3`, `.aiff`, etc.) via macOS
-/// `AVAssetReader` (`viva_apple_sys::extract_audio_to_wav`) into a unique temporary WAV file
-/// that is guaranteed to be deleted before returning.
-pub fn load_audio_any_container(path: &Path) -> Result<WavAudio> {
+struct LoadedAudioForPipeline {
+    audio: WavAudio,
+    /// Path to a guaranteed RIFF/WAVE file (either original input or single-pass extracted temp WAV).
+    wav_path: PathBuf,
+    /// RAII cleanup guard removing the temp extracted WAV when dropped.
+    _temp_guard: Option<TempFileCleanup>,
+}
+
+/// Loads audio from a WAV file directly or extracts any container (`.mp4`, `.mov`, `.m4a`, etc.)
+/// ONCE via macOS `AVAssetReader`, retaining the temp WAV file until the returned struct is dropped
+/// so downstream native callers (such as `SpeechTranscriber`) can open `AVAudioFile` directly with
+/// zero second `AVAssetReader` decode pass.
+fn load_audio_preserving_wav(
+    path: &Path,
+    target_sample_rate: f64,
+    max_channels: u32,
+) -> Result<LoadedAudioForPipeline> {
     if let Ok(wav) = read_wav(path) {
-        return Ok(wav);
+        return Ok(LoadedAudioForPipeline {
+            audio: wav,
+            wav_path: path.to_path_buf(),
+            _temp_guard: None,
+        });
     }
     if !path.exists() {
         bail!("Audio/media file not found: '{}'", path.display());
@@ -364,19 +380,32 @@ pub fn load_audio_any_container(path: &Path) -> Result<WavAudio> {
         "viva_coreai_extract_{}_{seq}.wav",
         std::process::id()
     ));
-    let _cleanup = TempFileCleanup(tmp_wav.clone());
-    extract_audio_to_wav(path, &tmp_wav, 48_000.0, 2).with_context(|| {
+    let guard = TempFileCleanup(tmp_wav.clone());
+    extract_audio_to_wav(path, &tmp_wav, target_sample_rate, max_channels).with_context(|| {
         format!(
             "Failed to read '{}' as RIFF/WAVE or extract audio via AVAssetReader",
             path.display()
         )
     })?;
-    read_wav(&tmp_wav).with_context(|| {
+    let audio = read_wav(&tmp_wav).with_context(|| {
         format!(
             "Failed to read extracted temporary WAV for '{}'",
             path.display()
         )
+    })?;
+    Ok(LoadedAudioForPipeline {
+        audio,
+        wav_path: tmp_wav,
+        _temp_guard: Some(guard),
     })
+}
+
+/// Loads audio directly from a RIFF/WAVE file, or automatically extracts the audio track from
+/// any video/audio container (`.mp4`, `.mov`, `.m4a`, `.mp3`, `.aiff`, etc.) via macOS
+/// `AVAssetReader` (`viva_apple_sys::extract_audio_to_wav`) into a unique temporary WAV file
+/// that is guaranteed to be deleted before returning.
+pub fn load_audio_any_container(path: &Path) -> Result<WavAudio> {
+    Ok(load_audio_preserving_wav(path, 48_000.0, 2)?.audio)
 }
 
 /// Writes a 16-bit signed integer PCM RIFF/WAVE file.
@@ -2091,7 +2120,8 @@ fn parse_prompt_directives(
     };
     let default_itn = matches!(
         model_id,
-        "sensevoice-small-int8"
+        "transcribe"
+            | "sensevoice-small-int8"
             | "funasr-nano-int8"
             | "whisper-large-v3-turbo-int8"
             | "whisper-small-int8"
@@ -2133,44 +2163,147 @@ fn parse_prompt_directives(
     (cleaned, style, itn)
 }
 
-/// Removes conversational hesitation fillers (`um`, `uh`, `er`, `hmm`, `嗯`, `呃`, `啊`)
-/// when `TranscriptStyle::Clean` is active, preserving them verbatim in `TranscriptStyle::Verbatim`.
+fn is_exact_filler_word(word: &str) -> bool {
+    let lower = word.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "嗯" | "呃" | "um" | "uh" | "er" | "erm" | "hmm" | "uhh" | "umm"
+    )
+}
+
+fn is_clause_boundary_punct(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | '，'
+            | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | '…'
+            | '—'
+    )
+}
+
+fn is_pause_comma_punct(c: char) -> bool {
+    matches!(c, ',' | '，' | '、' | '…')
+}
+
+/// Removes standalone conversational hesitation fillers (`um`, `uh`, `er`, `erm`, `hmm`, `嗯`, `呃`)
+/// strictly at token/clause boundaries when `TranscriptStyle::Clean` is active, preserving them
+/// verbatim in `TranscriptStyle::Verbatim`.
+///
+/// Never runs substring `.replace('呃', "")` or `.replace('嗯', "")`, so real words like
+/// `"呃逆反应"` are always preserved intact.
 pub fn apply_filler_policy(text: &str, style: TranscriptStyle) -> String {
     if style == TranscriptStyle::Verbatim {
         return text.trim().to_string();
     }
 
-    // 1. Remove standalone Chinese hesitation interjections (with optional trailing comma/pause).
-    let mut out = text.to_string();
-    for filler in [
-        "嗯，",
-        "嗯,",
-        "呃，",
-        "呃,",
-        "啊，",
-        "啊,",
-        "那个，",
-        "那个,",
-    ] {
-        out = out.replace(filler, "");
-    }
-    for filler in ['嗯', '呃'] {
-        out = out.replace(filler, "");
+    #[derive(Debug, Clone)]
+    enum Chunk {
+        Word(String),
+        Punct(char),
+        Space(String),
     }
 
-    // 2. Remove standalone English hesitation fillers token-by-token (case-insensitive).
-    let english_fillers = ["um", "uh", "er", "erm", "hmm", "uhh", "umm"];
-    let mut kept_words = Vec::new();
-    for raw_tok in out.split_whitespace() {
-        let stripped = raw_tok
-            .trim_matches([',', '.', '!', '?', ';', '，', '。', '、'])
-            .to_ascii_lowercase();
-        if english_fillers.contains(&stripped.as_str()) {
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut cur_word = String::new();
+    let mut cur_space = String::new();
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !cur_word.is_empty() {
+                chunks.push(Chunk::Word(std::mem::take(&mut cur_word)));
+            }
+            cur_space.push(ch);
+        } else if is_clause_boundary_punct(ch) {
+            if !cur_word.is_empty() {
+                chunks.push(Chunk::Word(std::mem::take(&mut cur_word)));
+            }
+            if !cur_space.is_empty() {
+                chunks.push(Chunk::Space(std::mem::take(&mut cur_space)));
+            }
+            chunks.push(Chunk::Punct(ch));
+        } else {
+            if !cur_space.is_empty() {
+                chunks.push(Chunk::Space(std::mem::take(&mut cur_space)));
+            }
+            cur_word.push(ch);
+        }
+    }
+    if !cur_word.is_empty() {
+        chunks.push(Chunk::Word(cur_word));
+    }
+    if !cur_space.is_empty() {
+        chunks.push(Chunk::Space(cur_space));
+    }
+
+    let mut kept: Vec<Chunk> = Vec::with_capacity(chunks.len());
+    let mut i = 0usize;
+    while i < chunks.len() {
+        if let Chunk::Word(ref w) = chunks[i]
+            && is_exact_filler_word(w)
+        {
+            i += 1;
+            // Consume pause punctuation directly attached to the dropped filler (e.g. "嗯，", "um,").
+            while i < chunks.len() {
+                if let Chunk::Punct(p) = chunks[i]
+                    && is_pause_comma_punct(p)
+                {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            // Consume whitespace directly following the dropped filler.
+            while i < chunks.len() {
+                if matches!(chunks[i], Chunk::Space(_)) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            // If we are now at end-of-string or sentence-ending punctuation, drop any dangling
+            // pause comma/whitespace that immediately preceded the removed filler (e.g. "hello, um.").
+            let next_is_terminal_or_end = i >= chunks.len()
+                || matches!(chunks[i], Chunk::Punct(p) if is_sentence_end_punct(p));
+            if next_is_terminal_or_end {
+                while matches!(kept.last(), Some(Chunk::Space(_))) {
+                    kept.pop();
+                }
+                if matches!(kept.last(), Some(Chunk::Punct(p)) if is_pause_comma_punct(*p)) {
+                    kept.pop();
+                }
+            }
             continue;
         }
-        kept_words.push(raw_tok);
+
+        // Skip orphan leading punctuation when nothing precedes it (e.g. input was "嗯。").
+        if kept.is_empty() && matches!(chunks[i], Chunk::Punct(_) | Chunk::Space(_)) {
+            i += 1;
+            continue;
+        }
+
+        kept.push(chunks[i].clone());
+        i += 1;
     }
-    kept_words.join(" ").trim().to_string()
+
+    let mut out = String::with_capacity(text.len());
+    for ch in kept {
+        match ch {
+            Chunk::Word(w) => out.push_str(&w),
+            Chunk::Punct(p) => out.push(p),
+            Chunk::Space(s) => out.push_str(&s),
+        }
+    }
+    out.trim().to_string()
 }
 
 fn zh_digit_value(ch: char) -> Option<u64> {
@@ -2189,8 +2322,11 @@ fn zh_digit_value(ch: char) -> Option<u64> {
     }
 }
 
-fn is_zh_numeral_char(ch: char) -> bool {
-    zh_digit_value(ch).is_some() || matches!(ch, '十' | '百' | '千' | '万' | '点')
+fn is_zh_percent_num_char(ch: char) -> bool {
+    zh_digit_value(ch).is_some()
+        || matches!(ch, '十' | '百' | '千' | '万' | '点')
+        || ch.is_ascii_digit()
+        || ch == '.'
 }
 
 fn parse_zh_integer(chars: &[char]) -> Option<String> {
@@ -2201,8 +2337,7 @@ fn parse_zh_integer(chars: &[char]) -> Option<String> {
         .iter()
         .any(|&c| matches!(c, '十' | '百' | '千' | '万'));
     if !has_unit {
-        // Year / digit sequence like "二零二六" -> "2026" (require >= 2 digits to avoid converting single "一" in prose)
-        if chars.len() >= 2 && chars.iter().all(|&c| zh_digit_value(c).is_some()) {
+        if chars.iter().all(|&c| zh_digit_value(c).is_some()) {
             let digits: String = chars
                 .iter()
                 .filter_map(|&c| zh_digit_value(c))
@@ -2258,59 +2393,34 @@ fn parse_zh_integer(chars: &[char]) -> Option<String> {
     Some(total.to_string())
 }
 
-fn convert_zh_numerals_in_text(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        // Handle "百分之<num>" -> "<num>%"
-        if i + 3 < chars.len() && chars[i] == '百' && chars[i + 1] == '分' && chars[i + 2] == '之'
-        {
-            let mut j = i + 3;
-            while j < chars.len() && is_zh_numeral_char(chars[j]) {
-                j += 1;
-            }
-            if j > i + 3
-                && let Some(num) = parse_zh_number_with_decimal(&chars[i + 3..j])
-            {
-                out.push_str(&num);
-                out.push('%');
-                i = j;
-                continue;
-            }
-        }
-
-        if is_zh_numeral_char(chars[i]) {
-            let mut j = i;
-            while j < chars.len() && is_zh_numeral_char(chars[j]) {
-                j += 1;
-            }
-            if let Some(num) = parse_zh_number_with_decimal(&chars[i..j]) {
-                out.push_str(&num);
-                i = j;
-                continue;
-            }
-        }
-
-        out.push(chars[i]);
-        i += 1;
+fn parse_zh_percentage_number(chars: &[char]) -> Option<String> {
+    if chars.is_empty() {
+        return None;
     }
-    out
-}
-
-fn parse_zh_number_with_decimal(chars: &[char]) -> Option<String> {
-    if let Some(dot_pos) = chars.iter().position(|&c| c == '点') {
-        let int_part = &chars[..dot_pos];
-        let frac_part = &chars[dot_pos + 1..];
+    // Trim any trailing ASCII sentence period (e.g. "百分之50.")
+    let trimmed = if chars.last() == Some(&'.') {
+        &chars[..chars.len() - 1]
+    } else {
+        chars
+    };
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Explicit ASCII number after 百分之 (e.g. "百分之50" or "百分之12.5")
+    if trimmed.iter().all(|&c| c.is_ascii_digit() || c == '.') {
+        let s: String = trimmed.iter().collect();
+        if s.starts_with('.') || s.ends_with('.') || s.matches('.').count() > 1 {
+            return None;
+        }
+        return Some(s);
+    }
+    if let Some(dot_pos) = trimmed.iter().position(|&c| c == '点') {
+        let int_part = &trimmed[..dot_pos];
+        let frac_part = &trimmed[dot_pos + 1..];
         if int_part.is_empty() || frac_part.is_empty() {
             return None;
         }
-        let int_str = if int_part.len() == 1 {
-            zh_digit_value(int_part[0]).map(|d| d.to_string())?
-        } else {
-            parse_zh_integer(int_part)?
-        };
+        let int_str = parse_zh_integer(int_part)?;
         if !frac_part.iter().all(|&c| zh_digit_value(c).is_some()) {
             return None;
         }
@@ -2321,11 +2431,44 @@ fn parse_zh_number_with_decimal(chars: &[char]) -> Option<String> {
             .collect();
         return Some(format!("{int_str}.{frac_str}"));
     }
-    parse_zh_integer(chars)
+    parse_zh_integer(trimmed)
+}
+
+/// Normalizes ONLY strictly unambiguous Chinese percentage expressions (`"百分之<num>"` -> `"<num>%"`).
+/// Preserves all natural Chinese words & idioms (`"千万"`, `"十分"`, `"百里挑一"`, `"万一"`, `"一万二"`)
+/// completely intact without context-free numeral substitution.
+fn convert_zh_explicit_percentages(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if i + 3 < chars.len() && chars[i] == '百' && chars[i + 1] == '分' && chars[i + 2] == '之'
+        {
+            let mut j = i + 3;
+            while j < chars.len() && is_zh_percent_num_char(chars[j]) {
+                j += 1;
+            }
+            // Do not swallow trailing sentence period '.' from ASCII percentage like "百分之50."
+            while j > i + 3 && chars[j - 1] == '.' {
+                j -= 1;
+            }
+            if j > i + 3
+                && let Some(num) = parse_zh_percentage_number(&chars[i + 3..j])
+            {
+                out.push_str(&num);
+                out.push('%');
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn en_number_word(word: &str) -> Option<(u64, bool)> {
-    // Returns (value, is_multiplier)
     match word {
         "zero" => Some((0, false)),
         "one" => Some((1, false)),
@@ -2361,7 +2504,8 @@ fn en_number_word(word: &str) -> Option<(u64, bool)> {
     }
 }
 
-fn convert_en_numerals_in_text(input: &str) -> String {
+/// Normalizes ONLY strictly unambiguous English percentage expressions (`"fifty percent"` -> `"50%"`).
+fn convert_en_explicit_percentages(input: &str) -> String {
     let raw_tokens: Vec<&str> = input.split_whitespace().collect();
     if raw_tokens.is_empty() {
         return String::new();
@@ -2378,7 +2522,7 @@ fn convert_en_numerals_in_text(input: &str) -> String {
             let mut total: u64 = 0;
             let mut current: u64 = 0;
             let mut count = 0usize;
-            let mut trailing_punct = String::new();
+            let mut has_inner_punct = false;
 
             while j < raw_tokens.len() {
                 let raw = raw_tokens[j];
@@ -2405,7 +2549,7 @@ fn convert_en_numerals_in_text(input: &str) -> String {
                     count += 1;
                     j += 1;
                     if !punct.is_empty() {
-                        trailing_punct = punct.to_string();
+                        has_inner_punct = true;
                         break;
                     }
                 } else {
@@ -2413,23 +2557,19 @@ fn convert_en_numerals_in_text(input: &str) -> String {
                 }
             }
 
-            // Convert multi-word English numbers, tens >= 20, or numbers followed by "percent"
-            let next_is_percent = j < raw_tokens.len()
+            let next_is_percent = !has_inner_punct
+                && count > 0
+                && j < raw_tokens.len()
                 && raw_tokens[j]
                     .trim_end_matches([',', '.', '!', '?'])
                     .eq_ignore_ascii_case("percent");
-            let num_val = total + current;
-            if count >= 2 || num_val >= 20 || next_is_percent {
-                if next_is_percent && trailing_punct.is_empty() {
-                    let raw_p = raw_tokens[j];
-                    let p_clean = raw_p.trim_end_matches([',', '.', '!', '?']);
-                    let p_punct = &raw_p[p_clean.len()..];
-                    out.push(format!("{num_val}%{p_punct}"));
-                    i = j + 1;
-                } else {
-                    out.push(format!("{num_val}{trailing_punct}"));
-                    i = j;
-                }
+            if next_is_percent {
+                let num_val = total + current;
+                let raw_p = raw_tokens[j];
+                let p_clean = raw_p.trim_end_matches([',', '.', '!', '?']);
+                let p_punct = &raw_p[p_clean.len()..];
+                out.push(format!("{num_val}%{p_punct}"));
+                i = j + 1;
                 continue;
             }
         }
@@ -2440,11 +2580,14 @@ fn convert_en_numerals_in_text(input: &str) -> String {
     out.join(" ")
 }
 
-/// Applies Inverse Text Normalization (ITN): spoken Chinese & English numbers, percentages,
-/// decimals, and language-aware terminal punctuation normalization.
+/// Applies non-destructive Inverse Text Normalization (ITN): normalizes ONLY unambiguous
+/// explicit percentage expressions (`"百分之五十"` -> `"50%"`, `"fifty percent"` -> `"50%"`)
+/// and language-aware terminal punctuation. Natural Chinese words & idioms (`"千万"`, `"十分"`,
+/// `"百里挑一"`, `"万一"`, `"一万二"`) are strictly preserved intact, deferring real spoken
+/// number formatting to Apple `SpeechTranscriber`.
 pub fn apply_itn(text: &str, language: &str) -> String {
-    let step1 = convert_zh_numerals_in_text(text);
-    let mut step2 = convert_en_numerals_in_text(&step1).trim().to_string();
+    let step1 = convert_zh_explicit_percentages(text);
+    let mut step2 = convert_en_explicit_percentages(&step1).trim().to_string();
     if step2.is_empty() {
         return step2;
     }
@@ -2677,6 +2820,166 @@ fn step_units_to_sec(units: u64, step_ms: u32) -> f64 {
     round_ms((units as f64 * f64::from(step_ms.max(1))) / 1000.0)
 }
 
+#[derive(Debug, Clone)]
+enum SegItem {
+    Word(WordTimestamp),
+    Punct(String),
+}
+
+fn split_edge_punctuation(raw: &str) -> (&str, &str, &str) {
+    let trimmed = raw.trim();
+    let start_idx = trimmed
+        .char_indices()
+        .find(|&(_, c)| !EDGE_PUNCT_CHARS.contains(&c))
+        .map(|(i, _)| i)
+        .unwrap_or(trimmed.len());
+    let rest = &trimmed[start_idx..];
+    let end_rel = rest
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !EDGE_PUNCT_CHARS.contains(&c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let leading = &trimmed[..start_idx];
+    let core = &rest[..end_rel];
+    let trailing = &rest[end_rel..];
+    (leading, core, trailing)
+}
+
+/// Applies strictly non-destructive percentage ITN across token/word items so both `words[]`
+/// and `segments[].text` undergo the exact same normalization (`"百分之五十"` / `["百分之","五十"]`
+/// -> `"50%"`, `["fifty","percent"]` -> `"50%"`). Natural Chinese words (`"千万"`, `"十分"`,
+/// `"百里挑一"`, `"万一"`, `"一万二"`) are never modified.
+fn normalize_segment_items_itn(items: Vec<SegItem>) -> Vec<SegItem> {
+    let mut out: Vec<SegItem> = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+
+    while i < items.len() {
+        // 1. Check multi-word Chinese "百分之" + numeral tokens (e.g. ["百分之", "五十"] or ["百","分","之","五","十"]).
+        if let SegItem::Word(ref first_w) = items[i] {
+            let mut merged_zh = first_w.text.clone();
+            let mut end_idx = i;
+            if merged_zh.starts_with("百") {
+                // Collect consecutive words while they continue building "百分之<num>"
+                while merged_zh.len() < "百分之".len() && "百分之".starts_with(&merged_zh) {
+                    if let Some(SegItem::Word(next_w)) = items.get(end_idx + 1) {
+                        end_idx += 1;
+                        merged_zh.push_str(&next_w.text);
+                    } else {
+                        break;
+                    }
+                }
+                if merged_zh.starts_with("百分之") {
+                    while let Some(SegItem::Word(next_w)) = items.get(end_idx + 1) {
+                        if !next_w.text.is_empty()
+                            && next_w.text.chars().all(is_zh_percent_num_char)
+                        {
+                            end_idx += 1;
+                            merged_zh.push_str(&next_w.text);
+                        } else {
+                            break;
+                        }
+                    }
+                    let converted = convert_zh_explicit_percentages(&merged_zh);
+                    if converted != merged_zh {
+                        let start_sec = first_w.start_sec;
+                        let mut end_sec = first_w.end_sec;
+                        let mut conf_sum = 0.0_f64;
+                        let mut count = 0usize;
+                        for item in &items[i..=end_idx] {
+                            if let SegItem::Word(w) = item {
+                                end_sec = end_sec.max(w.end_sec);
+                                conf_sum += f64::from(w.confidence);
+                                count += 1;
+                            }
+                        }
+                        out.push(SegItem::Word(WordTimestamp {
+                            word_id: String::new(),
+                            text: converted,
+                            start_sec,
+                            end_sec,
+                            confidence: (conf_sum / count.max(1) as f64).clamp(0.1, 1.0) as f32,
+                        }));
+                        i = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Check multi-word English "<num> percent" -> "<num>%"
+            if en_number_word(&first_w.text.to_ascii_lowercase()).is_some() {
+                let mut j = i;
+                let mut total: u64 = 0;
+                let mut current: u64 = 0;
+                let mut count = 0usize;
+                while let Some(SegItem::Word(w)) = items.get(j) {
+                    let lc = w.text.to_ascii_lowercase();
+                    if lc == "and" && count > 0 {
+                        j += 1;
+                        continue;
+                    }
+                    if let Some((val, is_mult)) = en_number_word(&lc) {
+                        if is_mult {
+                            if val == 100 {
+                                current = current.max(1) * 100;
+                            } else {
+                                total += current.max(1) * val;
+                                current = 0;
+                            }
+                        } else {
+                            current += val;
+                        }
+                        count += 1;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0
+                    && let Some(SegItem::Word(pct_w)) = items.get(j)
+                    && pct_w.text.eq_ignore_ascii_case("percent")
+                {
+                    let num_val = total + current;
+                    let start_sec = first_w.start_sec;
+                    let end_sec = pct_w.end_sec.max(start_sec);
+                    let mut conf_sum = 0.0_f64;
+                    let mut n = 0usize;
+                    for item in &items[i..=j] {
+                        if let SegItem::Word(w) = item {
+                            conf_sum += f64::from(w.confidence);
+                            n += 1;
+                        }
+                    }
+                    out.push(SegItem::Word(WordTimestamp {
+                        word_id: String::new(),
+                        text: format!("{num_val}%"),
+                        start_sec,
+                        end_sec,
+                        confidence: (conf_sum / n.max(1) as f64).clamp(0.1, 1.0) as f32,
+                    }));
+                    i = j + 1;
+                    continue;
+                }
+            }
+
+            // 3. Single token containing an embedded "百分之<num>"
+            let mut single_w = first_w.clone();
+            let converted = convert_zh_explicit_percentages(&single_w.text);
+            if converted != single_w.text {
+                single_w.text = converted;
+            }
+            out.push(SegItem::Word(single_w));
+            i += 1;
+            continue;
+        }
+
+        out.push(items[i].clone());
+        i += 1;
+    }
+
+    out
+}
+
 fn build_transcript_from_speech_segments<F>(
     asr_tokens: &[viva_apple_sys::SpeechWordSegment],
     language: &str,
@@ -2689,38 +2992,55 @@ where
     F: Fn(f64) -> Option<String>,
 {
     struct PendingSeg {
-        raw_text: String,
+        items: Vec<SegItem>,
         start_sec: f64,
         end_sec: f64,
-        conf_sum: f64,
-        word_count: usize,
     }
 
     let mut segments_out = Vec::new();
     let mut words_out = Vec::new();
     let mut word_counter = 1usize;
 
-    let flush_segment = |pending_opt: &mut Option<PendingSeg>, out: &mut Vec<TranscriptSegment>| {
+    let mut flush_segment = |pending_opt: &mut Option<PendingSeg>| {
         if let Some(p) = pending_opt.take() {
-            let trimmed = p.raw_text.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            let text = if itn_enabled {
-                apply_itn(trimmed, language)
+            let items = if itn_enabled {
+                normalize_segment_items_itn(p.items)
             } else {
-                trimmed.to_string()
+                p.items
             };
-            if text.is_empty() {
+
+            let mut seg_text = String::new();
+            let mut conf_sum = 0.0_f64;
+            let mut word_count = 0usize;
+            for item in items {
+                match item {
+                    SegItem::Word(mut w) => {
+                        append_token_to_segment_text(&mut seg_text, &w.text);
+                        w.word_id = format!("w{word_counter}");
+                        word_counter += 1;
+                        conf_sum += f64::from(w.confidence);
+                        word_count += 1;
+                        words_out.push(w);
+                    }
+                    SegItem::Punct(punct) => {
+                        append_token_to_segment_text(&mut seg_text, &punct);
+                    }
+                }
+            }
+
+            let mut text = seg_text.trim().to_string();
+            if text.is_empty() || word_count == 0 {
                 return;
             }
+            if itn_enabled && !text.ends_with(['。', '！', '？', '.', '!', '?']) {
+                let is_zh = language.to_ascii_lowercase().starts_with("zh")
+                    || text.chars().any(is_cjk_char);
+                text.push(if is_zh { '。' } else { '.' });
+            }
+
             let mid = 0.5 * (p.start_sec + p.end_sec);
-            let conf = if p.word_count > 0 {
-                (p.conf_sum / p.word_count as f64).clamp(0.1, 1.0) as f32
-            } else {
-                0.85
-            };
-            out.push(TranscriptSegment {
+            let conf = (conf_sum / word_count as f64).clamp(0.1, 1.0) as f32;
+            segments_out.push(TranscriptSegment {
                 start_sec: p.start_sec,
                 end_sec: p.end_sec,
                 text,
@@ -2733,8 +3053,9 @@ where
     let mut pending: Option<PendingSeg> = None;
     let mut prev_raw_end: Option<f64> = None;
     let mut prev_word_start_u = 0u64;
+    let mut just_dropped_filler = false;
 
-    for tok in asr_tokens {
+    for (tok_idx, tok) in asr_tokens.iter().enumerate() {
         let raw_tok = tok.text.trim();
         if raw_tok.is_empty() {
             continue;
@@ -2747,35 +3068,62 @@ where
 
         // Pure punctuation tokens stay on segments_out (preserving punctuation) but never enter words_out.
         if is_pure_punctuation(raw_tok) {
+            let is_pause_only = raw_tok.chars().all(is_pause_comma_punct);
+            if just_dropped_filler && is_pause_only {
+                just_dropped_filler = false;
+                continue;
+            }
             if let Some(ref mut p) = pending {
-                append_token_to_segment_text(&mut p.raw_text, raw_tok);
+                // Avoid dangling pause comma before sentence-end punctuation after a dropped filler.
+                if just_dropped_filler && ends_sentence {
+                    while matches!(p.items.last(), Some(SegItem::Punct(s)) if s.chars().all(is_pause_comma_punct))
+                    {
+                        p.items.pop();
+                    }
+                }
+                p.items.push(SegItem::Punct(raw_tok.to_string()));
                 let end_u = quantize_step_units(tok.end_sec.max(tok.start_sec), step_ms);
                 let q_end = step_units_to_sec(end_u, step_ms);
                 if q_end > p.end_sec {
                     p.end_sec = q_end;
                 }
             }
+            just_dropped_filler = false;
             if ends_sentence {
-                flush_segment(&mut pending, &mut segments_out);
+                flush_segment(&mut pending);
             }
             prev_raw_end = Some(tok.end_sec.max(tok.start_sec));
             continue;
         }
 
         // Clean mode drops standalone conversational fillers; Verbatim preserves them.
-        // Do not overwrite prev_raw_end so real >0.45s pauses across dropped fillers still split.
-        if style == TranscriptStyle::Clean && is_standalone_filler_token(raw_tok) {
+        // Guard against char-level CJK tokenization of words like "呃逆" (contiguous "呃"+"逆").
+        let is_part_of_eni = raw_tok == "呃"
+            && asr_tokens.get(tok_idx + 1).is_some_and(|next| {
+                next.text.trim().starts_with('逆') && (next.start_sec - tok.end_sec).abs() < 0.12
+            });
+        if style == TranscriptStyle::Clean && !is_part_of_eni && is_standalone_filler_token(raw_tok)
+        {
+            just_dropped_filler = true;
             if ends_sentence {
-                flush_segment(&mut pending, &mut segments_out);
+                if let Some(ref mut p) = pending {
+                    while matches!(p.items.last(), Some(SegItem::Punct(s)) if s.chars().all(is_pause_comma_punct))
+                    {
+                        p.items.pop();
+                    }
+                }
+                flush_segment(&mut pending);
+                just_dropped_filler = false;
             }
             continue;
         }
+        just_dropped_filler = false;
 
         // Split segment on pauses > 0.45s between consecutive tokens.
         if let Some(prev_end) = prev_raw_end
             && tok.start_sec - prev_end > 0.45
         {
-            flush_segment(&mut pending, &mut segments_out);
+            flush_segment(&mut pending);
         }
 
         let raw_start = tok.start_sec.max(0.0);
@@ -2792,50 +3140,54 @@ where
             0.90
         };
 
+        let (lead_p, clean_word, trail_p) = split_edge_punctuation(raw_tok);
         let seg_entry = pending.get_or_insert_with(|| PendingSeg {
-            raw_text: String::new(),
+            items: Vec::new(),
             start_sec: w_start,
             end_sec: w_end,
-            conf_sum: 0.0,
-            word_count: 0,
         });
-        append_token_to_segment_text(&mut seg_entry.raw_text, raw_tok);
         seg_entry.start_sec = seg_entry.start_sec.min(w_start);
         seg_entry.end_sec = seg_entry.end_sec.max(w_end);
-        seg_entry.conf_sum += f64::from(conf);
-        seg_entry.word_count += 1;
 
-        let clean_word = raw_tok.trim_matches(EDGE_PUNCT_CHARS);
+        if !lead_p.is_empty() {
+            seg_entry.items.push(SegItem::Punct(lead_p.to_string()));
+        }
         if !clean_word.is_empty() {
-            words_out.push(WordTimestamp {
-                word_id: format!("w{word_counter}"),
+            seg_entry.items.push(SegItem::Word(WordTimestamp {
+                word_id: String::new(),
                 text: clean_word.to_string(),
                 start_sec: w_start,
                 end_sec: w_end,
                 confidence: conf,
-            });
-            word_counter += 1;
+            }));
+        }
+        if !trail_p.is_empty() {
+            seg_entry.items.push(SegItem::Punct(trail_p.to_string()));
         }
 
         prev_raw_end = Some(raw_end);
         if ends_sentence {
-            flush_segment(&mut pending, &mut segments_out);
+            flush_segment(&mut pending);
         }
     }
-    flush_segment(&mut pending, &mut segments_out);
+    flush_segment(&mut pending);
 
     (segments_out, words_out)
 }
 
 /// Runs real speech segment detection + Apple SpeechAnalyzer on-device ASR & syllable/word
-/// boundary alignment for all 5 ASR (`Transcribe`) and all 6 Forced-Alignment (`WordAlignment`) models.
+/// boundary alignment for `"transcribe"` and all legacy ASR / Forced-Alignment model IDs.
 pub fn run_transcribe_or_align(
     model_id: &str,
     audio_path: &Path,
     language_opt: Option<&str>,
     text_prompt: Option<&str>,
 ) -> Result<TranscriptResult> {
-    let audio = load_audio_any_container(audio_path)?;
+    // Decode audio container ONCE to a 16 kHz mono temp WAV (if non-WAV) and pass THAT WAV
+    // straight to SpeechTranscriber so Swift opens AVAudioFile directly with ZERO second
+    // AVAssetReader pass on .mp4/.mov/.m4a inputs.
+    let loaded = load_audio_preserving_wav(audio_path, 16_000.0, 1)?;
+    let audio = &loaded.audio;
     let duration_sec = audio.duration_sec();
     let mono = audio.to_mono();
     let mono_16k = if audio.sample_rate != 16_000 {
@@ -2852,7 +3204,7 @@ pub fn run_transcribe_or_align(
     let step_sec = f64::from(step_ms) / 1000.0;
 
     let (prompt_body, style, itn_enabled) = parse_prompt_directives(model_id, text_prompt);
-    let speech_segments = run_silero_vad(&audio);
+    let speech_segments = run_silero_vad(audio);
     let effective_segments: Vec<SpeechSegment> =
         if speech_segments.is_empty() && duration_sec > 0.05 {
             vec![SpeechSegment {
@@ -2865,7 +3217,7 @@ pub fn run_transcribe_or_align(
         };
 
     // Detect speaker turns when multiple speech segments exist so segments carry real speaker tags.
-    let speaker_turns = run_speaker_diarization(&audio, 4);
+    let speaker_turns = run_speaker_diarization(audio, 4);
     let speaker_at = |t_mid: f64| -> Option<String> {
         speaker_turns
             .iter()
@@ -3031,23 +3383,40 @@ pub fn run_transcribe_or_align(
         }
     } else {
         // Primary unprompted ASR path: macOS 27 on-device SpeechAnalyzer + SpeechTranscriber (ANE).
-        let speech_res = speech_transcribe_audio_file(audio_path, &language).ok();
-        let recognized_segments = speech_res
-            .as_ref()
-            .filter(|res| !res.segments.is_empty())
-            .map(|res| res.segments.as_slice());
-
-        if let Some(asr_tokens) = recognized_segments {
-            let (segs, words) = build_transcript_from_speech_segments(
-                asr_tokens,
-                &language,
-                style,
-                itn_enabled,
-                step_ms,
-                speaker_at,
-            );
-            segments_out = segs;
-            words_out = words;
+        // Pass `&loaded.wav_path` (single-pass extracted WAV) so Swift opens AVAudioFile directly
+        // without a redundant second AVAssetReader decode of `.mp4` / `.mov` containers.
+        match speech_transcribe_audio_file(&loaded.wav_path, &language) {
+            Ok(res) => {
+                if res.segments.is_empty()
+                    && let Some(ref reason) = res.reason
+                    && (reason.contains("requested_locale_not_installed")
+                        || reason.contains("unsupported_speech_locale"))
+                {
+                    bail!(
+                        "Speech transcription failed for requested locale '{language}': {reason}"
+                    );
+                }
+                if !res.segments.is_empty() {
+                    let (segs, words) = build_transcript_from_speech_segments(
+                        &res.segments,
+                        &language,
+                        style,
+                        itn_enabled,
+                        step_ms,
+                        speaker_at,
+                    );
+                    segments_out = segs;
+                    words_out = words;
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("requested_locale_not_installed")
+                    || msg.contains("unsupported_speech_locale")
+                {
+                    return Err(err);
+                }
+            }
         }
 
         // Acoustic onset fallback ONLY when SpeechAnalyzer returned zero usable speech tokens
@@ -3487,9 +3856,24 @@ mod unit_tests {
         assert_eq!(segs_clean[1].speaker.as_deref(), Some("S2"));
         assert_eq!(segs_clean[2].speaker.as_deref(), Some("S2"));
         assert!(
-            segs_clean[0].text.contains("328") && segs_clean[0].text.ends_with('。'),
-            "ITN and punctuation must be preserved on segment: {}",
+            segs_clean[0].text.contains("三百二十八") && segs_clean[0].text.ends_with('。'),
+            "Natural Chinese numerals and punctuation must be preserved intact on segment: {}",
             segs_clean[0].text
+        );
+        // Verify 100% textual consistency between segments[].text and words[]
+        let seg0_stripped: String = segs_clean[0]
+            .text
+            .chars()
+            .filter(|c| !EDGE_PUNCT_CHARS.contains(c) && !c.is_whitespace())
+            .collect();
+        let words0_joined: String = words_clean
+            .iter()
+            .filter(|w| w.end_sec <= segs_clean[0].end_sec + 1e-3)
+            .map(|w| w.text.as_str())
+            .collect();
+        assert_eq!(
+            seg0_stripped, words0_joined,
+            "segments[0].text must stay 100% consistent with words[]"
         );
         assert!(
             !segs_clean[0].text.contains('嗯') && !segs_clean[1].text.contains("um"),

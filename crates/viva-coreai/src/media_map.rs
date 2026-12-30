@@ -88,6 +88,10 @@ pub struct MediaMapQueryResult {
     pub gaps: Vec<UnanalyzedGap>,
 }
 
+fn sec_to_ms(sec: f64) -> i64 {
+    (sec * 1000.0).round() as i64
+}
+
 impl MediaMap {
     pub fn demo_populated() -> Self {
         let mut map = Self::default();
@@ -194,8 +198,67 @@ impl MediaMap {
         Some(rcpt)
     }
 
-    /// Records a visual observation only if backed by an authentic Viva viewing receipt (`receipt_id`).
+    /// Upserts an `AnalyzedSpan` on `asset_id`, deduplicating by `(analysis_key, start_ms, end_ms)`.
+    /// Updates `asset.duration_sec` only when `span.end_sec` exceeds the recorded duration.
+    pub fn upsert_analyzed_span(&mut self, asset_id: &str, mut span: AnalyzedSpan) -> bool {
+        let Some(asset) = self.assets.get_mut(asset_id) else {
+            return false;
+        };
+        span.start_sec = span.start_sec.max(0.0);
+        span.end_sec = span.end_sec.max(span.start_sec);
+        if span.end_sec > asset.duration_sec {
+            asset.duration_sec = span.end_sec;
+        }
+        let start_ms = sec_to_ms(span.start_sec);
+        let end_ms = sec_to_ms(span.end_sec);
+        if let Some(existing) = asset.analyzed_spans.iter_mut().find(|s| {
+            s.analysis_key == span.analysis_key
+                && sec_to_ms(s.start_sec) == start_ms
+                && sec_to_ms(s.end_sec) == end_ms
+        }) {
+            *existing = span;
+        } else {
+            asset.analyzed_spans.push(span);
+        }
+        true
+    }
+
+    /// Removes stale observations for `(asset_id, analysis_key)` whose time range falls within
+    /// `[start_sec, end_sec]` (or all observations for that `(asset_id, analysis_key)` when
+    /// `span` is `None`).
+    pub fn clear_observations_for_key(
+        &mut self,
+        asset_id: &str,
+        analysis_key: &str,
+        span: Option<(f64, f64)>,
+    ) {
+        self.observations.retain(|o| {
+            if o.asset_id != asset_id || o.analysis_key != analysis_key {
+                return true;
+            }
+            match span {
+                None => false,
+                Some((st, en)) => {
+                    let s_ms = sec_to_ms(st);
+                    let e_ms = sec_to_ms(en);
+                    let os_ms = sec_to_ms(o.start_sec);
+                    let oe_ms = sec_to_ms(o.end_sec);
+                    !(os_ms >= s_ms && oe_ms <= e_ms)
+                }
+            }
+        });
+    }
+
+    /// Records or idempotently replaces a `MediaObservation`, deduplicating by
+    /// `(asset_id, analysis_key, start_ms, end_ms)`. Visual/screen observations require an
+    /// authentic Viva viewing receipt (`receipt_id`).
     pub fn record_receipt_observation(&mut self, obs: MediaObservation) -> anyhow::Result<()> {
+        self.upsert_observation(obs)
+    }
+
+    /// Idempotently upserts a `MediaObservation` keyed by `(asset_id, analysis_key, start_ms, end_ms)`,
+    /// replacing any stale record for the same asset, analysis key, and millisecond span.
+    pub fn upsert_observation(&mut self, obs: MediaObservation) -> anyhow::Result<()> {
         let Some(asset) = self.assets.get(&obs.asset_id) else {
             anyhow::bail!("Unknown asset '{}'", obs.asset_id);
         };
@@ -212,38 +275,68 @@ impl MediaMap {
                 );
             }
         }
-        self.observations.push(obs);
+        let start_ms = sec_to_ms(obs.start_sec);
+        let end_ms = sec_to_ms(obs.end_sec);
+        if let Some(existing) = self.observations.iter_mut().find(|o| {
+            o.asset_id == obs.asset_id
+                && o.analysis_key == obs.analysis_key
+                && sec_to_ms(o.start_sec) == start_ms
+                && sec_to_ms(o.end_sec) == end_ms
+        }) {
+            *existing = obs;
+        } else {
+            self.observations.push(obs);
+        }
         Ok(())
     }
 
+    fn is_observation_continuously_covered(&self, obs: &MediaObservation) -> bool {
+        let Some(asset) = self.assets.get(&obs.asset_id) else {
+            return false;
+        };
+        asset.analyzed_spans.iter().any(|s| {
+            s.analysis_key == obs.analysis_key
+                && s.continuous
+                && s.start_sec <= obs.start_sec + 1e-3
+                && s.end_sec >= obs.end_sec - 1e-3
+        })
+    }
+
     /// Evaluates a query using strict Three-Valued Logic (`ProvenTrue` / `ProvenFalse` / `Unknown`).
+    ///
+    /// Observations backed by a `continuous: true` `AnalyzedSpan` count as verified (`ProvenTrue`).
+    /// Partial/single-frame observations outside continuous coverage are treated as unverified
+    /// gap candidates: when `include_candidates_from_unknown` is `false`, they are filtered out;
+    /// when `true`, they are returned alongside `gaps` while preserving `TruthValue::Unknown` if
+    /// no continuously verified match exists.
     pub fn query(&self, q: &MediaMapQuery) -> MediaMapQueryResult {
         let key = q.analysis_key.as_deref().unwrap_or("speech.transcript");
         let needle = q.text_contains.as_ref().map(|s| s.to_lowercase());
 
-        let matches: Vec<MediaObservation> = self
-            .observations
-            .iter()
-            .filter(|o| {
-                if let Some(ref aid) = q.asset_id
-                    && &o.asset_id != aid
-                {
-                    return false;
-                }
-                if let Some(ref k) = q.analysis_key
-                    && &o.analysis_key != k
-                {
-                    return false;
-                }
-                if let Some(ref n) = needle
-                    && !o.text.to_lowercase().contains(n)
-                {
-                    return false;
-                }
-                true
-            })
-            .cloned()
-            .collect();
+        let mut verified_matches = Vec::new();
+        let mut unknown_candidates = Vec::new();
+        for o in &self.observations {
+            if let Some(ref aid) = q.asset_id
+                && &o.asset_id != aid
+            {
+                continue;
+            }
+            if let Some(ref k) = q.analysis_key
+                && &o.analysis_key != k
+            {
+                continue;
+            }
+            if let Some(ref n) = needle
+                && !o.text.to_lowercase().contains(n)
+            {
+                continue;
+            }
+            if self.is_observation_continuously_covered(o) {
+                verified_matches.push(o.clone());
+            } else {
+                unknown_candidates.push(o.clone());
+            }
+        }
 
         let mut gaps = Vec::new();
         for asset in self.assets.values() {
@@ -284,13 +377,23 @@ impl MediaMap {
             }
         }
 
-        let truth = if !matches.is_empty() {
+        let truth = if !verified_matches.is_empty() {
             TruthValue::ProvenTrue
         } else if gaps.is_empty() {
-            TruthValue::ProvenFalse
+            if unknown_candidates.is_empty() {
+                TruthValue::ProvenFalse
+            } else {
+                TruthValue::ProvenTrue
+            }
         } else {
             TruthValue::Unknown
         };
+
+        let mut matches = verified_matches;
+        if q.include_candidates_from_unknown || (truth == TruthValue::ProvenTrue && gaps.is_empty())
+        {
+            matches.extend(unknown_candidates);
+        }
 
         MediaMapQueryResult {
             truth,
