@@ -2656,15 +2656,16 @@ fn tool_record_observations(dispatcher: &mut VivaMcpDispatcher, args: &Value) ->
         };
         dispatcher.media_map.record_receipt_observation(obs)?;
 
-        if let Some(asset) = dispatcher.media_map.assets.get_mut(asset_id) {
-            asset.analyzed_spans.push(AnalyzedSpan {
+        dispatcher.media_map.upsert_analyzed_span(
+            asset_id,
+            AnalyzedSpan {
                 analysis_key: span_key,
                 model_id: "viva-contact-sheet-verified".to_string(),
                 start_sec: round3(span_start),
                 end_sec: round3(span_end),
                 continuous: mark_continuous,
-            });
-        }
+            },
+        );
         recorded_ids.push(obs_id);
     }
 
@@ -3928,6 +3929,7 @@ mod tests {
                     &json!({
                         "asset_id": "hero-card",
                         "receipt_id": receipt_id,
+                        "mark_continuous": true,
                         "observations": [
                             {
                                 "analysis_key": "visual.observation",
@@ -3975,6 +3977,9 @@ mod tests {
     fn test_voice_ducking_freeze_frame_and_speed_curve_fc1805_fc1807() {
         let root = unique_project_dir("editorial-ops");
         let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("media/opening-aroll.mp4"), b"demo-aroll").unwrap();
+        fs::write(root.join("media/product-closeup.mp4"), b"demo-broll").unwrap();
 
         // 1. Voice ducking onto bgm-1
         let duck = mcp
@@ -4684,6 +4689,8 @@ mod tests {
     fn test_word_anchor_end_spans_and_cut_ranges_curve_preservation() {
         let root = unique_project_dir("word-end-anchors-and-cut-ranges");
         let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("media/talk-01.mp4"), b"demo-talk").unwrap();
 
         mcp.media_map.assets.insert(
             "talk-01".to_string(),
@@ -4918,6 +4925,78 @@ mod tests {
             cap_after_freeze.end(),
             expected_w3_tl_end + 1.0
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_record_observations_deduplicates_analyzed_spans() {
+        let root = unique_project_dir("record-obs-dedup-spans");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        let mut receipts = HashSet::new();
+        receipts.insert("rcpt_test_001".to_string());
+        mcp.media_map.assets.insert(
+            "demo-clip".to_string(),
+            MediaAssetEntry {
+                asset_id: "demo-clip".to_string(),
+                display_name: "demo-clip.mp4".to_string(),
+                media_path: "@project/media/demo-clip.mp4".to_string(),
+                duration_sec: 10.0,
+                width: Some(1920),
+                height: Some(1080),
+                words: vec![],
+                analyzed_spans: vec![],
+                issued_receipts: receipts,
+            },
+        );
+        save_media_map(&root, &mcp.media_map).unwrap();
+
+        // Record two observations on the exact same (analysis_key, start_sec, end_sec) span
+        // across repeated calls -> analyzed_spans must stay deduplicated at length 1.
+        for text in ["First pass: wide shot", "Refined pass: wide shot with logo"] {
+            let res = mcp
+                .call_tool(
+                    "record_observations",
+                    &json!({
+                        "asset_id": "demo-clip",
+                        "receipt_id": "rcpt_test_001",
+                        "analysis_key": "visual.observation",
+                        "start_sec": 1.0,
+                        "end_sec": 4.0,
+                        "text": text,
+                        "mark_continuous": true
+                    }),
+                )
+                .expect("record_observations should succeed");
+            assert_eq!(res["ok"], true);
+        }
+
+        assert_eq!(
+            mcp.media_map.assets["demo-clip"].analyzed_spans.len(),
+            1,
+            "Repeated record_observations on the same span must not duplicate analyzed_spans"
+        );
+
+        // Recording a distinct span adds a second entry; repeating that span keeps length at 2.
+        for _ in 0..2 {
+            mcp.call_tool(
+                "record_observations",
+                &json!({
+                    "asset_id": "demo-clip",
+                    "receipt_id": "rcpt_test_001",
+                    "analysis_key": "visual.observation",
+                    "start_sec": 4.0,
+                    "end_sec": 8.0,
+                    "text": "Close-up product shot"
+                }),
+            )
+            .expect("second span record_observations should succeed");
+        }
+
+        assert_eq!(mcp.media_map.assets["demo-clip"].analyzed_spans.len(), 2);
+        let reloaded = load_media_map(&root);
+        assert_eq!(reloaded.assets["demo-clip"].analyzed_spans.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }
