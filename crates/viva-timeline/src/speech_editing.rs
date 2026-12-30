@@ -881,6 +881,72 @@ fn clip_local_range_to_media(clip: &Clip, orig_m0: f64, local0: f64, local1: f64
     }
 }
 
+fn is_nonlinear_speed_ease(ease: &str) -> bool {
+    matches!(ease, "ease-in" | "ease-out" | "ease-in-out" | "smooth")
+}
+
+/// Subdivides a partial non-linear speed segment `[seg_start, seg_end] ⊆ [a.t, b.t]` into 16
+/// piecewise-linear trapezoid steps sampled from the exact instantaneous rate derivative, then
+/// applies an exact analytic interior scale correction so the trapezoid integral matches
+/// `SpeedCurve::segment_integral(a, b, seg_start, seg_end)` to `< 1e-12 s` while keeping the
+/// endpoint rates exact for seamless joins with neighboring segments.
+fn subdivide_partial_nonlinear_segment(
+    a: &SpeedKey,
+    b: &SpeedKey,
+    seg_start: f64,
+    seg_end: f64,
+    offset: f64,
+    dur: f64,
+    spans_out: &mut Vec<(f64, f64, String, f64, f64)>,
+) {
+    const SUB_STEPS: usize = 16;
+    let sub_dur = seg_end - seg_start;
+    if sub_dur <= 1e-12 {
+        return;
+    }
+    let h = sub_dur / (SUB_STEPS as f64);
+
+    let mut ts = [0.0_f64; SUB_STEPS + 1];
+    let mut ys = [0.0_f64; SUB_STEPS + 1];
+    for i in 0..=SUB_STEPS {
+        let t = if i == SUB_STEPS {
+            seg_end
+        } else {
+            seg_start + h * (i as f64)
+        };
+        ts[i] = t;
+        ys[i] = SpeedCurve::eval_segment_rate(a, b, t);
+    }
+
+    let exact_integral = SpeedCurve::segment_integral(a, b, seg_start, seg_end);
+    let ends_half = 0.5 * (ys[0] + ys[SUB_STEPS]);
+    let interior_sum: f64 = ys[1..SUB_STEPS].iter().sum();
+    let target_interior_sum = exact_integral / h - ends_half;
+
+    if interior_sum > 1e-12 && target_interior_sum >= 0.0 {
+        let scale = target_interior_sum / interior_sum;
+        for y in &mut ys[1..SUB_STEPS] {
+            *y *= scale;
+        }
+    } else {
+        let raw_trap = h * (ends_half + interior_sum);
+        if raw_trap > 1e-12 {
+            let scale = exact_integral / raw_trap;
+            for y in &mut ys {
+                *y *= scale;
+            }
+        }
+    }
+
+    for i in 0..SUB_STEPS {
+        let local_t0 = (ts[i] - offset).clamp(0.0, dur);
+        let local_t1 = (ts[i + 1] - offset).clamp(0.0, dur);
+        if local_t1 > local_t0 + 1e-12 {
+            spans_out.push((local_t0, ys[i], "linear".to_string(), local_t1, ys[i + 1]));
+        }
+    }
+}
+
 fn slice_speed_curve(curve: &SpeedCurve, offset: f64, dur: f64) -> SpeedCurve {
     if curve.keys.is_empty() {
         return curve.clone();
@@ -888,32 +954,142 @@ fn slice_speed_curve(curve: &SpeedCurve, offset: f64, dur: f64) -> SpeedCurve {
     let mut sorted = curve.keys.clone();
     sorted.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
 
-    let end = offset + dur;
-    let (start_rate, start_ease) = eval_speed_boundary(&sorted, offset, true);
-    let mut keys = Vec::with_capacity(sorted.len() + 2);
-    keys.push(SpeedKey {
-        t: 0.0,
-        rate: start_rate,
-        ease: start_ease,
-    });
+    if dur <= EPS {
+        let (start_rate, start_ease) = eval_speed_boundary(&sorted, offset, true);
+        return SpeedCurve {
+            version: curve.version,
+            reverse: curve.reverse,
+            keys: vec![SpeedKey {
+                t: 0.0,
+                rate: start_rate,
+                ease: start_ease,
+            }],
+        };
+    }
 
-    for k in &sorted {
-        if k.t > offset + EPS && k.t < end - EPS {
-            keys.push(SpeedKey {
-                t: (k.t - offset).clamp(0.0, dur),
-                rate: k.rate,
-                ease: k.ease.clone(),
-            });
+    let end = offset + dur;
+    // Elementary contiguous sub-spans: `(local_t0, r0, ease, local_t1, r1)`.
+    let mut spans: Vec<(f64, f64, String, f64, f64)> = Vec::with_capacity(sorted.len() + 32);
+
+    // 1. Constant region before first keyframe (if any).
+    let first = &sorted[0];
+    if offset < first.t - EPS {
+        let seg_end = end.min(first.t);
+        let local_t1 = (seg_end - offset).clamp(0.0, dur);
+        if local_t1 > 1e-12 {
+            let r = first.rate.max(0.0);
+            spans.push((0.0, r, "linear".to_string(), local_t1, r));
         }
     }
 
-    if dur > EPS {
-        let (end_rate, end_ease) = eval_speed_boundary(&sorted, end, false);
+    // 2. Original curve segments intersected with `[offset, end]`.
+    for pair in sorted.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if b.t - a.t <= 1e-9 || b.t <= offset + 1e-12 || a.t >= end - 1e-12 {
+            continue;
+        }
+        let seg_start = a.t.max(offset);
+        let seg_end = b.t.min(end);
+        if seg_end <= seg_start + 1e-12 {
+            continue;
+        }
+
+        let intact = seg_start <= a.t + EPS && seg_end >= b.t - EPS;
+        if intact {
+            let local_t0 = (seg_start - offset).clamp(0.0, dur);
+            let local_t1 = (seg_end - offset).clamp(0.0, dur);
+            spans.push((
+                local_t0,
+                a.rate.max(0.0),
+                a.ease.clone(),
+                local_t1,
+                b.rate.max(0.0),
+            ));
+        } else if is_nonlinear_speed_ease(&a.ease) {
+            subdivide_partial_nonlinear_segment(a, b, seg_start, seg_end, offset, dur, &mut spans);
+        } else {
+            // Linear and hold segments are affine/truncation invariant.
+            let local_t0 = (seg_start - offset).clamp(0.0, dur);
+            let local_t1 = (seg_end - offset).clamp(0.0, dur);
+            let r0 = SpeedCurve::eval_segment_rate(a, b, seg_start);
+            let r1 = if a.ease == "hold" {
+                a.rate.max(0.0)
+            } else {
+                SpeedCurve::eval_segment_rate(a, b, seg_end)
+            };
+            spans.push((local_t0, r0, a.ease.clone(), local_t1, r1));
+        }
+    }
+
+    // 3. Constant region after last keyframe (if any).
+    if let Some(last) = sorted.last()
+        && end > last.t + EPS
+    {
+        let seg_start = offset.max(last.t);
+        let local_t0 = (seg_start - offset).clamp(0.0, dur);
+        if dur > local_t0 + 1e-12 {
+            let r = last.rate.max(0.0);
+            spans.push((local_t0, r, "linear".to_string(), dur, r));
+        }
+    }
+
+    if spans.is_empty() {
+        let r0 = curve.instantaneous_rate_at(offset);
+        let r1 = curve.instantaneous_rate_at(end);
+        return SpeedCurve {
+            version: curve.version,
+            reverse: curve.reverse,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: r0,
+                    ease: "linear".to_string(),
+                },
+                SpeedKey {
+                    t: dur,
+                    rate: r1,
+                    ease: "linear".to_string(),
+                },
+            ],
+        };
+    }
+
+    let mut keys: Vec<SpeedKey> = Vec::with_capacity(spans.len() + 1);
+    for (t0, r0, ease, _, _) in &spans {
+        if let Some(prev) = keys.last_mut()
+            && (prev.t - *t0).abs() <= 1e-9
+        {
+            prev.rate = *r0;
+            prev.ease = ease.clone();
+            continue;
+        }
         keys.push(SpeedKey {
-            t: dur,
-            rate: end_rate,
-            ease: end_ease,
+            t: *t0,
+            rate: *r0,
+            ease: ease.clone(),
         });
+    }
+
+    if let Some((_, _, last_ease, last_t1, last_r1)) = spans.last() {
+        let (_, end_ease) = eval_speed_boundary(&sorted, end, false);
+        let final_ease = if is_nonlinear_speed_ease(&end_ease) && last_ease == "linear" {
+            "linear".to_string()
+        } else {
+            end_ease
+        };
+        if let Some(prev) = keys.last_mut()
+            && (prev.t - *last_t1).abs() <= 1e-9
+        {
+            prev.rate = *last_r1;
+            prev.ease = final_ease;
+        } else {
+            keys.push(SpeedKey {
+                t: *last_t1,
+                rate: *last_r1,
+                ease: final_ease,
+            });
+        }
     }
 
     SpeedCurve {
@@ -1125,6 +1301,22 @@ fn build_word_timeline_maps(
         })
     });
 
+    let map_media_instant_to_tl = |span: &MappedSpan<'_>, media_t: f64| -> f64 {
+        let clamped_m = media_t.clamp(span.media_start, span.media_end);
+        let local_t = if let Some(curve) = span.speed_curve {
+            let off = (clamped_m - span.media_start).max(0.0);
+            if curve.reverse {
+                let total = curve.consumed_source_duration(span.clip_duration);
+                curve.local_time_for_source_offset((total - off).max(0.0), span.clip_duration)
+            } else {
+                curve.local_time_for_source_offset(off, span.clip_duration)
+            }
+        } else {
+            (clamped_m - span.media_start).max(0.0) / span.rate
+        };
+        (span.tl_start + local_t).max(0.0)
+    };
+
     let mut starts = HashMap::new();
     let mut ends = HashMap::new();
     for w in asset_words {
@@ -1132,35 +1324,28 @@ fn build_word_timeline_maps(
             continue;
         }
         let key = (asset_id.to_string(), w.word_id.clone());
-        if let Some(span) = spans
+        let start_span = spans
             .iter()
-            .find(|s| w.start_sec >= s.media_start - 1e-4 && w.start_sec <= s.media_end + 1e-4)
-        {
-            let clamped_start_m = w.start_sec.clamp(span.media_start, span.media_end);
-            let clamped_end_m = w.end_sec.clamp(clamped_start_m, span.media_end);
-            let (local_start, local_end) = if let Some(curve) = span.speed_curve {
-                let off0 = (clamped_start_m - span.media_start).max(0.0);
-                let off1 = (clamped_end_m - span.media_start).max(off0);
-                if curve.reverse {
-                    let total = curve.consumed_source_duration(span.clip_duration);
-                    let l0 = curve
-                        .local_time_for_source_offset((total - off1).max(0.0), span.clip_duration);
-                    let l1 = curve
-                        .local_time_for_source_offset((total - off0).max(0.0), span.clip_duration);
-                    (l0.min(l1), l0.max(l1))
+            .find(|s| w.start_sec >= s.media_start - 1e-4 && w.start_sec <= s.media_end + 1e-4);
+        let end_span = spans
+            .iter()
+            .find(|s| w.end_sec >= s.media_start - 1e-4 && w.end_sec <= s.media_end + 1e-4)
+            .or(start_span);
+
+        if let Some(s_span) = start_span {
+            let tl_start = map_media_instant_to_tl(s_span, w.start_sec);
+            let e_span = end_span.unwrap_or(s_span);
+            let tl_end = map_media_instant_to_tl(e_span, w.end_sec);
+            let (norm_start, norm_end) =
+                if s_span.speed_curve.is_some_and(|c| c.reverse) && std::ptr::eq(s_span, e_span) {
+                    (tl_start.min(tl_end), tl_start.max(tl_end))
                 } else {
-                    let l0 = curve.local_time_for_source_offset(off0, span.clip_duration);
-                    let l1 = curve.local_time_for_source_offset(off1, span.clip_duration);
-                    (l0, l1.max(l0))
-                }
-            } else {
-                let l0 = (clamped_start_m - span.media_start).max(0.0) / span.rate;
-                let l1 = (clamped_end_m - span.media_start).max(0.0) / span.rate;
-                (l0, l1.max(l0))
-            };
-            let tl_start = (span.tl_start + local_start).max(0.0);
-            let tl_end = (span.tl_start + local_end).max(tl_start);
-            starts.insert(key.clone(), tl_start);
+                    (tl_start, tl_end.max(tl_start))
+                };
+            starts.insert(key.clone(), norm_start);
+            ends.insert(key, norm_end);
+        } else if let Some(e_span) = end_span {
+            let tl_end = map_media_instant_to_tl(e_span, w.end_sec);
             ends.insert(key, tl_end);
         }
     }
@@ -1244,8 +1429,8 @@ fn reconcile_all_word_anchors(
                 };
 
                 if let Some((word_end_t, reanchored_id)) = resolved {
-                    let target_end = (word_end_t + anchor.offset_sec).max(clip.start + 0.05);
-                    let target_dur = (target_end - clip.start).max(0.05);
+                    let resolved_end = (word_end_t + anchor.offset_sec).max(0.0);
+                    let target_dur = (resolved_end - clip.start).max(0.04);
                     if (clip.duration - target_dur).abs() > 1e-4 {
                         clip.duration = target_dur;
                         changed = true;
@@ -2274,5 +2459,168 @@ mod tests {
         assert!((sc.keys[0].rate - 1.5).abs() < 1e-6);
         assert!((sc.keys[1].t - 1.5).abs() < 1e-6);
         assert!((sc.keys[1].rate - 2.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_nonlinear_easing_speed_curve_split_conserves_integral_and_reverse() {
+        let total_dur = 7.0;
+        let orig_media_start = 1.5;
+
+        for reverse in [false, true] {
+            let curve = SpeedCurve {
+                version: 1,
+                reverse,
+                keys: vec![
+                    SpeedKey {
+                        t: 0.0,
+                        rate: 0.5,
+                        ease: "ease-in".into(),
+                    },
+                    SpeedKey {
+                        t: 2.0,
+                        rate: 3.0,
+                        ease: "ease-in-out".into(),
+                    },
+                    SpeedKey {
+                        t: 4.5,
+                        rate: 0.4,
+                        ease: "ease-out".into(),
+                    },
+                    SpeedKey {
+                        t: 7.0,
+                        rate: 2.5,
+                        ease: "linear".into(),
+                    },
+                ],
+            };
+
+            // Verify `instantaneous_rate_at` matches the exact numeric derivative of
+            // `consumed_source_duration` at interior points of every easing segment.
+            let h = 1e-6;
+            for tau in [0.35, 1.4, 2.75, 3.8, 5.2, 6.6] {
+                let numeric_deriv = (curve.consumed_source_duration(tau + h)
+                    - curve.consumed_source_duration(tau - h))
+                    / (2.0 * h);
+                let analytic = curve.instantaneous_rate_at(tau);
+                assert!(
+                    (analytic - numeric_deriv).abs() < 1e-6,
+                    "instantaneous_rate_at({tau})={analytic} diverged from numeric derivative {numeric_deriv}"
+                );
+            }
+
+            let mut orig = make_clip(
+                "nl-ramp",
+                0.0,
+                total_dur,
+                ClipKind::Video {
+                    src: "@project/media/ramp.mp4".into(),
+                    media_start: orig_media_start,
+                    muted: true,
+                },
+            );
+            orig.playback_rate = None;
+            orig.speed_curve = Some(curve.clone());
+            let orig_consumed = curve.consumed_source_duration(total_dur);
+
+            let split_offsets = [
+                0.13, 0.5, 1.17, 1.99, 2.0, 2.01, 2.73, 3.5, 4.49, 4.5, 5.12, 6.37, 6.89,
+            ];
+            for split_t in split_offsets {
+                let mut left = orig.clone();
+                left.id = "nl-left".into();
+                left.start = 0.0;
+                left.duration = split_t;
+                slice_clip_curves_for_subspan(&orig, &mut left, 0.0, split_t);
+
+                let mut right = orig.clone();
+                right.id = "nl-right".into();
+                right.start = split_t;
+                right.duration = total_dur - split_t;
+                slice_clip_curves_for_subspan(&orig, &mut right, split_t, total_dur - split_t);
+
+                let left_sc = left.speed_curve.as_ref().expect("left speed_curve");
+                let right_sc = right.speed_curve.as_ref().expect("right speed_curve");
+                assert_eq!(left_sc.reverse, reverse);
+                assert_eq!(right_sc.reverse, reverse);
+
+                let left_consumed = left_sc.consumed_source_duration(left.duration);
+                let right_consumed = right_sc.consumed_source_duration(right.duration);
+                let err = ((left_consumed + right_consumed) - orig_consumed).abs();
+                assert!(
+                    err < 1e-5,
+                    "reverse={reverse}, split_t={split_t}: left({left_consumed}) + right({right_consumed}) vs orig({orig_consumed}) drifted by {err}"
+                );
+
+                // Verify exact sub-span integrals match the original curve's cumulative integral.
+                let expected_left = curve.consumed_source_duration(split_t);
+                assert!(
+                    (left_consumed - expected_left).abs() < 1e-7,
+                    "reverse={reverse}, split_t={split_t}: left_consumed={left_consumed} vs expected={expected_left}"
+                );
+
+                // Verify source media_start continuity for both forward and reverse playback.
+                let (
+                    ClipKind::Video {
+                        media_start: l_ms, ..
+                    },
+                    ClipKind::Video {
+                        media_start: r_ms, ..
+                    },
+                ) = (&left.kind, &right.kind)
+                else {
+                    panic!("expected video clips");
+                };
+                if reverse {
+                    assert!(
+                        (*r_ms - orig_media_start).abs() < 1e-6,
+                        "reverse right media_start should equal orig_media_start"
+                    );
+                    assert!(
+                        (*l_ms - (orig_media_start + right_consumed)).abs() < 1e-5,
+                        "reverse left media_start should equal orig + right_consumed"
+                    );
+                } else {
+                    assert!(
+                        (*l_ms - orig_media_start).abs() < 1e-6,
+                        "forward left media_start should equal orig_media_start"
+                    );
+                    assert!(
+                        (*r_ms - (orig_media_start + left_consumed)).abs() < 1e-5,
+                        "forward right media_start should equal orig + left_consumed"
+                    );
+                }
+
+                // Verify sliced clips pass TimelineDocument::validate without FC1801 errors.
+                let check_doc = TimelineDocument {
+                    id: "split-check".into(),
+                    composition_id: "main".into(),
+                    title: "Split Check".into(),
+                    format_version: 2,
+                    fps: 30,
+                    width: 1920,
+                    height: 1080,
+                    duration: total_dur,
+                    main_magnet_track_id: Some("v1".into()),
+                    transitions: vec![],
+                    markers: vec![],
+                    tracks: vec![Track {
+                        id: "v1".into(),
+                        name: "V1".into(),
+                        hidden: false,
+                        muted: false,
+                        locked: false,
+                        duck_spans: vec![],
+                        clips: vec![left, right],
+                    }],
+                };
+                let diags = check_doc.validate(|_| true);
+                assert!(
+                    diags
+                        .iter()
+                        .all(|d| d.severity != crate::DiagnosticSeverity::Error),
+                    "reverse={reverse}, split_t={split_t}: sliced curves raised errors: {diags:?}"
+                );
+            }
+        }
     }
 }
