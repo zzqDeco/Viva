@@ -266,7 +266,8 @@ pub(crate) fn apply_color_effect(
 }
 
 /// Dispatches all 53 Color Correction & OCIO/ACES effects with optional multi-frame temporal
-/// neighbor sampling for `auto-levels-temporal`, `auto-contrast-temporal`, and `auto-color-temporal`.
+/// neighbor sampling for `auto-levels-temporal`, `auto-contrast-temporal`, `auto-color-temporal`,
+/// and `shadow-highlight-temporal`.
 pub(crate) fn apply_color_effect_with_temporal(
     frame: &mut RgbaFrame,
     slug: &str,
@@ -282,11 +283,16 @@ pub(crate) fn apply_color_effect_with_temporal(
         // =====================================================================
         "apply-color-lut" | "ocio-file" => {
             let intensity = (num(p, "intensity", 1.0) as f32).clamp(0.0, 2.0);
+            let use_trilinear = str_param(p, "interpolation", "tetrahedral") == "trilinear";
             if let Some(cube_text) = p.get("cube").and_then(Value::as_str)
                 && let Ok(lut) = CubeLut3D::parse_cube(cube_text)
             {
                 map_pixels_par(frame, |px| {
-                    let mapped = lut.sample_tetrahedral([px[0], px[1], px[2]]);
+                    let mapped = if use_trilinear {
+                        lut.sample_trilinear([px[0], px[1], px[2]])
+                    } else {
+                        lut.sample_tetrahedral([px[0], px[1], px[2]])
+                    };
                     [
                         lerp(px[0], mapped[0], intensity).clamp(0.0, 1.0),
                         lerp(px[1], mapped[1], intensity).clamp(0.0, 1.0),
@@ -299,7 +305,11 @@ pub(crate) fn apply_color_effect_with_temporal(
             let preset = CameraLogPreset::parse(str_param(p, "preset", "sdr-apple2"))
                 .unwrap_or(CameraLogPreset::SdrAppleLog2);
             map_pixels_par(frame, |px| {
-                let mapped = preset.transform_rgb([px[0], px[1], px[2]]);
+                let mapped = if use_trilinear {
+                    preset.transform_rgb_trilinear([px[0], px[1], px[2]])
+                } else {
+                    preset.transform_rgb([px[0], px[1], px[2]])
+                };
                 [
                     lerp(px[0], mapped[0], intensity).clamp(0.0, 1.0),
                     lerp(px[1], mapped[1], intensity).clamp(0.0, 1.0),
@@ -1563,15 +1573,65 @@ pub(crate) fn apply_color_effect_with_temporal(
         }
 
         "shadow-highlight" | "shadow-highlight-temporal" => {
-            // Local spatial Gaussian luminance mask to lift deep shadows & recover blown highlights
+            // Local spatial Gaussian luminance mask to lift deep shadows & recover blown highlights.
+            // For `shadow-highlight-temporal`, samples 5 Gaussian-weighted temporal neighbor frames
+            // (t - 2*dt .. t + 2*dt) to compute flicker-free temporally smoothed tonal adaptation.
             let shadow_amt = (num(p, "shadow_amount", 35.0) as f32 / 100.0).clamp(0.0, 1.0);
             let high_amt = (num(p, "highlight_amount", 25.0) as f32 / 100.0).clamp(0.0, 1.0);
-            let damp = if slug.ends_with("-temporal") {
+            let is_temporal = slug.ends_with("-temporal");
+            let damp = if is_temporal && sample_frame_at.is_none() {
                 0.8
             } else {
                 1.0
             };
-            let local_mask = gaussian_blur_separable(frame, 4.0);
+            let local_mask = if is_temporal && let Some(sampler) = sample_frame_at {
+                let dt = num(p, "frame_step", 1.0 / 30.0)
+                    .abs()
+                    .clamp(1.0 / 120.0, 0.5);
+                let taps: [(f64, f32); 5] =
+                    [(-2.0, 1.0), (-1.0, 2.0), (0.0, 4.0), (1.0, 2.0), (2.0, 1.0)];
+                let mut tap_frames: Vec<(Option<RgbaFrame>, f32)> = Vec::with_capacity(5);
+                let mut w_total = 0.0_f32;
+                for (k, wt) in taps {
+                    w_total += wt;
+                    if k == 0.0 {
+                        tap_frames.push((None, wt));
+                    } else {
+                        let tau = (t + k * dt).clamp(0.0, max_t);
+                        if (tau - t).abs() <= 1e-5 {
+                            tap_frames.push((None, wt));
+                        } else {
+                            tap_frames.push((Some(sampler(tau)), wt));
+                        }
+                    }
+                }
+                let inv_w = 1.0 / w_total.max(1e-5);
+                let wf = frame.width.max(1) as f32;
+                let hf = frame.height.max(1) as f32;
+                let mut temporal_avg =
+                    RgbaFrame::new_solid(frame.width, frame.height, [0, 0, 0, 255]);
+                render_xy_par(&mut temporal_avg, |x, y| {
+                    let mut acc = [0.0_f32; 3];
+                    for (opt_f, wt) in &tap_frames {
+                        let px = match opt_f {
+                            None => rgba_u8_to_f(frame.get_pixel(x, y)),
+                            Some(nbr) if nbr.width == frame.width && nbr.height == frame.height => {
+                                rgba_u8_to_f(nbr.get_pixel(x, y))
+                            }
+                            Some(nbr) => {
+                                nbr.sample_bilinear_uv((x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf)
+                            }
+                        };
+                        acc[0] += px[0] * *wt;
+                        acc[1] += px[1] * *wt;
+                        acc[2] += px[2] * *wt;
+                    }
+                    rgba_f_to_u8([acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w, 1.0])
+                });
+                gaussian_blur_separable(&temporal_avg, 4.0)
+            } else {
+                gaussian_blur_separable(frame, 4.0)
+            };
             let src = frame.clone();
 
             render_xy_par(frame, |x, y| {

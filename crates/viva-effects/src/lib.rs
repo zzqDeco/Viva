@@ -2,7 +2,7 @@
 //!
 //! Includes:
 //! - `catalog`: All 328 versioned `builtin.<name>@1` manifests with typed parameter schemas, bounds, and defaults.
-//! - `luts`: 18 built-in Camera Log transfer curves (Apple Log 1/2, S-Log3, C-Log 2/3, D-Log/D-Log M, F-Log 1/2, V-Log, ACES) + `.cube` 3D tetrahedral LUT evaluator.
+//! - `luts`: 20 built-in Camera Log & SDR/Linear LUTs (Apple Log 1/2, S-Log3/Cine, C-Log 2/3, D-Log/D-Log M, F-Log 1/2, V-Log, I-Log, Legal/sRGB/Linear) + `.cube` 3D tetrahedral/trilinear LUT evaluator.
 //! - `metal_kernels`: Embedded Apple Silicon Metal Shading Language (MSL 3.x) compute kernel source library.
 //! - `processor`, `transitions`, `audio_dsp`, and modular rayon-parallel shader engines executing all 328 nodes.
 
@@ -37,6 +37,7 @@ pub use metal_kernels::{
     try_apply_metal_gpu_transition,
 };
 pub use processor::{
-    RgbaFrame, apply_audio_effect, apply_effect_chain, apply_effect_chain_with_temporal,
-    apply_transition, is_temporal_effect,
+    EffectChainContext, RgbaFrame, apply_audio_effect, apply_effect_chain,
+    apply_effect_chain_with_context, apply_effect_chain_with_temporal, apply_transition,
+    is_temporal_effect,
 };
