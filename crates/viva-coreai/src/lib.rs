@@ -16,7 +16,8 @@ pub use asset_registry::{
 pub use dsp_audio::{
     BeatTrackingResult, Complex, SpeakerTurn, SpeechDenoiseResult, SpeechSegment, TranscriptResult,
     TranscriptSegment, TranscriptStyle, VocalSeparationResult, VoiceReferenceProfile, WavAudio,
-    apply_filler_policy, apply_itn, fft_in_place, hann_window, model_alignment_step_ms, read_wav,
+    analyze_reference_voice, apply_filler_policy, apply_itn, apply_voice_clone_timbre_transfer,
+    fft_in_place, hann_window, load_audio_any_container, model_alignment_step_ms, read_wav,
     resample_mono_sinc, run_beat_tracking, run_silero_vad, run_speaker_diarization,
     run_speech_denoise_48k, run_transcribe_or_align, run_vocal_separation, stft_analyze,
     stft_process_mono, stft_synthesize, tokenize_multilingual, write_wav_f32, write_wav_pcm16,
@@ -1004,6 +1005,442 @@ mod pipeline_tests {
                 assert!(grounded_report.contains("qwen3-5-2b-mlx4"));
             }
             other => panic!("Expected VisualReport, got {other:?}"),
+        }
+    }
+
+    fn synthesize_voiced_harmonic_reference(
+        sample_rate: u32,
+        duration_sec: f64,
+        f0_hz: f64,
+        formants: &[(f64, f64)],
+    ) -> WavAudio {
+        let frames = (duration_sec * f64::from(sample_rate)).round() as usize;
+        let mut mono = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(sample_rate);
+            // Smooth syllable modulation with brief silence margins at start/end
+            let gate = if t < 0.1 || t > duration_sec - 0.1 {
+                0.0
+            } else {
+                0.65 + 0.35 * (2.0 * PI * 3.5 * t).sin().powi(2)
+            };
+            let mut sum = 0.0_f64;
+            for h in 1..=16 {
+                let freq = f0_hz * h as f64;
+                if freq > 4800.0 {
+                    break;
+                }
+                let mut weight = 0.18 / (h as f64).powf(0.75);
+                for &(fc, bw) in formants {
+                    let d = (freq - fc) / bw;
+                    weight += 0.95 / (1.0 + d * d);
+                }
+                sum += weight * (2.0 * PI * freq * t).sin();
+            }
+            mono.push((sum * gate * 0.14).clamp(-0.95, 0.95) as f32);
+        }
+        WavAudio::from_mono(sample_rate, &mono)
+    }
+
+    #[test]
+    fn test_unprompted_mandarin_asr_sensevoice_and_qwen3_80ms_real_speech() {
+        let dir = TempTestDir::new("real_asr_zh");
+        let wav_path = dir.path().join("mandarin_tts.wav");
+        let frames = viva_apple_sys::tts_synthesize_to_wav(
+            "欢迎使用纯原生视频剪辑工作台",
+            "zh-CN",
+            &wav_path,
+        )
+        .expect("tts_synthesize_to_wav Mandarin failed");
+        assert!(frames > 1000, "Expected synthesized Mandarin speech frames");
+
+        // 1. sensevoice-small-int8 with text_prompt: None -> real Chinese ASR, zero syl_ tokens!
+        let sv_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "sensevoice-small-int8".into(),
+            input_path: Some(wav_path.clone()),
+            output_path: None,
+            text_prompt: None,
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("sensevoice-small-int8 unprompted ASR failed");
+
+        match sv_out {
+            CoreAiExecutionOutput::Transcript {
+                model_id,
+                transcript,
+            } => {
+                assert_eq!(model_id, "sensevoice-small-int8");
+                assert_eq!(transcript.step_resolution_ms, 20);
+                assert!(
+                    !transcript.segments.is_empty(),
+                    "Expected recognized Mandarin segments"
+                );
+                assert!(
+                    !transcript.words.is_empty(),
+                    "Expected recognized Mandarin words"
+                );
+                let full_seg_text: String = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let full_word_text: String = transcript
+                    .words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                assert!(
+                    full_seg_text.contains("欢迎")
+                        || full_seg_text.contains("视频")
+                        || full_seg_text.contains("剪辑")
+                        || full_word_text.contains("欢迎")
+                        || full_word_text.contains("视频")
+                        || full_word_text.contains("剪辑"),
+                    "Expected real Mandarin characters (欢迎/视频/剪辑), got segs='{full_seg_text}', words='{full_word_text}'"
+                );
+                assert!(
+                    transcript.words.iter().all(|w| !w.text.starts_with("syl_")),
+                    "Must emit zero synthetic 'syl_' tokens on real speech: {:?}",
+                    transcript.words
+                );
+                assert!(
+                    transcript
+                        .segments
+                        .iter()
+                        .all(|s| !s.text.contains("syllables")),
+                    "Segments must contain real ASR text, got {:?}",
+                    transcript.segments
+                );
+                let mut prev_start = -1.0_f64;
+                for w in &transcript.words {
+                    let s_ms = (w.start_sec * 1000.0).round() as i64;
+                    let e_ms = (w.end_sec * 1000.0).round() as i64;
+                    assert_eq!(s_ms % 20, 0, "Word start {s_ms}ms not on 20ms grid: {w:?}");
+                    assert_eq!(e_ms % 20, 0, "Word end {e_ms}ms not on 20ms grid: {w:?}");
+                    assert!(w.start_sec >= prev_start);
+                    assert!(w.end_sec > w.start_sec);
+                    prev_start = w.start_sec;
+                }
+            }
+            other => panic!("Expected Transcript output, got {other:?}"),
+        }
+
+        // 2. align-multilingual-qwen3 with text_prompt: None -> 80ms quantized real Chinese timestamps!
+        let align_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "align-multilingual-qwen3".into(),
+            input_path: Some(wav_path),
+            output_path: None,
+            text_prompt: None,
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("align-multilingual-qwen3 unprompted alignment failed");
+
+        match align_out {
+            CoreAiExecutionOutput::Transcript {
+                model_id,
+                transcript,
+            } => {
+                assert_eq!(model_id, "align-multilingual-qwen3");
+                assert_eq!(transcript.step_resolution_ms, 80);
+                assert!(
+                    !transcript.words.is_empty(),
+                    "Expected real Chinese words from align-multilingual-qwen3"
+                );
+                let full_text: String = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    full_text.contains("欢迎")
+                        || full_text.contains("视频")
+                        || full_text.contains("剪辑"),
+                    "Expected real Mandarin words from align-multilingual-qwen3, got '{full_text}'"
+                );
+                assert!(
+                    transcript.words.iter().all(|w| !w.text.starts_with("syl_")),
+                    "align-multilingual-qwen3 must emit zero 'syl_' tokens: {:?}",
+                    transcript.words
+                );
+                let mut prev_start = -1.0_f64;
+                for w in &transcript.words {
+                    let s_ms = (w.start_sec * 1000.0).round() as i64;
+                    let e_ms = (w.end_sec * 1000.0).round() as i64;
+                    assert_eq!(s_ms % 80, 0, "Word start {s_ms}ms not on 80ms grid: {w:?}");
+                    assert_eq!(e_ms % 80, 0, "Word end {e_ms}ms not on 80ms grid: {w:?}");
+                    assert!(w.start_sec >= prev_start);
+                    assert!(w.end_sec > w.start_sec);
+                    prev_start = w.start_sec;
+                }
+            }
+            other => panic!("Expected Transcript output, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_voice_cloning_qwen3_tts_pitch_and_timbre_transfer() {
+        let dir = TempTestDir::new("voice_clone");
+        let ref_low_path = dir.path().join("ref_low_115hz.wav");
+        let ref_high_path = dir.path().join("ref_high_230hz.wav");
+        let baseline_path = dir.path().join("baseline_tts.wav");
+        let cloned_low_path = dir.path().join("cloned_low.wav");
+        let cloned_high_path = dir.path().join("cloned_high.wav");
+
+        let ref_low = synthesize_voiced_harmonic_reference(
+            24_000,
+            2.2,
+            115.0,
+            &[(450.0, 130.0), (1080.0, 210.0), (2250.0, 310.0)],
+        );
+        let ref_high = synthesize_voiced_harmonic_reference(
+            24_000,
+            2.2,
+            230.0,
+            &[(780.0, 175.0), (2320.0, 260.0), (3300.0, 360.0)],
+        );
+        write_wav_pcm16(&ref_low_path, &ref_low).expect("write ref_low");
+        write_wav_pcm16(&ref_high_path, &ref_high).expect("write ref_high");
+
+        let prompt = "欢迎使用纯原生视频剪辑工作台";
+        let base_frames = viva_apple_sys::tts_synthesize_to_wav(prompt, "zh-CN", &baseline_path)
+            .expect("baseline TTS failed");
+        assert!(base_frames > 1000);
+        let base_profile = analyze_reference_voice(&baseline_path).expect("analyze baseline TTS");
+
+        let low_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "qwen3-tts-0-6b-base-mlx8".into(),
+            input_path: Some(ref_low_path),
+            output_path: Some(cloned_low_path.clone()),
+            text_prompt: Some(prompt.into()),
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("voice cloning (low F0) failed");
+
+        let (low_ref_prof, low_frames) = match low_out {
+            CoreAiExecutionOutput::VoiceCloned {
+                model_id,
+                output_wav,
+                frames_written,
+                reference_profile,
+            } => {
+                assert_eq!(model_id, "qwen3-tts-0-6b-base-mlx8");
+                assert_eq!(output_wav, cloned_low_path);
+                assert!(frames_written > 1000);
+                (reference_profile, frames_written)
+            }
+            other => panic!("Expected VoiceCloned output, got {other:?}"),
+        };
+
+        let high_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "qwen3-tts-0-6b-base-mlx8".into(),
+            input_path: Some(ref_high_path),
+            output_path: Some(cloned_high_path.clone()),
+            text_prompt: Some(prompt.into()),
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("voice cloning (high F0) failed");
+
+        let (high_ref_prof, high_frames) = match high_out {
+            CoreAiExecutionOutput::VoiceCloned {
+                model_id,
+                output_wav,
+                frames_written,
+                reference_profile,
+            } => {
+                assert_eq!(model_id, "qwen3-tts-0-6b-base-mlx8");
+                assert_eq!(output_wav, cloned_high_path);
+                assert!(frames_written > 1000);
+                (reference_profile, frames_written)
+            }
+            other => panic!("Expected VoiceCloned output, got {other:?}"),
+        };
+
+        assert!(
+            (low_ref_prof.mean_pitch_hz - 115.0).abs() < 12.0,
+            "Expected low ref F0 ~115 Hz, got {}",
+            low_ref_prof.mean_pitch_hz
+        );
+        assert!(
+            (high_ref_prof.mean_pitch_hz - 230.0).abs() < 18.0,
+            "Expected high ref F0 ~230 Hz, got {}",
+            high_ref_prof.mean_pitch_hz
+        );
+
+        let cloned_low_prof =
+            analyze_reference_voice(&cloned_low_path).expect("analyze cloned_low");
+        let cloned_high_prof =
+            analyze_reference_voice(&cloned_high_path).expect("analyze cloned_high");
+
+        // Duration must stay natural (same frame count as baseline synthesized speech).
+        assert!(
+            (cloned_low_prof.duration_sec - base_profile.duration_sec).abs() < 0.08,
+            "Cloned low duration {}s drifted from baseline {}s (frames={low_frames})",
+            cloned_low_prof.duration_sec,
+            base_profile.duration_sec
+        );
+        assert!(
+            (cloned_high_prof.duration_sec - base_profile.duration_sec).abs() < 0.08,
+            "Cloned high duration {}s drifted from baseline {}s (frames={high_frames})",
+            cloned_high_prof.duration_sec,
+            base_profile.duration_sec
+        );
+
+        // Fundamental pitch must genuinely shift toward the reference speaker F0!
+        assert!(
+            cloned_high_prof.mean_pitch_hz > cloned_low_prof.mean_pitch_hz + 35.0,
+            "Expected cloned high F0 ({:.1} Hz) > cloned low F0 ({:.1} Hz) + 35 Hz (baseline={:.1} Hz, ref_low={:.1} Hz, ref_high={:.1} Hz)",
+            cloned_high_prof.mean_pitch_hz,
+            cloned_low_prof.mean_pitch_hz,
+            base_profile.mean_pitch_hz,
+            low_ref_prof.mean_pitch_hz,
+            high_ref_prof.mean_pitch_hz
+        );
+
+        // Verify whichever reference is farther from baseline moved strictly closer to its target F0.
+        let low_err_before = (base_profile.mean_pitch_hz - low_ref_prof.mean_pitch_hz).abs();
+        let low_err_after = (cloned_low_prof.mean_pitch_hz - low_ref_prof.mean_pitch_hz).abs();
+        let high_err_before = (base_profile.mean_pitch_hz - high_ref_prof.mean_pitch_hz).abs();
+        let high_err_after = (cloned_high_prof.mean_pitch_hz - high_ref_prof.mean_pitch_hz).abs();
+        assert!(
+            low_err_after < low_err_before || high_err_after < high_err_before,
+            "Cloned pitch did not move toward reference F0: base={:.1}, low_out={:.1} (ref {:.1}), high_out={:.1} (ref {:.1})",
+            base_profile.mean_pitch_hz,
+            cloned_low_prof.mean_pitch_hz,
+            low_ref_prof.mean_pitch_hz,
+            cloned_high_prof.mean_pitch_hz,
+            high_ref_prof.mean_pitch_hz
+        );
+    }
+
+    #[test]
+    fn test_load_audio_any_container_extracts_m4a_container_for_audio_pipelines() {
+        let dir = TempTestDir::new("container_extract");
+        let src_wav = dir.path().join("source.wav");
+        let m4a_path = dir.path().join("source.m4a");
+        let denoised_wav = dir.path().join("source_denoised.wav");
+
+        let audio = synthesize_test_stereo_wav(48_000, false, 0.02);
+        write_wav_pcm16(&src_wav, &audio).expect("write src wav");
+
+        let status = std::process::Command::new("/usr/bin/afconvert")
+            .args([
+                "-f",
+                "m4af",
+                "-d",
+                "aac",
+                src_wav.to_str().unwrap(),
+                m4a_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke macOS afconvert");
+        assert!(status.success(), "afconvert to m4a failed");
+        assert!(m4a_path.exists());
+
+        // Plain read_wav must reject the AAC/M4A container, while load_audio_any_container extracts it!
+        assert!(
+            read_wav(&m4a_path).is_err(),
+            "read_wav must reject non-RIFF M4A container"
+        );
+        let loaded = load_audio_any_container(&m4a_path).expect("load_audio_any_container on m4a");
+        assert_eq!(loaded.sample_rate, 48_000);
+        assert!((loaded.duration_sec() - audio.duration_sec()).abs() < 0.15);
+
+        // Verify CoreAI audio models accept .m4a directly without caller pre-extraction!
+        let vad = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "silero-vad".into(),
+            input_path: Some(m4a_path.clone()),
+            output_path: None,
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("silero-vad on m4a");
+        assert!(matches!(
+            vad,
+            CoreAiExecutionOutput::VoiceActivity { ref segments, .. } if !segments.is_empty()
+        ));
+
+        let diar = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "speaker-diarization".into(),
+            input_path: Some(m4a_path.clone()),
+            output_path: None,
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("speaker-diarization on m4a");
+        assert!(matches!(
+            diar,
+            CoreAiExecutionOutput::SpeakerDiarization { speaker_count, .. } if speaker_count >= 2
+        ));
+
+        let denoise = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "dpdfnet2-48k".into(),
+            input_path: Some(m4a_path.clone()),
+            output_path: Some(denoised_wav.clone()),
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("dpdfnet2-48k on m4a");
+        assert!(matches!(
+            denoise,
+            CoreAiExecutionOutput::SpeechDenoised {
+                sample_rate: 48_000,
+                ..
+            }
+        ));
+        assert!(denoised_wav.exists());
+
+        // Also test unprompted ASR directly on an .m4a container holding real Mandarin speech!
+        let zh_wav = dir.path().join("zh_src.wav");
+        let zh_m4a = dir.path().join("zh_src.m4a");
+        viva_apple_sys::tts_synthesize_to_wav("欢迎使用纯原生视频剪辑工作台", "zh-CN", &zh_wav)
+            .expect("tts zh");
+        let zh_status = std::process::Command::new("/usr/bin/afconvert")
+            .args([
+                "-f",
+                "m4af",
+                "-d",
+                "aac",
+                zh_wav.to_str().unwrap(),
+                zh_m4a.to_str().unwrap(),
+            ])
+            .status()
+            .expect("afconvert zh m4a");
+        assert!(zh_status.success());
+
+        let m4a_asr = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "sensevoice-small-int8".into(),
+            input_path: Some(zh_m4a),
+            output_path: None,
+            text_prompt: None,
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("sensevoice-small-int8 on m4a");
+        match m4a_asr {
+            CoreAiExecutionOutput::Transcript { transcript, .. } => {
+                let text: String = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    text.contains("欢迎") || text.contains("视频") || text.contains("剪辑"),
+                    "Expected real Mandarin recognition directly from .m4a container, got '{text}'"
+                );
+                assert!(transcript.words.iter().all(|w| !w.text.starts_with("syl_")));
+            }
+            other => panic!("Expected Transcript output from .m4a, got {other:?}"),
         }
     }
 }

@@ -3,8 +3,8 @@
 use crate::asset_registry::{CachedSpecializationRecord, CoreAiAssetRegistry};
 use crate::dsp_audio::{
     SpeakerTurn, SpeechSegment, TranscriptResult, VoiceReferenceProfile, analyze_reference_voice,
-    read_wav, run_beat_tracking, run_silero_vad, run_speaker_diarization, run_speech_denoise_48k,
-    run_transcribe_or_align, run_vocal_separation,
+    apply_voice_clone_timbre_transfer, load_audio_any_container, run_beat_tracking, run_silero_vad,
+    run_speaker_diarization, run_speech_denoise_48k, run_transcribe_or_align, run_vocal_separation,
 };
 use crate::media_map::{AnalyzedSpan, MediaAssetEntry, MediaMap, MediaObservation};
 use crate::vision_upscale::{
@@ -749,9 +749,12 @@ impl CoreAiRuntime {
             }
             CoreAiCapability::VoiceActivity => {
                 let path = req.input_path.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("{} (VoiceActivity) requires input_path (WAV)", spec.id)
+                    anyhow::anyhow!(
+                        "{} (VoiceActivity) requires input_path (audio/video)",
+                        spec.id
+                    )
                 })?;
-                let audio = read_wav(path)?;
+                let audio = load_audio_any_container(path)?;
                 let duration_sec = (audio.duration_sec() * 1000.0).round() / 1000.0;
                 let segments = run_silero_vad(&audio);
                 Ok(CoreAiExecutionOutput::VoiceActivity {
@@ -762,9 +765,12 @@ impl CoreAiRuntime {
             }
             CoreAiCapability::SpeakerDiarization => {
                 let path = req.input_path.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("{} (SpeakerDiarization) requires input_path (WAV)", spec.id)
+                    anyhow::anyhow!(
+                        "{} (SpeakerDiarization) requires input_path (audio/video)",
+                        spec.id
+                    )
                 })?;
-                let audio = read_wav(path)?;
+                let audio = load_audio_any_container(path)?;
                 let duration_sec = (audio.duration_sec() * 1000.0).round() / 1000.0;
                 let turns = run_speaker_diarization(&audio, 6);
                 let unique_speakers: HashSet<&str> =
@@ -821,9 +827,12 @@ impl CoreAiRuntime {
             }
             CoreAiCapability::BeatTracking => {
                 let path = req.input_path.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("{} (BeatTracking) requires input_path (WAV)", spec.id)
+                    anyhow::anyhow!(
+                        "{} (BeatTracking) requires input_path (audio/video)",
+                        spec.id
+                    )
                 })?;
-                let audio = read_wav(path)?;
+                let audio = load_audio_any_container(path)?;
                 let res = run_beat_tracking(&audio);
                 Ok(CoreAiExecutionOutput::BeatAnalysis {
                     model_id: spec.id.clone(),
@@ -875,12 +884,16 @@ impl CoreAiRuntime {
                 };
                 let frames = tts_synthesize_to_wav(text, lang, &out)?;
                 match ref_profile {
-                    Some(reference_profile) => Ok(CoreAiExecutionOutput::VoiceCloned {
-                        model_id: spec.id.clone(),
-                        output_wav: out,
-                        frames_written: frames,
-                        reference_profile,
-                    }),
+                    Some(reference_profile) => {
+                        let transferred_frames =
+                            apply_voice_clone_timbre_transfer(&out, &reference_profile)?;
+                        Ok(CoreAiExecutionOutput::VoiceCloned {
+                            model_id: spec.id.clone(),
+                            output_wav: out,
+                            frames_written: transferred_frames,
+                            reference_profile,
+                        })
+                    }
                     None => Ok(CoreAiExecutionOutput::SpeechSynthesized {
                         model_id: spec.id.clone(),
                         output_wav: out,
