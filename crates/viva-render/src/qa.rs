@@ -3,10 +3,12 @@
 
 use crate::audio_mixer::{AudioQaMetrics, SILENCE_FLOOR_DB, measure_audio_qa, mix_timeline_audio};
 use crate::compositor::{CompositorOptions, RouteCCompositor};
+use crate::video_decoder::resolve_media_path;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 use viva_effects::RgbaFrame;
-use viva_timeline::TimelineDocument;
+use viva_timeline::{ClipKind, TimelineDocument};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaIssue {
@@ -64,7 +66,15 @@ pub fn review_timeline_output_with_root(
     let mut prev_frame: Option<RgbaFrame> = None;
     let mut luma_sum = 0.0;
     let mut sampled = 0usize;
+    let mut black_frames = 0usize;
     let mut issues = Vec::new();
+
+    let has_visual_clips = doc.tracks.iter().any(|track| {
+        !track.hidden
+            && track.clips.iter().any(|c| {
+                !c.disabled && c.duration > 0.0 && !matches!(c.kind, ClipKind::Audio { .. })
+            })
+    });
 
     while t < doc.duration {
         let frame = compositor.render_frame(doc, t, &opts);
@@ -73,6 +83,7 @@ pub fn review_timeline_output_with_root(
         sampled += 1;
 
         if luma < 4.0 {
+            black_frames += 1;
             issues.push(QaIssue {
                 check: "black".into(),
                 severity: "warning".into(),
@@ -109,35 +120,97 @@ pub fn review_timeline_output_with_root(
         t += step;
     }
 
-    // Run real BS.1770 / EBU R128 Audio QA whenever active on-disk audio clips are mixed
-    let audio = match mix_timeline_audio(doc, project_root) {
-        Ok(mix) if mix.active_clips_mixed > 0 => {
-            let metrics = measure_audio_qa(&mix.samples, mix.sample_rate, mix.active_clips_mixed);
-            append_audio_qa_issues(&metrics, doc.duration, &mut issues);
-            Some(metrics)
-        }
-        _ => None,
+    let mean_luma = if sampled > 0 {
+        luma_sum / sampled as f64
+    } else {
+        0.0
     };
+
+    // Gate 1: All-black visual timeline (>= 90% of sampled frames near-black on a non-empty visual timeline)
+    if has_visual_clips && sampled > 0 && (black_frames as f64 / sampled as f64) >= 0.90 {
+        issues.push(QaIssue {
+            check: "black_timeline".into(),
+            severity: "error".into(),
+            start_sec: 0.0,
+            end_sec: doc.duration,
+            detail: format!(
+                "Visual timeline is near-black across {black_frames}/{sampled} sampled frames (mean luma {mean_luma:.2}/255)"
+            ),
+        });
+    }
+
+    // Run real BS.1770 / EBU R128 Audio QA whenever active on-disk audio clips are mixed
+    let mut missing_sources: BTreeSet<String> = BTreeSet::new();
+    let audio = match mix_timeline_audio(doc, project_root) {
+        Ok(mix) => {
+            for missing in mix.missing_media_sources {
+                missing_sources.insert(missing);
+            }
+            if mix.active_clips_mixed > 0 {
+                let metrics =
+                    measure_audio_qa(&mix.samples, mix.sample_rate, mix.active_clips_mixed);
+                append_audio_qa_issues(&metrics, doc.duration, &mut issues);
+                Some(metrics)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
+    // Gate 2: Check referenced on-disk video/image media files (in addition to audio clips)
+    for track in &doc.tracks {
+        if track.hidden {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip.disabled || clip.duration <= 0.0 {
+                continue;
+            }
+            let media_src = match &clip.kind {
+                ClipKind::Video { src, .. } | ClipKind::Image { src } => Some(src.as_str()),
+                ClipKind::Audio { .. } | ClipKind::Component { .. } => None,
+            };
+            if let Some(src) = media_src {
+                let exists = resolve_media_path(src, project_root).is_some_and(|p| p.exists());
+                if !exists {
+                    missing_sources.insert(src.to_string());
+                }
+            }
+        }
+    }
+
+    for src in missing_sources {
+        // Explicit filesystem paths (or any `@project/...` URI when `project_root` is provided)
+        // that do not exist on disk are hard QA errors. Unresolved `@project/...` URIs when no
+        // `project_root` was passed stay warnings so rootless procedural previews still pass.
+        let is_hard_error = project_root.is_some() || !src.starts_with("@project/");
+        issues.push(QaIssue {
+            check: "missing_media".into(),
+            severity: if is_hard_error { "error" } else { "warning" }.into(),
+            start_sec: 0.0,
+            end_sec: doc.duration,
+            detail: format!("Missing referenced on-disk media source: '{src}'"),
+        });
+    }
 
     let has_errors = issues.iter().any(|i| i.severity == "error");
     QaReport {
         passed: !has_errors,
         frames_sampled: sampled,
-        mean_luma: if sampled > 0 {
-            luma_sum / sampled as f64
-        } else {
-            0.0
-        },
+        mean_luma,
         issues,
         audio,
     }
 }
 
 fn append_audio_qa_issues(metrics: &AudioQaMetrics, duration: f64, issues: &mut Vec<QaIssue>) {
-    if metrics.clipping_sample_count > 0 {
+    // Gate 3: Severe digital clipping (>= 64 clipped samples or True Peak > +1.5 dBTP) fails QA
+    let severe_clipping = metrics.clipping_sample_count >= 64 || metrics.true_peak_dbfs > 1.5;
+    if metrics.clipping_sample_count > 0 || metrics.true_peak_dbfs > 1.5 {
         issues.push(QaIssue {
             check: "audio_clipping".into(),
-            severity: "warning".into(),
+            severity: if severe_clipping { "error" } else { "warning" }.into(),
             start_sec: 0.0,
             end_sec: duration,
             detail: format!(

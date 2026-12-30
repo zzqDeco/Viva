@@ -364,6 +364,34 @@ pub fn render_adr095_caption(
     h: u32,
     doc_height: u32,
 ) -> RgbaFrame {
+    let fallback_dur = variables
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(2.0);
+    render_adr095_caption_with_duration(
+        variables,
+        track_defaults,
+        local_t,
+        fallback_dur,
+        w,
+        h,
+        doc_height,
+    )
+}
+
+/// Renders an ADR-095 built-in caption onto a transparent `w × h` straight-RGBA8 layer with
+/// explicit `clip_duration` support for smooth karaoke highlight progression and `CoreText`
+/// `CTTypesetterSuggestLineBreak` word-boundary wrapping + geometric `Pop` scaling.
+pub fn render_adr095_caption_with_duration(
+    variables: &BTreeMap<String, Value>,
+    track_defaults: Option<&BTreeMap<String, Value>>,
+    local_t: f64,
+    clip_duration: f64,
+    w: u32,
+    h: u32,
+    doc_height: u32,
+) -> RgbaFrame {
     let mut layer = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
     let cfg = parse_caption_config(variables, track_defaults, w, h, doc_height);
     if cfg.text.trim().is_empty() {
@@ -397,8 +425,63 @@ pub fn render_adr095_caption(
         return layer;
     }
 
-    let eff_font = (cfg.font_size_px * scale).clamp(6.0, (h as f32 * 0.42).max(10.0));
+    let base_font = cfg.font_size_px.clamp(6.0, (h as f32 * 0.42).max(10.0));
+    let eff_font = (base_font * scale).clamp(6.0, (h as f32 * 0.42).max(10.0));
     let max_line_w = (w as f32 * 0.84).max(32.0);
+    let base_lines = wrap_caption_lines(&cfg.text, base_font, max_line_w);
+    if base_lines.is_empty() {
+        return layer;
+    }
+    let base_line_h = base_font * 1.26;
+    let base_block_h = (base_lines.len() as f32 - 1.0) * base_line_h + base_font;
+    let base_pad_y = (base_font * 0.28).max(3.0);
+    let base_box_h = (base_block_h + base_pad_y * 2.0).min((h as f32 - 2.0).max(1.0));
+
+    let (cx, mut cy) = match cfg.position {
+        CaptionPosition::Bottom => (w as f32 * 0.5, h as f32 * 0.82),
+        CaptionPosition::Center => (w as f32 * 0.5, h as f32 * 0.5),
+        CaptionPosition::Top => (
+            w as f32 * 0.5,
+            (h as f32 * 0.14).max(base_box_h * 0.5 + h as f32 * 0.04),
+        ),
+        CaptionPosition::Free { x_pct, y_pct } => {
+            ((x_pct / 100.0) * w as f32, (y_pct / 100.0) * h as f32)
+        }
+    };
+    cy += offset_y;
+
+    let fg_a = ((cfg.color[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+    let fg_col = [cfg.color[0], cfg.color[1], cfg.color[2], fg_a];
+    let bg_col = cfg.background.map(|bg| {
+        let pill_a = ((bg[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+        [bg[0], bg[1], bg[2], pill_a]
+    });
+
+    let (hl_col, hl_progress) =
+        resolve_karaoke_highlight(variables, track_defaults, local_t, clip_duration, opacity);
+
+    // Primary path: macOS native `CoreText` (`CTTypesetterSuggestLineBreak` word-boundary wrapping,
+    // geometric `Pop` scale without mid-animation re-wrap, and horizontal karaoke sweep highlight).
+    if let Ok(ct_rgba) = viva_apple_sys::coretext_render_caption_ex_rgba(
+        &cfg.text,
+        w,
+        h,
+        cx,
+        cy,
+        base_font,
+        scale,
+        fg_col,
+        hl_col,
+        hl_progress,
+        bg_col,
+    ) {
+        return RgbaFrame {
+            width: w,
+            height: h,
+            data: ct_rgba,
+        };
+    }
+
     let lines = wrap_caption_lines(&cfg.text, eff_font, max_line_w);
     if lines.is_empty() {
         return layer;
@@ -420,38 +503,6 @@ pub fn render_adr095_caption(
     let pad_y = (eff_font * 0.28).max(3.0);
     let box_w = (block_w + pad_x * 2.0).min((w as f32 - 2.0).max(1.0));
     let box_h = (block_h + pad_y * 2.0).min((h as f32 - 2.0).max(1.0));
-
-    let (cx, mut cy) = match cfg.position {
-        CaptionPosition::Bottom => (w as f32 * 0.5, h as f32 * 0.82),
-        CaptionPosition::Center => (w as f32 * 0.5, h as f32 * 0.5),
-        CaptionPosition::Top => (
-            w as f32 * 0.5,
-            (h as f32 * 0.14).max(box_h * 0.5 + h as f32 * 0.04),
-        ),
-        CaptionPosition::Free { x_pct, y_pct } => {
-            ((x_pct / 100.0) * w as f32, (y_pct / 100.0) * h as f32)
-        }
-    };
-    cy += offset_y;
-
-    let fg_a = ((cfg.color[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
-    let fg_col = [cfg.color[0], cfg.color[1], cfg.color[2], fg_a];
-    let bg_col = cfg.background.map(|bg| {
-        let pill_a = ((bg[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
-        [bg[0], bg[1], bg[2], pill_a]
-    });
-
-    // Primary path: macOS native `CoreText` (`PingFang SC` + system font cascade) vector typography
-    // rendering true anti-aliased Chinese/multilingual glyphs onto straight RGBA8.
-    if let Ok(ct_rgba) = viva_apple_sys::coretext_render_caption_rgba(
-        &cfg.text, w, h, cx, cy, eff_font, fg_col, bg_col,
-    ) {
-        return RgbaFrame {
-            width: w,
-            height: h,
-            data: ct_rgba,
-        };
-    }
 
     let box_x = (cx - box_w * 0.5).clamp(1.0, (w as f32 - box_w - 1.0).max(1.0));
     let box_y = (cy - box_h * 0.5).clamp(1.0, (h as f32 - box_h - 1.0).max(1.0));
@@ -500,6 +551,93 @@ pub fn render_adr095_caption(
     }
 
     layer
+}
+
+fn resolve_karaoke_highlight(
+    variables: &BTreeMap<String, Value>,
+    track_defaults: Option<&BTreeMap<String, Value>>,
+    local_t: f64,
+    clip_duration: f64,
+    opacity: f32,
+) -> (Option<[u8; 4]>, f32) {
+    let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(td) = track_defaults {
+        for (k, v) in td {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    for container_key in ["trackDefaults", "defaults", "captionStyle"] {
+        if let Some(obj) = variables.get(container_key).and_then(Value::as_object) {
+            for (k, v) in obj {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in variables {
+        if !matches!(k.as_str(), "trackDefaults" | "defaults" | "captionStyle") {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    let explicit_color = [
+        "highlightColor",
+        "highlight_color",
+        "activeColor",
+        "active_color",
+        "karaokeColor",
+        "karaoke_color",
+    ]
+    .iter()
+    .find_map(|k| {
+        merged
+            .get(*k)
+            .and_then(Value::as_str)
+            .and_then(parse_css_color)
+            .filter(|c| c[3] > 0)
+    });
+
+    let karaoke_flag = merged.get("karaoke").is_some_and(|v| match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x > 0.0),
+        Value::String(s) => {
+            let low = s.trim().to_ascii_lowercase();
+            !low.is_empty() && !matches!(low.as_str(), "false" | "0" | "off" | "none")
+        }
+        _ => false,
+    });
+
+    let mode_karaoke = ["mode", "highlightMode", "highlight_mode", "style"]
+        .iter()
+        .any(|k| {
+            merged.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "karaoke" | "word-highlight" | "word_highlight" | "highlight"
+                )
+            })
+        });
+
+    if !karaoke_flag && !mode_karaoke && explicit_color.is_none() {
+        return (None, 0.0);
+    }
+
+    let base_hl = explicit_color.unwrap_or([255, 224, 51, 255]);
+    let hl_a = ((base_hl[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+    let progress = merged
+        .get("highlightProgress")
+        .or_else(|| merged.get("highlight_progress"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0) as f32)
+        .unwrap_or_else(|| {
+            if clip_duration.is_finite() && clip_duration > 1e-6 {
+                (local_t / clip_duration).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            }
+        });
+
+    (Some([base_hl[0], base_hl[1], base_hl[2], hl_a]), progress)
 }
 
 fn char_advance(ch: char, font_px: f32) -> f32 {

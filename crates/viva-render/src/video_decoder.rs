@@ -1,9 +1,10 @@
 //! Real Video File Frame Decoder & Bounded 64-Frame LRU Cache.
 //!
 //! Decodes exact frames from on-disk video files (`.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`)
-//! via `ffmpeg` at computed `source_time` (accounting for `media_start`, `playback_rate`,
-//! and piecewise `SpeedCurve` integration + `reverse` playback), backed by a thread-safe
-//! bounded LRU cache.
+//! via macOS native `AVAssetImageGenerator` (with optional `ffmpeg` fallback for non-Apple
+//! containers such as `.webm`/`.mkv`) at computed `source_time` (accounting for `media_start`,
+//! `playback_rate`, and piecewise `SpeedCurve` integration + `reverse` playback), backed by a
+//! thread-safe bounded LRU cache keyed by source video frame index / PTS.
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -156,10 +157,16 @@ pub fn compute_video_source_time(clip: &Clip, media_start: f64, local_t: f64) ->
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VideoProbeTiming {
+    nominal_fps: f64,
+    duration_sec: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VideoFrameCacheKey {
     path: PathBuf,
-    time_ms: u64,
+    frame_pts_idx: u64,
     width: u32,
     height: u32,
 }
@@ -235,9 +242,11 @@ pub struct VideoCacheStats {
     pub misses: u64,
 }
 
-/// Thread-safe video frame decoder backed by `ffmpeg` and a bounded 64-frame LRU cache.
+/// Thread-safe video frame decoder backed by macOS `AVFoundation` (with optional `ffmpeg`
+/// fallback for non-Apple containers) and a bounded 64-frame source-PTS LRU cache.
 pub struct VideoFrameDecoder {
     cache: Mutex<VideoLruCache>,
+    probe_cache: Mutex<HashMap<PathBuf, Option<VideoProbeTiming>>>,
 }
 
 impl Default for VideoFrameDecoder {
@@ -254,6 +263,7 @@ impl VideoFrameDecoder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             cache: Mutex::new(VideoLruCache::new(capacity)),
+            probe_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -269,9 +279,54 @@ impl VideoFrameDecoder {
 
     pub fn clear_cache(&self) {
         self.cache.lock().clear();
+        self.probe_cache.lock().clear();
     }
 
-    /// Decodes a single RGBA8 frame at `source_time_sec` scaled to `width × height`.
+    /// Probes and caches `(nominal_fps, duration_sec)` for `path` via macOS `AVURLAsset`.
+    pub fn probe_media_timing(&self, path: &Path) -> Option<(f64, f64)> {
+        self.cached_probe_timing(path)
+            .map(|t| (t.nominal_fps, t.duration_sec))
+    }
+
+    fn cached_probe_timing(&self, path: &Path) -> Option<VideoProbeTiming> {
+        if let Some(hit) = self.probe_cache.lock().get(path).copied() {
+            return hit;
+        }
+        let probed = viva_apple_sys::probe_media_file(path)
+            .ok()
+            .and_then(|info| {
+                let fps = if info.nominal_fps.is_finite()
+                    && info.nominal_fps >= 1.0
+                    && info.nominal_fps <= 240.0
+                {
+                    info.nominal_fps
+                } else {
+                    30.0
+                };
+                let dur = if info.duration_sec.is_finite() && info.duration_sec > 0.0 {
+                    info.duration_sec
+                } else {
+                    0.0
+                };
+                if info.has_video || dur > 0.0 {
+                    Some(VideoProbeTiming {
+                        nominal_fps: fps,
+                        duration_sec: dur,
+                    })
+                } else {
+                    None
+                }
+            });
+        let mut cache = self.probe_cache.lock();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), probed);
+        probed
+    }
+
+    /// Decodes a single RGBA8 frame at `source_time_sec` scaled to `width × height`,
+    /// quantizing cache lookups by source video frame index / PTS (`floor(t * nominal_fps)`).
     pub fn decode_frame(
         &self,
         path: &Path,
@@ -279,14 +334,33 @@ impl VideoFrameDecoder {
         width: u32,
         height: u32,
     ) -> Result<RgbaFrame> {
-        let clamped_t = if source_time_sec.is_finite() {
+        let mut clamped_t = if source_time_sec.is_finite() {
             source_time_sec.max(0.0)
         } else {
             0.0
         };
+
+        let (frame_pts_idx, decode_t) = if let Some(timing) = self.cached_probe_timing(path) {
+            if timing.duration_sec > 0.0 {
+                let max_t = (timing.duration_sec - 0.5 / timing.nominal_fps).max(0.0);
+                clamped_t = clamped_t.min(max_t);
+            }
+            let idx = ((clamped_t * timing.nominal_fps) + 1e-6).floor().max(0.0) as u64;
+            let canonical_t = (idx as f64) / timing.nominal_fps;
+            let safe_t = if timing.duration_sec > 0.0 {
+                canonical_t.min((timing.duration_sec - 1e-4).max(0.0))
+            } else {
+                canonical_t
+            };
+            (idx, safe_t)
+        } else {
+            let idx = (clamped_t * 1000.0).round().max(0.0) as u64;
+            (idx, clamped_t)
+        };
+
         let key = VideoFrameCacheKey {
             path: path.to_path_buf(),
-            time_ms: (clamped_t * 1000.0).round() as u64,
+            frame_pts_idx,
             width,
             height,
         };
@@ -295,10 +369,36 @@ impl VideoFrameDecoder {
             return Ok(hit);
         }
 
-        let frame = decode_frame_avfoundation_or_ffmpeg(path, clamped_t, width, height)?;
+        let frame = decode_frame_avfoundation_or_ffmpeg(path, decode_t, width, height)?;
         self.cache.lock().insert(key, frame.clone());
         Ok(frame)
     }
+}
+
+fn decode_frame_avfoundation_once(
+    path: &Path,
+    source_time_sec: f64,
+    width: u32,
+    height: u32,
+) -> Result<RgbaFrame> {
+    let decoded = viva_apple_sys::decode_video_frame_rgba(path, source_time_sec, width, height)?;
+    if decoded.width == width && decoded.height == height {
+        return Ok(RgbaFrame {
+            width,
+            height,
+            data: decoded.rgba,
+        });
+    }
+    let buf = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba)
+        .ok_or_else(|| anyhow::anyhow!("Invalid decoded RGBA buffer dimensions"))?;
+    let resized = image::DynamicImage::ImageRgba8(buf)
+        .resize_exact(width, height, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    Ok(RgbaFrame {
+        width,
+        height,
+        data: resized.into_raw(),
+    })
 }
 
 fn decode_frame_avfoundation_or_ffmpeg(
@@ -313,26 +413,21 @@ fn decode_frame_avfoundation_or_ffmpeg(
         .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v"))
         .unwrap_or(false);
 
-    if is_native_qt
-        && let Ok(decoded) =
-            viva_apple_sys::decode_video_frame_rgba(path, source_time_sec, width, height)
-    {
-        if decoded.width == width && decoded.height == height {
-            return Ok(RgbaFrame {
-                width,
-                height,
-                data: decoded.rgba,
-            });
+    if is_native_qt {
+        if let Ok(frame) = decode_frame_avfoundation_once(path, source_time_sec, width, height) {
+            return Ok(frame);
         }
-        if let Some(buf) = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba) {
-            let resized = image::DynamicImage::ImageRgba8(buf)
-                .resize_exact(width, height, image::imageops::FilterType::Triangle)
-                .to_rgba8();
-            return Ok(RgbaFrame {
-                width,
-                height,
-                data: resized.into_raw(),
-            });
+        // Native EOF backoff retries before ever touching ffmpeg
+        if source_time_sec > 0.0 {
+            for backoff in [0.05_f64, 0.25_f64] {
+                let retry_t = (source_time_sec - backoff).max(0.0);
+                if let Ok(frame) = decode_frame_avfoundation_once(path, retry_t, width, height) {
+                    return Ok(frame);
+                }
+            }
+            if let Ok(frame) = decode_frame_avfoundation_once(path, 0.0, width, height) {
+                return Ok(frame);
+            }
         }
     }
 

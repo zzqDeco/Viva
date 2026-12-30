@@ -4220,6 +4220,18 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
     let preserveAlpha: Bool
     let pixelAttrs: [String: Any]
 
+    private let stateLock = NSLock()
+    private let audioQueue = DispatchQueue(label: "viva.apple.assetwriter.audio")
+    private let audioDoneSem = DispatchSemaphore(value: 0)
+    private var audioPcm: [Float] = []
+    private var audioBaseSampleFrame: Int64 = 0
+    private var audioFrameCursor: Int = 0
+    private var audioTotalFrames: Int = 0
+    private var audioPumpStarted: Bool = false
+    private var audioFinished: Bool = false
+    private var audioError: String? = nil
+    private var cancelled: Bool = false
+
     init(
         outputUrl: URL,
         codecId: Int32,
@@ -4476,13 +4488,131 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
     }
 
     func appendAudioF32(_ pcmPtr: UnsafePointer<Float>, floatCount: Int, startSampleFrame: Int64) throws {
-        guard let aInput = audioInput, let fd = audioFormatDesc else { return }
+        guard let aInput = audioInput, audioFormatDesc != nil else { return }
         let frameCount = floatCount / 2
         guard frameCount > 0 else { return }
-        guard waitReady(aInput) else {
-            throw NSError(domain: "VivaAssetWriter", code: -20, userInfo: [
-                NSLocalizedDescriptionKey: writer.error?.localizedDescription ?? "audio_input_not_ready"
-            ])
+
+        // Copy full interleaved stereo f32 PCM and drive `audioInput` on a dedicated serial
+        // `DispatchQueue` via `requestMediaDataWhenReady(on:)`. This prevents Apple `AVAssetWriter`
+        // two-track interleaving deadlocks past ~1.2s where `videoInput.isReadyForMoreMediaData`
+        // pauses waiting for `audioInput` to supply the next audio chunk.
+        let copyBuf = Array(UnsafeBufferPointer(start: pcmPtr, count: frameCount * 2))
+
+        stateLock.lock()
+        let alreadyStarted = audioPumpStarted
+        if !alreadyStarted {
+            audioPcm = copyBuf
+            audioBaseSampleFrame = startSampleFrame
+            audioFrameCursor = 0
+            audioTotalFrames = frameCount
+            audioPumpStarted = true
+        }
+        stateLock.unlock()
+
+        if !alreadyStarted {
+            aInput.requestMediaDataWhenReady(on: audioQueue) { [weak self] in
+                self?.pumpAudioChunks()
+            }
+            return
+        }
+
+        // Legacy incremental append path (if a caller ever appends audio chunks sequentially)
+        try appendSingleAudioChunk(
+            copyBuf,
+            offsetFrames: 0,
+            frameCount: frameCount,
+            ptsSampleFrame: startSampleFrame
+        )
+    }
+
+    private func completeAudioPump(errorMessage: String?, markInputFinished: Bool) {
+        stateLock.lock()
+        if audioFinished {
+            stateLock.unlock()
+            return
+        }
+        audioFinished = true
+        if let err = errorMessage, audioError == nil {
+            audioError = err
+        }
+        stateLock.unlock()
+
+        if markInputFinished {
+            audioInput?.markAsFinished()
+        }
+        audioDoneSem.signal()
+    }
+
+    private func pumpAudioChunks() {
+        guard let aInput = audioInput else {
+            completeAudioPump(errorMessage: nil, markInputFinished: false)
+            return
+        }
+        let chunkFrames = 4096
+
+        while aInput.isReadyForMoreMediaData {
+            stateLock.lock()
+            let isDone = audioFinished || cancelled
+            let cur = audioFrameCursor
+            let total = audioTotalFrames
+            let basePts = audioBaseSampleFrame
+            stateLock.unlock()
+
+            if isDone {
+                completeAudioPump(errorMessage: nil, markInputFinished: false)
+                return
+            }
+            if writer.status != .writing {
+                completeAudioPump(
+                    errorMessage: writer.error?.localizedDescription ?? "writer_stopped_during_audio",
+                    markInputFinished: false
+                )
+                return
+            }
+            if cur >= total {
+                completeAudioPump(errorMessage: nil, markInputFinished: true)
+                return
+            }
+
+            let count = min(chunkFrames, total - cur)
+            do {
+                try appendSingleAudioChunk(
+                    audioPcm,
+                    offsetFrames: cur,
+                    frameCount: count,
+                    ptsSampleFrame: basePts + Int64(cur)
+                )
+            } catch {
+                completeAudioPump(errorMessage: error.localizedDescription, markInputFinished: false)
+                return
+            }
+
+            stateLock.lock()
+            audioFrameCursor = cur + count
+            let reachedEnd = audioFrameCursor >= audioTotalFrames
+            stateLock.unlock()
+
+            if reachedEnd {
+                completeAudioPump(errorMessage: nil, markInputFinished: true)
+                return
+            }
+        }
+    }
+
+    private func appendSingleAudioChunk(
+        _ pcm: [Float],
+        offsetFrames: Int,
+        frameCount: Int,
+        ptsSampleFrame: Int64
+    ) throws {
+        guard let aInput = audioInput, let fd = audioFormatDesc else { return }
+        guard frameCount > 0 else { return }
+        if !aInput.isReadyForMoreMediaData {
+            guard waitReady(aInput) else {
+                throw NSError(domain: "VivaAssetWriter", code: -20, userInfo: [
+                    NSLocalizedDescriptionKey: writer.error?.localizedDescription ?? "audio_input_not_ready"
+                ])
+            }
         }
 
         let byteLen = frameCount * 2 * MemoryLayout<Float>.size
@@ -4503,12 +4633,15 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
                 NSLocalizedDescriptionKey: "audio_block_buffer_create_failed_\(allocStatus)"
             ])
         }
-        let copyStatus = CMBlockBufferReplaceDataBytes(
-            with: pcmPtr,
-            blockBuffer: bb,
-            offsetIntoDestination: 0,
-            dataLength: byteLen
-        )
+        let copyStatus = pcm.withUnsafeBufferPointer { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base.advanced(by: offsetFrames * 2),
+                blockBuffer: bb,
+                offsetIntoDestination: 0,
+                dataLength: byteLen
+            )
+        }
         guard copyStatus == kCMBlockBufferNoErr else {
             throw NSError(domain: "VivaAssetWriter", code: -22, userInfo: [
                 NSLocalizedDescriptionKey: "audio_block_buffer_copy_failed_\(copyStatus)"
@@ -4516,7 +4649,7 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
         }
 
         var sb: CMSampleBuffer? = nil
-        let pts = CMTime(value: CMTimeValue(startSampleFrame), timescale: 48000)
+        let pts = CMTime(value: CMTimeValue(ptsSampleFrame), timescale: 48000)
         let sbStatus = CMAudioSampleBufferCreateWithPacketDescriptions(
             allocator: kCFAllocatorDefault,
             dataBuffer: bb,
@@ -4542,8 +4675,35 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
     }
 
     func finish() throws {
+        // Mark video finished FIRST so AVAssetWriter can drain any remaining buffered audio chunks.
         videoInput.markAsFinished()
-        audioInput?.markAsFinished()
+
+        if let aInput = audioInput {
+            stateLock.lock()
+            let started = audioPumpStarted
+            stateLock.unlock()
+
+            if started {
+                if audioDoneSem.wait(timeout: .now() + 60.0) == .timedOut {
+                    cancel()
+                    throw NSError(domain: "VivaAssetWriter", code: -29, userInfo: [
+                        NSLocalizedDescriptionKey: "asset_writer_audio_drain_timeout"
+                    ])
+                }
+                stateLock.lock()
+                let aErr = audioError
+                stateLock.unlock()
+                if let errMsg = aErr {
+                    writer.cancelWriting()
+                    throw NSError(domain: "VivaAssetWriter", code: -28, userInfo: [
+                        NSLocalizedDescriptionKey: errMsg
+                    ])
+                }
+            } else {
+                aInput.markAsFinished()
+            }
+        }
+
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting {
             sem.signal()
@@ -4562,7 +4722,11 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
     }
 
     func cancel() {
+        stateLock.lock()
+        cancelled = true
+        stateLock.unlock()
         writer.cancelWriting()
+        completeAudioPump(errorMessage: nil, markInputFinished: false)
     }
 }
 

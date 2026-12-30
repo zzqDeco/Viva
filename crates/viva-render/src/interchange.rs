@@ -1,21 +1,17 @@
-//! Hardware VideoToolbox MP4/MOV/WAV/PNG/SRT/VTT Exporter & Editable NLE Project Interchange
-//! (`Final Cut Pro FCPXML 1.11`, `Adobe Premiere Pro / FCP7 xmeml v5`,
-//! `DaVinci Resolve OpenTimelineIO`, `Jianying Pro Draft`).
+//! Native macOS `AVAssetWriter` / `VideoToolbox` MP4/MOV/ProRes 4444 Alpha/WAV/PNG/SRT/VTT
+//! Exporter (zero runtime `ffmpeg`) & Editable NLE Project Interchange (`Final Cut Pro FCPXML 1.11`,
+//! `Adobe Premiere Pro / FCP7 xmeml v5`, `DaVinci Resolve OpenTimelineIO`, `Jianying Pro Draft`).
 
-use crate::audio_mixer::{mix_timeline_audio, render_timeline_audio_wav, write_wav_pcm16_stereo};
+use crate::audio_mixer::{mix_timeline_audio, render_timeline_audio_wav};
 use crate::compositor::{CompositorOptions, RouteCCompositor, save_frame_png};
-use crate::video_decoder::integrate_speed_curve;
-use anyhow::{Context, Result, bail};
+use crate::video_decoder::{integrate_speed_curve, resolve_media_path};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use viva_apple_sys::{NativeVideoCodec, encode_video_avassetwriter, probe_media_file};
 use viva_timeline::{Clip, ClipKind, TimelineDocument, TransitionItem};
-
-static TEMP_MUX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,7 +124,10 @@ pub fn export_sequence_with_options(
             return export_subtitles(doc, format, destination);
         }
         ExportFormat::Fcpxml => {
-            fs::write(destination, render_fcpxml_1_11(doc, &mut warnings))?;
+            fs::write(
+                destination,
+                render_fcpxml_1_11(doc, project_root, &mut warnings),
+            )?;
         }
         ExportFormat::PremiereXml => {
             fs::write(
@@ -144,7 +143,7 @@ pub fn export_sequence_with_options(
         }
         ExportFormat::Jianying => {
             fs::create_dir_all(destination)?;
-            let content = render_jianying_draft_json(doc, &mut warnings)?;
+            let content = render_jianying_draft_json(doc, project_root, &mut warnings)?;
             fs::write(destination.join("draft_content.json"), content)?;
             let meta = serde_json::json!({
                 "draft_id": bundle_hash,
@@ -159,7 +158,14 @@ pub fn export_sequence_with_options(
             )?;
         }
         ExportFormat::Mp4 | ExportFormat::Mov => {
-            encode_video_videotoolbox(compositor, doc, destination, project_root, burn_subtitles)?;
+            encode_video_videotoolbox(
+                compositor,
+                doc,
+                format,
+                destination,
+                project_root,
+                burn_subtitles,
+            )?;
         }
         ExportFormat::MovAlpha => {
             return export_transparent_mov(
@@ -215,8 +221,18 @@ pub fn export_subtitles(
     })
 }
 
-/// Exports `doc` as a transparent-alpha Apple ProRes 4444 (`.mov`, `yuva444p10le`) video with
-/// configurable straight or premultiplied alpha and ADR-095 subtitle burn-in control.
+fn flatten_stereo_48k(samples: &[[f32; 2]]) -> Vec<f32> {
+    let mut flat = Vec::with_capacity(samples.len().saturating_mul(2));
+    for &[l, r] in samples {
+        flat.push(l.clamp(-1.0, 1.0));
+        flat.push(r.clamp(-1.0, 1.0));
+    }
+    flat
+}
+
+/// Exports `doc` as a transparent-alpha Apple ProRes 4444 (`.mov`) video using 100% native macOS
+/// `AVAssetWriter` (`NativeVideoCodec::ProRes4444Alpha`, zero `ffmpeg`), honoring straight vs
+/// premultiplied alpha and ADR-095 subtitle burn-in control.
 pub fn export_transparent_mov(
     compositor: &RouteCCompositor,
     doc: &TimelineDocument,
@@ -235,84 +251,11 @@ pub fn export_transparent_mov(
     let total_frames = ((doc.duration * fps as f64).ceil() as usize).max(1);
 
     let audio_mix = mix_timeline_audio(doc, project_root)?;
-    let temp_wav_guard = if audio_mix.active_clips_mixed > 0 {
-        let seq = TEMP_MUX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let wav_path = std::env::temp_dir().join(format!(
-            "viva-render-alpha-mux-{}-{seq}.wav",
-            std::process::id()
-        ));
-        write_wav_pcm16_stereo(&wav_path, &audio_mix.samples, audio_mix.sample_rate)?;
-        Some(TempFileGuard(wav_path))
+    let stereo_f32 = if audio_mix.active_clips_mixed > 0 {
+        flatten_stereo_48k(&audio_mix.samples)
     } else {
-        None
+        Vec::new()
     };
-
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        &format!("{w}x{h}"),
-        "-r",
-        &fps.to_string(),
-        "-i",
-        "-",
-    ]);
-
-    if let Some(ref wav_guard) = temp_wav_guard {
-        cmd.arg("-i").arg(&wav_guard.0);
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "prores_ks",
-            "-profile:v",
-            "4444",
-            "-vendor",
-            "apl0",
-            "-alpha_bits",
-            "16",
-            "-pix_fmt",
-            "yuva444p10le",
-            "-c:a",
-            "pcm_s16le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-        ]);
-    } else {
-        cmd.args([
-            "-c:v",
-            "prores_ks",
-            "-profile:v",
-            "4444",
-            "-vendor",
-            "apl0",
-            "-alpha_bits",
-            "16",
-            "-pix_fmt",
-            "yuva444p10le",
-            "-movflags",
-            "+faststart",
-        ]);
-    }
-
-    let mut child = cmd
-        .arg(output_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Failed to spawn ProRes 4444 alpha encoder via ffmpeg")?;
 
     let opts = CompositorOptions {
         width: w,
@@ -321,24 +264,23 @@ pub fn export_transparent_mov(
         project_root: project_root.map(Path::to_path_buf),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        for frame_idx in 0..total_frames {
+    encode_video_avassetwriter(
+        output_path,
+        NativeVideoCodec::ProRes4444Alpha,
+        w,
+        h,
+        fps,
+        total_frames,
+        &stereo_f32,
+        &mut |frame_idx| {
             let t = frame_idx as f64 / fps as f64;
             let mut rgba = compositor.render_frame_ext(doc, t, &opts, burn_subtitles, true);
             if alpha_mode == AlphaExportMode::Premultiplied {
                 premultiply_rgba_in_place(&mut rgba.data);
             }
-            stdin.write_all(&rgba.data)?;
-        }
-    }
-
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "ProRes 4444 alpha MOV export failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+            rgba.data
+        },
+    )?;
 
     Ok(ExportOutcome {
         format: ExportFormat::MovAlpha,
@@ -385,12 +327,22 @@ pub fn export_audio_wav(
 
 /// Exports `doc` as an Adobe Premiere Pro / Final Cut Pro 7 `<xmeml version="5">` XML file.
 pub fn export_premiere_xml(doc: &TimelineDocument, destination: &Path) -> Result<ExportOutcome> {
+    export_premiere_xml_with_root(doc, destination, None)
+}
+
+/// Like [`export_premiere_xml`], resolving `@project/...` media paths relative to `project_root`
+/// and probing on-disk source durations via `AVURLAsset`.
+pub fn export_premiere_xml_with_root(
+    doc: &TimelineDocument,
+    destination: &Path,
+    project_root: Option<&Path>,
+) -> Result<ExportOutcome> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
     let bundle_hash = doc.seal_bundle_hash();
     let mut warnings = Vec::new();
-    let xml = render_premiere_xmeml(doc, None, &mut warnings);
+    let xml = render_premiere_xmeml(doc, project_root, &mut warnings);
     fs::write(destination, xml)?;
     Ok(ExportOutcome {
         format: ExportFormat::PremiereXml,
@@ -400,17 +352,10 @@ pub fn export_premiere_xml(doc: &TimelineDocument, destination: &Path) -> Result
     })
 }
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 fn encode_video_videotoolbox(
     compositor: &RouteCCompositor,
     doc: &TimelineDocument,
+    format: ExportFormat,
     destination: &Path,
     project_root: Option<&Path>,
     burn_subtitles: bool,
@@ -420,74 +365,28 @@ fn encode_video_videotoolbox(
     let fps = doc.fps.max(1);
     let total_frames = ((doc.duration * fps as f64).ceil() as usize).max(1);
 
-    // Pre-mix 48kHz stereo audio track so .mp4 / .mov exports include full multi-track audio
+    // Pre-mix 48kHz stereo audio track directly into interleaved f32 (zero temp WAV, zero ffmpeg!)
     let audio_mix = mix_timeline_audio(doc, project_root)?;
-    let temp_wav_guard = if audio_mix.active_clips_mixed > 0 {
-        let seq = TEMP_MUX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let wav_path =
-            std::env::temp_dir().join(format!("viva-render-mux-{}-{seq}.wav", std::process::id()));
-        write_wav_pcm16_stereo(&wav_path, &audio_mix.samples, audio_mix.sample_rate)?;
-        Some(TempFileGuard(wav_path))
+    let stereo_f32 = if audio_mix.active_clips_mixed > 0 {
+        flatten_stereo_48k(&audio_mix.samples)
     } else {
-        None
+        Vec::new()
     };
 
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        &format!("{w}x{h}"),
-        "-r",
-        &fps.to_string(),
-        "-i",
-        "-",
-    ]);
-
-    if let Some(ref wav_guard) = temp_wav_guard {
-        cmd.arg("-i").arg(&wav_guard.0);
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "8M",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-shortest",
-        ]);
-    } else {
-        cmd.args([
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "8M",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-    }
-
-    let mut child = cmd
-        .arg(destination)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Failed to spawn VideoToolbox hardware encoder via ffmpeg")?;
+    let codec = match format {
+        ExportFormat::Mov => NativeVideoCodec::ProRes422,
+        _ => {
+            if destination
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+            {
+                NativeVideoCodec::ProRes422
+            } else {
+                NativeVideoCodec::H264
+            }
+        }
+    };
 
     let opts = CompositorOptions {
         width: w,
@@ -496,22 +395,21 @@ fn encode_video_videotoolbox(
         project_root: project_root.map(Path::to_path_buf),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        for frame_idx in 0..total_frames {
+    encode_video_avassetwriter(
+        destination,
+        codec,
+        w,
+        h,
+        fps,
+        total_frames,
+        &stereo_f32,
+        &mut |frame_idx| {
             let t = frame_idx as f64 / fps as f64;
-            let rgba = compositor.render_frame_ext(doc, t, &opts, burn_subtitles, false);
-            stdin.write_all(&rgba.data)?;
-        }
-    }
-
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "VideoToolbox export failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(())
+            compositor
+                .render_frame_ext(doc, t, &opts, burn_subtitles, false)
+                .data
+        },
+    )
 }
 
 fn extract_caption_entries(doc: &TimelineDocument) -> Vec<(f64, f64, String)> {
@@ -593,50 +491,586 @@ fn fmt_srt_time(sec: f64) -> String {
     format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
-fn render_fcpxml_1_11(doc: &TimelineDocument, warnings: &mut Vec<String>) -> String {
-    let fps = doc.fps.max(1);
-    let dur_frames = (doc.duration * fps as f64).round() as i64;
-    let mut spine = String::new();
+fn resolve_interchange_path(src: &str, project_root: Option<&Path>) -> String {
+    if let Some(rel) = src.strip_prefix("@project/") {
+        return project_root
+            .map(|r| r.join(rel).to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.to_string());
+    }
+    if let Some(resolved) = resolve_media_path(src, project_root) {
+        return resolved.to_string_lossy().into_owned();
+    }
+    src.to_string()
+}
 
-    for track in &doc.tracks {
+fn to_fcpxml_file_url(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    encoded.push_str("file://");
+    if !normalized.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in normalized.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*byte as char);
+            }
+            other => {
+                encoded.push_str(&format!("%{other:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
+fn fmt_fcpxml_time(frames: i64, fps: u32) -> String {
+    if frames == 0 {
+        "0s".to_string()
+    } else {
+        format!("{frames}/{fps}s")
+    }
+}
+
+fn component_display_text(
+    variables: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<String> {
+    for key in ["text", "title", "headline", "heading", "subtitle"] {
+        if let Some(s) = variables
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn infer_fcpxml_audio_role(track_id: &str, track_name: &str) -> &'static str {
+    let combined = format!(
+        "{} {}",
+        track_id.to_ascii_lowercase(),
+        track_name.to_ascii_lowercase()
+    );
+    if combined.contains("bgm") || combined.contains("music") || combined.contains("score") {
+        "music"
+    } else if combined.contains("sfx") || combined.contains("effect") || combined.contains("foley")
+    {
+        "effects"
+    } else {
+        "dialogue"
+    }
+}
+
+fn render_fcpxml_1_11(
+    doc: &TimelineDocument,
+    project_root: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> String {
+    let fps = doc.fps.max(1);
+    let fps_f = fps as f64;
+    let seq_dur_frames = (doc.duration * fps_f).round().max(1.0) as i64;
+
+    // 1. Choose primary spine track first so its assets receive the earliest resource IDs (`r2`, ...).
+    let primary_track_idx: Option<usize> = doc
+        .main_magnet_track_id
+        .as_deref()
+        .and_then(|mid| doc.tracks.iter().position(|t| t.id == mid))
+        .or_else(|| {
+            doc.tracks.iter().rposition(|t| {
+                t.clips.iter().any(|c| {
+                    !c.disabled && matches!(c.kind, ClipKind::Video { .. } | ClipKind::Image { .. })
+                })
+            })
+        });
+
+    // 2. Deduplicate all referenced media files into DTD-valid `<resources><asset .../>` entries.
+    struct FcpxmlAssetEntry {
+        id: String,
+        name: String,
+        src_url: String,
+        dur_frames: i64,
+        has_video: bool,
+        has_audio: bool,
+        is_still: bool,
+        audio_channels: u32,
+        audio_rate: u32,
+    }
+
+    let mut asset_map: HashMap<String, usize> = HashMap::new();
+    let mut assets: Vec<FcpxmlAssetEntry> = Vec::new();
+    let mut next_res_idx = 2usize; // r1 is <format id="r1">
+
+    let mut register_asset = |src: &str,
+                              clip: &Clip,
+                              media_start: f64,
+                              want_video: bool,
+                              want_audio: bool,
+                              is_still: bool|
+     -> String {
+        let resolved_str = resolve_interchange_path(src, project_root);
+        let fallback_dur_f = if is_still {
+            0
+        } else {
+            ((media_start.max(0.0) + clip_consumed_source_duration(clip)) * fps_f)
+                .round()
+                .max(1.0) as i64
+        };
+
+        if let Some(&idx) = asset_map.get(&resolved_str) {
+            let entry = &mut assets[idx];
+            entry.has_video |= want_video;
+            entry.has_audio |= want_audio;
+            if !entry.is_still {
+                entry.dur_frames = entry.dur_frames.max(fallback_dur_f);
+            }
+            return entry.id.clone();
+        }
+
+        let id = format!("r{next_res_idx}");
+        next_res_idx += 1;
+
+        let mut dur_frames = fallback_dur_f;
+        let mut has_video = want_video;
+        let mut has_audio = want_audio;
+        let mut audio_channels = 2u32;
+        let mut audio_rate = 48_000u32;
+
+        let p = Path::new(&resolved_str);
+        if !is_still
+            && p.exists()
+            && let Ok(info) = probe_media_file(p)
+        {
+            if info.duration_sec.is_finite() && info.duration_sec > 0.0 {
+                let probed_f = (info.duration_sec * fps_f).round().max(1.0) as i64;
+                dur_frames = dur_frames.max(probed_f);
+            }
+            has_video = has_video || info.has_video;
+            has_audio = has_audio || info.has_audio;
+            if info.audio_channels > 0 {
+                audio_channels = info.audio_channels;
+            }
+            if info.audio_sample_rate >= 8_000.0 {
+                audio_rate = info.audio_sample_rate.round() as u32;
+            }
+        }
+
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&resolved_str)
+            .to_string();
+        let src_url = to_fcpxml_file_url(&resolved_str);
+
+        let idx = assets.len();
+        assets.push(FcpxmlAssetEntry {
+            id: id.clone(),
+            name,
+            src_url,
+            dur_frames,
+            has_video,
+            has_audio,
+            is_still,
+            audio_channels,
+            audio_rate,
+        });
+        asset_map.insert(resolved_str, idx);
+        id
+    };
+
+    // Pre-register every media asset across all tracks (primary spine track first so main video gets r2)
+    let mut has_titles = false;
+    let mut clip_asset_refs: HashMap<String, String> = HashMap::new();
+    let mut track_order: Vec<usize> = Vec::with_capacity(doc.tracks.len());
+    if let Some(p_idx) = primary_track_idx {
+        track_order.push(p_idx);
+    }
+    for idx in (0..doc.tracks.len()).rev() {
+        if Some(idx) != primary_track_idx {
+            track_order.push(idx);
+        }
+    }
+    for t_idx in track_order {
+        let track = &doc.tracks[t_idx];
         for clip in &track.clips {
-            let offset_f = (clip.start * fps as f64).round() as i64;
-            let dur_f = (clip.duration * fps as f64).round() as i64;
+            if clip.disabled {
+                continue;
+            }
             match &clip.kind {
                 ClipKind::Video {
-                    src, media_start, ..
+                    src,
+                    media_start,
+                    muted,
                 } => {
-                    let start_f = (media_start * fps as f64).round() as i64;
-                    spine.push_str(&format!(
-                        "            <asset-clip name=\"{}\" offset=\"{}/{fps}s\" start=\"{}/{fps}s\" duration=\"{}/{fps}s\" src=\"{}\"/>\n",
-                        xml_escape(clip.label.as_deref().unwrap_or(&clip.id)),
-                        offset_f,
-                        start_f,
-                        dur_f,
-                        xml_escape(src)
-                    ));
+                    let aid = register_asset(src, clip, *media_start, true, !*muted, false);
+                    clip_asset_refs.insert(clip.id.clone(), aid);
                 }
-                ClipKind::Component {
-                    composition_src, ..
-                } => {
-                    warnings.push(format!(
-                        "prerendered: component clip '{}' ({composition_src}) mapped to Gap/Title placeholder in FCPXML",
-                        clip.id
-                    ));
+                ClipKind::Image { src } => {
+                    let aid = register_asset(src, clip, 0.0, true, false, true);
+                    clip_asset_refs.insert(clip.id.clone(), aid);
                 }
-                _ => {}
+                ClipKind::Audio { src, media_start } => {
+                    let aid = register_asset(src, clip, *media_start, false, true, false);
+                    clip_asset_refs.insert(clip.id.clone(), aid);
+                }
+                ClipKind::Component { .. } => {
+                    has_titles = true;
+                }
             }
         }
     }
 
+    let title_fx_id = if has_titles {
+        let id = format!("r{next_res_idx}");
+        next_res_idx += 1;
+        Some(id)
+    } else {
+        None
+    };
+
+    let mut transition_fx_ids: HashMap<String, (String, &'static str)> = HashMap::new();
+    for tr in &doc.transitions {
+        if !transition_fx_ids.contains_key(&tr.transition_type) {
+            let id = format!("r{next_res_idx}");
+            next_res_idx += 1;
+            let (fx_name, _, _) = map_xmeml_video_transition(&tr.transition_type);
+            transition_fx_ids.insert(tr.transition_type.clone(), (id, fx_name));
+        }
+    }
+
+    // 3. Build primary spine nodes (each can hold attached lane clips & markers!)
+    struct SpineItem {
+        clip_id: Option<String>,
+        offset_f: i64,
+        start_f: i64,
+        dur_f: i64,
+        open_tag: String,
+        close_tag: &'static str,
+        attachments: Vec<String>,
+    }
+
+    let mut spine_items: Vec<SpineItem> = Vec::new();
+    if let Some(p_idx) = primary_track_idx {
+        let p_track = &doc.tracks[p_idx];
+        let mut sorted_clips: Vec<&Clip> = p_track.clips.iter().filter(|c| !c.disabled).collect();
+        sorted_clips.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut cursor_f = 0i64;
+        for clip in sorted_clips {
+            let clip_offset_f = (clip.start * fps_f).round().max(0.0) as i64;
+            let clip_dur_f = (clip.duration * fps_f).round().max(1.0) as i64;
+
+            if clip_offset_f > cursor_f {
+                let gap_f = clip_offset_f - cursor_f;
+                spine_items.push(SpineItem {
+                    clip_id: None,
+                    offset_f: cursor_f,
+                    start_f: 0,
+                    dur_f: gap_f,
+                    open_tag: format!(
+                        "            <gap name=\"Gap\" offset=\"{}\" start=\"0s\" duration=\"{}\">",
+                        fmt_fcpxml_time(cursor_f, fps),
+                        fmt_fcpxml_time(gap_f, fps),
+                    ),
+                    close_tag: "            </gap>\n",
+                    attachments: Vec::new(),
+                });
+            }
+
+            let name = xml_escape(clip.label.as_deref().unwrap_or(&clip.id));
+            match &clip.kind {
+                ClipKind::Video { media_start, .. } => {
+                    let start_f = (media_start.max(0.0) * fps_f).round() as i64;
+                    let ref_id = clip_asset_refs
+                        .get(&clip.id)
+                        .map(String::as_str)
+                        .unwrap_or("r1");
+                    spine_items.push(SpineItem {
+                        clip_id: Some(clip.id.clone()),
+                        offset_f: clip_offset_f,
+                        start_f,
+                        dur_f: clip_dur_f,
+                        open_tag: format!(
+                            "            <asset-clip ref=\"{ref_id}\" name=\"{name}\" offset=\"{}\" start=\"{}\" duration=\"{}\" format=\"r1\">",
+                            fmt_fcpxml_time(clip_offset_f, fps),
+                            fmt_fcpxml_time(start_f, fps),
+                            fmt_fcpxml_time(clip_dur_f, fps),
+                        ),
+                        close_tag: "            </asset-clip>\n",
+                        attachments: Vec::new(),
+                    });
+                    cursor_f = cursor_f.max(clip_offset_f + clip_dur_f);
+                }
+                ClipKind::Image { .. } => {
+                    let ref_id = clip_asset_refs
+                        .get(&clip.id)
+                        .map(String::as_str)
+                        .unwrap_or("r1");
+                    spine_items.push(SpineItem {
+                        clip_id: Some(clip.id.clone()),
+                        offset_f: clip_offset_f,
+                        start_f: 0,
+                        dur_f: clip_dur_f,
+                        open_tag: format!(
+                            "            <video ref=\"{ref_id}\" name=\"{name}\" offset=\"{}\" start=\"0s\" duration=\"{}\">",
+                            fmt_fcpxml_time(clip_offset_f, fps),
+                            fmt_fcpxml_time(clip_dur_f, fps),
+                        ),
+                        close_tag: "            </video>\n",
+                        attachments: Vec::new(),
+                    });
+                    cursor_f = cursor_f.max(clip_offset_f + clip_dur_f);
+                }
+                _ => {}
+            }
+        }
+        if cursor_f < seq_dur_frames {
+            let tail_gap = seq_dur_frames - cursor_f;
+            spine_items.push(SpineItem {
+                clip_id: None,
+                offset_f: cursor_f,
+                start_f: 0,
+                dur_f: tail_gap,
+                open_tag: format!(
+                    "            <gap name=\"Gap\" offset=\"{}\" start=\"0s\" duration=\"{}\">",
+                    fmt_fcpxml_time(cursor_f, fps),
+                    fmt_fcpxml_time(tail_gap, fps),
+                ),
+                close_tag: "            </gap>\n",
+                attachments: Vec::new(),
+            });
+        }
+    }
+
+    if spine_items.is_empty() {
+        spine_items.push(SpineItem {
+            clip_id: None,
+            offset_f: 0,
+            start_f: 0,
+            dur_f: seq_dur_frames,
+            open_tag: format!(
+                "            <gap name=\"Gap\" offset=\"0s\" start=\"0s\" duration=\"{}\">",
+                fmt_fcpxml_time(seq_dur_frames, fps),
+            ),
+            close_tag: "            </gap>\n",
+            attachments: Vec::new(),
+        });
+    }
+
+    // Helper locating the primary spine element covering timeline frame `target_f`
+    let find_anchor_idx = |items: &[SpineItem], target_f: i64| -> usize {
+        items
+            .iter()
+            .position(|it| target_f >= it.offset_f && target_f < it.offset_f + it.dur_f)
+            .unwrap_or_else(|| {
+                if target_f < items[0].offset_f {
+                    0
+                } else {
+                    items.len().saturating_sub(1)
+                }
+            })
+    };
+
+    // 4. Attach connected clips on positive lanes (`lane="1"`, `lane="2"`, ...) for upper tracks
+    //    and negative lanes (`lane="-1"`, `lane="-2"`, ...) for lower / audio tracks.
+    let mut upper_lane = 1i32;
+    let mut lower_lane = -1i32;
+    let mut title_style_seq = 1usize;
+
+    // In Protocol v2, index 0 is topmost; iterate bottom-to-top so closest overlay gets lane=1.
+    let p_idx_val = primary_track_idx.unwrap_or(doc.tracks.len());
+    for (t_idx, track) in doc.tracks.iter().enumerate().rev() {
+        if Some(t_idx) == primary_track_idx {
+            continue;
+        }
+        let is_pure_audio = !track.clips.is_empty()
+            && track
+                .clips
+                .iter()
+                .all(|c| matches!(c.kind, ClipKind::Audio { .. }));
+        let lane = if is_pure_audio || t_idx > p_idx_val {
+            let l = lower_lane;
+            lower_lane -= 1;
+            l
+        } else {
+            let l = upper_lane;
+            upper_lane += 1;
+            l
+        };
+
+        let role = infer_fcpxml_audio_role(&track.id, &track.name);
+
+        for clip in &track.clips {
+            if clip.disabled || clip.duration <= 0.0 {
+                continue;
+            }
+            let clip_offset_f = (clip.start * fps_f).round().max(0.0) as i64;
+            let clip_dur_f = (clip.duration * fps_f).round().max(1.0) as i64;
+            let anchor_idx = find_anchor_idx(&spine_items, clip_offset_f);
+            let anchor = &spine_items[anchor_idx];
+            let conn_offset_f = anchor.start_f + (clip_offset_f - anchor.offset_f);
+            let name = xml_escape(clip.label.as_deref().unwrap_or(&clip.id));
+
+            match &clip.kind {
+                ClipKind::Video { media_start, .. } => {
+                    let start_f = (media_start.max(0.0) * fps_f).round() as i64;
+                    let ref_id = clip_asset_refs
+                        .get(&clip.id)
+                        .map(String::as_str)
+                        .unwrap_or("r1");
+                    spine_items[anchor_idx].attachments.push(format!(
+                        "              <asset-clip ref=\"{ref_id}\" lane=\"{lane}\" name=\"{name}\" offset=\"{}\" start=\"{}\" duration=\"{}\" format=\"r1\"/>\n",
+                        fmt_fcpxml_time(conn_offset_f, fps),
+                        fmt_fcpxml_time(start_f, fps),
+                        fmt_fcpxml_time(clip_dur_f, fps),
+                    ));
+                }
+                ClipKind::Image { .. } => {
+                    let ref_id = clip_asset_refs
+                        .get(&clip.id)
+                        .map(String::as_str)
+                        .unwrap_or("r1");
+                    spine_items[anchor_idx].attachments.push(format!(
+                        "              <video ref=\"{ref_id}\" lane=\"{lane}\" name=\"{name}\" offset=\"{}\" start=\"0s\" duration=\"{}\"/>\n",
+                        fmt_fcpxml_time(conn_offset_f, fps),
+                        fmt_fcpxml_time(clip_dur_f, fps),
+                    ));
+                }
+                ClipKind::Audio { media_start, .. } => {
+                    let start_f = (media_start.max(0.0) * fps_f).round() as i64;
+                    let ref_id = clip_asset_refs
+                        .get(&clip.id)
+                        .map(String::as_str)
+                        .unwrap_or("r1");
+                    spine_items[anchor_idx].attachments.push(format!(
+                        "              <asset-clip ref=\"{ref_id}\" lane=\"{lane}\" role=\"{role}\" name=\"{name}\" offset=\"{}\" start=\"{}\" duration=\"{}\"/>\n",
+                        fmt_fcpxml_time(conn_offset_f, fps),
+                        fmt_fcpxml_time(start_f, fps),
+                        fmt_fcpxml_time(clip_dur_f, fps),
+                    ));
+                }
+                ClipKind::Component {
+                    composition_src,
+                    variables,
+                    ..
+                } => {
+                    let fx_ref = title_fx_id.as_deref().unwrap_or("r2");
+                    let ts_id = format!("ts_{title_style_seq}");
+                    title_style_seq += 1;
+                    let txt = component_display_text(variables)
+                        .unwrap_or_else(|| clip.label.clone().unwrap_or_else(|| clip.id.clone()));
+                    spine_items[anchor_idx].attachments.push(format!(
+                        "              <title ref=\"{fx_ref}\" lane=\"{lane}\" name=\"{name}\" offset=\"{}\" start=\"0s\" duration=\"{}\">\n                <text>\n                  <text-style ref=\"{ts_id}\">{}</text-style>\n                </text>\n                <text-style-def id=\"{ts_id}\">\n                  <text-style font=\"PingFang SC\" fontSize=\"54\" fontColor=\"1 1 1 1\"/>\n                </text-style-def>\n              </title>\n",
+                        fmt_fcpxml_time(conn_offset_f, fps),
+                        fmt_fcpxml_time(clip_dur_f, fps),
+                        xml_escape(&txt),
+                    ));
+                    warnings.push(format!(
+                        "prerendered: component clip '{}' ({composition_src}) mapped to FCPXML <title> on lane {lane}",
+                        clip.id
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Attach timeline markers (`<marker .../>`) onto the covering primary spine element
+    for mk in &doc.markers {
+        let mk_f = (mk.t * fps_f).round().max(0.0) as i64;
+        let anchor_idx = find_anchor_idx(&spine_items, mk_f);
+        let anchor = &spine_items[anchor_idx];
+        let local_mk_f = anchor.start_f + (mk_f - anchor.offset_f);
+        spine_items[anchor_idx].attachments.push(format!(
+            "              <marker start=\"{}\" duration=\"1/{fps}s\" value=\"{}\" note=\"{}\"/>\n",
+            fmt_fcpxml_time(local_mk_f, fps),
+            xml_escape(&mk.label),
+            xml_escape(&mk.kind),
+        ));
+    }
+
+    // 6. Render `<resources>` block
+    let mut resources_xml = format!(
+        "    <format id=\"r1\" name=\"FFVideoFormat{}p{}\" frameDuration=\"1/{fps}s\" width=\"{}\" height=\"{}\"/>\n",
+        doc.height, fps, doc.width, doc.height
+    );
+    for a in &assets {
+        let hv = if a.has_video { "1" } else { "0" };
+        let ha = if a.has_audio { "1" } else { "0" };
+        let dur_attr = fmt_fcpxml_time(a.dur_frames, fps);
+        let audio_attrs = if a.has_audio {
+            format!(
+                " audioSources=\"1\" audioChannels=\"{}\" audioRate=\"{}\"",
+                a.audio_channels, a.audio_rate
+            )
+        } else {
+            String::new()
+        };
+        resources_xml.push_str(&format!(
+            "    <asset id=\"{}\" name=\"{}\" src=\"{}\" start=\"0s\" duration=\"{dur_attr}\" hasVideo=\"{hv}\" hasAudio=\"{ha}\" format=\"r1\"{audio_attrs}/>\n",
+            a.id,
+            xml_escape(&a.name),
+            xml_escape(&a.src_url),
+        ));
+    }
+    if let Some(ref tid) = title_fx_id {
+        resources_xml.push_str(&format!(
+            "    <effect id=\"{tid}\" name=\"Basic Title\" uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>\n"
+        ));
+    }
+    for (tr_type, (fx_id, fx_name)) in &transition_fx_ids {
+        resources_xml.push_str(&format!(
+            "    <effect id=\"{fx_id}\" name=\"{}\" uid=\"FxPlug:viva:{}\"/>\n",
+            xml_escape(fx_name),
+            xml_escape(tr_type),
+        ));
+    }
+
+    // 7. Serialize `<spine>` inserting `<transition>` elements between transitioning primary clips
+    let mut spine_xml = String::new();
+    for (idx, item) in spine_items.iter().enumerate() {
+        if item.attachments.is_empty() {
+            // Emit clean self-closing element when there are no nested lane clips/markers
+            let self_closed = item.open_tag.trim_end_matches('>');
+            spine_xml.push_str(&format!("{self_closed}/>\n"));
+        } else {
+            spine_xml.push_str(&item.open_tag);
+            spine_xml.push('\n');
+            for att in &item.attachments {
+                spine_xml.push_str(att);
+            }
+            spine_xml.push_str(item.close_tag);
+        }
+
+        if let (Some(from_id), Some(Some(to_id))) = (
+            item.clip_id.as_deref(),
+            spine_items.get(idx + 1).map(|n| n.clip_id.as_deref()),
+        ) && let Some(tr) = doc
+            .transitions
+            .iter()
+            .find(|tr| tr.from == from_id && tr.to == to_id)
+            && let Some((fx_id, fx_name)) = transition_fx_ids.get(&tr.transition_type)
+        {
+            let tr_off_f = (tr.start * fps_f).round().max(0.0) as i64;
+            let tr_dur_f = (tr.duration * fps_f).round().max(1.0) as i64;
+            spine_xml.push_str(&format!(
+                "            <transition name=\"{}\" offset=\"{}\" duration=\"{}\">\n              <filter-video ref=\"{fx_id}\" name=\"{}\"/>\n            </transition>\n",
+                xml_escape(fx_name),
+                fmt_fcpxml_time(tr_off_f, fps),
+                fmt_fcpxml_time(tr_dur_f, fps),
+                xml_escape(fx_name),
+            ));
+        }
+    }
+
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.11\">\n  <resources>\n    <format id=\"r1\" name=\"FFVideoFormat{}p{}\" frameDuration=\"1/{fps}s\" width=\"{}\" height=\"{}\"/>\n  </resources>\n  <library>\n    <event name=\"Viva Interchange\">\n      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{dur_frames}/{fps}s\">\n          <spine>\n{}          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n",
-        doc.height,
-        fps,
-        doc.width,
-        doc.height,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.11\">\n  <resources>\n{resources_xml}  </resources>\n  <library>\n    <event name=\"Viva Interchange\">\n      <project name=\"{}\">\n        <sequence format=\"r1\" duration=\"{}\" tcStart=\"0s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n          <spine>\n{spine_xml}          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n",
         xml_escape(&doc.title),
-        spine
+        fmt_fcpxml_time(seq_dur_frames, fps),
     )
 }
 
@@ -852,13 +1286,7 @@ fn render_xmeml_file_ref(
     file_ids: &mut HashMap<String, String>,
     next_file_idx: &mut usize,
 ) -> String {
-    let resolved_str = if let Some(rel) = src.strip_prefix("@project/") {
-        project_root
-            .map(|r| r.join(rel).to_string_lossy().into_owned())
-            .unwrap_or_else(|| rel.to_string())
-    } else {
-        src.to_string()
-    };
+    let resolved_str = resolve_interchange_path(src, project_root);
 
     if let Some(existing_id) = file_ids.get(&resolved_str) {
         return format!("            <file id=\"{existing_id}\"/>\n");
@@ -868,29 +1296,54 @@ fn render_xmeml_file_ref(
     *next_file_idx += 1;
     file_ids.insert(resolved_str.clone(), fid.clone());
 
-    let file_name = Path::new(&resolved_str)
+    let p = Path::new(&resolved_str);
+    let file_name = p
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&resolved_str);
     let pathurl = to_xmeml_pathurl(&resolved_str);
 
+    // Query real source file duration & track characteristics via native AVURLAsset probe
+    let mut real_dur_frames = duration_frames.max(1);
+    let mut src_w = width;
+    let mut src_h = height;
+    let mut src_sr = 48_000u32;
+    let mut src_ch = 2u32;
+    if p.exists()
+        && let Ok(info) = probe_media_file(p)
+    {
+        if info.duration_sec.is_finite() && info.duration_sec > 0.0 {
+            let probed_f = (info.duration_sec * fps as f64).round().max(1.0) as i64;
+            real_dur_frames = probed_f.max(real_dur_frames);
+        }
+        if info.width > 0 && info.height > 0 {
+            src_w = info.width;
+            src_h = info.height;
+        }
+        if info.audio_sample_rate >= 8_000.0 {
+            src_sr = info.audio_sample_rate.round() as u32;
+        }
+        if info.audio_channels > 0 {
+            src_ch = info.audio_channels;
+        }
+    }
+
     let mut media_inner = String::new();
     if has_video {
         media_inner.push_str(&format!(
-            "                <video>\n                  <samplecharacteristics>\n                    <width>{width}</width>\n                    <height>{height}</height>\n                  </samplecharacteristics>\n                </video>\n"
+            "                <video>\n                  <samplecharacteristics>\n                    <width>{src_w}</width>\n                    <height>{src_h}</height>\n                  </samplecharacteristics>\n                </video>\n"
         ));
     }
     if has_audio {
-        media_inner.push_str(
-            "                <audio>\n                  <samplecharacteristics>\n                    <depth>16</depth>\n                    <samplerate>48000</samplerate>\n                  </samplecharacteristics>\n                  <channelcount>2</channelcount>\n                </audio>\n",
-        );
+        media_inner.push_str(&format!(
+            "                <audio>\n                  <samplecharacteristics>\n                    <depth>16</depth>\n                    <samplerate>{src_sr}</samplerate>\n                  </samplecharacteristics>\n                  <channelcount>{src_ch}</channelcount>\n                </audio>\n"
+        ));
     }
 
     format!(
-        "            <file id=\"{fid}\">\n              <name>{}</name>\n              <pathurl>{}</pathurl>\n              <rate>\n                <timebase>{fps}</timebase>\n                <ntsc>FALSE</ntsc>\n              </rate>\n              <duration>{}</duration>\n              <media>\n{media_inner}              </media>\n            </file>\n",
+        "            <file id=\"{fid}\">\n              <name>{}</name>\n              <pathurl>{}</pathurl>\n              <rate>\n                <timebase>{fps}</timebase>\n                <ntsc>FALSE</ntsc>\n              </rate>\n              <duration>{real_dur_frames}</duration>\n              <media>\n{media_inner}              </media>\n            </file>\n",
         xml_escape(file_name),
         xml_escape(&pathurl),
-        duration_frames.max(1)
     )
 }
 
@@ -941,6 +1394,27 @@ fn to_xmeml_pathurl(path: &str) -> String {
     encoded
 }
 
+fn map_otio_transition_type(tr_type: &str) -> &'static str {
+    let slug = tr_type
+        .strip_prefix("builtin.")
+        .and_then(|s| s.strip_suffix("@1"))
+        .unwrap_or(tr_type);
+    match slug {
+        "dissolve" | "cross-dissolve" | "dip-to-black" | "dip-to-white" | "fade-to-black"
+        | "fade-to-white" => "SMPTE_Dissolve",
+        _ => "Custom_Transition",
+    }
+}
+
+fn map_otio_marker_color(kind: &str) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "chapter" => "BLUE",
+        "warning" | "todo" => "RED",
+        "beat" | "music" => "MAGENTA",
+        _ => "GREEN",
+    }
+}
+
 fn render_otio_json(
     doc: &TimelineDocument,
     project_root: Option<&Path>,
@@ -948,75 +1422,219 @@ fn render_otio_json(
 ) -> Result<String> {
     let fps = doc.fps.max(1) as f64;
     let mut otio_tracks = Vec::new();
-    for track in doc.tracks.iter().rev() {
+
+    let otio_markers: Vec<serde_json::Value> = doc
+        .markers
+        .iter()
+        .map(|mk| {
+            serde_json::json!({
+                "OTIO_SCHEMA": "Marker.2",
+                "name": mk.label,
+                "color": map_otio_marker_color(&mk.kind),
+                "marked_range": {
+                    "OTIO_SCHEMA": "TimeRange.1",
+                    "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": (mk.t * fps).round(), "rate": fps },
+                    "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps }
+                },
+                "metadata": { "viva_kind": mk.kind }
+            })
+        })
+        .collect();
+
+    for (rev_idx, track) in doc.tracks.iter().rev().enumerate() {
+        let mut sorted_clips: Vec<&Clip> = track.clips.iter().filter(|c| !c.disabled).collect();
+        sorted_clips.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
         let mut children = Vec::new();
-        for clip in &track.clips {
+        let mut cursor_frames = 0.0_f64;
+        let mut prev_emitted_clip: Option<&Clip> = None;
+
+        for clip in sorted_clips {
+            let clip_start_f = (clip.start * fps).round().max(0.0);
+            let clip_dur_f = (clip.duration * fps).round().max(1.0);
+
+            // Insert explicit `Gap.1` whenever `clip.start > cursor_frames` so non-contiguous
+            // clips never collapse leftward in DaVinci Resolve!
+            if clip_start_f > cursor_frames + 0.5 {
+                let gap_f = clip_start_f - cursor_frames;
+                children.push(serde_json::json!({
+                    "OTIO_SCHEMA": "Gap.1",
+                    "name": "",
+                    "source_range": {
+                        "OTIO_SCHEMA": "TimeRange.1",
+                        "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps },
+                        "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": gap_f, "rate": fps }
+                    }
+                }));
+                cursor_frames = clip_start_f;
+                prev_emitted_clip = None;
+            }
+
+            // Emit `Transition.1` between adjacent transitioning clips on this track
+            if let Some(prev) = prev_emitted_clip
+                && let Some(tr) = doc
+                    .transitions
+                    .iter()
+                    .find(|tr| tr.from == prev.id && tr.to == clip.id)
+            {
+                let half_f = ((tr.duration * 0.5) * fps).round().max(1.0);
+                let in_off_f = ((prev.end() - tr.start).max(0.0) * fps).round();
+                let out_off_f = (((tr.start + tr.duration) - clip.start).max(0.0) * fps).round();
+                let (in_v, out_v) = if in_off_f < 0.5 && out_off_f < 0.5 {
+                    (half_f, half_f)
+                } else {
+                    (in_off_f, out_off_f)
+                };
+                children.push(serde_json::json!({
+                    "OTIO_SCHEMA": "Transition.1",
+                    "name": tr.id,
+                    "transition_type": map_otio_transition_type(&tr.transition_type),
+                    "in_offset": { "OTIO_SCHEMA": "RationalTime.1", "value": in_v, "rate": fps },
+                    "out_offset": { "OTIO_SCHEMA": "RationalTime.1", "value": out_v, "rate": fps },
+                    "metadata": { "viva_transition": tr.transition_type }
+                }));
+            }
+
             match &clip.kind {
                 ClipKind::Video {
                     src, media_start, ..
                 }
                 | ClipKind::Audio { src, media_start } => {
-                    // Resolve plain unencoded local path (never file:// or percent-encoded per DaVinci Resolve rule!)
-                    let target_url = if let Some(rel) = src.strip_prefix("@project/") {
-                        project_root
-                            .map(|r| r.join(rel).to_string_lossy().into_owned())
-                            .unwrap_or_else(|| rel.to_string())
+                    // Plain unencoded local path (never file:// or percent-encoded per DaVinci Resolve rule!)
+                    let target_url = resolve_interchange_path(src, project_root);
+                    let media_start_f = (media_start.max(0.0) * fps).round();
+                    let consumed_f = (clip_consumed_source_duration(clip) * fps).round().max(1.0);
+                    let avail_f = if Path::new(&target_url).exists()
+                        && let Ok(info) = probe_media_file(Path::new(&target_url))
+                        && info.duration_sec.is_finite()
+                        && info.duration_sec > 0.0
+                    {
+                        (info.duration_sec * fps)
+                            .round()
+                            .max(media_start_f + consumed_f)
                     } else {
-                        src.clone()
+                        media_start_f + consumed_f
                     };
+
                     children.push(serde_json::json!({
                         "OTIO_SCHEMA": "Clip.2",
                         "name": clip.label.clone().unwrap_or_else(|| clip.id.clone()),
                         "source_range": {
                             "OTIO_SCHEMA": "TimeRange.1",
-                            "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": (media_start * fps).round(), "rate": fps },
-                            "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": (clip.duration * fps).round(), "rate": fps }
+                            "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": media_start_f, "rate": fps },
+                            "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": clip_dur_f, "rate": fps }
                         },
                         "media_reference": {
                             "OTIO_SCHEMA": "ExternalReference.1",
-                            "target_url": target_url
+                            "target_url": target_url,
+                            "available_range": {
+                                "OTIO_SCHEMA": "TimeRange.1",
+                                "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps },
+                                "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": avail_f, "rate": fps }
+                            }
                         }
                     }));
+                    cursor_frames = cursor_frames.max(clip_start_f + clip_dur_f);
+                    prev_emitted_clip = Some(clip);
                 }
-                ClipKind::Component { .. } => {
+                ClipKind::Image { src } => {
+                    let target_url = resolve_interchange_path(src, project_root);
+                    children.push(serde_json::json!({
+                        "OTIO_SCHEMA": "Clip.2",
+                        "name": clip.label.clone().unwrap_or_else(|| clip.id.clone()),
+                        "source_range": {
+                            "OTIO_SCHEMA": "TimeRange.1",
+                            "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps },
+                            "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": clip_dur_f, "rate": fps }
+                        },
+                        "media_reference": {
+                            "OTIO_SCHEMA": "ExternalReference.1",
+                            "target_url": target_url,
+                            "available_range": {
+                                "OTIO_SCHEMA": "TimeRange.1",
+                                "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps },
+                                "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": clip_dur_f, "rate": fps }
+                            }
+                        }
+                    }));
+                    cursor_frames = cursor_frames.max(clip_start_f + clip_dur_f);
+                    prev_emitted_clip = Some(clip);
+                }
+                ClipKind::Component { variables, .. } => {
+                    let mut gap_markers = Vec::new();
+                    if let Some(txt) = component_display_text(variables) {
+                        gap_markers.push(serde_json::json!({
+                            "OTIO_SCHEMA": "Marker.2",
+                            "name": txt,
+                            "color": "CYAN",
+                            "marked_range": {
+                                "OTIO_SCHEMA": "TimeRange.1",
+                                "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps },
+                                "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": clip_dur_f, "rate": fps }
+                            }
+                        }));
+                    }
+                    children.push(serde_json::json!({
+                        "OTIO_SCHEMA": "Gap.1",
+                        "name": clip.label.clone().unwrap_or_else(|| clip.id.clone()),
+                        "source_range": {
+                            "OTIO_SCHEMA": "TimeRange.1",
+                            "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": fps },
+                            "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": clip_dur_f, "rate": fps }
+                        },
+                        "markers": gap_markers
+                    }));
+                    cursor_frames = cursor_frames.max(clip_start_f + clip_dur_f);
+                    prev_emitted_clip = None;
                     warnings.push(format!(
-                        "dropped: component '{}' omitted in link-only OTIO",
+                        "dropped: component '{}' preserved as timed Gap.1 placeholder in link-only OTIO",
                         clip.id
                     ));
                 }
-                ClipKind::Image { src } => {
-                    children.push(serde_json::json!({
-                        "OTIO_SCHEMA": "Clip.2",
-                        "name": clip.id,
-                        "media_reference": { "OTIO_SCHEMA": "ExternalReference.1", "target_url": src }
-                    }));
-                }
             }
         }
-        let kind = if track
-            .clips
-            .iter()
-            .all(|c| matches!(c.kind, ClipKind::Audio { .. }))
+
+        let kind = if !track.clips.is_empty()
+            && track
+                .clips
+                .iter()
+                .all(|c| matches!(c.kind, ClipKind::Audio { .. }))
         {
             "Audio"
         } else {
             "Video"
         };
+        let track_markers = if rev_idx == 0 {
+            otio_markers.clone()
+        } else {
+            Vec::new()
+        };
         otio_tracks.push(serde_json::json!({
             "OTIO_SCHEMA": "Track.1",
             "name": track.name,
             "kind": kind,
-            "children": children
+            "children": children,
+            "markers": track_markers
         }));
     }
 
     let root = serde_json::json!({
         "OTIO_SCHEMA": "Timeline.1",
         "name": doc.title,
+        "global_start_time": {
+            "OTIO_SCHEMA": "RationalTime.1",
+            "value": 0.0,
+            "rate": fps
+        },
         "tracks": {
             "OTIO_SCHEMA": "Stack.1",
             "name": "tracks",
-            "children": otio_tracks
+            "children": otio_tracks,
+            "markers": otio_markers
         }
     });
     Ok(serde_json::to_string_pretty(&root)?)
@@ -1024,6 +1642,7 @@ fn render_otio_json(
 
 fn render_jianying_draft_json(
     doc: &TimelineDocument,
+    project_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<String> {
     if !doc.markers.is_empty() {
@@ -1031,38 +1650,218 @@ fn render_jianying_draft_json(
             "markers omitted: Jianying draft format does not store timeline chapter markers".into(),
         );
     }
+
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
     let mut texts = Vec::new();
+    let mut video_mat_ids: HashMap<(String, &'static str), String> = HashMap::new();
+    let mut audio_mat_ids: HashMap<String, String> = HashMap::new();
+    let mut next_vid_seq = 1usize;
+    let mut next_aud_seq = 1usize;
+
     let mut tracks = Vec::new();
     for track in &doc.tracks {
         let mut segments = Vec::new();
+        let mut has_video_or_img = false;
+        let mut has_audio = false;
+        let mut has_text = false;
+
         for clip in &track.clips {
-            let st_us = (clip.start * 1_000_000.0).round() as i64;
-            let dur_us = (clip.duration * 1_000_000.0).round() as i64;
-            if let ClipKind::Component { variables, .. } = &clip.kind
-                && let Some(txt) = variables.get("text").and_then(|v| v.as_str())
-            {
-                let tid = format!("txt_{}", clip.id);
-                texts.push(serde_json::json!({
-                    "id": tid,
-                    "type": "subtitle",
-                    "content": txt
-                }));
-                segments.push(serde_json::json!({
-                    "id": clip.id,
-                    "material_id": tid,
-                    "target_timerange": { "start": st_us, "duration": dur_us }
-                }));
+            if clip.disabled {
                 continue;
             }
-            segments.push(serde_json::json!({
-                "id": clip.id,
-                "material_id": clip.id,
-                "target_timerange": { "start": st_us, "duration": dur_us }
-            }));
+            let st_us = (clip.start * 1_000_000.0).round() as i64;
+            let dur_us = (clip.duration * 1_000_000.0).round().max(1.0) as i64;
+            let speed = clip.playback_rate.unwrap_or(1.0).abs().clamp(0.125, 16.0);
+            let vol = clip.volume.unwrap_or(1.0).max(0.0);
+
+            match &clip.kind {
+                ClipKind::Video {
+                    src,
+                    media_start,
+                    muted,
+                } => {
+                    has_video_or_img = true;
+                    let resolved_str = resolve_interchange_path(src, project_root);
+                    let src_start_us = (media_start.max(0.0) * 1_000_000.0).round() as i64;
+                    let src_consumed_us = (clip_consumed_source_duration(clip) * 1_000_000.0)
+                        .round()
+                        .max(1.0) as i64;
+                    let key = (resolved_str.clone(), "video");
+
+                    let mat_id = if let Some(existing) = video_mat_ids.get(&key) {
+                        existing.clone()
+                    } else {
+                        let mid = format!("vid_{next_vid_seq}");
+                        next_vid_seq += 1;
+                        let p = Path::new(&resolved_str);
+                        let file_name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&resolved_str);
+                        let mut width = doc.width;
+                        let mut height = doc.height;
+                        let mut total_dur_us = src_start_us + src_consumed_us;
+                        if p.exists()
+                            && let Ok(info) = probe_media_file(p)
+                        {
+                            if info.width > 0 && info.height > 0 {
+                                width = info.width;
+                                height = info.height;
+                            }
+                            if info.duration_sec.is_finite() && info.duration_sec > 0.0 {
+                                total_dur_us = ((info.duration_sec * 1_000_000.0).round() as i64)
+                                    .max(total_dur_us);
+                            }
+                        }
+                        videos.push(serde_json::json!({
+                            "id": mid,
+                            "path": resolved_str,
+                            "material_name": file_name,
+                            "type": "video",
+                            "width": width,
+                            "height": height,
+                            "duration": total_dur_us,
+                            "has_audio": !*muted
+                        }));
+                        video_mat_ids.insert(key, mid.clone());
+                        mid
+                    };
+
+                    segments.push(serde_json::json!({
+                        "id": clip.id,
+                        "material_id": mat_id,
+                        "speed": speed,
+                        "volume": if *muted { 0.0 } else { vol },
+                        "target_timerange": { "start": st_us, "duration": dur_us },
+                        "source_timerange": { "start": src_start_us, "duration": src_consumed_us }
+                    }));
+                }
+                ClipKind::Image { src } => {
+                    has_video_or_img = true;
+                    let resolved_str = resolve_interchange_path(src, project_root);
+                    let key = (resolved_str.clone(), "photo");
+
+                    let mat_id = if let Some(existing) = video_mat_ids.get(&key) {
+                        existing.clone()
+                    } else {
+                        let mid = format!("img_{next_vid_seq}");
+                        next_vid_seq += 1;
+                        let p = Path::new(&resolved_str);
+                        let file_name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&resolved_str);
+                        let (width, height) = if p.exists() {
+                            image::image_dimensions(p).unwrap_or((doc.width, doc.height))
+                        } else {
+                            (doc.width, doc.height)
+                        };
+                        videos.push(serde_json::json!({
+                            "id": mid,
+                            "path": resolved_str,
+                            "material_name": file_name,
+                            "type": "photo",
+                            "width": width,
+                            "height": height,
+                            "duration": dur_us
+                        }));
+                        video_mat_ids.insert(key, mid.clone());
+                        mid
+                    };
+
+                    segments.push(serde_json::json!({
+                        "id": clip.id,
+                        "material_id": mat_id,
+                        "target_timerange": { "start": st_us, "duration": dur_us },
+                        "source_timerange": { "start": 0, "duration": dur_us }
+                    }));
+                }
+                ClipKind::Audio { src, media_start } => {
+                    has_audio = true;
+                    let resolved_str = resolve_interchange_path(src, project_root);
+                    let src_start_us = (media_start.max(0.0) * 1_000_000.0).round() as i64;
+                    let src_consumed_us = (clip_consumed_source_duration(clip) * 1_000_000.0)
+                        .round()
+                        .max(1.0) as i64;
+
+                    let mat_id = if let Some(existing) = audio_mat_ids.get(&resolved_str) {
+                        existing.clone()
+                    } else {
+                        let mid = format!("aud_{next_aud_seq}");
+                        next_aud_seq += 1;
+                        let p = Path::new(&resolved_str);
+                        let file_name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&resolved_str);
+                        let mut total_dur_us = src_start_us + src_consumed_us;
+                        if p.exists()
+                            && let Ok(info) = probe_media_file(p)
+                            && info.duration_sec.is_finite()
+                            && info.duration_sec > 0.0
+                        {
+                            total_dur_us = ((info.duration_sec * 1_000_000.0).round() as i64)
+                                .max(total_dur_us);
+                        }
+                        audios.push(serde_json::json!({
+                            "id": mid,
+                            "path": resolved_str,
+                            "name": file_name,
+                            "type": "extract_music",
+                            "duration": total_dur_us
+                        }));
+                        audio_mat_ids.insert(resolved_str.clone(), mid.clone());
+                        mid
+                    };
+
+                    segments.push(serde_json::json!({
+                        "id": clip.id,
+                        "material_id": mat_id,
+                        "speed": speed,
+                        "volume": vol,
+                        "target_timerange": { "start": st_us, "duration": dur_us },
+                        "source_timerange": { "start": src_start_us, "duration": src_consumed_us }
+                    }));
+                }
+                ClipKind::Component { variables, .. } => {
+                    has_text = true;
+                    let tid = format!("txt_{}", clip.id);
+                    let txt = component_display_text(variables)
+                        .unwrap_or_else(|| clip.label.clone().unwrap_or_else(|| clip.id.clone()));
+                    let text_type = if variables.contains_key("text") {
+                        "subtitle"
+                    } else {
+                        "text"
+                    };
+                    texts.push(serde_json::json!({
+                        "id": tid,
+                        "type": text_type,
+                        "content": txt
+                    }));
+                    segments.push(serde_json::json!({
+                        "id": clip.id,
+                        "material_id": tid,
+                        "target_timerange": { "start": st_us, "duration": dur_us }
+                    }));
+                }
+            }
         }
+
+        let track_type = if has_video_or_img {
+            "video"
+        } else if has_audio {
+            "audio"
+        } else if has_text {
+            "text"
+        } else {
+            "video"
+        };
+
         tracks.push(serde_json::json!({
             "id": track.id,
             "name": track.name,
+            "type": track_type,
             "segments": segments
         }));
     }
@@ -1072,7 +1871,11 @@ fn render_jianying_draft_json(
         "duration": (doc.duration * 1_000_000.0).round() as i64,
         "canvas_config": { "width": doc.width, "height": doc.height, "ratio": "original" },
         "fps": doc.fps as f64,
-        "materials": { "texts": texts },
+        "materials": {
+            "videos": videos,
+            "audios": audios,
+            "texts": texts
+        },
         "tracks": tracks
     });
     Ok(serde_json::to_string_pretty(&draft)?)
@@ -1091,6 +1894,7 @@ mod tests {
     use super::*;
     use crate::audio_mixer::{
         MIX_SAMPLE_RATE, decode_audio_to_48k_stereo, measure_audio_qa, mix_timeline_audio,
+        mix_timeline_audio_window, render_timeline_audio_window_wav, write_wav_pcm16_stereo,
     };
     use crate::contact_sheet::{
         PlatformSafeZone, make_contact_sheet, verify_component_determinism,
@@ -1098,10 +1902,14 @@ mod tests {
     use crate::review_timeline_output;
     use crate::video_decoder::{compute_video_source_time, integrate_speed_curve};
     use std::collections::BTreeMap;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use viva_timeline::{
-        EffectInstance, MarkerItem, SpeedCurve, SpeedKey, Track, VoiceDuckSpan, VolumeEnvelope,
-        VolumePoint,
+        CanvasOverrideSet, CropInsets, EffectInstance, MarkerItem, SpeedCurve, SpeedKey, Track,
+        VoiceDuckSpan, VolumeEnvelope, VolumePoint, set_clip_overrides,
     };
+
+    static TEMP_MUX_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn unique_test_dir(tag: &str) -> PathBuf {
         let seq = TEMP_MUX_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2441,6 +3249,7 @@ mod tests {
             enabled: true,
             params: BTreeMap::from([
                 ("delta".into(), serde_json::json!(0.20)),
+                ("time_offset".into(), serde_json::json!(0.20)),
                 ("gain".into(), serde_json::json!(3.0)),
             ]),
         }]);
@@ -2483,7 +3292,10 @@ mod tests {
             id: "fx-wide".into(),
             effect_type: "builtin.wide-time@1".into(),
             enabled: true,
-            params: BTreeMap::from([("samples".into(), serde_json::json!(3))]),
+            params: BTreeMap::from([
+                ("samples".into(), serde_json::json!(3)),
+                ("frame_step".into(), serde_json::json!(0.08)),
+            ]),
         }]);
         let wide_frame = comp_tw.render_frame(&wide_doc, 0.60, &opts);
         assert!(comp_tw.video_cache_stats().misses >= 3);
@@ -2496,14 +3308,1382 @@ mod tests {
             enabled: true,
             params: BTreeMap::from([
                 ("speed".into(), serde_json::json!(200.0)),
-                ("samples".into(), serde_json::json!(1)),
+                ("samples".into(), serde_json::json!(3)),
             ]),
         }]);
-        // At speed=200% and samples=1, t=0.40s should sample exact same source frame as raw t=0.80s!
+        let raw_040 = comp.render_frame(&raw_doc, 0.40, &opts);
         let tw_040 = comp.render_frame(&tw_doc, 0.40, &opts);
+        assert_ne!(
+            tw_040.data, raw_040.data,
+            "timewarp must sample neighbor/warped video frames distinct from raw frame at t=0.40s"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn generate_native_mp4_with_audio(
+        dest: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        duration_sec: f64,
+        stereo_48k: &[f32],
+    ) {
+        let total_frames = ((duration_sec * fps as f64).round() as usize).max(1);
+        encode_video_avassetwriter(
+            dest,
+            NativeVideoCodec::H264,
+            w,
+            h,
+            fps,
+            total_frames,
+            stereo_48k,
+            &mut |idx| {
+                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                let shift = ((idx * 11) % 200) as u8;
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = ((y * w + x) * 4) as usize;
+                        rgba[o] = ((x * 255 / w.max(1)) as u8).saturating_add(shift / 4);
+                        rgba[o + 1] = ((y * 255 / h.max(1)) as u8).saturating_add(shift / 3);
+                        rgba[o + 2] = 180u8.saturating_sub(shift / 2);
+                        rgba[o + 3] = 255;
+                    }
+                }
+                rgba
+            },
+        )
+        .expect("native AVAssetWriter MP4 generation must succeed without ffmpeg");
+    }
+
+    #[test]
+    fn test_zero_ffmpeg_standalone_mp4_prores4444_and_avassetreader() {
+        // Re-execute this exact test in a child process with `PATH=""` so parallel tests never race
+        // on process environment variables AND `ffmpeg` is genuinely unreachable!
+        if std::env::var_os("VIVA_RENDER_ZERO_FFMPEG_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = Command::new(exe)
+                .env("PATH", "")
+                .env("VIVA_RENDER_ZERO_FFMPEG_CHILD", "1")
+                .args([
+                    "--exact",
+                    "interchange::tests::test_zero_ffmpeg_standalone_mp4_prores4444_and_avassetreader",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("failed to launch isolated zero-PATH child test");
+            assert!(
+                out.status.success(),
+                "zero-FFmpeg child test failed!\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        // Inside child process with PATH="": prove external `ffmpeg` cannot be spawned!
+        assert!(
+            Command::new("ffmpeg").arg("-version").output().is_err(),
+            "ffmpeg must be unreachable when PATH is empty"
+        );
+
+        let tmp = unique_test_dir("zero-ffmpeg-standalone");
+        let wav_path = tmp.join("tone_440.wav");
+        generate_tone_wav(&wav_path, 0.8, 440.0, 0.3);
+
+        let doc = TimelineDocument {
+            id: "zero-ffmpeg".into(),
+            composition_id: "main".into(),
+            title: "Zero FFmpeg Native Export".into(),
+            format_version: 2,
+            fps: 30,
+            width: 320,
+            height: 180,
+            duration: 0.6,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "titles".into(),
+                    name: "Titles".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "hero-1".into(),
+                        label: Some("Hero".into()),
+                        start: 0.0,
+                        duration: 0.6,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-hero-title/index.html".into(),
+                            backend: viva_timeline::ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([
+                                ("title".into(), serde_json::json!("NATIVE APPLE")),
+                                ("subtitle".into(), serde_json::json!("Zero FFmpeg Pipeline")),
+                            ]),
+                        },
+                    }],
+                },
+                Track {
+                    id: "a1".into(),
+                    name: "Audio".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "aud-1".into(),
+                        label: None,
+                        start: 0.0,
+                        duration: 0.6,
+                        playback_rate: Some(1.0),
+                        volume: Some(0.8),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: wav_path.to_string_lossy().into_owned(),
+                            media_start: 0.0,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let comp = RouteCCompositor::new();
+
+        // 1. Export H.264 + AAC .mp4 with ZERO ffmpeg
+        let mp4_path = tmp.join("standalone_h264.mp4");
+        export_sequence(&comp, &doc, ExportFormat::Mp4, &mp4_path, None)
+            .expect("native AVAssetWriter MP4 export must succeed with PATH=''");
+        let probe_mp4 = probe_media_file(&mp4_path).expect("native probe MP4");
+        assert!(probe_mp4.has_video && probe_mp4.has_audio);
+        assert_eq!(probe_mp4.width, 320);
+        assert_eq!(probe_mp4.height, 180);
+
+        // 2. Decode audio directly from .mp4 via native AVAssetReader (ZERO ffmpeg!)
+        let decoded_audio = decode_audio_to_48k_stereo(&mp4_path, 0.0, 0.5, 1.0)
+            .expect("native AVAssetReader audio decode must succeed with PATH=''");
+        assert!(decoded_audio.len() > 20_000);
+        let rms: f64 = (decoded_audio
+            .iter()
+            .map(|s| 0.5 * ((s[0] as f64).powi(2) + (s[1] as f64).powi(2)))
+            .sum::<f64>()
+            / decoded_audio.len() as f64)
+            .sqrt();
+        assert!(
+            rms > 0.02,
+            "decoded native MP4 audio must carry audible 440Hz tone (rms={rms:.4})"
+        );
+
+        // 3. Verify frame-PTS video cache quantization (two timestamps in same 30fps frame -> hit!)
+        let dec = crate::video_decoder::VideoFrameDecoder::new();
+        let f_a = dec.decode_frame(&mp4_path, 0.200, 160, 90).unwrap();
+        let f_b = dec.decode_frame(&mp4_path, 0.212, 160, 90).unwrap();
+        assert_eq!(f_a.data, f_b.data);
+        let stats = dec.stats();
         assert_eq!(
-            tw_040.data, raw_080.data,
-            "timewarp 200% at t=0.40s must match raw video frame at t=0.80s"
+            stats.misses, 1,
+            "timestamps 0.200s and 0.212s in same 30fps frame must decode only once, got misses={}",
+            stats.misses
+        );
+        assert_eq!(stats.hits, 1, "expected 1 PTS-quantized cache hit");
+
+        // 4. Export ProRes 4444 Alpha .mov (Straight & Premultiplied) with ZERO ffmpeg
+        let mov_straight = tmp.join("standalone_alpha_straight.mov");
+        let mov_premul = tmp.join("standalone_alpha_premul.mov");
+        export_transparent_mov(
+            &comp,
+            &doc,
+            &mov_straight,
+            AlphaExportMode::Straight,
+            true,
+            None,
+        )
+        .expect("native ProRes 4444 straight export must succeed with PATH=''");
+        export_transparent_mov(
+            &comp,
+            &doc,
+            &mov_premul,
+            AlphaExportMode::Premultiplied,
+            true,
+            None,
+        )
+        .expect("native ProRes 4444 premultiplied export must succeed with PATH=''");
+        let probe_mov = probe_media_file(&mov_straight).expect("native probe ProRes 4444 MOV");
+        assert!(probe_mov.has_video && probe_mov.has_audio);
+        let mov_audio = decode_audio_to_48k_stereo(&mov_straight, 0.0, 0.5, 1.0)
+            .expect("native AVAssetReader decode of ProRes MOV audio must succeed with PATH=''");
+        assert!(mov_audio.len() > 20_000);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ordered_effect_chain_2d_affine_overrides_and_coretext_hero_title() {
+        let tmp = unique_test_dir("ordered-fx-affine-hero");
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: 320,
+            height: 180,
+            show_safe_zones: false,
+            project_root: None,
+        };
+
+        // 1. Ordered effect stack: [ColorGrade/Invert, Echo] MUST differ from [Echo, ColorGrade/Invert]
+        let make_stack_doc = |effects: Vec<EffectInstance>| TimelineDocument {
+            id: "stack-order".into(),
+            composition_id: "main".into(),
+            title: "Stack Order Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 320,
+            height: 180,
+            duration: 2.0,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "proc-shot".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 2.0,
+                    playback_rate: None,
+                    volume: None,
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects,
+                    style: None,
+                    kind: ClipKind::Video {
+                        src: "@project/media/procedural.mp4".into(),
+                        media_start: 0.0,
+                        muted: true,
+                    },
+                }],
+            }],
+        };
+
+        let fx_grade = EffectInstance {
+            id: "fx-invert".into(),
+            effect_type: "builtin.invert@1".into(),
+            enabled: true,
+            params: BTreeMap::new(),
+        };
+        let fx_echo = EffectInstance {
+            id: "fx-echo".into(),
+            effect_type: "builtin.echo@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("samples".into(), serde_json::json!(4)),
+                ("echo_time".into(), serde_json::json!(0.12)),
+                ("decay".into(), serde_json::json!(0.7)),
+                ("operator".into(), serde_json::json!("screen")),
+            ]),
+        };
+
+        let grade_before_echo = comp.render_frame(
+            &make_stack_doc(vec![fx_grade.clone(), fx_echo.clone()]),
+            0.8,
+            &opts,
+        );
+        let echo_before_grade =
+            comp.render_frame(&make_stack_doc(vec![fx_echo, fx_grade]), 0.8, &opts);
+        assert_ne!(
+            grade_before_echo.data, echo_before_grade.data,
+            "color grade BEFORE temporal echo must produce distinct output from color grade AFTER temporal echo"
+        );
+
+        // 2. Full 2D affine CanvasOverrideSet (x, y, scale, rotation, crop, opacity, fitMode)
+        let quad_png = tmp.join("quadrants.png");
+        let mut quad = viva_effects::RgbaFrame::new_solid(320, 180, [0, 0, 0, 255]);
+        for y in 0..180 {
+            for x in 0..320 {
+                let col = match (x < 160, y < 90) {
+                    (true, true) => [240, 30, 30, 255],    // Top-left: Red
+                    (false, true) => [30, 230, 40, 255],   // Top-right: Green
+                    (true, false) => [40, 60, 240, 255],   // Bottom-left: Blue
+                    (false, false) => [240, 220, 30, 255], // Bottom-right: Yellow
+                };
+                quad.set_pixel(x, y, col);
+            }
+        }
+        save_frame_png(&quad, &quad_png).unwrap();
+
+        let render_with_override = |ov: CanvasOverrideSet| {
+            let mut clip = Clip {
+                id: "img-ov".into(),
+                label: None,
+                start: 0.0,
+                duration: 1.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: quad_png.to_string_lossy().into_owned(),
+                },
+            };
+            set_clip_overrides(&mut clip, &ov).unwrap();
+            let doc = TimelineDocument {
+                id: "ov-doc".into(),
+                composition_id: "main".into(),
+                title: "Overrides".into(),
+                format_version: 2,
+                fps: 30,
+                width: 320,
+                height: 180,
+                duration: 1.0,
+                main_magnet_track_id: None,
+                transitions: vec![],
+                markers: vec![],
+                tracks: vec![Track {
+                    id: "v1".into(),
+                    name: "V1".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![clip],
+                }],
+            };
+            comp.render_frame_ext(&doc, 0.2, &opts, true, true)
+        };
+
+        // Translation (x=+80, y=+40) leaves top-left (10,10) transparent and moves Red to (100,60)
+        let shifted = render_with_override(CanvasOverrideSet {
+            x: Some(80.0),
+            y: Some(40.0),
+            ..Default::default()
+        });
+        assert_eq!(shifted.get_pixel(10, 10)[3], 0);
+        let p_red = shifted.get_pixel(100, 60);
+        assert!(
+            p_red[0] > 200 && p_red[1] < 80,
+            "expected shifted Red, got {p_red:?}"
+        );
+
+        // Scale (0.5x, 0.5x) reduces opaque pixel area by ~4x
+        let scaled = render_with_override(CanvasOverrideSet {
+            scale_x: Some(0.5),
+            scale_y: Some(0.5),
+            ..Default::default()
+        });
+        let (_, _, _, scaled_px) = visible_alpha_centroid(&scaled);
+        assert!(
+            scaled_px > 12_000 && scaled_px < 17_000,
+            "0.5x scale on 320x180 should cover ~14400 px, got {scaled_px}"
+        );
+
+        // Rotation (+90 deg clockwise) rotates Red from top-left to top-right
+        let rotated = render_with_override(CanvasOverrideSet {
+            rotation: Some(90.0),
+            ..Default::default()
+        });
+        let p_rot = rotated.get_pixel(190, 60);
+        assert!(
+            p_rot[0] > 200 && p_rot[1] < 80,
+            "90° clockwise rotation must move Red quadrant to top-right, got {p_rot:?}"
+        );
+
+        // fitMode: "contain" vs "cover" inside a square 160x160 box on a 320x180 (16:9) image
+        let box_contain = render_with_override(CanvasOverrideSet {
+            width: Some(160.0),
+            height: Some(160.0),
+            fit_mode: Some("contain".into()),
+            ..Default::default()
+        });
+        let box_cover = render_with_override(CanvasOverrideSet {
+            width: Some(160.0),
+            height: Some(160.0),
+            fit_mode: Some("cover".into()),
+            ..Default::default()
+        });
+        let (_, _, _, contain_px) = visible_alpha_centroid(&box_contain);
+        let (_, _, _, cover_px) = visible_alpha_centroid(&box_cover);
+        assert!(
+            cover_px > contain_px + 8_000,
+            "fitMode='cover' ({cover_px} px) must fill full 160x160 box (~25600) vs 'contain' ({contain_px} px, ~14400)"
+        );
+
+        // Crop + Opacity combined
+        let cropped = render_with_override(CanvasOverrideSet {
+            crop: Some(CropInsets {
+                top: 25.0,
+                right: 25.0,
+                bottom: 25.0,
+                left: 25.0,
+            }),
+            opacity: Some(0.5),
+            ..Default::default()
+        });
+        assert_eq!(cropped.get_pixel(10, 10)[3], 0);
+        let center_a = cropped.get_pixel(160, 90)[3];
+        assert!(
+            (115..=140).contains(&center_a),
+            "expected ~50% opacity at center, got alpha={center_a}"
+        );
+
+        // 3. Track-1 CoreText Hero Title renders real distinct typography per title text
+        let make_hero = |title: &str, subtitle: &str| {
+            let doc = TimelineDocument {
+                id: "hero-test".into(),
+                composition_id: "main".into(),
+                title: "Hero".into(),
+                format_version: 2,
+                fps: 30,
+                width: 320,
+                height: 180,
+                duration: 2.0,
+                main_magnet_track_id: None,
+                transitions: vec![],
+                markers: vec![],
+                tracks: vec![Track {
+                    id: "titles".into(),
+                    name: "Titles".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "hero-clip".into(),
+                        label: None,
+                        start: 0.0,
+                        duration: 2.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-hero-title/index.html".into(),
+                            backend: viva_timeline::ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([
+                                ("title".into(), serde_json::json!(title)),
+                                ("subtitle".into(), serde_json::json!(subtitle)),
+                            ]),
+                        },
+                    }],
+                }],
+            };
+            comp.render_frame_ext(&doc, 0.8, &opts, true, true)
+        };
+        let hero_a = make_hero("CHAPTER ONE", "Opening Sequence");
+        let hero_b = make_hero("GRAND FINALE", "Closing Credits");
+        assert!(visible_alpha_centroid(&hero_a).3 > 500);
+        assert_ne!(
+            hero_a.data, hero_b.data,
+            "Track-1 CoreText Hero Title cards with different title strings must render distinct real typography"
+        );
+
+        // 4. Karaoke caption progressive highlight sweep
+        let karaoke_doc = make_caption_doc(
+            "captions",
+            "components/viva-caption/index.html",
+            BTreeMap::from([
+                (
+                    "text".into(),
+                    serde_json::json!("Karaoke Highlight Test Line"),
+                ),
+                ("karaoke".into(), serde_json::json!(true)),
+                ("color".into(), serde_json::json!("#FFFFFF")),
+                ("highlightColor".into(), serde_json::json!("#FFE033")),
+                ("fontSize".into(), serde_json::json!("8vh")),
+            ]),
+        );
+        let k_early = comp.render_frame_ext(&karaoke_doc, 0.4, &opts, true, true);
+        let k_late = comp.render_frame_ext(&karaoke_doc, 1.8, &opts, true, true);
+        let count_yellow = |f: &viva_effects::RgbaFrame| -> usize {
+            f.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 120 && px[0] > 200 && px[1] > 180 && px[2] < 120)
+                .count()
+        };
+        let y_early = count_yellow(&k_early);
+        let y_late = count_yellow(&k_late);
+        assert!(
+            y_late > y_early + 20,
+            "karaoke sweep must highlight significantly more pixels later in clip (early={y_early}, late={y_late})"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_speed_curve_video_audio_reverse_crossfade_reverb_window_and_qa_gates() {
+        let tmp = unique_test_dir("audio-speed-reverse-qa-gates");
+        let sr = MIX_SAMPLE_RATE as usize;
+
+        // Build 1.0s asymmetric audio: loud 440Hz in [0.0..0.45s], near-silent in [0.55..1.0s]
+        let mut asym_interleaved = Vec::with_capacity(sr * 2);
+        let mut asym_stereo = Vec::with_capacity(sr);
+        for i in 0..sr {
+            let t = i as f64 / sr as f64;
+            let amp = if t < 0.45 { 0.45_f32 } else { 0.01_f32 };
+            let s = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * amp;
+            asym_interleaved.push(s);
+            asym_interleaved.push(s);
+            asym_stereo.push([s, s]);
+        }
+
+        let asym_mp4 = tmp.join("asym_video.mp4");
+        generate_native_mp4_with_audio(&asym_mp4, 160, 90, 30, 1.0, &asym_interleaved);
+        let asym_wav = tmp.join("asym_audio.wav");
+        write_wav_pcm16_stereo(&asym_wav, &asym_stereo, MIX_SAMPLE_RATE).unwrap();
+
+        let slice_rms = |samples: &[[f32; 2]], s0: f64, s1: f64| -> f64 {
+            let i0 = ((s0 * sr as f64).round() as usize).min(samples.len());
+            let i1 = ((s1 * sr as f64).round() as usize).min(samples.len());
+            if i1 <= i0 {
+                return 0.0;
+            }
+            let sum_sq: f64 = samples[i0..i1]
+                .iter()
+                .map(|s| 0.5 * ((s[0] as f64).powi(2) + (s[1] as f64).powi(2)))
+                .sum();
+            (sum_sq / (i1 - i0) as f64).sqrt()
+        };
+
+        // 1. `<video>` clip with `speed_curve.is_some()` MUST NOT be skipped, AND reverse puts loud energy in 2nd half!
+        let make_speed_video_doc = |reverse: bool| TimelineDocument {
+            id: "speed-vid".into(),
+            composition_id: "main".into(),
+            title: "SpeedCurve Video Audio".into(),
+            format_version: 2,
+            fps: 30,
+            width: 160,
+            height: 90,
+            duration: 1.0,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "vid-speed".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 1.0,
+                    playback_rate: None,
+                    volume: Some(1.0),
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: Some(SpeedCurve {
+                        version: 1,
+                        reverse,
+                        keys: vec![
+                            SpeedKey {
+                                t: 0.0,
+                                rate: 1.0,
+                                ease: "linear".into(),
+                            },
+                            SpeedKey {
+                                t: 1.0,
+                                rate: 1.0,
+                                ease: "linear".into(),
+                            },
+                        ],
+                    }),
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Video {
+                        src: asym_mp4.to_string_lossy().into_owned(),
+                        media_start: 0.0,
+                        muted: false,
+                    },
+                }],
+            }],
+        };
+
+        let fwd_mix = mix_timeline_audio(&make_speed_video_doc(false), None).unwrap();
+        assert_eq!(
+            fwd_mix.active_clips_mixed, 1,
+            "<video> clip with SpeedCurve must be mixed, never skipped"
+        );
+        let fwd_first = slice_rms(&fwd_mix.samples, 0.05, 0.40);
+        let fwd_second = slice_rms(&fwd_mix.samples, 0.60, 0.95);
+        assert!(
+            fwd_first > fwd_second * 4.0,
+            "forward SpeedCurve video audio must be loud in 1st half ({fwd_first:.4} vs {fwd_second:.4})"
+        );
+
+        let rev_mix = mix_timeline_audio(&make_speed_video_doc(true), None).unwrap();
+        assert_eq!(rev_mix.active_clips_mixed, 1);
+        let rev_first = slice_rms(&rev_mix.samples, 0.05, 0.40);
+        let rev_second = slice_rms(&rev_mix.samples, 0.60, 0.95);
+        assert!(
+            rev_second > rev_first * 4.0,
+            "reversed SpeedCurve video audio must put loud half in 2nd half ({rev_second:.4} vs {rev_first:.4})"
+        );
+
+        // Also test negative `playback_rate: Some(-1.0)` on `<audio>` clip
+        let neg_audio = decode_audio_to_48k_stereo(&asym_wav, 0.0, 1.0, -1.0).unwrap();
+        assert!(
+            slice_rms(&neg_audio, 0.60, 0.95) > slice_rms(&neg_audio, 0.05, 0.40) * 4.0,
+            "negative playback_rate must reverse audio waveform"
+        );
+
+        // Verify WSOLA pitch preservation: 440Hz tone at 1.5x rate keeps ~440Hz pitch (not 660Hz!)
+        let tone_2s = tmp.join("tone_440_2s.wav");
+        generate_tone_wav(&tone_2s, 2.0, 440.0, 0.35);
+        let stretched = decode_audio_to_48k_stereo(&tone_2s, 0.0, 1.0, 1.5).unwrap();
+        assert_eq!(stretched.len(), sr);
+        let mut zc = 0usize;
+        for w in stretched[sr / 10..sr * 9 / 10].windows(2) {
+            if (w[0][0] <= 0.0 && w[1][0] > 0.0) || (w[0][0] >= 0.0 && w[1][0] < 0.0) {
+                zc += 1;
+            }
+        }
+        let est_hz = (zc as f64 / 2.0) / 0.8;
+        assert!(
+            (est_hz - 440.0).abs() < 65.0,
+            "WSOLA at 1.5x must preserve ~440Hz pitch instead of shifting to 660Hz (got {est_hz:.1} Hz)"
+        );
+
+        // 2. Equal-power crossfade handles across adjacent clips (no -3dB dip or hard cut!)
+        let tone_b = tmp.join("tone_660_2s.wav");
+        generate_tone_wav(&tone_b, 2.0, 660.0, 0.35);
+        let xfade_doc = TimelineDocument {
+            id: "xfade-handles".into(),
+            composition_id: "main".into(),
+            title: "Crossfade Handles".into(),
+            format_version: 2,
+            fps: 30,
+            width: 160,
+            height: 90,
+            duration: 2.0,
+            main_magnet_track_id: None,
+            transitions: vec![TransitionItem {
+                id: "xf-1".into(),
+                from: "a-from".into(),
+                to: "a-to".into(),
+                transition_type: "builtin.dissolve@1".into(),
+                start: 0.8,
+                duration: 0.4,
+                params: BTreeMap::new(),
+                audio: "crossfade".into(),
+            }],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "a1".into(),
+                name: "Audio".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![
+                    Clip {
+                        id: "a-from".into(),
+                        label: None,
+                        start: 0.0,
+                        duration: 1.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: tone_2s.to_string_lossy().into_owned(),
+                            media_start: 0.0,
+                        },
+                    },
+                    Clip {
+                        id: "a-to".into(),
+                        label: None,
+                        start: 1.0,
+                        duration: 1.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: tone_b.to_string_lossy().into_owned(),
+                            media_start: 0.5, // pre-roll handle available!
+                        },
+                    },
+                ],
+            }],
+        };
+        let xf_mix = mix_timeline_audio(&xfade_doc, None).unwrap();
+        let steady_rms = slice_rms(&xf_mix.samples, 0.2, 0.6);
+        let cut_rms = slice_rms(&xf_mix.samples, 0.92, 1.08);
+        assert!(
+            cut_rms > steady_rms * 0.85,
+            "equal-power crossfade with real handles must not dip -3dB at cut point (cut={cut_rms:.4}, steady={steady_rms:.4})"
+        );
+
+        // 3. Reverb DSP tail rings out naturally past `clip.end()` (up to 1.5s!)
+        let reverb_doc = TimelineDocument {
+            id: "reverb-tail".into(),
+            composition_id: "main".into(),
+            title: "Reverb Tail".into(),
+            format_version: 2,
+            fps: 30,
+            width: 160,
+            height: 90,
+            duration: 2.5,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "a1".into(),
+                name: "Audio".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "rev-clip".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 0.5,
+                    playback_rate: Some(1.0),
+                    volume: Some(1.0),
+                    fade_in: None,
+                    fade_out: Some(0.05),
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![EffectInstance {
+                        id: "fx-rev".into(),
+                        effect_type: "builtin.audio-reverb@1".into(),
+                        enabled: true,
+                        params: BTreeMap::from([
+                            ("room_size".into(), serde_json::json!(0.88)),
+                            ("damping".into(), serde_json::json!(0.2)),
+                            ("mix".into(), serde_json::json!(0.65)),
+                        ]),
+                    }],
+                    style: None,
+                    kind: ClipKind::Audio {
+                        src: tone_2s.to_string_lossy().into_owned(),
+                        media_start: 0.0,
+                    },
+                }],
+            }],
+        };
+        let rev_tail_mix = mix_timeline_audio(&reverb_doc, None).unwrap();
+        let tail_rms = slice_rms(&rev_tail_mix.samples, 0.60, 1.30);
+        assert!(
+            tail_rms > 0.002,
+            "audio-reverb tail must ring out past clip.end()=0.5s (got tail_rms={tail_rms:.5})"
+        );
+
+        // 4. Window-sliced mixer matches exact slice of full mix & skips clips outside window
+        let win_mix = mix_timeline_audio_window(&xfade_doc, 0.5, 1.0, None).unwrap();
+        assert_eq!(win_mix.samples.len(), sr);
+        let full_slice = &xf_mix.samples[sr / 2..sr / 2 + sr];
+        let max_diff = win_mix
+            .samples
+            .iter()
+            .zip(full_slice.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "window-sliced mix must match exact slice of full mix (max_diff={max_diff})"
+        );
+        let win_wav = tmp.join("window_slice.wav");
+        let win_metrics =
+            render_timeline_audio_window_wav(&xfade_doc, 0.5, 1.0, &win_wav, None).unwrap();
+        assert!(win_wav.exists());
+        assert_eq!(win_metrics.sample_rate, MIX_SAMPLE_RATE);
+
+        // 5. Real gating QaReport.passed == false on all-black, missing-media, and severely clipped timelines!
+        let comp = RouteCCompositor::new();
+
+        // 5a. All-black visual timeline
+        let black_png = tmp.join("all_black.png");
+        let black_frame = viva_effects::RgbaFrame::new_solid(160, 90, [0, 0, 0, 255]);
+        save_frame_png(&black_frame, &black_png).unwrap();
+        let black_doc = TimelineDocument {
+            id: "qa-black".into(),
+            composition_id: "main".into(),
+            title: "All Black".into(),
+            format_version: 2,
+            fps: 10,
+            width: 160,
+            height: 90,
+            duration: 1.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "blk-1".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 1.0,
+                    playback_rate: None,
+                    volume: None,
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Image {
+                        src: black_png.to_string_lossy().into_owned(),
+                    },
+                }],
+            }],
+        };
+        let qa_black = review_timeline_output(&comp, &black_doc, 4.0);
+        assert!(
+            !qa_black.passed,
+            "all-black visual timeline MUST fail QaReport.passed"
+        );
+        assert!(
+            qa_black
+                .issues
+                .iter()
+                .any(|i| i.check == "black_timeline" && i.severity == "error")
+        );
+
+        // 5b. Missing referenced on-disk media source
+        let missing_doc = TimelineDocument {
+            id: "qa-missing".into(),
+            composition_id: "main".into(),
+            title: "Missing Media".into(),
+            format_version: 2,
+            fps: 10,
+            width: 160,
+            height: 90,
+            duration: 1.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "miss-1".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 1.0,
+                    playback_rate: None,
+                    volume: None,
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Video {
+                        src: "@project/media/does_not_exist.mp4".into(),
+                        media_start: 0.0,
+                        muted: false,
+                    },
+                }],
+            }],
+        };
+        let qa_missing =
+            crate::qa::review_timeline_output_with_root(&comp, &missing_doc, 2.0, Some(&tmp));
+        assert!(
+            !qa_missing.passed,
+            "missing referenced on-disk media MUST fail QaReport.passed"
+        );
+        assert!(
+            qa_missing
+                .issues
+                .iter()
+                .any(|i| i.check == "missing_media" && i.severity == "error")
+        );
+
+        // 5c. Severely clipped audio (>= 64 clipped samples / true peak > +1.5 dBTP)
+        let clipped_doc = TimelineDocument {
+            id: "qa-clipped".into(),
+            composition_id: "main".into(),
+            title: "Clipped Audio".into(),
+            format_version: 2,
+            fps: 10,
+            width: 160,
+            height: 90,
+            duration: 1.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "a1".into(),
+                name: "A1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "clip-hot".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 1.0,
+                    playback_rate: Some(1.0),
+                    volume: Some(4.0), // pushes 0.35 tone into severe > +2 dBTP clipping
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Audio {
+                        src: tone_2s.to_string_lossy().into_owned(),
+                        media_start: 0.0,
+                    },
+                }],
+            }],
+        };
+        let qa_clipped = review_timeline_output(&comp, &clipped_doc, 2.0);
+        assert!(
+            !qa_clipped.passed,
+            "severely clipped audio MUST fail QaReport.passed"
+        );
+        assert!(
+            qa_clipped
+                .issues
+                .iter()
+                .any(|i| i.check == "audio_clipping" && i.severity == "error")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_nle_interchange_fcpxml_1_11_otio_gaps_jianying_materials_and_premiere_probe() {
+        let tmp = unique_test_dir("nle-specs-complete");
+        let media_dir = tmp.join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+
+        // Create real on-disk assets: 2.0s video+audio MP4 (video-only MP4? No, include audio!), PNG image, and 2.0s WAV BGM
+        let main_mp4 = media_dir.join("main_shot.mp4");
+        let broll_png = media_dir.join("broll_card.png");
+        let bgm_wav = media_dir.join("bgm_bed.wav");
+
+        // 2.0s @ 30fps (60 frames) video-only MP4 + separate 2.0s WAV + real PNG (100% native, zero ffmpeg!)
+        generate_native_mp4_with_audio(&main_mp4, 320, 180, 30, 2.0, &[]);
+        save_frame_png(
+            &viva_effects::RgbaFrame::new_solid(320, 180, [40, 120, 220, 255]),
+            &broll_png,
+        )
+        .unwrap();
+        generate_tone_wav(&bgm_wav, 2.5, 220.0, 0.25);
+
+        let doc = TimelineDocument {
+            id: "nle-complete".into(),
+            composition_id: "main".into(),
+            title: "Viva NLE Interchange Complete".into(),
+            format_version: 2,
+            fps: 30,
+            width: 320,
+            height: 180,
+            duration: 3.0,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![TransitionItem {
+                id: "tr-v1".into(),
+                from: "shot-1".into(),
+                to: "shot-2".into(),
+                transition_type: "builtin.dissolve@1".into(),
+                start: 0.4,
+                duration: 0.2,
+                params: BTreeMap::new(),
+                audio: "none".into(),
+            }],
+            markers: vec![MarkerItem {
+                id: "mk-1".into(),
+                t: 1.0,
+                label: "Chapter One".into(),
+                kind: "chapter".into(),
+            }],
+            tracks: vec![
+                // Track 0 (topmost): Captions
+                Track {
+                    id: "captions".into(),
+                    name: "Captions".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "cap-1".into(),
+                        label: Some("Sub 1".into()),
+                        start: 0.5,
+                        duration: 1.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-caption/index.html".into(),
+                            backend: viva_timeline::ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([(
+                                "text".into(),
+                                serde_json::json!("Hello NLE"),
+                            )]),
+                        },
+                    }],
+                },
+                // Track 1: Non-contiguous B-roll overlay starting at t = 1.2s (must emit Gap.1 in OTIO & lane="1" in FCPXML!)
+                Track {
+                    id: "v2".into(),
+                    name: "B-Roll Overlay".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "broll-img".into(),
+                        label: Some("B-Roll Card".into()),
+                        start: 1.2,
+                        duration: 0.8,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Image {
+                            src: "@project/media/broll_card.png".into(),
+                        },
+                    }],
+                },
+                // Track 2: Primary Video Spine (two trimmed clips from the 2.0s / 60-frame source MP4!)
+                Track {
+                    id: "v1".into(),
+                    name: "Main Video".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![
+                        Clip {
+                            id: "shot-1".into(),
+                            label: Some("Intro Shot".into()),
+                            start: 0.0,
+                            duration: 0.5, // trimmed to 15 frames of 60-frame source!
+                            playback_rate: Some(1.0),
+                            volume: Some(1.0),
+                            fade_in: None,
+                            fade_out: None,
+                            disabled: false,
+                            link_group: None,
+                            anchor_start: None,
+                            anchor_end: None,
+                            speed_curve: None,
+                            volume_envelope: None,
+                            effects: vec![],
+                            style: None,
+                            kind: ClipKind::Video {
+                                src: "@project/media/main_shot.mp4".into(),
+                                media_start: 0.0,
+                                muted: true,
+                            },
+                        },
+                        Clip {
+                            id: "shot-2".into(),
+                            label: Some("Second Shot".into()),
+                            start: 0.5,
+                            duration: 1.0,
+                            playback_rate: Some(1.0),
+                            volume: Some(1.0),
+                            fade_in: None,
+                            fade_out: None,
+                            disabled: false,
+                            link_group: None,
+                            anchor_start: None,
+                            anchor_end: None,
+                            speed_curve: None,
+                            volume_envelope: None,
+                            effects: vec![],
+                            style: None,
+                            kind: ClipKind::Video {
+                                src: "@project/media/main_shot.mp4".into(),
+                                media_start: 0.5,
+                                muted: true,
+                            },
+                        },
+                    ],
+                },
+                // Track 3: Audio BGM track starting at t = 0.5s
+                Track {
+                    id: "a1".into(),
+                    name: "BGM Music".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "bgm-1".into(),
+                        label: Some("Music Bed".into()),
+                        start: 0.5,
+                        duration: 2.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(0.6),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/bgm_bed.wav".into(),
+                            media_start: 0.0,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let comp = RouteCCompositor::new();
+
+        // 1. FCPXML 1.11 DTD-compliant `<resources><asset>`, `<spine>`, `lane="1"`, `lane="-1"`, `<title>`, `<transition>`, `<marker>`
+        let fcpxml_path = tmp.join("complete.fcpxml");
+        export_sequence(&comp, &doc, ExportFormat::Fcpxml, &fcpxml_path, Some(&tmp)).unwrap();
+        let fcpxml = fs::read_to_string(&fcpxml_path).unwrap();
+        assert!(fcpxml.contains("<resources>"));
+        assert!(fcpxml.contains("<format id=\"r1\""));
+        assert!(
+            fcpxml.contains("<asset id=\"r2\"") && fcpxml.contains("src=\"file:///"),
+            "FCPXML must declare deduplicated <asset> entries with file:/// URIs:\n{fcpxml}"
+        );
+        // main_shot.mp4 referenced by 2 clips must be deduplicated into ONE <asset>
+        assert_eq!(
+            fcpxml.matches("main_shot.mp4").count(),
+            2, // once in name="main_shot.mp4", once in src="file:///.../main_shot.mp4"
+            "main_shot.mp4 should appear in exactly one deduplicated <asset> resource:\n{fcpxml}"
+        );
+        assert!(fcpxml.contains("<asset-clip ref=\"r2\""));
+        assert!(fcpxml.contains("lane=\"1\""));
+        assert!(fcpxml.contains("lane=\"2\""));
+        assert!(fcpxml.contains("lane=\"-1\""));
+        assert!(fcpxml.contains("role=\"music\""));
+        assert!(fcpxml.contains("<title "));
+        assert!(fcpxml.contains("<transition "));
+        assert!(fcpxml.contains("<marker "));
+
+        // 2. DaVinci Resolve OTIO: `Gap.1` preservation, Image `source_range`, `Transition.1`, `Marker.2`, plain paths
+        let otio_path = tmp.join("complete.otio");
+        export_sequence(&comp, &doc, ExportFormat::Otio, &otio_path, Some(&tmp)).unwrap();
+        let otio_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&otio_path).unwrap()).unwrap();
+        let otio_tracks = otio_val["tracks"]["children"].as_array().unwrap();
+        let broll_track = otio_tracks
+            .iter()
+            .find(|t| t["name"] == "B-Roll Overlay")
+            .expect("B-Roll track must exist in OTIO");
+        let broll_children = broll_track["children"].as_array().unwrap();
+        assert_eq!(
+            broll_children[0]["OTIO_SCHEMA"], "Gap.1",
+            "non-contiguous B-roll at 1.2s MUST be preceded by Gap.1 in OTIO"
+        );
+        assert_eq!(
+            broll_children[0]["source_range"]["duration"]["value"], 36.0,
+            "Gap.1 before 1.2s at 30fps must be 36 frames"
+        );
+        assert_eq!(broll_children[1]["OTIO_SCHEMA"], "Clip.2");
+        assert!(
+            broll_children[1]["source_range"].is_object(),
+            "OTIO Image clip MUST carry source_range"
+        );
+        let img_url = broll_children[1]["media_reference"]["target_url"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !img_url.starts_with("file://") && img_url.ends_with("media/broll_card.png"),
+            "OTIO target_url must be plain unencoded local path, got: {img_url}"
+        );
+        let v1_track = otio_tracks
+            .iter()
+            .find(|t| t["name"] == "Main Video")
+            .unwrap();
+        assert!(
+            v1_track["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["OTIO_SCHEMA"] == "Transition.1"),
+            "OTIO must include Transition.1 object"
+        );
+        assert!(
+            otio_val["tracks"]["markers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["OTIO_SCHEMA"] == "Marker.2" && m["name"] == "Chapter One"),
+            "OTIO must include Marker.2 objects"
+        );
+
+        // 3. Jianying Pro Draft: non-empty `materials.videos`, `materials.audios`, `materials.texts` + valid relink IDs
+        let jy_dir = tmp.join("jy_complete");
+        export_sequence(&comp, &doc, ExportFormat::Jianying, &jy_dir, Some(&tmp)).unwrap();
+        let jy: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(jy_dir.join("draft_content.json")).unwrap())
+                .unwrap();
+        let jy_videos = jy["materials"]["videos"].as_array().unwrap();
+        let jy_audios = jy["materials"]["audios"].as_array().unwrap();
+        let jy_texts = jy["materials"]["texts"].as_array().unwrap();
+        assert!(
+            jy_videos
+                .iter()
+                .any(|v| v["type"] == "video" && v["duration"].as_i64().unwrap() >= 1_900_000),
+            "Jianying materials.videos must contain probed video asset"
+        );
+        assert!(
+            jy_videos
+                .iter()
+                .any(|v| v["type"] == "photo" && v["width"] == 320 && v["height"] == 180),
+            "Jianying materials.videos must contain photo asset"
+        );
+        assert!(
+            jy_audios
+                .iter()
+                .any(|a| a["duration"].as_i64().unwrap() >= 2_400_000),
+            "Jianying materials.audios must contain probed audio asset"
+        );
+        assert!(!jy_texts.is_empty());
+
+        let mut known_mat_ids = std::collections::HashSet::new();
+        for item in jy_videos
+            .iter()
+            .chain(jy_audios.iter())
+            .chain(jy_texts.iter())
+        {
+            known_mat_ids.insert(item["id"].as_str().unwrap().to_string());
+        }
+        for track in jy["tracks"].as_array().unwrap() {
+            for seg in track["segments"].as_array().unwrap() {
+                let mid = seg["material_id"].as_str().unwrap();
+                assert!(
+                    known_mat_ids.contains(mid),
+                    "Jianying segment material_id '{mid}' must resolve inside materials.videos/audios/texts"
+                );
+            }
+        }
+
+        // 4. Premiere Pro XML (`export_premiere_xml_with_root`): real probed source `<file><duration>` (60 frames, NOT trimmed 15!)
+        let xml_path = tmp.join("premiere_probed.xml");
+        export_premiere_xml_with_root(&doc, &xml_path, Some(&tmp)).unwrap();
+        let xml = fs::read_to_string(&xml_path).unwrap();
+        assert!(
+            xml.contains("<out>15</out>") && xml.contains("<duration>60</duration>"),
+            "Premiere XML must keep trimmed <out>15</out> while probing real 2.0s source <file><duration>60</duration>:\n{xml}"
         );
 
         let _ = fs::remove_dir_all(&tmp);
