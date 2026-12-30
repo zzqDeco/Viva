@@ -1878,6 +1878,7 @@ private final class VivaVideoStreamSlot: @unchecked Sendable {
             reqSec = max(0.0, durationSec - 0.001)
         }
         let halfFrame = 0.5 / nominalFps
+        let maxEofReuseGap = max(0.25, 3.0 / nominalFps)
 
         // 1. Exact/near-PTS cache hit (< 0.1 ms)
         if hasLastFrame && abs(reqSec - lastPts) <= halfFrame {
@@ -1895,9 +1896,12 @@ private final class VivaVideoStreamSlot: @unchecked Sendable {
 
         if !canStepSequentially {
             if hasLastFrame && readerExhausted && reqSec >= lastPts
+                && (reqSec - lastPts) <= maxEofReuseGap
                 && durationSec > 0.0 && reqSec >= durationSec - max(0.15, 2.0 / nominalFps) {
                 return (lastWidth, lastHeight, lastPts)
             }
+            hasLastFrame = false
+            lastPts = -Double.greatestFiniteMagnitude
             let seekStart = max(0.0, reqSec - 0.05)
             guard openReader(startSec: seekStart) else {
                 return nil
@@ -1947,6 +1951,7 @@ private final class VivaVideoStreamSlot: @unchecked Sendable {
 
         // EOF edge case: if already holding the final decoded frame near EOF, return it.
         if hasLastFrame && reqSec >= lastPts
+            && (reqSec - lastPts) <= maxEofReuseGap
             && durationSec > 0.0 && reqSec >= durationSec - max(0.15, 2.0 / nominalFps) {
             return (lastWidth, lastHeight, lastPts)
         }
