@@ -715,20 +715,26 @@ mod pipeline_tests {
 
         let rec1 = reg
             .inspect_and_specialize_cached(model_id, None, None)
-            .expect("first inspect & cache");
+            .expect("first inspect");
         assert!(rec1.digest_verified);
         assert_eq!(rec1.sha256, digest);
         assert_eq!(rec1.bundle_kind, "mlmodelc");
+        assert!(
+            !rec1.inspection.specialized,
+            "fake mlmodelc bundle should not specialize"
+        );
 
-        // Second call hits specialization_cache.json
-        let cached = reg
-            .load_cached_specialization(model_id)
-            .expect("disk cache must exist");
-        assert_eq!(cached.sha256, digest);
+        // Failed specialization (specialized == false) must NOT be persisted to specialization_cache.json
+        assert!(
+            reg.load_cached_specialization(model_id).is_none(),
+            "failed specialization must not pollute disk cache"
+        );
         let rec2 = reg
             .inspect_and_specialize_cached(model_id, None, None)
-            .expect("cached hit");
-        assert_eq!(rec2.cached_at_unix_sec, rec1.cached_at_unix_sec);
+            .expect("second inspect");
+        assert!(rec2.digest_verified);
+        assert!(!rec2.inspection.specialized);
+        assert!(reg.load_cached_specialization(model_id).is_none());
 
         // Tampering with bundle weights triggers SHA-256 verification failure!
         fs::write(bundle_dir.join("weights.bin"), b"\xFF\xFFtampered").unwrap();
