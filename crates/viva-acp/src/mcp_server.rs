@@ -1,6 +1,7 @@
 //! Embedded Viva MCP Server (`viva mcp --project <DIR>`) over JSON-RPC 2.0 stdio.
 
 use crate::editorial_tools::{dispatch_editorial_tool, editorial_tool_specs, load_media_map};
+use crate::session_pool::{resolve_sandboxed_read_path, resolve_sandboxed_write_path};
 use crate::workflow_tools::load_project_info;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use viva_coreai::{
     CoreAiExecutionRequest, CoreAiRuntime, MediaMap, MediaMapQuery, global_model_catalog,
 };
@@ -129,7 +130,8 @@ impl VivaMcpDispatcher {
                         "input_path": { "type": "string" },
                         "output_path": { "type": "string" },
                         "text_prompt": { "type": "string" },
-                        "language": { "type": "string" }
+                        "language": { "type": "string" },
+                        "custom_coreai_bundle": { "type": "string" }
                     },
                     "required": ["model_id"],
                     "additionalProperties": false
@@ -421,16 +423,30 @@ impl VivaMcpDispatcher {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("Missing 'model_id'"))?
                     .to_string();
+                let input_path = match args.get("input_path").and_then(Value::as_str) {
+                    Some(raw_in) => {
+                        Some(resolve_sandboxed_read_path(&self.workspace.root, raw_in)?)
+                    }
+                    None => None,
+                };
+                let output_path = match args.get("output_path").and_then(Value::as_str) {
+                    Some(raw_out) => {
+                        Some(resolve_sandboxed_write_path(&self.workspace.root, raw_out)?)
+                    }
+                    None => None,
+                };
+                let custom_coreai_bundle =
+                    match args.get("custom_coreai_bundle").and_then(Value::as_str) {
+                        Some(raw_bundle) => Some(resolve_sandboxed_read_path(
+                            &self.workspace.root,
+                            raw_bundle,
+                        )?),
+                        None => None,
+                    };
                 let req = CoreAiExecutionRequest {
                     model_id,
-                    input_path: args
-                        .get("input_path")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from),
-                    output_path: args
-                        .get("output_path")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from),
+                    input_path,
+                    output_path,
                     text_prompt: args
                         .get("text_prompt")
                         .and_then(Value::as_str)
@@ -439,7 +455,7 @@ impl VivaMcpDispatcher {
                         .get("language")
                         .and_then(Value::as_str)
                         .map(String::from),
-                    custom_coreai_bundle: None,
+                    custom_coreai_bundle,
                 };
                 let out = CoreAiRuntime::execute(&req)?;
                 Ok(serde_json::to_value(out)?)
@@ -463,13 +479,12 @@ impl VivaMcpDispatcher {
                 Ok(serde_json::to_value(self.media_map.query(&q))?)
             }
             "preview_composition" => {
+                let out_path = match args.get("output_png").and_then(Value::as_str) {
+                    Some(raw_out) => resolve_sandboxed_write_path(&self.workspace.root, raw_out)?,
+                    None => self.workspace.root.join("outputs/preview.png"),
+                };
                 let doc = self.workspace.load_active_timeline()?;
                 let t = args.get("time_sec").and_then(Value::as_f64).unwrap_or(1.0);
-                let out_path = args
-                    .get("output_png")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.workspace.root.join("outputs/preview.png"));
                 let frame = self.compositor.render_frame(
                     &doc,
                     t,
@@ -502,15 +517,6 @@ impl VivaMcpDispatcher {
                 Ok(serde_json::to_value(rep)?)
             }
             "export_sequence" => {
-                let doc = self.workspace.load_active_timeline()?;
-                let diags =
-                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
-                if diags
-                    .iter()
-                    .any(|d| d.severity == DiagnosticSeverity::Error)
-                {
-                    bail!("Export refused: timeline has validation errors");
-                }
                 let fmt_str = args
                     .get("format")
                     .and_then(Value::as_str)
@@ -521,11 +527,16 @@ impl VivaMcpDispatcher {
                     .get("destination")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("Missing 'destination'"))?;
-                let dest = if Path::new(raw_dest).is_absolute() {
-                    PathBuf::from(raw_dest)
-                } else {
-                    self.workspace.root.join(raw_dest)
-                };
+                let dest = resolve_sandboxed_write_path(&self.workspace.root, raw_dest)?;
+                let doc = self.workspace.load_active_timeline()?;
+                let diags =
+                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
+                if diags
+                    .iter()
+                    .any(|d| d.severity == DiagnosticSeverity::Error)
+                {
+                    bail!("Export refused: timeline has validation errors");
+                }
                 let outcome = export_sequence(
                     &self.compositor,
                     &doc,
@@ -647,6 +658,7 @@ pub fn run_mcp_stdio_server(project_root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use viva_apple_sys::probe_media_file;
     use viva_timeline::{Clip, ClipKind, ComponentBackend};
@@ -914,5 +926,232 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_core_mcp_tools_enforce_workspace_path_sandboxing() {
+        let base = unique_mcp_dir("tool-sandbox");
+        let root = base.join("nested").join("project");
+        let external_dir = base.join("external_media");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // Keep timeline tiny for fast preview/export verification.
+        let mut doc = mcp.workspace.load_active_timeline().unwrap();
+        doc.width = 320;
+        doc.height = 180;
+        doc.fps = 15;
+        doc.duration = 0.5;
+        for track in &mut doc.tracks {
+            track.clips.retain(|c| c.start < 0.5);
+            for clip in &mut track.clips {
+                if clip.end() > 0.5 {
+                    clip.duration = (0.5 - clip.start).max(0.1);
+                }
+            }
+        }
+        doc.transitions.clear();
+        mcp.workspace
+            .write_active_timeline(&doc, "Compact sandbox test timeline")
+            .unwrap();
+
+        let outside_abs_png = format!("/tmp/outside_escape_{}.png", std::process::id());
+        let outside_abs_wav = format!("/tmp/outside_escape_{}.wav", std::process::id());
+        let _ = fs::remove_file(&outside_abs_png);
+        let _ = fs::remove_file(&outside_abs_wav);
+
+        // 1. export_sequence rejects absolute outside path & relative `../../` escape
+        assert!(
+            mcp.call_tool(
+                "export_sequence",
+                &json!({ "format": "wav", "destination": outside_abs_wav })
+            )
+            .is_err(),
+            "export_sequence must reject absolute outside destination"
+        );
+        assert!(
+            mcp.call_tool(
+                "export_sequence",
+                &json!({ "format": "wav", "destination": "../../outside_escape.wav" })
+            )
+            .is_err(),
+            "export_sequence must reject ../../ destination escape"
+        );
+        assert!(!Path::new(&outside_abs_wav).exists());
+        assert!(!base.join("outside_escape.wav").exists());
+
+        // Valid workspace-relative export succeeds
+        let wav_res = mcp
+            .call_tool(
+                "export_sequence",
+                &json!({ "format": "wav", "destination": "outputs/safe_seed.wav" }),
+            )
+            .expect("export_sequence inside workspace should succeed");
+        let seed_wav = PathBuf::from(wav_res["output_path"].as_str().unwrap());
+        assert!(seed_wav.is_file());
+        assert!(seed_wav.starts_with(fs::canonicalize(&root).unwrap()));
+
+        // 2. preview_composition rejects absolute outside path & relative `../../` escape
+        assert!(
+            mcp.call_tool(
+                "preview_composition",
+                &json!({ "time_sec": 0.1, "output_png": outside_abs_png })
+            )
+            .is_err(),
+            "preview_composition must reject absolute outside output_png"
+        );
+        assert!(
+            mcp.call_tool(
+                "preview_composition",
+                &json!({ "time_sec": 0.1, "output_png": "../../outside_escape.png" })
+            )
+            .is_err(),
+            "preview_composition must reject ../../ output_png escape"
+        );
+        assert!(!Path::new(&outside_abs_png).exists());
+        assert!(!base.join("outside_escape.png").exists());
+
+        // Valid workspace-relative & default preview_composition succeed
+        let prev_res = mcp
+            .call_tool(
+                "preview_composition",
+                &json!({ "time_sec": 0.1, "output_png": "outputs/safe_preview.png" }),
+            )
+            .expect("preview_composition inside workspace should succeed");
+        let prev_path = PathBuf::from(prev_res["preview_png"].as_str().unwrap());
+        assert!(prev_path.is_file());
+        assert!(prev_path.starts_with(fs::canonicalize(&root).unwrap()));
+
+        let default_prev = mcp
+            .call_tool("preview_composition", &json!({ "time_sec": 0.1 }))
+            .expect("preview_composition default output_png should succeed");
+        let default_prev_path = PathBuf::from(default_prev["preview_png"].as_str().unwrap());
+        assert!(default_prev_path.is_file());
+        assert_eq!(default_prev_path, root.join("outputs/preview.png"));
+
+        // 3. run_coreai_model rejects escaped input_path, output_path, and custom_coreai_bundle
+        for bad_in in [
+            "/etc/hosts",
+            "/tmp/outside_escape.wav",
+            "../../outside_escape.wav",
+        ] {
+            let err = mcp
+                .call_tool(
+                    "run_coreai_model",
+                    &json!({ "model_id": "silero-vad", "input_path": bad_in }),
+                )
+                .expect_err("run_coreai_model must reject outside input_path");
+            assert!(
+                err.to_string().contains("Sandbox violation"),
+                "Expected sandbox violation for input_path '{bad_in}', got: {err}"
+            );
+        }
+        for bad_out in [&outside_abs_wav, "../../outside_escape.wav"] {
+            let err = mcp
+                .call_tool(
+                    "run_coreai_model",
+                    &json!({
+                        "model_id": "dpdfnet2-48k",
+                        "input_path": "outputs/safe_seed.wav",
+                        "output_path": bad_out
+                    }),
+                )
+                .expect_err("run_coreai_model must reject outside output_path");
+            assert!(
+                err.to_string().contains("Write outside Viva project root"),
+                "Expected write sandbox error for output_path '{bad_out}', got: {err}"
+            );
+        }
+        for bad_bundle in [
+            "/tmp/outside_escape.mlmodelc",
+            "../../outside_escape.mlmodelc",
+        ] {
+            let err = mcp
+                .call_tool(
+                    "run_coreai_model",
+                    &json!({
+                        "model_id": "silero-vad",
+                        "input_path": "outputs/safe_seed.wav",
+                        "custom_coreai_bundle": bad_bundle
+                    }),
+                )
+                .expect_err("run_coreai_model must reject outside custom_coreai_bundle");
+            assert!(
+                err.to_string().contains("Sandbox violation"),
+                "Expected sandbox violation for custom_coreai_bundle '{bad_bundle}', got: {err}"
+            );
+        }
+        assert!(!Path::new(&outside_abs_wav).exists());
+
+        // Valid workspace-relative run_coreai_model with both input_path & output_path succeeds
+        let denoise_res = mcp
+            .call_tool(
+                "run_coreai_model",
+                &json!({
+                    "model_id": "dpdfnet2-48k",
+                    "input_path": "outputs/safe_seed.wav",
+                    "output_path": "outputs/safe_denoised.wav"
+                }),
+            )
+            .expect("run_coreai_model with workspace-relative input/output should succeed");
+        let denoised_path = PathBuf::from(denoise_res["output_wav"].as_str().unwrap());
+        assert!(denoised_path.is_file());
+        assert!(denoised_path.starts_with(fs::canonicalize(&root).unwrap()));
+
+        // Authorized @external/... input registered in .viva/media-map.json succeeds,
+        // while an unauthorized sibling in the same external folder is rejected.
+        let ext_authorized = external_dir.join("authorized_clip.wav");
+        let ext_unauthorized = external_dir.join("unauthorized_sibling.wav");
+        fs::copy(&seed_wav, &ext_authorized).unwrap();
+        fs::copy(&seed_wav, &ext_unauthorized).unwrap();
+        let canon_ext = fs::canonicalize(&ext_authorized).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_ext
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        mcp.media_map.assets.insert(
+            "ext-wav".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "ext-wav".to_string(),
+                display_name: "authorized_clip.wav".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 0.5,
+                width: None,
+                height: None,
+                words: vec![],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&root, &mcp.media_map).unwrap();
+
+        let ext_vad = mcp
+            .call_tool(
+                "run_coreai_model",
+                &json!({ "model_id": "silero-vad", "input_path": ext_uri }),
+            )
+            .expect("run_coreai_model should allow authorized @external input_path");
+        assert_eq!(ext_vad["model_id"], "silero-vad");
+
+        assert!(
+            mcp.call_tool(
+                "run_coreai_model",
+                &json!({
+                    "model_id": "silero-vad",
+                    "input_path": ext_unauthorized.to_string_lossy()
+                }),
+            )
+            .is_err(),
+            "run_coreai_model must reject unauthorized external sibling file"
+        );
+
+        let _ = fs::remove_file(&outside_abs_png);
+        let _ = fs::remove_file(&outside_abs_wav);
+        let _ = fs::remove_dir_all(&base);
     }
 }
