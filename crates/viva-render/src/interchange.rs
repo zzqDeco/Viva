@@ -22,6 +22,8 @@ static TEMP_MUX_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum ExportFormat {
     Mp4,
     Mov,
+    #[serde(rename = "mov-alpha", alias = "movalpha", alias = "prores4444")]
+    MovAlpha,
     Wav,
     Png,
     Srt,
@@ -37,6 +39,9 @@ impl ExportFormat {
         match s.to_lowercase().as_str() {
             "mp4" => Some(Self::Mp4),
             "mov" => Some(Self::Mov),
+            "mov-alpha" | "prores4444" | "prores-4444" | "mov_alpha" | "movalpha" => {
+                Some(Self::MovAlpha)
+            }
             "wav" => Some(Self::Wav),
             "png" => Some(Self::Png),
             "srt" => Some(Self::Srt),
@@ -48,6 +53,16 @@ impl ExportFormat {
             _ => None,
         }
     }
+}
+
+/// Alpha channel encoding convention for transparent ProRes 4444 `.mov` exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlphaExportMode {
+    #[serde(alias = "Straight")]
+    Straight,
+    #[serde(alias = "Premultiplied")]
+    Premultiplied,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +80,18 @@ pub fn export_sequence(
     destination: &Path,
     project_root: Option<&Path>,
 ) -> Result<ExportOutcome> {
+    export_sequence_with_options(compositor, doc, format, destination, project_root, true)
+}
+
+/// Extended sequence export supporting explicit ADR-095 `burn_subtitles` control.
+pub fn export_sequence_with_options(
+    compositor: &RouteCCompositor,
+    doc: &TimelineDocument,
+    format: ExportFormat,
+    destination: &Path,
+    project_root: Option<&Path>,
+    burn_subtitles: bool,
+) -> Result<ExportOutcome> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -79,7 +106,13 @@ pub fn export_sequence(
                 show_safe_zones: false,
                 project_root: project_root.map(Path::to_path_buf),
             };
-            let frame = compositor.render_frame(doc, 0.5_f64.min(doc.duration * 0.5), &opts);
+            let frame = compositor.render_frame_ext(
+                doc,
+                0.5_f64.min(doc.duration * 0.5),
+                &opts,
+                burn_subtitles,
+                false,
+            );
             save_frame_png(&frame, destination)?;
         }
         ExportFormat::Wav => {
@@ -91,11 +124,8 @@ pub fn export_sequence(
                 );
             }
         }
-        ExportFormat::Srt => {
-            fs::write(destination, render_subtitles_srt(doc)?)?;
-        }
-        ExportFormat::Vtt => {
-            fs::write(destination, render_subtitles_vtt(doc))?;
+        ExportFormat::Srt | ExportFormat::Vtt => {
+            return export_subtitles(doc, format, destination);
         }
         ExportFormat::Fcpxml => {
             fs::write(destination, render_fcpxml_1_11(doc, &mut warnings))?;
@@ -129,7 +159,17 @@ pub fn export_sequence(
             )?;
         }
         ExportFormat::Mp4 | ExportFormat::Mov => {
-            encode_video_videotoolbox(compositor, doc, destination, project_root)?;
+            encode_video_videotoolbox(compositor, doc, destination, project_root, burn_subtitles)?;
+        }
+        ExportFormat::MovAlpha => {
+            return export_transparent_mov(
+                compositor,
+                doc,
+                destination,
+                AlphaExportMode::Straight,
+                burn_subtitles,
+                project_root,
+            );
         }
     }
 
@@ -139,6 +179,183 @@ pub fn export_sequence(
         bundle_hash,
         warnings,
     })
+}
+
+/// Exports timeline captions as SubRip (`.srt`) or WebVTT (`.vtt`).
+///
+/// Enforces the ADR-095 `FC3012` SRT safety guard: cues containing paired `<...>` angle brackets
+/// are refused for `.srt` (since players strip them as markup) and directed to `.vtt`.
+pub fn export_subtitles(
+    doc: &TimelineDocument,
+    format: ExportFormat,
+    destination: &Path,
+) -> Result<ExportOutcome> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bundle_hash = doc.seal_bundle_hash();
+    match format {
+        ExportFormat::Srt => {
+            fs::write(destination, render_subtitles_srt(doc)?)?;
+        }
+        ExportFormat::Vtt => {
+            fs::write(destination, render_subtitles_vtt(doc))?;
+        }
+        other => {
+            bail!(
+                "export_subtitles only supports ExportFormat::Srt or ExportFormat::Vtt (got {other:?})"
+            );
+        }
+    }
+    Ok(ExportOutcome {
+        format,
+        output_path: destination.to_path_buf(),
+        bundle_hash,
+        warnings: Vec::new(),
+    })
+}
+
+/// Exports `doc` as a transparent-alpha Apple ProRes 4444 (`.mov`, `yuva444p10le`) video with
+/// configurable straight or premultiplied alpha and ADR-095 subtitle burn-in control.
+pub fn export_transparent_mov(
+    compositor: &RouteCCompositor,
+    doc: &TimelineDocument,
+    output_path: &Path,
+    alpha_mode: AlphaExportMode,
+    burn_subtitles: bool,
+    project_root: Option<&Path>,
+) -> Result<ExportOutcome> {
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bundle_hash = doc.seal_bundle_hash();
+    let w = (doc.width / 2).max(32) * 2;
+    let h = (doc.height / 2).max(18) * 2;
+    let fps = doc.fps.max(1);
+    let total_frames = ((doc.duration * fps as f64).ceil() as usize).max(1);
+
+    let audio_mix = mix_timeline_audio(doc, project_root)?;
+    let temp_wav_guard = if audio_mix.active_clips_mixed > 0 {
+        let seq = TEMP_MUX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let wav_path = std::env::temp_dir().join(format!(
+            "viva-render-alpha-mux-{}-{seq}.wav",
+            std::process::id()
+        ));
+        write_wav_pcm16_stereo(&wav_path, &audio_mix.samples, audio_mix.sample_rate)?;
+        Some(TempFileGuard(wav_path))
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{w}x{h}"),
+        "-r",
+        &fps.to_string(),
+        "-i",
+        "-",
+    ]);
+
+    if let Some(ref wav_guard) = temp_wav_guard {
+        cmd.arg("-i").arg(&wav_guard.0);
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-vendor",
+            "apl0",
+            "-alpha_bits",
+            "16",
+            "-pix_fmt",
+            "yuva444p10le",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ]);
+    } else {
+        cmd.args([
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-vendor",
+            "apl0",
+            "-alpha_bits",
+            "16",
+            "-pix_fmt",
+            "yuva444p10le",
+            "-movflags",
+            "+faststart",
+        ]);
+    }
+
+    let mut child = cmd
+        .arg(output_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn ProRes 4444 alpha encoder via ffmpeg")?;
+
+    let opts = CompositorOptions {
+        width: w,
+        height: h,
+        show_safe_zones: false,
+        project_root: project_root.map(Path::to_path_buf),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for frame_idx in 0..total_frames {
+            let t = frame_idx as f64 / fps as f64;
+            let mut rgba = compositor.render_frame_ext(doc, t, &opts, burn_subtitles, true);
+            if alpha_mode == AlphaExportMode::Premultiplied {
+                premultiply_rgba_in_place(&mut rgba.data);
+            }
+            stdin.write_all(&rgba.data)?;
+        }
+    }
+
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "ProRes 4444 alpha MOV export failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    Ok(ExportOutcome {
+        format: ExportFormat::MovAlpha,
+        output_path: output_path.to_path_buf(),
+        bundle_hash,
+        warnings: Vec::new(),
+    })
+}
+
+/// Converts straight RGBA8 pixels into premultiplied RGBA8 in place.
+pub fn premultiply_rgba_in_place(data: &mut [u8]) {
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+    }
 }
 
 /// Exports the mixed 48kHz 16-bit stereo audio track of `doc` to a standalone WAV file.
@@ -196,6 +413,7 @@ fn encode_video_videotoolbox(
     doc: &TimelineDocument,
     destination: &Path,
     project_root: Option<&Path>,
+    burn_subtitles: bool,
 ) -> Result<()> {
     let w = (doc.width / 2).max(32) * 2;
     let h = (doc.height / 2).max(18) * 2;
@@ -281,7 +499,7 @@ fn encode_video_videotoolbox(
     if let Some(mut stdin) = child.stdin.take() {
         for frame_idx in 0..total_frames {
             let t = frame_idx as f64 / fps as f64;
-            let rgba = compositor.render_frame(doc, t, &opts);
+            let rgba = compositor.render_frame_ext(doc, t, &opts, burn_subtitles, false);
             stdin.write_all(&rgba.data)?;
         }
     }
@@ -303,6 +521,9 @@ fn extract_caption_entries(doc: &TimelineDocument) -> Vec<(f64, f64, String)> {
             continue;
         }
         for clip in &track.clips {
+            if clip.disabled {
+                continue;
+            }
             if let ClipKind::Component { variables, .. } = &clip.kind
                 && let Some(text) = variables.get("text").and_then(|v| v.as_str())
             {
@@ -314,12 +535,29 @@ fn extract_caption_entries(doc: &TimelineDocument) -> Vec<(f64, f64, String)> {
     rows
 }
 
+fn has_paired_angle_brackets(text: &str) -> bool {
+    if let Some(lt) = text.find('<') {
+        text[lt + 1..].contains('>')
+    } else {
+        false
+    }
+}
+
+fn escape_vtt_cue_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn render_subtitles_srt(doc: &TimelineDocument) -> Result<String> {
     let rows = extract_caption_entries(doc);
     let mut out = String::new();
     for (idx, (st, en, text)) in rows.iter().enumerate() {
-        if text.contains('<') && text.contains('>') {
-            bail!("SRT rejects paired angle brackets in '{text}'; export VTT instead");
+        if has_paired_angle_brackets(text) {
+            bail!(
+                "FC3012: SRT export refuses caption text containing angle-bracket tags ('{}') because media players strip <...> as markup; export as WebVTT (.vtt) instead",
+                text
+            );
         }
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
@@ -340,7 +578,7 @@ fn render_subtitles_vtt(doc: &TimelineDocument) -> String {
             "{} --> {}\n{}\n\n",
             fmt_srt_time(st).replace(',', "."),
             fmt_srt_time(en).replace(',', "."),
-            text
+            escape_vtt_cue_text(&text)
         ));
     }
     out
@@ -1617,6 +1855,656 @@ mod tests {
         // Verify 2.0x playback_rate WAV decoding finishes at half source span without error
         let fast = decode_audio_to_48k_stereo(&hot_wav, 0.0, 1.0, 2.0).unwrap();
         assert_eq!(fast.len(), sr as usize);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn make_caption_doc(
+        track_id: &str,
+        composition_src: &str,
+        variables: BTreeMap<String, serde_json::Value>,
+    ) -> TimelineDocument {
+        TimelineDocument {
+            id: "caption-test".into(),
+            composition_id: "main".into(),
+            title: "ADR-095 Caption Test".into(),
+            format_version: 2,
+            fps: 15,
+            width: 320,
+            height: 180,
+            duration: 2.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: track_id.into(),
+                name: "Captions".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "cap-1".into(),
+                    label: Some("Caption".into()),
+                    start: 0.0,
+                    duration: 2.0,
+                    playback_rate: None,
+                    volume: None,
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Component {
+                        composition_src: composition_src.into(),
+                        backend: viva_timeline::ComponentBackend::Web,
+                        playback_start: 0.0,
+                        variables,
+                    },
+                }],
+            }],
+        }
+    }
+
+    fn visible_alpha_centroid(frame: &viva_effects::RgbaFrame) -> (f64, f64, u64, usize) {
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        let mut sum_a = 0_u64;
+        let mut count = 0_usize;
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                let a = frame.get_pixel(x, y)[3];
+                if a > 0 {
+                    sum_x += x as f64 * a as f64;
+                    sum_y += y as f64 * a as f64;
+                    sum_a += a as u64;
+                    count += 1;
+                }
+            }
+        }
+        if sum_a == 0 {
+            (0.0, 0.0, 0, 0)
+        } else {
+            (sum_x / sum_a as f64, sum_y / sum_a as f64, sum_a, count)
+        }
+    }
+
+    #[test]
+    fn test_adr095_builtin_caption_rendering_positions_styles_animations_and_burn_toggle() {
+        let tmp = unique_test_dir("adr095-captions");
+        // Intentionally do NOT write source/components/flova-caption/index.html to disk!
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: 320,
+            height: 180,
+            show_safe_zones: false,
+            project_root: Some(tmp.clone()),
+        };
+
+        // 1. Default position ("bottom") with mixed ASCII + CJK, without disk HTML
+        let bottom_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("Hello Viva 你好字幕")),
+                ("fontSize".into(), serde_json::json!("7vh")),
+            ]),
+        );
+        let bottom_frame = comp.render_frame_ext(&bottom_doc, 0.5, &opts, true, true);
+        let (_bx, by, ba, bcount) = visible_alpha_centroid(&bottom_frame);
+        assert!(
+            bcount > 50,
+            "built-in flova-caption must render visible pixels"
+        );
+        assert!(
+            by > 110.0,
+            "bottom caption centroid Y ({by:.1}) must sit in lower portion of 180px frame"
+        );
+        assert_eq!(
+            bottom_frame.get_pixel(0, 0)[3],
+            0,
+            "corner must remain transparent when background is none"
+        );
+
+        // 2. position: "top"
+        let top_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("Top Title Line")),
+                ("position".into(), serde_json::json!("top")),
+                ("color".into(), serde_json::json!("#FF3366")),
+            ]),
+        );
+        let top_frame = comp.render_frame_ext(&top_doc, 0.5, &opts, true, true);
+        let (_tx, ty, _ta, tcount) = visible_alpha_centroid(&top_frame);
+        assert!(tcount > 50);
+        assert!(
+            ty < 55.0,
+            "top caption centroid Y ({ty:.1}) must sit in upper third of 180px frame"
+        );
+
+        // 3. position: "free" with x=22%, y=28%
+        let free_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("FREE")),
+                ("position".into(), serde_json::json!("free")),
+                ("x".into(), serde_json::json!(22)),
+                ("y".into(), serde_json::json!(28)),
+            ]),
+        );
+        let free_frame = comp.render_frame_ext(&free_doc, 0.5, &opts, true, true);
+        let (fx, fy, _fa, fcount) = visible_alpha_centroid(&free_frame);
+        assert!(fcount > 20);
+        assert!(
+            (fx - 320.0 * 0.22).abs() < 24.0 && (fy - 180.0 * 0.28).abs() < 20.0,
+            "free caption centroid ({fx:.1}, {fy:.1}) expected near (70.4, 50.4)"
+        );
+
+        // 4. background: rgba translucent pill vs default "none"
+        let pill_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("Hello Viva 你好字幕")),
+                ("fontSize".into(), serde_json::json!("7vh")),
+                (
+                    "background".into(),
+                    serde_json::json!("rgba(12, 24, 48, 0.80)"),
+                ),
+            ]),
+        );
+        let pill_frame = comp.render_frame_ext(&pill_doc, 0.5, &opts, true, true);
+        let (_px, _py, pa, pcount) = visible_alpha_centroid(&pill_frame);
+        assert!(
+            pcount > bcount && pa > ba,
+            "pill background must fill substantially more alpha pixels ({pcount} vs {bcount})"
+        );
+
+        // 5. animation: "fade" over first 0.3s of local_t
+        let fade_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("Fade In Caption")),
+                ("animation".into(), serde_json::json!("fade")),
+                ("background".into(), serde_json::json!("#101828")),
+            ]),
+        );
+        let fade_early = comp.render_frame_ext(&fade_doc, 0.06, &opts, true, true);
+        let fade_steady = comp.render_frame_ext(&fade_doc, 0.50, &opts, true, true);
+        let (_, _, fade_early_a, _) = visible_alpha_centroid(&fade_early);
+        let (_, _, fade_steady_a, _) = visible_alpha_centroid(&fade_steady);
+        assert!(
+            fade_early_a > 0 && fade_early_a * 2 < fade_steady_a,
+            "fade early alpha ({fade_early_a}) must be significantly lower than steady ({fade_steady_a})"
+        );
+
+        // 6. animation: "slide" over first 0.3s of local_t
+        let slide_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("Slide Up Caption")),
+                ("position".into(), serde_json::json!("center")),
+                ("animation".into(), serde_json::json!("slide")),
+            ]),
+        );
+        let slide_early = comp.render_frame_ext(&slide_doc, 0.04, &opts, true, true);
+        let slide_steady = comp.render_frame_ext(&slide_doc, 0.50, &opts, true, true);
+        let (_, sy_early, _, _) = visible_alpha_centroid(&slide_early);
+        let (_, sy_steady, _, _) = visible_alpha_centroid(&slide_steady);
+        assert!(
+            sy_early > sy_steady + 3.0,
+            "slide entrance must start lower (Y={sy_early:.1}) and move up to resting Y={sy_steady:.1}"
+        );
+
+        // 7. burn_subtitles = false skips BOTH caption tracks AND standalone flova-caption clips
+        let skipped_track = comp.render_frame_ext(&bottom_doc, 0.5, &opts, false, true);
+        assert_eq!(
+            visible_alpha_centroid(&skipped_track).3,
+            0,
+            "burn_subtitles=false must skip caption track completely"
+        );
+        let standalone_cap_doc = make_caption_doc(
+            "overlay-1",
+            "components/flova-caption/index.html",
+            BTreeMap::from([("text".into(), serde_json::json!("Standalone Caption"))]),
+        );
+        assert!(
+            visible_alpha_centroid(&comp.render_frame_ext(
+                &standalone_cap_doc,
+                0.5,
+                &opts,
+                true,
+                true
+            ))
+            .3 > 40
+        );
+        assert_eq!(
+            visible_alpha_centroid(&comp.render_frame_ext(
+                &standalone_cap_doc,
+                0.5,
+                &opts,
+                false,
+                true
+            ))
+            .3,
+            0,
+            "burn_subtitles=false must skip standalone flova-caption clip on arbitrary track"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_srt_angle_bracket_guard_fc3012_and_vtt_success() {
+        let tmp = unique_test_dir("srt-fc3012-guard");
+        let comp = RouteCCompositor::new();
+
+        // Cue with paired <name> must fail SRT with FC3012, while VTT succeeds cleanly
+        let tagged_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([("text".into(), serde_json::json!("Please enter <name>"))]),
+        );
+        let srt_path = tmp.join("refused.srt");
+        let err = export_sequence(&comp, &tagged_doc, ExportFormat::Srt, &srt_path, None)
+            .expect_err("SRT export must reject paired <name> angle brackets");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FC3012"),
+            "SRT refusal must carry FC3012 diagnostic code, got: {msg}"
+        );
+        assert!(!srt_path.exists(), "refused SRT must not write file");
+
+        let direct_err = export_subtitles(&tagged_doc, ExportFormat::Srt, &srt_path)
+            .expect_err("export_subtitles must enforce FC3012");
+        assert!(direct_err.to_string().contains("FC3012"));
+
+        let vtt_path = tmp.join("allowed.vtt");
+        let vtt_out =
+            export_sequence(&comp, &tagged_doc, ExportFormat::Vtt, &vtt_path, None).unwrap();
+        assert!(vtt_out.output_path.exists());
+        let vtt_body = fs::read_to_string(&vtt_path).unwrap();
+        assert!(vtt_body.starts_with("WEBVTT"));
+        assert!(
+            vtt_body.contains("Please enter &lt;name&gt;"),
+            "VTT should safely escape angle brackets so players display literal <name>, got:\n{vtt_body}"
+        );
+
+        // Unpaired '>' before '<' is NOT a paired <...> tag and must succeed in SRT
+        let math_doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([("text".into(), serde_json::json!("a > b and c < d"))]),
+        );
+        let math_srt = tmp.join("math.srt");
+        export_subtitles(&math_doc, ExportFormat::Srt, &math_srt).unwrap();
+        let srt_body = fs::read_to_string(&math_srt).unwrap();
+        assert!(srt_body.contains("a > b and c < d"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_prores4444_transparent_mov_straight_and_premultiplied_alpha() {
+        let tmp = unique_test_dir("prores4444-alpha");
+        let comp = RouteCCompositor::new();
+
+        // Verify ExportFormat::parse aliases
+        assert_eq!(
+            ExportFormat::parse("mov-alpha"),
+            Some(ExportFormat::MovAlpha)
+        );
+        assert_eq!(
+            ExportFormat::parse("prores4444"),
+            Some(ExportFormat::MovAlpha)
+        );
+
+        // Verify premultiplication arithmetic directly
+        let mut px = [200u8, 100, 50, 128, 255, 0, 255, 0];
+        premultiply_rgba_in_place(&mut px);
+        assert_eq!(&px[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&px[4..8], &[0, 0, 0, 0]);
+
+        // Build overlay-only timeline (caption pill + 440Hz WAV audio, no opaque video background)
+        let tone_wav = tmp.join("tone.wav");
+        generate_tone_wav(&tone_wav, 0.5, 440.0, 0.25);
+
+        let mut doc = make_caption_doc(
+            "captions",
+            "components/flova-caption/index.html",
+            BTreeMap::from([
+                ("text".into(), serde_json::json!("ALPHA MOV 4444")),
+                ("position".into(), serde_json::json!("center")),
+                (
+                    "background".into(),
+                    serde_json::json!("rgba(56, 189, 248, 0.70)"),
+                ),
+            ]),
+        );
+        doc.duration = 0.4;
+        doc.fps = 10;
+        doc.width = 160;
+        doc.height = 90;
+        doc.tracks.push(Track {
+            id: "a1".into(),
+            name: "Audio".into(),
+            hidden: false,
+            muted: false,
+            locked: false,
+            duck_spans: vec![],
+            clips: vec![Clip {
+                id: "aud-1".into(),
+                label: None,
+                start: 0.0,
+                duration: 0.4,
+                playback_rate: None,
+                volume: Some(0.8),
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Audio {
+                    src: tone_wav.to_string_lossy().into_owned(),
+                    media_start: 0.0,
+                },
+            }],
+        });
+
+        let mut decoded_frames: Vec<Vec<u8>> = Vec::new();
+        for (tag, mode) in [
+            ("straight", AlphaExportMode::Straight),
+            ("premul", AlphaExportMode::Premultiplied),
+        ] {
+            let mov_path = tmp.join(format!("overlay_{tag}.mov"));
+            let outcome = export_transparent_mov(&comp, &doc, &mov_path, mode, true, None).unwrap();
+            assert_eq!(outcome.format, ExportFormat::MovAlpha);
+            assert!(outcome.output_path.exists());
+
+            // Verify stream codec, ProRes 4444 profile, and yuva444p10le/12le alpha pixel format via ffprobe
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,pix_fmt,profile",
+                    "-of",
+                    "compact",
+                ])
+                .arg(&mov_path)
+                .output()
+                .expect("ffprobe must succeed");
+            assert!(probe.status.success());
+            let probe_str = String::from_utf8_lossy(&probe.stdout);
+            assert!(
+                probe_str.contains("codec_name=prores")
+                    && probe_str.contains("profile=4444")
+                    && (probe_str.contains("pix_fmt=yuva444p10le")
+                        || probe_str.contains("pix_fmt=yuva444p12le")),
+                "expected ProRes 4444 yuva444p10le/12le for {tag}, got: {probe_str}"
+            );
+            assert!(
+                probe_str.contains("codec_type=audio"),
+                "expected muxed audio stream in alpha MOV for {tag}, got: {probe_str}"
+            );
+
+            // Decode frame 0 back to raw RGBA and verify corner is transparent (a==0) while center has alpha > 0
+            let dec = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&mov_path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+                .output()
+                .expect("ffmpeg decode must succeed");
+            assert!(dec.status.success());
+            assert_eq!(dec.stdout.len(), 160 * 90 * 4);
+            // Corner pixel (0,0) must have alpha == 0
+            assert_eq!(
+                dec.stdout[3], 0,
+                "corner pixel in {tag} ProRes 4444 MOV must be transparent"
+            );
+            // Center pixel (80, 45) inside caption pill must have non-zero alpha
+            let center_idx = (45 * 160 + 80) * 4;
+            assert!(
+                dec.stdout[center_idx + 3] > 100,
+                "center pixel in {tag} ProRes 4444 MOV must retain caption alpha (got {})",
+                dec.stdout[center_idx + 3]
+            );
+            decoded_frames.push(dec.stdout);
+        }
+
+        // Premultiplied semi-transparent pill RGB must differ from Straight RGB in decoded ProRes 4444
+        assert_ne!(
+            decoded_frames[0], decoded_frames[1],
+            "Straight vs Premultiplied ProRes 4444 alpha exports must encode distinct RGB values"
+        );
+
+        // Exporting caption-only timeline with burn_subtitles=false leaves entire frame transparent
+        let no_sub_mov = tmp.join("overlay_no_subs.mov");
+        export_transparent_mov(
+            &comp,
+            &doc,
+            &no_sub_mov,
+            AlphaExportMode::Straight,
+            false,
+            None,
+        )
+        .unwrap();
+        let dec_empty = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&no_sub_mov)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .output()
+            .expect("ffmpeg decode must succeed");
+        assert!(dec_empty.status.success());
+        assert!(
+            dec_empty
+                .stdout
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0),
+            "burn_subtitles=false alpha MOV must have alpha==0 across all pixels"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_multi_frame_temporal_compositing_on_real_video() {
+        let tmp = unique_test_dir("temporal-compositing");
+        let mp4 = tmp.join("moving_testsrc.mp4");
+        generate_synthetic_mp4(&mp4, 2.0, 440);
+
+        let make_fx_doc = |effects: Vec<EffectInstance>| TimelineDocument {
+            id: "temporal-test".into(),
+            composition_id: "main".into(),
+            title: "Multi-Frame Temporal Compositing".into(),
+            format_version: 2,
+            fps: 30,
+            width: 160,
+            height: 90,
+            duration: 2.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "Video".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "vid-1".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 2.0,
+                    playback_rate: None,
+                    volume: None,
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects,
+                    style: None,
+                    kind: ClipKind::Video {
+                        src: mp4.to_string_lossy().into_owned(),
+                        media_start: 0.0,
+                        muted: true,
+                    },
+                }],
+            }],
+        };
+
+        let opts = CompositorOptions {
+            width: 160,
+            height: 90,
+            show_safe_zones: false,
+            project_root: None,
+        };
+
+        // 1. posterize-time @ 2 fps: t=0.05 and t=0.35 quantize to 0.0s (identical!), t=0.60 quantizes to 0.5s (different!)
+        let comp = RouteCCompositor::new();
+        let raw_doc = make_fx_doc(vec![]);
+        let raw_a = comp.render_frame(&raw_doc, 0.05, &opts);
+        let raw_b = comp.render_frame(&raw_doc, 0.35, &opts);
+        assert_ne!(
+            raw_a.data, raw_b.data,
+            "raw video frames at 0.05s and 0.35s should differ"
+        );
+
+        let post_doc = make_fx_doc(vec![EffectInstance {
+            id: "fx-post".into(),
+            effect_type: "builtin.posterize-time@1".into(),
+            enabled: true,
+            params: BTreeMap::from([("fps".into(), serde_json::json!(2.0))]),
+        }]);
+        let post_a = comp.render_frame(&post_doc, 0.05, &opts);
+        let post_b = comp.render_frame(&post_doc, 0.35, &opts);
+        let post_c = comp.render_frame(&post_doc, 0.60, &opts);
+        assert_eq!(
+            post_a.data, post_b.data,
+            "posterize-time at 2fps must hold identical decoded frame across 0.05s..0.35s"
+        );
+        assert_ne!(
+            post_a.data, post_c.data,
+            "posterize-time at 2fps must step to a new decoded frame at 0.60s"
+        );
+
+        // 2. echo: samples multiple past real decoded timestamps
+        let comp_echo = RouteCCompositor::new();
+        let echo_doc = make_fx_doc(vec![EffectInstance {
+            id: "fx-echo".into(),
+            effect_type: "builtin.echo@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("samples".into(), serde_json::json!(4)),
+                ("echo_time".into(), serde_json::json!(0.12)),
+                ("decay".into(), serde_json::json!(0.7)),
+            ]),
+        }]);
+        let echo_frame = comp_echo.render_frame(&echo_doc, 0.80, &opts);
+        assert!(
+            comp_echo.video_cache_stats().misses >= 4,
+            "echo must decode >= 4 distinct real video timestamps, got {}",
+            comp_echo.video_cache_stats().misses
+        );
+        let raw_080 = comp_echo.render_frame(&raw_doc, 0.80, &opts);
+        assert_ne!(
+            echo_frame.data, raw_080.data,
+            "multi-frame echo must blend past frames onto current frame"
+        );
+
+        // 3. time-difference: moving video produces non-zero motion energy; static image produces zero RGB diff
+        let diff_doc = make_fx_doc(vec![EffectInstance {
+            id: "fx-diff".into(),
+            effect_type: "builtin.time-difference@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("delta".into(), serde_json::json!(0.20)),
+                ("gain".into(), serde_json::json!(3.0)),
+            ]),
+        }]);
+        let diff_moving = comp.render_frame(&diff_doc, 0.80, &opts);
+        let moving_energy: u64 = diff_moving
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0] as u64 + px[1] as u64 + px[2] as u64)
+            .sum();
+        assert!(
+            moving_energy > 50_000,
+            "time-difference on moving real video must detect substantial inter-frame motion (got {moving_energy})"
+        );
+
+        // Static PNG with time-difference must yield zero RGB difference across timestamps!
+        let static_png = tmp.join("static.png");
+        save_frame_png(&raw_a, &static_png).unwrap();
+        let mut static_diff_doc = diff_doc.clone();
+        static_diff_doc.tracks[0].clips[0].kind = ClipKind::Image {
+            src: static_png.to_string_lossy().into_owned(),
+        };
+        let diff_static = comp.render_frame(&static_diff_doc, 0.80, &opts);
+        let static_energy: u64 = diff_static
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0] as u64 + px[1] as u64 + px[2] as u64)
+            .sum();
+        assert_eq!(
+            static_energy, 0,
+            "time-difference on static image must produce zero RGB delta"
+        );
+
+        // 4. wide-time & timewarp multi-frame sampling
+        let comp_tw = RouteCCompositor::new();
+        let wide_doc = make_fx_doc(vec![EffectInstance {
+            id: "fx-wide".into(),
+            effect_type: "builtin.wide-time@1".into(),
+            enabled: true,
+            params: BTreeMap::from([("samples".into(), serde_json::json!(3))]),
+        }]);
+        let wide_frame = comp_tw.render_frame(&wide_doc, 0.60, &opts);
+        assert!(comp_tw.video_cache_stats().misses >= 3);
+        let raw_060 = comp.render_frame(&raw_doc, 0.60, &opts);
+        assert_ne!(wide_frame.data, raw_060.data);
+
+        let tw_doc = make_fx_doc(vec![EffectInstance {
+            id: "fx-tw".into(),
+            effect_type: "builtin.timewarp@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("speed".into(), serde_json::json!(200.0)),
+                ("samples".into(), serde_json::json!(1)),
+            ]),
+        }]);
+        // At speed=200% and samples=1, t=0.40s should sample exact same source frame as raw t=0.80s!
+        let tw_040 = comp.render_frame(&tw_doc, 0.40, &opts);
+        assert_eq!(
+            tw_040.data, raw_080.data,
+            "timewarp 200% at t=0.40s must match raw video frame at t=0.80s"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

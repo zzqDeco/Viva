@@ -4,6 +4,7 @@
 //! `OpenTimelineIO`, `Jianying Pro`).
 
 pub mod audio_mixer;
+pub mod captions;
 pub mod compositor;
 pub mod contact_sheet;
 pub mod interchange;
@@ -14,6 +15,10 @@ pub use audio_mixer::{
     AudioMixResult, AudioQaMetrics, MIX_SAMPLE_RATE, SilenceInterval, decode_audio_to_48k_stereo,
     measure_audio_qa, mix_timeline_audio, render_timeline_audio_wav, write_wav_pcm16_stereo,
 };
+pub use captions::{
+    CaptionAnimation, CaptionConfig, CaptionPosition, is_builtin_caption_src, is_caption_clip,
+    is_caption_track, parse_caption_config, parse_css_color, render_adr095_caption,
+};
 pub use compositor::{CompositorOptions, RouteCCompositor, save_frame_png};
 pub use contact_sheet::{
     ContactSheetReport, DeterminismMismatch, DeterminismReport, PlatformSafeZone, SafeZoneMargins,
@@ -21,8 +26,9 @@ pub use contact_sheet::{
     verify_component_determinism_with_root,
 };
 pub use interchange::{
-    ExportFormat, ExportOutcome, export_audio_wav, export_premiere_xml, export_sequence,
-    render_premiere_xmeml,
+    AlphaExportMode, ExportFormat, ExportOutcome, export_audio_wav, export_premiere_xml,
+    export_sequence, export_sequence_with_options, export_subtitles, export_transparent_mov,
+    premultiply_rgba_in_place, render_premiere_xmeml,
 };
 pub use qa::{
     QaIssue, QaReport, TileDiffRegion, compare_frames_tile_diff, review_timeline_output,
