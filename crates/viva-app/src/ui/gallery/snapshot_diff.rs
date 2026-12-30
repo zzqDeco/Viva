@@ -96,7 +96,12 @@ pub fn compare_rgba(
     let mut max_channel_delta: u8 = 0;
     let mut sum_abs_delta: u64 = 0;
 
-    for (a_px, e_px) in actual_raw.chunks_exact(4).zip(expected_raw.chunks_exact(4)) {
+    for (a_px, e_px) in actual_raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected_raw.as_chunks::<4>().0.iter())
+    {
         let mut px_differs = false;
         for c in 0..4 {
             let delta = a_px[c].abs_diff(e_px[c]);

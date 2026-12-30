@@ -9,11 +9,11 @@ pub mod snapshot_diff;
 mod tokens_section;
 
 use crate::ui::components::{Icon, IconName, IconSize};
-use crate::ui::i18n::{current_locale, set_locale, AppLocale};
+use crate::ui::i18n::{AppLocale, current_locale, set_locale};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use gpui::{
-    div, prelude::*, size, App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, WindowBounds, WindowOptions,
+    App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, WindowBounds, WindowOptions, div, prelude::*, size,
 };
 use gpui_platform::application;
 use rust_i18n::t;
@@ -83,7 +83,6 @@ impl GalleryView {
     }
 
     fn toggle_pill(
-        &self,
         id: &'static str,
         label: String,
         icon: Option<IconName>,
@@ -243,7 +242,7 @@ impl Render for GalleryView {
                             .flex()
                             .items_center()
                             .gap(theme.spacing.xs)
-                            .child(self.toggle_pill(
+                            .child(Self::toggle_pill(
                                 "gallery-mode-light",
                                 t!("gallery.toolbar.light").into_owned(),
                                 Some(IconName::Sun),
@@ -252,7 +251,7 @@ impl Render for GalleryView {
                                 |this, window, cx| this.set_mode(ThemeMode::Light, window, cx),
                                 cx,
                             ))
-                            .child(self.toggle_pill(
+                            .child(Self::toggle_pill(
                                 "gallery-mode-dark",
                                 t!("gallery.toolbar.dark").into_owned(),
                                 Some(IconName::Moon),
@@ -267,7 +266,7 @@ impl Render for GalleryView {
                             .flex()
                             .items_center()
                             .gap(theme.spacing.xs)
-                            .child(self.toggle_pill(
+                            .child(Self::toggle_pill(
                                 "gallery-locale-en",
                                 t!("gallery.toolbar.english").into_owned(),
                                 Some(IconName::Globe),
@@ -276,7 +275,7 @@ impl Render for GalleryView {
                                 |this, _, cx| this.set_locale(AppLocale::En, cx),
                                 cx,
                             ))
-                            .child(self.toggle_pill(
+                            .child(Self::toggle_pill(
                                 "gallery-locale-zh",
                                 t!("gallery.toolbar.chinese").into_owned(),
                                 None,
@@ -286,7 +285,7 @@ impl Render for GalleryView {
                                 cx,
                             )),
                     )
-                    .child(self.toggle_pill(
+                    .child(Self::toggle_pill(
                         "gallery-reduce-motion",
                         if reduce_motion {
                             t!("gallery.toolbar.motion_off").into_owned()
