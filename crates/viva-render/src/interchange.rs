@@ -231,8 +231,9 @@ fn flatten_stereo_48k(samples: &[[f32; 2]]) -> Vec<f32> {
 }
 
 /// Exports `doc` as a transparent-alpha Apple ProRes 4444 (`.mov`) video using 100% native macOS
-/// `AVAssetWriter` (`NativeVideoCodec::ProRes4444Alpha`, zero `ffmpeg`), honoring straight vs
-/// premultiplied alpha and ADR-095 subtitle burn-in control.
+/// `AVAssetWriter` (`NativeVideoCodec::ProRes4444Alpha` for premultiplied alpha and
+/// `NativeVideoCodec::ProRes4444StraightAlpha` for straight alpha, zero `ffmpeg`), honoring
+/// straight vs premultiplied alpha without double-premultiplication and ADR-095 subtitle burn-in.
 pub fn export_transparent_mov(
     compositor: &RouteCCompositor,
     doc: &TimelineDocument,
@@ -264,9 +265,14 @@ pub fn export_transparent_mov(
         project_root: project_root.map(Path::to_path_buf),
     };
 
+    let codec = match alpha_mode {
+        AlphaExportMode::Premultiplied => NativeVideoCodec::ProRes4444Alpha,
+        AlphaExportMode::Straight => NativeVideoCodec::ProRes4444StraightAlpha,
+    };
+
     encode_video_avassetwriter(
         output_path,
-        NativeVideoCodec::ProRes4444Alpha,
+        codec,
         w,
         h,
         fps,
@@ -274,11 +280,9 @@ pub fn export_transparent_mov(
         &stereo_f32,
         &mut |frame_idx| {
             let t = frame_idx as f64 / fps as f64;
-            let mut rgba = compositor.render_frame_ext(doc, t, &opts, burn_subtitles, true);
-            if alpha_mode == AlphaExportMode::Premultiplied {
-                premultiply_rgba_in_place(&mut rgba.data);
-            }
-            rgba.data
+            compositor
+                .render_frame_ext(doc, t, &opts, burn_subtitles, true)
+                .data
         },
     )?;
 
@@ -4684,6 +4688,167 @@ mod tests {
         assert!(
             xml.contains("<out>15</out>") && xml.contains("<duration>60</duration>"),
             "Premiere XML must keep trimmed <out>15</out> while probing real 2.0s source <file><duration>60</duration>:\n{xml}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_prores4444_alpha_128_straight_vs_premultiplied_no_double_darken() {
+        let tmp = unique_test_dir("prores4444-alpha128");
+        let w = 160u32;
+        let h = 90u32;
+
+        // Build a straight RGBA8 PNG with transparent border [0,0,0,0] and semi-transparent
+        // center patch [200, 100, 50, 128] (alpha = 128/255 ≈ 0.502).
+        let png_path = tmp.join("semi_alpha_128.png");
+        let mut img_frame = viva_effects::RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 15..75 {
+            for x in 20..140 {
+                img_frame.set_pixel(x, y, [200, 100, 50, 128]);
+            }
+        }
+        save_frame_png(&img_frame, &png_path).unwrap();
+
+        let doc = TimelineDocument {
+            id: "alpha-128".into(),
+            composition_id: "main".into(),
+            title: "ProRes 4444 Alpha 128 Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: w,
+            height: h,
+            duration: 0.2,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "Overlay".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "semi-layer".into(),
+                    label: None,
+                    start: 0.0,
+                    duration: 0.2,
+                    playback_rate: None,
+                    volume: None,
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Image {
+                        src: png_path.to_string_lossy().into_owned(),
+                    },
+                }],
+            }],
+        };
+
+        let comp = RouteCCompositor::new();
+        let pixel_at = |rgba: &[u8], width: u32, x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * width + x) * 4) as usize;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+        };
+
+        // 1. Premultiplied export: Swift premultiplies straight [200,100,50,128] ONCE -> ~[100,50,25,128],
+        // NEVER double-darkened ~[50,25,12,128], with PremultipliedAlpha CVImageBuffer attachment.
+        let premul_mov = tmp.join("alpha128_premul.mov");
+        export_transparent_mov(
+            &comp,
+            &doc,
+            &premul_mov,
+            AlphaExportMode::Premultiplied,
+            true,
+            None,
+        )
+        .expect("Premultiplied ProRes 4444 export must succeed");
+
+        let (pw, ph, p_is_premul, p_raw) =
+            viva_apple_sys::read_raw_video_frame_bgra_attachment(&premul_mov, 0.0)
+                .expect("read_raw_video_frame_bgra_attachment Premultiplied failed");
+        assert_eq!((pw, ph), (w, h));
+        assert!(
+            p_is_premul,
+            "AlphaExportMode::Premultiplied must tag PremultipliedAlpha attachment"
+        );
+        let p_corner = pixel_at(&p_raw, pw, 2, 2);
+        assert!(
+            p_corner[3] <= 4,
+            "Premultiplied corner pixel must remain transparent, got {p_corner:?}"
+        );
+        let p_center = pixel_at(&p_raw, pw, w / 2, h / 2);
+        assert!(
+            p_center[0] > 75
+                && (i32::from(p_center[0]) - 100).abs() <= 10
+                && (i32::from(p_center[1]) - 50).abs() <= 10
+                && (i32::from(p_center[2]) - 25).abs() <= 10
+                && (i32::from(p_center[3]) - 128).abs() <= 6,
+            "Premultiplied ProRes 4444 must store single-premultiplied ~[100,50,25,128] (never double-darkened ~[50,25,12]), got {p_center:?}"
+        );
+
+        // 2. Straight export: Swift writes un-premultiplied straight ~[200,100,50,128] with StraightAlpha attachment.
+        let straight_mov = tmp.join("alpha128_straight.mov");
+        export_transparent_mov(
+            &comp,
+            &doc,
+            &straight_mov,
+            AlphaExportMode::Straight,
+            true,
+            None,
+        )
+        .expect("Straight ProRes 4444 export must succeed");
+
+        let (sw, sh, s_is_premul, s_raw) =
+            viva_apple_sys::read_raw_video_frame_bgra_attachment(&straight_mov, 0.0)
+                .expect("read_raw_video_frame_bgra_attachment Straight failed");
+        assert_eq!((sw, sh), (w, h));
+        assert!(
+            !s_is_premul,
+            "AlphaExportMode::Straight must tag StraightAlpha attachment (is_premultiplied == false)"
+        );
+        let s_corner = pixel_at(&s_raw, sw, 2, 2);
+        assert!(
+            s_corner[3] <= 4,
+            "Straight corner pixel must remain transparent, got {s_corner:?}"
+        );
+        let s_center = pixel_at(&s_raw, sw, w / 2, h / 2);
+        assert!(
+            (i32::from(s_center[0]) - 200).abs() <= 12
+                && (i32::from(s_center[1]) - 100).abs() <= 12
+                && (i32::from(s_center[2]) - 50).abs() <= 12
+                && (i32::from(s_center[3]) - 128).abs() <= 6,
+            "Straight ProRes 4444 must store straight un-premultiplied ~[200,100,50,128], got {s_center:?}"
+        );
+
+        // 3. decode_video_frame_rgba must recover straight ~[200, 100, 50, 128] from BOTH exports!
+        let dec_premul = viva_apple_sys::decode_video_frame_rgba(&premul_mov, 0.0, 0, 0)
+            .expect("decode_video_frame_rgba Premultiplied failed");
+        let dec_straight = viva_apple_sys::decode_video_frame_rgba(&straight_mov, 0.0, 0, 0)
+            .expect("decode_video_frame_rgba Straight failed");
+        let dp = pixel_at(&dec_premul.rgba, dec_premul.width, w / 2, h / 2);
+        let ds = pixel_at(&dec_straight.rgba, dec_straight.width, w / 2, h / 2);
+        assert!(
+            (i32::from(dp[0]) - 200).abs() <= 16
+                && (i32::from(dp[1]) - 100).abs() <= 16
+                && (i32::from(dp[2]) - 50).abs() <= 16
+                && (i32::from(dp[3]) - 128).abs() <= 6,
+            "decode_video_frame_rgba on Premultiplied MOV must recover straight ~[200,100,50,128], got {dp:?}"
+        );
+        assert!(
+            (i32::from(ds[0]) - 200).abs() <= 16
+                && (i32::from(ds[1]) - 100).abs() <= 16
+                && (i32::from(ds[2]) - 50).abs() <= 16
+                && (i32::from(ds[3]) - 128).abs() <= 6,
+            "decode_video_frame_rgba on Straight MOV must preserve straight ~[200,100,50,128], got {ds:?}"
         );
 
         let _ = fs::remove_dir_all(&tmp);
