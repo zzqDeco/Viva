@@ -39,6 +39,7 @@ pub enum GallerySection {
 pub struct GalleryView {
     pub active_section: GallerySection,
     pub locale: &'static str,
+    pub demo: components_section::ComponentDemoState,
 }
 
 impl GalleryView {
@@ -47,6 +48,7 @@ impl GalleryView {
         Self {
             active_section: GallerySection::All,
             locale: "en",
+            demo: components_section::ComponentDemoState::default(),
         }
     }
 
@@ -57,6 +59,7 @@ impl GalleryView {
         Self {
             active_section: GallerySection::All,
             locale,
+            demo: components_section::ComponentDemoState::default(),
         }
     }
 
@@ -352,7 +355,9 @@ impl Render for GalleryView {
 
         let show_all = self.active_section == GallerySection::All;
         if show_all || self.active_section == GallerySection::Components {
-            body = body.child(components_section::render_components_section(&theme));
+            body = body.child(components_section::render_components_section(
+                &theme, &self.demo, cx,
+            ));
         }
         if show_all || self.active_section == GallerySection::Colors {
             body = body.child(tokens_section::render_colors_section(&theme));
@@ -391,7 +396,7 @@ impl Render for GalleryView {
 /// Launch the interactive component gallery window (`viva-app gallery`).
 pub fn run() -> ExitCode {
     application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
             VivaTheme::init(cx);
@@ -409,7 +414,10 @@ pub fn run() -> ExitCode {
                     focus: true,
                     ..Default::default()
                 },
-                |_, cx| cx.new(GalleryView::new),
+                |window, cx| {
+                    let view = cx.new(GalleryView::new);
+                    cx.new(|cx| gpui_component::Root::new(view, window, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);

@@ -149,11 +149,143 @@ gallery:
       en: "Shared Primitives"
       zh-CN: "共享基础组件"
     components_desc:
-      en: "Interactive state matrix for reusable controls from ui::components."
-      zh-CN: "来自 ui::components 的可复用控件交互状态矩阵。"
-    components_pending:
-      en: "Waiting for ui::components primitives to land — sections mount here automatically."
-      zh-CN: "等待 ui::components 基础组件合入后，将在此自动挂载各组件分区。"
+      en: "Interactive showcase of every reusable control from ui::components across states."
+      zh-CN: "来自 ui::components 的全部可复用控件及交互状态展示。"
+    comp_buttons:
+      en: "Button (variants × sizes × states)"
+      zh-CN: "按钮（变体 × 尺寸 × 状态）"
+    comp_icon_buttons:
+      en: "IconButton"
+      zh-CN: "图标按钮"
+    comp_badges_chips:
+      en: "Badge, Chip & ContextChip"
+      zh-CN: "角标、标签与上下文标签"
+    comp_segmented:
+      en: "SegmentedControl"
+      zh-CN: "分段切换控件"
+    comp_header_section:
+      en: "PanelHeader & Collapsible Section"
+      zh-CN: "面板标题栏与可折叠分区"
+    comp_kbd_icons:
+      en: "Kbd & Icon"
+      zh-CN: "快捷键标签与图标"
+    comp_progress:
+      en: "TaskProgress"
+      zh-CN: "任务进度条"
+    comp_states:
+      en: "EmptyState & ErrorState"
+      zh-CN: "空状态与错误状态"
+    comp_toast:
+      en: "Toast Notifications"
+      zh-CN: "轻提示通知"
+    variant_primary:
+      en: "Primary"
+      zh-CN: "主操作"
+    variant_secondary:
+      en: "Secondary"
+      zh-CN: "次操作"
+    variant_ghost:
+      en: "Ghost"
+      zh-CN: "幽灵"
+    variant_danger:
+      en: "Danger"
+      zh-CN: "危险"
+    demo_timeline:
+      en: "Timeline"
+      zh-CN: "时间线"
+    demo_transcript:
+      en: "Transcript"
+      zh-CN: "文字稿"
+    demo_panel_title:
+      en: "Inspector"
+      zh-CN: "检查器"
+    demo_panel_subtitle:
+      en: "Intro clip · 00:12.4"
+      zh-CN: "片头片段 · 00:12.4"
+    demo_section_title:
+      en: "Color & LUT"
+      zh-CN: "调色 / LUT"
+    demo_section_meta:
+      en: "2 adjustments"
+      zh-CN: "2 项调整"
+    demo_section_body:
+      en: "Click the header or press Enter / Space to collapse with motion honoring Reduce Motion."
+      zh-CN: "点击标题或按 Enter / Space 折叠，动效自动响应减弱动态效果设置。"
+    demo_chip_filter:
+      en: "Audio only"
+      zh-CN: "仅音频"
+    demo_chip_context:
+      en: "Clip · Intro"
+      zh-CN: "片段 · 片头"
+    demo_chip_restored:
+      en: "Restore chip"
+      zh-CN: "恢复标签"
+    demo_progress_det:
+      en: "Exporting MP4"
+      zh-CN: "正在导出 MP4"
+    demo_progress_det_detail:
+      en: "64% · 1080p"
+      zh-CN: "64% · 1080p"
+    demo_progress_ind:
+      en: "Thinking…"
+      zh-CN: "思考中…"
+    demo_empty_title:
+      en: "No clips yet"
+      zh-CN: "暂无片段"
+    demo_empty_desc:
+      en: "Drop media here or describe your edit."
+      zh-CN: "拖入素材，或直接告诉 Viva 你想怎么剪。"
+    demo_error_title:
+      en: "Could not load preview"
+      zh-CN: "无法加载预览"
+    demo_error_msg:
+      en: "The source file moved or is temporarily unavailable."
+      zh-CN: "源文件已移动或暂时不可用。"
+    demo_toast_info:
+      en: "Show info toast"
+      zh-CN: "显示提示"
+    demo_toast_success:
+      en: "Show success toast"
+      zh-CN: "显示成功"
+    demo_toast_warning:
+      en: "Show warning toast"
+      zh-CN: "显示警告"
+    demo_toast_error:
+      en: "Show error toast"
+      zh-CN: "显示错误"
+    demo_toast_msg_info:
+      en: "Saved as revision 12"
+      zh-CN: "已保存为版本 12"
+    demo_toast_msg_success:
+      en: "Removed 3 silences"
+      zh-CN: "已移除 3 处停顿"
+    demo_toast_msg_warning:
+      en: "Track A1 is locked"
+      zh-CN: "轨道 A1 已锁定"
+    demo_toast_msg_error:
+      en: "Export interrupted"
+      zh-CN: "导出已中断"
+    badge_neutral:
+      en: "Draft"
+      zh-CN: "草稿"
+    badge_accent:
+      en: "Active"
+      zh-CN: "使用中"
+    badge_info:
+      en: "Info"
+      zh-CN: "提示"
+    badge_success:
+      en: "Passed"
+      zh-CN: "通过"
+    badge_warning:
+      en: "Review"
+      zh-CN: "待检查"
+    badge_danger:
+      en: "Failed"
+      zh-CN: "未通过"
+    badge_outline:
+      en: "Optional"
+      zh-CN: "可选"
     state_default:
       en: "Default"
       zh-CN: "默认"

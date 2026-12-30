@@ -70,7 +70,10 @@ fn render_combo(
             focus: false,
             ..Default::default()
         },
-        move |_, cx| cx.new(|cx| GalleryView::new_configured(mode, locale, cx)),
+        move |window, cx| {
+            let view = cx.new(|cx| GalleryView::new_configured(mode, locale, cx));
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        },
     )?;
 
     cx.run_until_parked();
@@ -109,7 +112,7 @@ fn main() -> ExitCode {
     let init_result = std::panic::catch_unwind(|| {
         VisualTestAppContext::with_asset_source(
             gpui_platform::current_platform(false),
-            Arc::new(gpui_kit_assets::Assets),
+            Arc::new(gpui_kit_assets::AllAssets),
         )
     });
 
