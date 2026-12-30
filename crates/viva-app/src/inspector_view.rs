@@ -2,21 +2,160 @@
 //! & Right Clip Inspector (Interactive Parameter Controls for Every EffectInstance).
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{Context, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Bounds, Context, CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, SharedString,
+    Window, div, prelude::*, px, rgb,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use viva_acp::save_media_map;
 use viva_apple_sys::{extract_audio_to_wav, probe_media_file, speech_transcribe_audio_file};
 use viva_coreai::{
-    CoreAiExecutionRequest, CoreAiRuntime, MediaAssetEntry, MediaMap, global_model_catalog,
+    CoreAiCapability, CoreAiExecutionRequest, CoreAiModelSpec, CoreAiRuntime, MediaAssetEntry,
+    MediaMap, global_model_catalog,
 };
-use viva_effects::{EffectParamKind, global_catalog};
+use viva_effects::{EffectManifest, EffectParamKind, global_catalog};
 use viva_render::resolve_media_path;
 use viva_timeline::{
     Clip, ClipKind, SpeechEditReport, TimelineDocument, TranscriptWord, apply_speech_word_deletions,
 };
 
-use crate::workbench::{EffectFilter, LeftTab, VivaWorkbench, action_btn, tab_btn};
+use crate::workbench::{
+    CoreAiGroupFilter, EffectFilter, LeftTab, VivaWorkbench, action_btn, tab_btn,
+};
+
+#[derive(Debug, Clone)]
+pub struct ParamSliderDragState {
+    pub clip_id: String,
+    pub fx_idx: usize,
+    pub param_name: String,
+    pub min: f64,
+    pub max: f64,
+    pub is_int: bool,
+    pub bounds: Bounds<Pixels>,
+}
+
+/// Maps a mouse window-space X coordinate across `[bar_left_x, bar_left_x + bar_width]` into a
+/// clamped `Float` or `Int` JSON parameter value inside `[min, max]`.
+pub fn slider_x_to_param_value(
+    mouse_x: f32,
+    bar_left_x: f32,
+    bar_width: f32,
+    min: f64,
+    max: f64,
+    is_int: bool,
+) -> serde_json::Value {
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    let ratio = ((mouse_x - bar_left_x) / bar_width.max(1.0)).clamp(0.0, 1.0) as f64;
+    let raw = lo + ratio * (hi - lo);
+    if is_int {
+        serde_json::json!(raw.round().clamp(lo, hi) as i64)
+    } else {
+        let rounded = (raw * 1000.0).round() / 1000.0;
+        serde_json::json!(rounded.clamp(lo, hi))
+    }
+}
+
+/// Returns `true` when an effect manifest matches both the selected category filter and the
+/// search query (matching ID, display name, description, or category label; whitespace splits AND
+/// tokens, `|` splits OR alternatives inside a token).
+pub fn effect_matches_search(manifest: &EffectManifest, filter: EffectFilter, query: &str) -> bool {
+    if !filter.matches(manifest.category) {
+        return false;
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {}",
+        manifest.id,
+        manifest.name,
+        manifest.summary,
+        manifest.category.display_zh()
+    )
+    .to_lowercase();
+
+    trimmed.split_whitespace().all(|token| {
+        token
+            .split('|')
+            .filter(|alt| !alt.is_empty())
+            .any(|alt| haystack.contains(&alt.to_lowercase()))
+    })
+}
+
+fn coreai_capability_label(cap: CoreAiCapability) -> &'static str {
+    match cap {
+        CoreAiCapability::Transcribe => "🎙 语音转写 (ASR)",
+        CoreAiCapability::WordAlignment => "⏱ 逐词强制对齐",
+        CoreAiCapability::VoiceActivity => "🔊 语音活动检测 (VAD)",
+        CoreAiCapability::SpeakerDiarization => "👥 说话人分离",
+        CoreAiCapability::SpeechSynthesis => "🗣 神经语音合成 (TTS)",
+        CoreAiCapability::VoiceCloning => "🧬 音色克隆",
+        CoreAiCapability::AudioUnderstanding => "👂 声音事件识别",
+        CoreAiCapability::MusicTagging => "🎼 音乐曲风标签",
+        CoreAiCapability::BeatTracking => "🥁 音乐节拍卡点",
+        CoreAiCapability::SpeechDenoise => "🔇 人声降噪隔离",
+        CoreAiCapability::VocalSeparation => "🎚 人声伴奏分离",
+        CoreAiCapability::VisualDecision => "🎬 镜头高光筛选",
+        CoreAiCapability::VisualDescription => "📝 画面语义描述 (VLM)",
+        CoreAiCapability::ImageTextEmbedding => "🔎 图文向量检索",
+        CoreAiCapability::Ocr => "🔤 画面 OCR 取字",
+        CoreAiCapability::FaceDetection => "🙂 人脸关键点检测",
+        CoreAiCapability::FaceRecognition => "🎯 人物聚类跟随",
+        CoreAiCapability::Matting => "✂️ 前景人像抠像",
+        CoreAiCapability::SuperResolution => "✨ MetalFX 4× 超分",
+        CoreAiCapability::NativeSystemRuntime => "⚙️ macOS 原生系统引擎",
+    }
+}
+
+pub struct CoreAiCapabilityGroup<'a> {
+    pub label: &'static str,
+    pub models: Vec<(&'a CoreAiModelSpec, usize)>,
+}
+
+/// Groups CoreAI models cleanly by capability, optionally collapsing legacy ONNX/MLX/Python
+/// compatibility aliases that share the same `(capability, display_name)`.
+pub fn group_coreai_models_by_capability(
+    all_models: &[CoreAiModelSpec],
+    group_filter: CoreAiGroupFilter,
+    show_legacy_aliases: bool,
+) -> Vec<CoreAiCapabilityGroup<'_>> {
+    let mut order: Vec<CoreAiCapability> = Vec::new();
+    let mut buckets: Vec<Vec<(&CoreAiModelSpec, usize)>> = Vec::new();
+
+    for spec in all_models {
+        if !group_filter.matches(spec.capability) {
+            continue;
+        }
+        let grp_idx = if let Some(pos) = order.iter().position(|c| *c == spec.capability) {
+            pos
+        } else {
+            order.push(spec.capability);
+            buckets.push(Vec::new());
+            order.len() - 1
+        };
+
+        if !show_legacy_aliases
+            && let Some(existing) = buckets[grp_idx]
+                .iter_mut()
+                .find(|(m, _)| m.display_name == spec.display_name)
+        {
+            existing.1 += 1;
+            continue;
+        }
+        buckets[grp_idx].push((spec, 0));
+    }
+
+    order
+        .into_iter()
+        .zip(buckets)
+        .map(|(cap, models)| CoreAiCapabilityGroup {
+            label: coreai_capability_label(cap),
+            models,
+        })
+        .collect()
+}
 
 pub const STUDIO_COLOR_PALETTE: &[&str] = &[
     "#FFFFFF", "#38BDF8", "#F59E0B", "#EF4444", "#10B981", "#A855F7", "#F43F5E", "#0F172A",
@@ -907,7 +1046,7 @@ impl VivaWorkbench {
             }
         }
         if let Some(msg) = updated_desc {
-            self.commit_doc(&msg);
+            self.commit_doc_coalesced(&msg, clip_id, param_name);
             cx.notify();
         }
     }
@@ -920,6 +1059,29 @@ impl VivaWorkbench {
         value: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        self.set_effect_param_value_inner(clip_id, fx_idx, param_name, value, false, cx);
+    }
+
+    pub(crate) fn set_effect_param_value_coalesced(
+        &mut self,
+        clip_id: &str,
+        fx_idx: usize,
+        param_name: &str,
+        value: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_effect_param_value_inner(clip_id, fx_idx, param_name, value, true, cx);
+    }
+
+    fn set_effect_param_value_inner(
+        &mut self,
+        clip_id: &str,
+        fx_idx: usize,
+        param_name: &str,
+        value: serde_json::Value,
+        coalesce: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut updated_desc = None;
         for track in &mut self.doc.tracks {
             if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
@@ -929,6 +1091,9 @@ impl VivaWorkbench {
                     return;
                 }
                 if let Some(fx) = clip.effects.get_mut(fx_idx) {
+                    if fx.params.get(param_name) == Some(&value) {
+                        return;
+                    }
                     fx.params.insert(param_name.to_string(), value.clone());
                     updated_desc = Some(format!(
                         "设置 {} 参数 {} = {}",
@@ -939,8 +1104,108 @@ impl VivaWorkbench {
             }
         }
         if let Some(msg) = updated_desc {
-            self.commit_doc(&msg);
+            if coalesce {
+                self.commit_doc_coalesced(&msg, clip_id, param_name);
+            } else {
+                self.commit_doc(&msg);
+            }
             cx.notify();
+        }
+    }
+
+    pub(crate) fn set_clip_volume_coalesced(
+        &mut self,
+        clip_id: &str,
+        volume: f64,
+        hot_restart_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = ((volume.clamp(0.0, 2.0)) * 100.0).round() / 100.0;
+        let mut changed = false;
+        for track in &mut self.doc.tracks {
+            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+                if track.locked {
+                    self.status_banner = format!("轨道 '{}' 已锁定，无法调整音量", track.name);
+                    cx.notify();
+                    return;
+                }
+                let prev = clip.volume.unwrap_or(1.0);
+                if (prev - clamped).abs() < 1e-4 {
+                    return;
+                }
+                clip.volume = Some(clamped);
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            self.commit_doc_coalesced(
+                &format!("调整片段 {clip_id} 音量 = {:.0}%", clamped * 100.0),
+                clip_id,
+                "__clip_volume__",
+            );
+            if hot_restart_now && self.is_playing {
+                self.hot_restart_playback_audio(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_clip_volume(&mut self, clip_id: &str, delta: f64, cx: &mut Context<Self>) {
+        let current = self
+            .doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .and_then(|c| c.volume)
+            .unwrap_or(1.0);
+        self.set_clip_volume_coalesced(clip_id, current + delta, true, cx);
+    }
+
+    pub(crate) fn handle_effect_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = ks.modifiers;
+        let key = ks.key.as_str();
+
+        if key == "escape" {
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if mods.platform && key == "backspace" {
+            self.effect_search_query.clear();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if !mods.platform && !mods.control && !mods.alt {
+            match key {
+                "backspace" => {
+                    self.effect_search_query.pop();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                }
+                _ => {
+                    if let Some(ref ch) = ks.key_char {
+                        let clean: String = ch.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            self.effect_search_query.push_str(&clean);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1156,6 +1421,7 @@ impl VivaWorkbench {
                                 "导入本地素材 {} ({})",
                                 info.display_name, info.media_kind
                             ));
+                            view.refresh_missing_waveforms(cx);
                         }
                         Err(e) => {
                             view.status_banner = format!("导入本地素材失败: {e}");
@@ -1210,6 +1476,7 @@ impl VivaWorkbench {
                     "追加素材 {} 为片段 {}",
                     asset.display_name, clip_id
                 ));
+                self.refresh_missing_waveforms(cx);
             }
             Err(e) => {
                 self.status_banner = format!("追加素材失败: {e}");
@@ -1218,7 +1485,11 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn render_left_browser(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_left_browser(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let effects_cat = global_catalog();
         let models_cat = global_model_catalog();
 
@@ -1558,6 +1829,100 @@ impl VivaWorkbench {
                 panel
             }
             LeftTab::Effects328 => {
+                let search_focused = self.effect_search_focus_handle.is_focused(window);
+                let has_query = !self.effect_search_query.trim().is_empty();
+
+                let mut search_bar = div().px_3().pt_2().flex().items_center().gap_1().child(
+                    div()
+                        .id("fx-search-input")
+                        .key_context("EffectSearch")
+                        .track_focus(&self.effect_search_focus_handle)
+                        .flex_1()
+                        .h(px(26.0))
+                        .px_2()
+                        .rounded_sm()
+                        .cursor(CursorStyle::IBeam)
+                        .bg(rgb(if search_focused { 0x0B1526 } else { 0x111827 }))
+                        .border_1()
+                        .border_color(rgb(if search_focused { 0x38BDF8 } else { 0x1E293B }))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(rgb(if has_query { 0xF8FAFC } else { 0x64748B }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                window.focus(&this.effect_search_focus_handle, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            this.handle_effect_search_key_down(event, window, cx);
+                        }))
+                        .child(SharedString::from(if has_query {
+                            format!("🔍 {}", self.effect_search_query)
+                        } else if search_focused {
+                            "输入英文/关键词筛选特效 (Esc 退出)...".to_string()
+                        } else {
+                            "🔍 点击搜索 328 特效 (blur / lut / glow / eq)...".to_string()
+                        })),
+                );
+                if has_query {
+                    search_bar = search_bar.child(mini_btn(
+                        "fx-search-clear".to_string(),
+                        "✕",
+                        0x334155,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.effect_search_query.clear();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ));
+                }
+
+                // Quick search preset pills for 1-click narrowing
+                let quick_presets: [(&str, &str); 7] = [
+                    ("模糊", "blur"),
+                    ("调色/LUT", "lut|color|lumetri"),
+                    ("颗粒/发光", "grain|glow"),
+                    ("抠像", "key|matte"),
+                    ("文字", "text"),
+                    ("转场", "dissolve|wipe"),
+                    ("音频EQ", "eq|reverb|comp"),
+                ];
+                let mut preset_bar = div().flex().flex_wrap().gap_1().px_3().pt_1p5();
+                for (label, kw) in quick_presets {
+                    let active = self.effect_search_query.eq_ignore_ascii_case(kw);
+                    let kw_str = kw.to_string();
+                    preset_bar = preset_bar.child(
+                        div()
+                            .id(SharedString::from(format!("fx-preset-{kw}")))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(if active { 0x0369A1 } else { 0x131A29 }))
+                            .border_1()
+                            .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
+                            .text_xs()
+                            .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    if this.effect_search_query.eq_ignore_ascii_case(&kw_str) {
+                                        this.effect_search_query.clear();
+                                    } else {
+                                        this.effect_search_query = kw_str.clone();
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+
                 let filters = [
                     EffectFilter::All,
                     EffectFilter::ColorAndOcio,
@@ -1567,7 +1932,7 @@ impl VivaWorkbench {
                     EffectFilter::Transitions,
                     EffectFilter::AudioDsp,
                 ];
-                let mut filter_bar = div().flex().flex_wrap().gap_1().px_3().pt_2();
+                let mut filter_bar = div().flex().flex_wrap().gap_1().px_3().pt_1p5();
                 for f in filters {
                     let active = self.effect_filter == f;
                     filter_bar = filter_bar.child(
@@ -1594,12 +1959,14 @@ impl VivaWorkbench {
                 let filtered: Vec<_> = effects_cat
                     .all()
                     .iter()
-                    .filter(|m| self.effect_filter.matches(m.category))
+                    .filter(|m| {
+                        effect_matches_search(m, self.effect_filter, &self.effect_search_query)
+                    })
                     .collect();
 
                 let mut rows = div().flex().flex_col().gap_1p5().p_3().child(
                     div().text_xs().text_color(rgb(0x64748B)).child(format!(
-                        "当前分类共 {} 个节点（点击直接挂载到选中片段）",
+                        "匹配 {} / 328 个特效节点（点击直接挂载到选中片段）",
                         filtered.len()
                     )),
                 );
@@ -1647,57 +2014,138 @@ impl VivaWorkbench {
                             )),
                     );
                 }
-                div().flex().flex_col().child(filter_bar).child(rows)
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(search_bar)
+                    .child(preset_bar)
+                    .child(filter_bar)
+                    .child(rows)
             }
             LeftTab::CoreAi46 => {
-                let mut rows = div().flex().flex_col().gap_1p5().p_3().child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x7DD3FC))
-                        .child("全部 46 个模型已迁移至 macOS 27 原生 CoreAI / ANE（点击测试运行）"),
-                );
-                for m in models_cat.all() {
-                    let mid = m.id.clone();
-                    rows = rows.child(
+                let groups_filters = [
+                    CoreAiGroupFilter::All,
+                    CoreAiGroupFilter::SpeechAndAsr,
+                    CoreAiGroupFilter::AudioAndMusic,
+                    CoreAiGroupFilter::VisionAndVlm,
+                    CoreAiGroupFilter::FaceMattingSr,
+                    CoreAiGroupFilter::NativeRuntime,
+                ];
+                let mut group_bar = div().flex().flex_wrap().gap_1().px_3().pt_2();
+                for gf in groups_filters {
+                    let active = self.coreai_group_filter == gf;
+                    group_bar = group_bar.child(
                         div()
-                            .id(SharedString::from(format!("model-{}", m.id)))
-                            .p_2()
-                            .rounded_md()
+                            .id(SharedString::from(format!("ai-grp-{:?}", gf)))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
                             .cursor_pointer()
-                            .bg(rgb(0x121723))
-                            .hover(|s| s.bg(rgb(0x1B2436)))
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
+                            .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
+                            .text_xs()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.run_coreai_demo(mid.clone(), cx);
+                                    this.coreai_group_filter = gf;
+                                    cx.notify();
                                 }),
                             )
-                            .child(
+                            .child(gf.label()),
+                    );
+                }
+
+                let grouped = group_coreai_models_by_capability(
+                    models_cat.all(),
+                    self.coreai_group_filter,
+                    self.show_legacy_coreai_aliases,
+                );
+                let visible_count: usize = grouped.iter().map(|g| g.models.len()).sum();
+
+                let mut rows = div().flex().flex_col().gap_2().p_3().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(0x7DD3FC)).child(format!(
+                            "Apple CoreAI / ANE · {} 项能力 (共 46 ID)",
+                            visible_count
+                        )))
+                        .child(mini_btn(
+                            "btn-coreai-aliases".to_string(),
+                            if self.show_legacy_coreai_aliases {
+                                "折叠别名"
+                            } else {
+                                "展开全部46"
+                            },
+                            0x1E293B,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.show_legacy_coreai_aliases = !this.show_legacy_coreai_aliases;
+                                cx.notify();
+                            }),
+                        )),
+                );
+
+                for group in grouped {
+                    rows = rows.child(div().pt_1().text_xs().text_color(rgb(0x94A3B8)).child(
+                        SharedString::from(format!("{} ({})", group.label, group.models.len())),
+                    ));
+                    for (m, alias_count) in group.models {
+                        let mid = m.id.clone();
+                        let mut title_row =
+                            div().flex().items_center().justify_between().gap_1().child(
                                 div()
+                                    .flex_1()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .text_color(rgb(0xF1F5F9))
                                     .child(SharedString::from(m.display_name.clone())),
-                            )
-                            .child(
+                            );
+                        if alias_count > 0 {
+                            title_row = title_row.child(
                                 div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x1E293B))
                                     .text_xs()
-                                    .text_color(rgb(0x38BDF8))
-                                    .child(SharedString::from(m.apple_framework.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x64748B))
-                                    .child(SharedString::from(m.summary_zh.clone())),
-                            ),
-                    );
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(SharedString::from(format!("+{alias_count} 别名"))),
+                            );
+                        }
+                        rows = rows.child(
+                            div()
+                                .id(SharedString::from(format!("model-{}", m.id)))
+                                .p_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(0x121723))
+                                .hover(|s| s.bg(rgb(0x1B2436)))
+                                .border_1()
+                                .border_color(rgb(0x1E293B))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.run_coreai_demo(mid.clone(), cx);
+                                    }),
+                                )
+                                .child(title_row)
+                                .child(div().text_xs().text_color(rgb(0x38BDF8)).child(
+                                    SharedString::from(format!("{} · {}", m.id, m.apple_framework)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x64748B))
+                                        .child(SharedString::from(m.summary_zh.clone())),
+                                ),
+                        );
+                    }
                 }
-                rows
+                div().flex().flex_col().child(group_bar).child(rows)
             }
         };
 
@@ -1829,6 +2277,80 @@ impl VivaWorkbench {
                         )),
                 );
 
+            // Live audio volume slider for `<audio>` and `<video>` clips (hot-updates during playback)
+            if matches!(clip.kind, ClipKind::Audio { .. } | ClipKind::Video { .. }) {
+                let vol = clip.volume.unwrap_or(1.0).clamp(0.0, 2.0);
+                let vol_ratio = (vol / 2.0).clamp(0.0, 1.0) as f32;
+                let cid_vm = clip_id.clone();
+                let cid_vp = clip_id.clone();
+                let cid_vr = clip_id.clone();
+
+                content = content.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(0x131A29))
+                        .border_1()
+                        .border_color(rgb(0x243047))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(rgb(0x94A3B8)).child("🔊 片段音量"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().text_color(rgb(0x38BDF8)).child(
+                                            SharedString::from(format!("{:.0}%", vol * 100.0)),
+                                        ))
+                                        .child(mini_btn(
+                                            format!("vol-sub-{clip_id}"),
+                                            "-",
+                                            0x1E293B,
+                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                this.step_clip_volume(&cid_vm, -0.1, cx);
+                                            }),
+                                        ))
+                                        .child(mini_btn(
+                                            format!("vol-add-{clip_id}"),
+                                            "+",
+                                            0x1E293B,
+                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                this.step_clip_volume(&cid_vp, 0.1, cx);
+                                            }),
+                                        ))
+                                        .child(mini_btn(
+                                            format!("vol-rst-{clip_id}"),
+                                            "↺",
+                                            0x161E2E,
+                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                this.set_clip_volume_coalesced(
+                                                    &cid_vr, 1.0, true, cx,
+                                                );
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(self.render_draggable_slider(
+                            &clip_id,
+                            usize::MAX,
+                            "__clip_volume__",
+                            0.0,
+                            2.0,
+                            vol_ratio,
+                            false,
+                            cx,
+                        )),
+                );
+            }
+
             let catalog = global_catalog();
             for (fx_idx, fx) in clip.effects.iter().enumerate() {
                 let manifest = catalog.get(&fx.effect_type);
@@ -1947,7 +2469,6 @@ impl VivaWorkbench {
                 } else {
                     0.5
                 };
-                let bar_w = (ratio as f32 * 96.0).max(2.0);
                 let cid_m = clip_id.to_string();
                 let cid_p = clip_id.to_string();
                 let cid_r = clip_id.to_string();
@@ -2013,19 +2534,26 @@ impl VivaWorkbench {
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .w(px(96.0))
-                            .h(px(3.0))
-                            .rounded_sm()
-                            .bg(rgb(0x1E293B))
-                            .child(div().w(px(bar_w)).h_full().rounded_sm().bg(rgb(0x38BDF8))),
-                    )
+                    .child(self.render_draggable_slider(
+                        clip_id,
+                        fx_idx,
+                        param_name,
+                        *min,
+                        *max,
+                        ratio as f32,
+                        false,
+                        cx,
+                    ))
             }
-            EffectParamKind::Int { default, .. } => {
+            EffectParamKind::Int { min, max, default } => {
                 let val = current
                     .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
                     .unwrap_or(*default);
+                let ratio = if *max > *min {
+                    ((val - *min) as f64 / (*max - *min) as f64).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 let cid_m = clip_id.to_string();
                 let cid_p = clip_id.to_string();
                 let cid_r = clip_id.to_string();
@@ -2036,55 +2564,71 @@ impl VivaWorkbench {
 
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(rgb(0x94A3B8))
-                            .child(SharedString::from(param_label.to_string())),
-                    )
+                    .flex_col()
+                    .gap_0p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .justify_between()
+                            .text_xs()
                             .child(
                                 div()
-                                    .text_color(rgb(0x38BDF8))
-                                    .child(SharedString::from(format!("{val}"))),
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(SharedString::from(param_label.to_string())),
                             )
-                            .child(mini_btn(
-                                format!("p-isub-{clip_id}-{fx_idx}-{param_name}"),
-                                "-",
-                                0x1E293B,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.step_effect_param(&cid_m, fx_idx, &pn_m, -1, cx);
-                                }),
-                            ))
-                            .child(mini_btn(
-                                format!("p-iadd-{clip_id}-{fx_idx}-{param_name}"),
-                                "+",
-                                0x1E293B,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.step_effect_param(&cid_p, fx_idx, &pn_p, 1, cx);
-                                }),
-                            ))
-                            .child(mini_btn(
-                                format!("p-irst-{clip_id}-{fx_idx}-{param_name}"),
-                                "↺",
-                                0x161E2E,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    this.set_effect_param_value(
-                                        &cid_r,
-                                        fx_idx,
-                                        &pn_r,
-                                        def_val.clone(),
-                                        cx,
-                                    );
-                                }),
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x38BDF8))
+                                            .child(SharedString::from(format!("{val}"))),
+                                    )
+                                    .child(mini_btn(
+                                        format!("p-isub-{clip_id}-{fx_idx}-{param_name}"),
+                                        "-",
+                                        0x1E293B,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.step_effect_param(&cid_m, fx_idx, &pn_m, -1, cx);
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        format!("p-iadd-{clip_id}-{fx_idx}-{param_name}"),
+                                        "+",
+                                        0x1E293B,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.step_effect_param(&cid_p, fx_idx, &pn_p, 1, cx);
+                                        }),
+                                    ))
+                                    .child(mini_btn(
+                                        format!("p-irst-{clip_id}-{fx_idx}-{param_name}"),
+                                        "↺",
+                                        0x161E2E,
+                                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                            this.set_effect_param_value(
+                                                &cid_r,
+                                                fx_idx,
+                                                &pn_r,
+                                                def_val.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
                     )
+                    .child(self.render_draggable_slider(
+                        clip_id,
+                        fx_idx,
+                        param_name,
+                        *min as f64,
+                        *max as f64,
+                        ratio as f32,
+                        true,
+                        cx,
+                    ))
             }
             EffectParamKind::Bool { default } => {
                 let val = current.and_then(|v| v.as_bool()).unwrap_or(*default);
@@ -2321,6 +2865,116 @@ impl VivaWorkbench {
                     )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_draggable_slider(
+        &self,
+        clip_id: &str,
+        fx_idx: usize,
+        param_name: &str,
+        min: f64,
+        max: f64,
+        ratio: f32,
+        is_int: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const SLIDER_W: f32 = 280.0;
+        let clamped_ratio = ratio.clamp(0.0, 1.0);
+        let fill_w = (clamped_ratio * SLIDER_W).clamp(2.0, SLIDER_W);
+        let thumb_left = (clamped_ratio * SLIDER_W - 5.0).clamp(0.0, SLIDER_W - 10.0);
+
+        let slider_key = format!("{clip_id}:{fx_idx}:{param_name}");
+        let bounds_map_ref = self.slider_bounds_map.clone();
+        let key_for_prepaint = slider_key.clone();
+        let key_for_down = slider_key.clone();
+        let cid_for_down = clip_id.to_string();
+        let pname_for_down = param_name.to_string();
+
+        div()
+            .on_children_prepainted(move |bounds_list, _, _| {
+                if let Some(first) = bounds_list.first().copied() {
+                    bounds_map_ref
+                        .lock()
+                        .insert(key_for_prepaint.clone(), first);
+                }
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("slider-{slider_key}")))
+                    .relative()
+                    .w(px(SLIDER_W))
+                    .h(px(14.0))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            let maybe_bounds =
+                                this.slider_bounds_map.lock().get(&key_for_down).copied();
+                            if let Some(bounds) = maybe_bounds {
+                                let val = slider_x_to_param_value(
+                                    f32::from(event.position.x),
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.size.width),
+                                    min,
+                                    max,
+                                    is_int,
+                                );
+                                this.active_slider_drag = Some(ParamSliderDragState {
+                                    clip_id: cid_for_down.clone(),
+                                    fx_idx,
+                                    param_name: pname_for_down.clone(),
+                                    min,
+                                    max,
+                                    is_int,
+                                    bounds,
+                                });
+                                if pname_for_down == "__clip_volume__" {
+                                    if let Some(vol) = val.as_f64() {
+                                        this.set_clip_volume_coalesced(
+                                            &cid_for_down,
+                                            vol,
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                } else {
+                                    this.set_effect_param_value_coalesced(
+                                        &cid_for_down,
+                                        fx_idx,
+                                        &pname_for_down,
+                                        val,
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(SLIDER_W))
+                            .h(px(5.0))
+                            .rounded_sm()
+                            .bg(rgb(0x1E293B))
+                            .child(div().w(px(fill_w)).h_full().rounded_sm().bg(rgb(0x38BDF8))),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_left))
+                            .top(px(2.0))
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(rgb(0xE0F2FE))
+                            .border_1()
+                            .border_color(rgb(0x0284C7)),
+                    ),
+            )
     }
 }
 

@@ -1,17 +1,23 @@
 //! Interactive Multi-Track Magnetic Timeline View:
 //! - Sub-pixel mouse drag scrubbing across the Timecode Ruler with live Metal preview updates
-//! - Drag & click Left/Right clip edge trim handles (`[`, `]`) + Start/Duration precision nudges
-//! - Per-track Lock (`🔒`), Mute (`🔇`), and Hide (`👁`) header toggles
+//! - Pixel-exact absolute timeline clip positioning (`left = clip.start * px_per_sec`)
+//! - Real 24-bucket audio waveform peak bars on `<audio>` and unmuted `<video>` clips
+//! - Visual Transition badges (`⇄`) and Ducking envelope strips
+//! - Drag & click Left/Right clip edge trim handles (`[`, `]`) with neighbor collision clamping & Main-Track Magnet ripple
+//! - Per-track Lock (`🔒`), Mute (`🔇` with live playback hot-restart), and Hide (`👁`) header toggles
 
 use gpui::{
     Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString,
     Window, div, prelude::*, px, rgb, rgba,
 };
-use viva_timeline::ClipKind;
+use std::collections::HashSet;
+use viva_timeline::{Clip, ClipKind};
 
-use crate::workbench::{VivaWorkbench, action_btn};
+use crate::inspector_view::slider_x_to_param_value;
+use crate::workbench::{VivaWorkbench, action_btn, procedural_waveform_peaks};
 
 pub const MIN_CLIP_DURATION_SEC: f64 = 0.2;
+pub const MIN_CLIP_WIDTH_PX: f32 = 12.0;
 const TRIM_CLICK_NUDGE_SEC: f64 = 0.25;
 const TRACK_HEADER_WIDTH: f32 = 212.0;
 
@@ -29,8 +35,59 @@ pub struct TrimDragState {
     pub orig_start: f64,
     pub orig_duration: f64,
     pub orig_media_start: f64,
+    pub is_main_track: bool,
+    pub min_start: f64,
+    pub max_end: Option<f64>,
     pub shift_held: bool,
     pub moved: bool,
+}
+
+/// Computes the exact pixel X offset of a clip on the timeline ruler (`start_sec * px_per_sec`).
+pub fn clip_timeline_left_px(start_sec: f64, px_per_sec: f32) -> f32 {
+    let s = if start_sec.is_finite() {
+        start_sec.max(0.0)
+    } else {
+        0.0
+    };
+    s as f32 * px_per_sec.max(1.0)
+}
+
+/// Computes the visual pixel width of a clip on the timeline (`(duration_sec * px_per_sec).max(12.0)`).
+/// Because clips are positioned absolutely via [`clip_timeline_left_px`], clamping narrow clips to
+/// `12.0px` never pushes subsequent clips out of sync with the timecode ruler or playhead.
+pub fn clip_timeline_width_px(duration_sec: f64, px_per_sec: f32) -> f32 {
+    let d = if duration_sec.is_finite() {
+        duration_sec.max(0.0)
+    } else {
+        0.0
+    };
+    (d as f32 * px_per_sec.max(1.0)).max(MIN_CLIP_WIDTH_PX)
+}
+
+/// Computes non-overlapping neighbor bounds `(min_start, max_end)` for `clip_id` on its track so
+/// edge trimming never produces an `FC1108` overlap error on non-magnet tracks.
+pub fn compute_neighbor_clamp_bounds(
+    clips: &[Clip],
+    clip_id: &str,
+    orig_start: f64,
+    orig_end: f64,
+) -> (f64, Option<f64>) {
+    let mut min_start = 0.0_f64;
+    let mut max_end: Option<f64> = None;
+
+    for other in clips {
+        if other.id == clip_id {
+            continue;
+        }
+        let o_end = other.end();
+        if o_end <= orig_start + 1e-4 {
+            min_start = min_start.max(o_end);
+        } else if other.start >= orig_end - 1e-4 {
+            max_end = Some(max_end.map_or(other.start, |cur| cur.min(other.start)));
+        }
+    }
+
+    (min_start.max(0.0), max_end)
 }
 
 /// Formats seconds into `HH:MM:SS:FF` SMPTE timecode.
@@ -59,24 +116,43 @@ pub fn scrub_x_to_time(
     raw.clamp(0.0, max_duration.max(0.0))
 }
 
-/// Computes new `(start, duration, media_start_delta)` for a clip edge trim.
+/// Computes new `(start, duration, media_start_delta)` for a clip edge trim without neighbor limits.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_trimmed_clip_bounds(
     edge: TrimEdge,
     orig_start: f64,
     orig_duration: f64,
     delta_sec: f64,
 ) -> (f64, f64, f64) {
+    compute_clamped_trimmed_clip_bounds(edge, orig_start, orig_duration, delta_sec, 0.0, None)
+}
+
+/// Computes new `(start, duration, media_start_delta)` for a clip edge trim while clamping strictly
+/// inside `[min_start, max_end]` so neighboring clips on the track can never overlap (`FC1108`).
+pub fn compute_clamped_trimmed_clip_bounds(
+    edge: TrimEdge,
+    orig_start: f64,
+    orig_duration: f64,
+    delta_sec: f64,
+    min_start: f64,
+    max_end: Option<f64>,
+) -> (f64, f64, f64) {
     let orig_end = orig_start + orig_duration;
     match edge {
         TrimEdge::Left => {
-            let max_start = (orig_end - MIN_CLIP_DURATION_SEC).max(0.0);
-            let new_start = (orig_start + delta_sec).clamp(0.0, max_start);
+            let lower = min_start.max(0.0);
+            let max_start = (orig_end - MIN_CLIP_DURATION_SEC).max(lower);
+            let new_start = (orig_start + delta_sec).clamp(lower, max_start);
             let actual_delta = new_start - orig_start;
             let new_duration = (orig_end - new_start).max(MIN_CLIP_DURATION_SEC);
             (new_start, new_duration, actual_delta)
         }
         TrimEdge::Right => {
-            let new_duration = (orig_duration + delta_sec).max(MIN_CLIP_DURATION_SEC);
+            let mut new_duration = (orig_duration + delta_sec).max(MIN_CLIP_DURATION_SEC);
+            if let Some(limit_end) = max_end {
+                let max_dur = (limit_end - orig_start).max(MIN_CLIP_DURATION_SEC);
+                new_duration = new_duration.min(max_dur);
+            }
             (orig_start, new_duration, 0.0)
         }
     }
@@ -135,6 +211,7 @@ impl VivaWorkbench {
         self.stop_playback();
         self.selected_clip_id = Some(clip_id.clone());
 
+        let main_id = self.doc.main_magnet_track_id.clone();
         for track in &self.doc.tracks {
             if let Some(clip) = track.clips.iter().find(|c| c.id == clip_id) {
                 if track.locked {
@@ -143,6 +220,20 @@ impl VivaWorkbench {
                     cx.notify();
                     return;
                 }
+                let is_main_track = main_id.as_deref() == Some(track.id.as_str());
+                let (min_start, max_end) = if is_main_track {
+                    // Main Magnet track ripples following clips on mouse-up, while clamping left
+                    // edge against the previous clip so clip ordering stays deterministic.
+                    let (prev_end, _) = compute_neighbor_clamp_bounds(
+                        &track.clips,
+                        &clip.id,
+                        clip.start,
+                        clip.end(),
+                    );
+                    (prev_end, None)
+                } else {
+                    compute_neighbor_clamp_bounds(&track.clips, &clip.id, clip.start, clip.end())
+                };
                 self.trim_drag = Some(TrimDragState {
                     clip_id,
                     edge,
@@ -150,6 +241,9 @@ impl VivaWorkbench {
                     orig_start: clip.start,
                     orig_duration: clip.duration,
                     orig_media_start: clip_media_start(&clip.kind),
+                    is_main_track,
+                    min_start,
+                    max_end,
                     shift_held: event.modifiers.shift,
                     moved: false,
                 });
@@ -173,6 +267,35 @@ impl VivaWorkbench {
             return;
         }
 
+        if let Some(drag) = self.active_slider_drag.clone() {
+            if !event.dragging() {
+                self.active_slider_drag = None;
+                return;
+            }
+            let val = slider_x_to_param_value(
+                f32::from(event.position.x),
+                f32::from(drag.bounds.origin.x),
+                f32::from(drag.bounds.size.width),
+                drag.min,
+                drag.max,
+                drag.is_int,
+            );
+            if drag.param_name == "__clip_volume__" {
+                if let Some(vol) = val.as_f64() {
+                    self.set_clip_volume_coalesced(&drag.clip_id, vol, false, cx);
+                }
+            } else {
+                self.set_effect_param_value_coalesced(
+                    &drag.clip_id,
+                    drag.fx_idx,
+                    &drag.param_name,
+                    val,
+                    cx,
+                );
+            }
+            return;
+        }
+
         if let Some(ref mut drag) = self.trim_drag {
             if !event.dragging() {
                 return;
@@ -185,11 +308,13 @@ impl VivaWorkbench {
                 return;
             }
             let delta_sec = dx_px as f64 / self.timeline_px_per_sec.max(1.0) as f64;
-            let (new_start, new_duration, media_delta) = compute_trimmed_clip_bounds(
+            let (new_start, new_duration, media_delta) = compute_clamped_trimmed_clip_bounds(
                 drag.edge,
                 drag.orig_start,
                 drag.orig_duration,
                 delta_sec,
+                drag.min_start,
+                drag.max_end,
             );
             let target_id = drag.clip_id.clone();
             let orig_media_start = drag.orig_media_start;
@@ -225,9 +350,21 @@ impl VivaWorkbench {
             cx.notify();
         }
 
+        if let Some(slider_drag) = self.active_slider_drag.take() {
+            if slider_drag.param_name == "__clip_volume__" && self.is_playing {
+                self.hot_restart_playback_audio(cx);
+            }
+            cx.notify();
+        }
+
         if let Some(drag) = self.trim_drag.take() {
             if drag.moved {
-                self.doc.recompute_duration();
+                if drag.is_main_track {
+                    self.doc.apply_main_track_magnet();
+                } else {
+                    self.doc.recompute_duration();
+                }
+                self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 let edge_label = match drag.edge {
                     TrimEdge::Left => "入点",
                     TrimEdge::Right => "出点",
@@ -259,30 +396,48 @@ impl VivaWorkbench {
         let mut applied = false;
 
         for track in &mut self.doc.tracks {
-            if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+            if let Some(pos) = track.clips.iter().position(|c| c.id == clip_id) {
                 if track.locked {
                     self.status_banner =
                         format!("轨道 '{}' 已锁定，解锁后才可裁切片段", track.name);
                     cx.notify();
                     return;
                 }
+                is_main_track = main_id.as_deref() == Some(track.id.as_str());
+                let orig_start = track.clips[pos].start;
+                let orig_duration = track.clips[pos].duration;
+                let orig_end = orig_start + orig_duration;
+                let (min_start, max_end) = if is_main_track {
+                    let (prev_end, _) =
+                        compute_neighbor_clamp_bounds(&track.clips, clip_id, orig_start, orig_end);
+                    (prev_end, None)
+                } else {
+                    compute_neighbor_clamp_bounds(&track.clips, clip_id, orig_start, orig_end)
+                };
+
+                let clip = &mut track.clips[pos];
                 let orig_media = clip_media_start(&clip.kind);
                 let rate = clip.playback_rate.unwrap_or(1.0);
-                let (new_start, new_duration, media_delta) =
-                    compute_trimmed_clip_bounds(edge, clip.start, clip.duration, delta_sec);
+                let (new_start, new_duration, media_delta) = compute_clamped_trimmed_clip_bounds(
+                    edge,
+                    orig_start,
+                    orig_duration,
+                    delta_sec,
+                    min_start,
+                    max_end,
+                );
                 clip.start = new_start;
                 clip.duration = new_duration;
                 if media_delta.abs() > 1e-6 {
                     set_clip_media_start(&mut clip.kind, orig_media + media_delta * rate);
                 }
-                is_main_track = main_id.as_deref() == Some(track.id.as_str());
                 applied = true;
                 break;
             }
         }
 
         if applied {
-            if is_main_track && edge == TrimEdge::Right {
+            if is_main_track {
                 self.doc.apply_main_track_magnet();
             } else {
                 self.doc.recompute_duration();
@@ -305,21 +460,43 @@ impl VivaWorkbench {
             cx.notify();
             return;
         };
+        let main_id = self.doc.main_magnet_track_id.clone();
+        let mut is_main_track = false;
         let mut applied = false;
         for track in &mut self.doc.tracks {
-            if let Some(clip) = track.clips.iter_mut().find(|c| &c.id == clip_id) {
+            if let Some(pos) = track.clips.iter().position(|c| &c.id == clip_id) {
                 if track.locked {
                     self.status_banner = format!("轨道 '{}' 已锁定，无法移动起点", track.name);
                     cx.notify();
                     return;
                 }
-                clip.start = (clip.start + delta_sec).max(0.0);
+                is_main_track = main_id.as_deref() == Some(track.id.as_str());
+                let orig_start = track.clips[pos].start;
+                let orig_dur = track.clips[pos].duration;
+                let (min_start, max_end) = if is_main_track {
+                    (0.0, None)
+                } else {
+                    compute_neighbor_clamp_bounds(
+                        &track.clips,
+                        clip_id,
+                        orig_start,
+                        orig_start + orig_dur,
+                    )
+                };
+                let max_start = max_end
+                    .map(|end_lim| (end_lim - orig_dur).max(min_start))
+                    .unwrap_or(f64::INFINITY);
+                track.clips[pos].start = (orig_start + delta_sec).clamp(min_start, max_start);
                 applied = true;
                 break;
             }
         }
         if applied {
-            self.doc.recompute_duration();
+            if is_main_track {
+                self.doc.apply_main_track_magnet();
+            } else {
+                self.doc.recompute_duration();
+            }
             self.commit_doc(&format!("微调片段 {clip_id} 起点 ({delta_sec:+.2}s)"));
             cx.notify();
         }
@@ -372,6 +549,9 @@ impl VivaWorkbench {
         }
         if let Some(msg) = summary {
             self.commit_doc(&msg);
+            if self.is_playing {
+                self.hot_restart_playback_audio(cx);
+            }
             cx.notify();
         }
     }
@@ -492,19 +672,14 @@ impl VivaWorkbench {
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            let mut lane = div()
-                .relative()
-                .flex()
-                .items_center()
-                .min_w(px(ruler_width))
-                .h(px(42.0));
-            let mut cursor = 0.0_f64;
+            let track_clip_ids: HashSet<&str> = track.clips.iter().map(|c| c.id.as_str()).collect();
+
+            // Absolute-coordinate track lane: every clip sits pixel-exact at `clip.start * pps`
+            let mut lane = div().relative().w(px(ruler_width)).h(px(40.0));
+
             for clip in sorted_clips {
-                if clip.start > cursor + 0.01 {
-                    let gap_w = ((clip.start - cursor) as f32 * pps).max(2.0);
-                    lane = lane.child(div().w(px(gap_w)).h_full());
-                }
-                let clip_w = (clip.duration as f32 * pps).max(46.0);
+                let clip_left = clip_timeline_left_px(clip.start, pps);
+                let clip_w = clip_timeline_width_px(clip.duration, pps);
                 let is_sel = self.selected_clip_id.as_deref() == Some(clip.id.as_str());
                 let bg_hex = if track.hidden {
                     0x1E293B
@@ -537,62 +712,24 @@ impl VivaWorkbench {
                     title
                 };
 
-                let left_handle = div()
-                    .id(SharedString::from(format!("trim-l-{}", clip.id)))
-                    .w(px(14.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .bg(rgba(if is_sel { 0x38BDF844 } else { 0x00000033 }))
-                    .hover(|s| s.bg(rgb(0x0284C7)))
-                    .text_xs()
-                    .text_color(rgb(0xE0F2FE))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.begin_clip_trim_drag(
-                                cid_left.clone(),
-                                TrimEdge::Left,
-                                event,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child("[");
+                // Real 24-bucket normalized peak waveform bars for `<audio>` and unmuted `<video>` clips
+                let audio_wave_info: Option<(&str, u32)> = match &clip.kind {
+                    ClipKind::Audio { src, .. } => Some((
+                        src.as_str(),
+                        if track.muted { 0x64748B44 } else { 0xFBBF2466 },
+                    )),
+                    ClipKind::Video {
+                        src, muted: false, ..
+                    } => Some((
+                        src.as_str(),
+                        if track.muted { 0x64748B44 } else { 0x34D39955 },
+                    )),
+                    _ => None,
+                };
 
-                let right_handle = div()
-                    .id(SharedString::from(format!("trim-r-{}", clip.id)))
-                    .w(px(14.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .bg(rgba(if is_sel { 0x38BDF844 } else { 0x00000033 }))
-                    .hover(|s| s.bg(rgb(0x0284C7)))
-                    .text_xs()
-                    .text_color(rgb(0xE0F2FE))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.begin_clip_trim_drag(
-                                cid_right.clone(),
-                                TrimEdge::Right,
-                                event,
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child("]");
-
-                let clip_body = div()
+                let mut clip_body = div()
                     .id(SharedString::from(format!("clip-body-{}", clip.id)))
+                    .relative()
                     .flex_1()
                     .h_full()
                     .px_1()
@@ -610,28 +747,236 @@ impl VivaWorkbench {
                             this.refresh_preview();
                             cx.notify();
                         }),
-                    )
-                    .child(SharedString::from(badge));
+                    );
 
-                lane = lane.child(
+                if let Some((media_src, bar_color)) = audio_wave_info
+                    && clip_w >= 24.0
+                {
+                    let peaks: Vec<f32> = self
+                        .waveform_cache
+                        .get(media_src)
+                        .cloned()
+                        .unwrap_or_else(|| procedural_waveform_peaks(media_src, 24));
+                    let bar_count = ((clip_w - 14.0) / 3.0).floor().clamp(4.0, 24.0) as usize;
+                    let mut wave_row = div()
+                        .absolute()
+                        .inset_0()
+                        .px(px(2.0))
+                        .pb(px(2.0))
+                        .flex()
+                        .items_end()
+                        .gap(px(1.0));
+                    for idx in 0..bar_count {
+                        let src_idx = if peaks.is_empty() {
+                            0
+                        } else {
+                            (idx * peaks.len()) / bar_count.max(1)
+                        };
+                        let peak = peaks.get(src_idx).copied().unwrap_or(0.25).clamp(0.08, 1.0);
+                        let bar_h = (peak * 18.0).clamp(2.0, 18.0);
+                        wave_row = wave_row.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(1.0))
+                                .h(px(bar_h))
+                                .rounded_sm()
+                                .bg(rgba(bar_color)),
+                        );
+                    }
+                    clip_body = clip_body.child(wave_row);
+                }
+
+                clip_body = clip_body.child(
                     div()
-                        .id(SharedString::from(format!("clip-box-{}", clip.id)))
-                        .w(px(clip_w))
-                        .h(px(36.0))
-                        .rounded_md()
+                        .relative()
                         .overflow_hidden()
+                        .child(SharedString::from(badge)),
+                );
+
+                let handle_w = if clip_w >= 42.0 {
+                    12.0
+                } else if clip_w >= 20.0 {
+                    4.0
+                } else {
+                    0.0
+                };
+
+                let mut clip_card = div()
+                    .id(SharedString::from(format!("clip-box-{}", clip.id)))
+                    .absolute()
+                    .left(px(clip_left))
+                    .top(px(3.0))
+                    .w(px(clip_w))
+                    .h(px(34.0))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(bg_hex))
+                    .border_2()
+                    .border_color(rgb(if is_sel { 0x38BDF8 } else { 0x1E293B }))
+                    .text_xs()
+                    .text_color(rgb(if track.hidden { 0x94A3B8 } else { 0xF8FAFC }));
+
+                if handle_w > 0.0 {
+                    let left_handle = div()
+                        .id(SharedString::from(format!("trim-l-{}", clip.id)))
+                        .w(px(handle_w))
+                        .h_full()
                         .flex()
                         .items_center()
-                        .bg(rgb(bg_hex))
-                        .border_2()
-                        .border_color(rgb(if is_sel { 0x38BDF8 } else { 0x1E293B }))
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .bg(rgba(if is_sel { 0x38BDF844 } else { 0x00000033 }))
+                        .hover(|s| s.bg(rgb(0x0284C7)))
                         .text_xs()
-                        .text_color(rgb(if track.hidden { 0x94A3B8 } else { 0xF8FAFC }))
+                        .text_color(rgb(0xE0F2FE))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                this.begin_clip_trim_drag(
+                                    cid_left.clone(),
+                                    TrimEdge::Left,
+                                    event,
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(if handle_w >= 10.0 { "[" } else { "" });
+
+                    let right_handle = div()
+                        .id(SharedString::from(format!("trim-r-{}", clip.id)))
+                        .w(px(handle_w))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .bg(rgba(if is_sel { 0x38BDF844 } else { 0x00000033 }))
+                        .hover(|s| s.bg(rgb(0x0284C7)))
+                        .text_xs()
+                        .text_color(rgb(0xE0F2FE))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                this.begin_clip_trim_drag(
+                                    cid_right.clone(),
+                                    TrimEdge::Right,
+                                    event,
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(if handle_w >= 10.0 { "]" } else { "" });
+
+                    clip_card = clip_card
                         .child(left_handle)
                         .child(clip_body)
-                        .child(right_handle),
+                        .child(right_handle);
+                } else {
+                    clip_card = clip_card.child(clip_body);
+                }
+
+                lane = lane.child(clip_card);
+            }
+
+            // Ducking envelope strips for tracks with `duck_spans`
+            for (didx, duck) in track.duck_spans.iter().enumerate() {
+                if duck.end <= duck.start + 1e-4 {
+                    continue;
+                }
+                let duck_left = clip_timeline_left_px(duck.start, pps);
+                let duck_w = ((duck.end - duck.start) as f32 * pps).max(4.0);
+                let duck_h =
+                    (6.0 + (1.0 - duck.gain.clamp(0.0, 1.0) as f32) * 14.0).clamp(6.0, 20.0);
+                let duck_db = if duck.gain > 1e-4 {
+                    20.0 * duck.gain.log10()
+                } else {
+                    -60.0
+                };
+                let mut strip = div()
+                    .id(SharedString::from(format!("duck-{}-{didx}", track.id)))
+                    .absolute()
+                    .left(px(duck_left))
+                    .bottom(px(2.0))
+                    .w(px(duck_w))
+                    .h(px(duck_h))
+                    .rounded_sm()
+                    .bg(rgba(0xF59E0B38))
+                    .border_t_1()
+                    .border_color(rgb(0xF59E0B))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .px_1();
+                if duck_w >= 38.0 {
+                    strip = strip.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xFEF3C7))
+                            .child(SharedString::from(format!("🔉{duck_db:.0}dB"))),
+                    );
+                }
+                lane = lane.child(strip);
+            }
+
+            // Visual Transition badges (`⇄`) at `tr.start * px_per_sec`
+            for tr in &self.doc.transitions {
+                if !track_clip_ids.contains(tr.from.as_str())
+                    && !track_clip_ids.contains(tr.to.as_str())
+                {
+                    continue;
+                }
+                let tr_left = clip_timeline_left_px(tr.start, pps);
+                let tr_w = (tr.duration.max(0.0) as f32 * pps).max(20.0);
+                let tr_mid = (tr.start + tr.duration * 0.5).clamp(0.0, self.doc.duration);
+                let tr_desc = format!(
+                    "转场 {} ({} -> {}, {:.2}s – {:.2}s)",
+                    tr.transition_type,
+                    tr.from,
+                    tr.to,
+                    tr.start,
+                    tr.start + tr.duration
                 );
-                cursor = clip.end();
+                lane = lane.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "tr-badge-{}-{}",
+                            track.id, tr.id
+                        )))
+                        .absolute()
+                        .left(px(tr_left))
+                        .top(px(1.0))
+                        .w(px(tr_w))
+                        .h(px(16.0))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(rgba(0x0284C744))
+                        .border_1()
+                        .border_color(rgb(0x38BDF8))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(0xE0F2FE))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.stop_playback();
+                                this.playhead_sec = tr_mid.clamp(0.0, this.doc.duration);
+                                this.status_banner = tr_desc.clone();
+                                this.refresh_preview();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child("⇄"),
+                );
             }
 
             // Subtle vertical playhead line across each track lane
@@ -651,7 +996,7 @@ impl VivaWorkbench {
 
             let header = div()
                 .w(px(TRACK_HEADER_WIDTH))
-                .h(px(42.0))
+                .h(px(40.0))
                 .px_2()
                 .rounded_md()
                 .bg(rgb(if track.locked { 0x1C1917 } else { 0x131926 }))
@@ -717,7 +1062,7 @@ impl VivaWorkbench {
                 div().flex().items_center().gap_2().child(header).child(
                     div()
                         .flex_1()
-                        .h(px(42.0))
+                        .h(px(40.0))
                         .rounded_md()
                         .bg(rgb(if track.hidden { 0x0A0E17 } else { 0x0E131E }))
                         .child(lane),

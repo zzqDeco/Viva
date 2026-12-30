@@ -11,7 +11,7 @@ use gpui::{
     relative, rgb, rgba, size,
 };
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use viva_acp::{
     AcpAgentDescriptor, AcpCancelHandle, AcpPersistentSession, AcpPromptResult, AcpSessionConfig,
@@ -19,6 +19,83 @@ use viva_acp::{
 };
 
 use crate::workbench::{VivaWorkbench, action_btn};
+
+/// Resolves the `viva` CLI binary used to inject Viva's embedded `viva mcp` tool server into
+/// external ACP agents.
+///
+/// Probe order:
+/// 1. Sibling `viva` binary next to the running `viva-app` executable
+/// 2. Workspace `target/release/viva` or `target/debug/viva` (relative to cwd or exe ancestors)
+/// 3. `PATH` lookup (equivalent to `which viva`)
+/// 4. `~/.cargo/bin/viva` fallback for Finder-launched macOS GUI bundles
+pub fn resolve_viva_cli_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_viva_cli_binary_with_env(
+        exe.as_deref(),
+        cwd.as_deref(),
+        path_env.as_deref(),
+        home.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_viva_cli_binary_with_env(
+    current_exe: Option<&Path>,
+    cwd: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    // 1. Sibling next to `viva-app`
+    if let Some(exe) = current_exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("viva");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+
+    // 2. Cargo build directories relative to cwd or executable ancestors
+    let mut base_roots: Vec<&Path> = Vec::new();
+    if let Some(c) = cwd {
+        base_roots.push(c);
+    }
+    if let Some(exe) = current_exe {
+        for anc in exe.ancestors().take(4) {
+            base_roots.push(anc);
+        }
+    }
+    for root in base_roots {
+        for rel in ["target/release/viva", "target/debug/viva"] {
+            let cand = root.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    // 3. Standard `PATH` lookup (`which viva`)
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let cand = dir.join("viva");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    // 4. `~/.cargo/bin/viva` fallback when launched from macOS Finder with minimal PATH
+    if let Some(home) = home_dir {
+        let cargo_bin = home.join(".cargo").join("bin").join("viva");
+        if cargo_bin.is_file() {
+            return Some(cargo_bin);
+        }
+    }
+
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatMessageRole {
@@ -1418,23 +1495,40 @@ impl VivaWorkbench {
         cx.notify();
     }
 
+    pub(crate) fn toggle_acp_permission_mode(&mut self, cx: &mut Context<Self>) {
+        self.acp_permission_mode = match self.acp_permission_mode {
+            PermissionMode::AutoApproveWorkspace => PermissionMode::ReadOnly,
+            PermissionMode::ReadOnly => PermissionMode::AutoApproveWorkspace,
+        };
+        let label = match self.acp_permission_mode {
+            PermissionMode::AutoApproveWorkspace => "🔓 工作区读写 (允许 ACP 编辑当前项目)",
+            PermissionMode::ReadOnly => "🔒 只读审片 (禁止 ACP 写入项目文件)",
+        };
+        self.status_banner = format!("ACP 权限模式已切换为: {label}");
+        self.chat
+            .push_system(format!("已切换 ACP 权限模式：{label}"));
+        cx.notify();
+    }
+
     pub(crate) fn dispatch_acp_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
         if self.acp_busy || self.acp_agents.is_empty() {
             return;
         }
         let agent = self.acp_agents[self.selected_acp_idx].clone();
         let project_root = self.workspace.root.clone();
-        let viva_cli = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("viva")))
-            .filter(|p| p.exists());
+        let viva_cli = self
+            .resolved_viva_cli
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(resolve_viva_cli_binary);
+        self.resolved_viva_cli = viva_cli.clone();
 
         let dispatched = match self.acp_bridge.send_prompt(
             agent.clone(),
             project_root,
             viva_cli,
             prompt.clone(),
-            PermissionMode::AutoApproveWorkspace,
+            self.acp_permission_mode,
         ) {
             Ok(channels) => channels,
             Err(err) => {
@@ -1513,12 +1607,22 @@ impl VivaWorkbench {
                 match outcome {
                     Ok(rep) => {
                         view.active_acp_session_id = Some(rep.session_id.clone());
+                        if let Ok(manifest) = view.workspace.load_manifest() {
+                            view.sequences = manifest.sequences;
+                        }
                         if let Ok(reloaded) = view.workspace.load_active_timeline() {
                             view.doc = reloaded;
                             view.playhead_sec = view.playhead_sec.clamp(0.0, view.doc.duration);
                             view.refresh_preview();
                         }
+                        view.revision_cursor = view
+                            .workspace
+                            .list_revisions()
+                            .ok()
+                            .and_then(|r| r.len().checked_sub(1));
+                        view.last_param_edit = None;
                         view.media_map = load_media_map(&view.workspace.root);
+                        view.refresh_missing_waveforms(cx);
                         view.chat.finish_assistant_turn(&rep);
                         view.status_banner = if rep.cancelled {
                             format!(
@@ -1625,6 +1729,7 @@ impl VivaWorkbench {
         // Native macOS IME-enabled single-line composer backed by EntityInputHandler + ChatInputElement
         let composer_box = div()
             .id("acp-chat-input")
+            .key_context("ChatComposer")
             .track_focus(&self.chat_focus_handle)
             .flex_1()
             .min_h(px(34.0))
@@ -1724,7 +1829,31 @@ impl VivaWorkbench {
             "ACP AI 剪辑师 (多轮持久会话)".to_string()
         };
 
-        div()
+        let (perm_label, perm_bg, perm_fg) = match self.acp_permission_mode {
+            PermissionMode::AutoApproveWorkspace => ("🔓 工作区读写", 0x065F46, 0xECFDF5),
+            PermissionMode::ReadOnly => ("🔒 只读审片", 0x92400E, 0xFEF3C7),
+        };
+
+        let perm_badge = div()
+            .id("btn-acp-perm-mode")
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(perm_bg))
+            .hover(|s| s.opacity(0.88))
+            .text_xs()
+            .text_color(rgb(perm_fg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.toggle_acp_permission_mode(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(perm_label);
+
+        let mut panel = div()
             .flex_1()
             .min_h(px(220.0))
             .p_3()
@@ -1774,7 +1903,34 @@ impl VivaWorkbench {
                             )),
                     ),
             )
-            .child(agent_pills)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(agent_pills)
+                    .child(perm_badge),
+            );
+
+        if self.resolved_viva_cli.is_none() {
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgb(0x422006))
+                    .border_1()
+                    .border_color(rgb(0xCA8A04))
+                    .text_xs()
+                    .text_color(rgb(0xFDE047))
+                    .child(
+                        "⚠ 未找到 viva CLI（已探测 viva-app 同级目录、target/{release,debug}/viva 与 PATH）：外部 ACP Agent 暂无法自动注入 viva mcp 工具服务，请先构建 viva-cli 或将其加入 PATH。",
+                    ),
+            );
+        }
+
+        panel
             .child(
                 div()
                     .flex()
