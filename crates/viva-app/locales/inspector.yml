@@ -1,6 +1,311 @@
 _version: 2
 
 inspector:
-  placeholder:
-    en: "Inspector"
-    zh-CN: "属性面板"
+  header:
+    title:
+      en: "Inspector"
+      zh-CN: "检查器"
+    close:
+      en: "Close inspector"
+      zh-CN: "关闭检查器"
+    locked_hint:
+      en: "Track locked"
+      zh-CN: "轨道已锁定"
+    clip_range:
+      en: "%{start}s – %{end}s (%{duration}s)"
+      zh-CN: "%{start}s – %{end}s（%{duration}s）"
+    clip_kind_video:
+      en: "Video"
+      zh-CN: "视频"
+    clip_kind_audio:
+      en: "Audio"
+      zh-CN: "音频"
+    clip_kind_image:
+      en: "Image"
+      zh-CN: "图片"
+    clip_kind_component:
+      en: "Motion graphic"
+      zh-CN: "动态组件"
+
+  empty:
+    title:
+      en: "No clip selected"
+      zh-CN: "未选中片段"
+    description:
+      en: "Select a clip on the timeline to adjust transform, color, audio, and effects."
+      zh-CN: "在时间线上点击任意片段，即可调整画面变换、调色、音频与特效参数。"
+
+  section:
+    qa_report:
+      en: "Video review"
+      zh-CN: "成片检查报告"
+    transform:
+      en: "Transform"
+      zh-CN: "画面变换"
+    color_lut:
+      en: "Color & LUT"
+      zh-CN: "调色 / LUT"
+    audio:
+      en: "Audio"
+      zh-CN: "音频"
+    effects:
+      en: "Effects"
+      zh-CN: "特效"
+    captions:
+      en: "Captions & Anchors"
+      zh-CN: "字幕与锚点"
+    ai_analysis:
+      en: "AI analysis"
+      zh-CN: "AI 分析结果"
+
+  transform:
+    position_x:
+      en: "Position X"
+      zh-CN: "位置 X"
+    position_y:
+      en: "Position Y"
+      zh-CN: "位置 Y"
+    scale_x:
+      en: "Scale X"
+      zh-CN: "缩放 X"
+    scale_y:
+      en: "Scale Y"
+      zh-CN: "缩放 Y"
+    rotation:
+      en: "Rotation"
+      zh-CN: "旋转"
+    opacity:
+      en: "Opacity"
+      zh-CN: "不透明度"
+    fit_mode:
+      en: "Fit mode"
+      zh-CN: "填充方式"
+    fit_contain:
+      en: "Fit"
+      zh-CN: "适应"
+    fit_cover:
+      en: "Fill"
+      zh-CN: "填充"
+    fit_fill:
+      en: "Stretch"
+      zh-CN: "拉伸"
+    reset_all:
+      en: "Reset transform"
+      zh-CN: "重置变换"
+
+  color:
+    camera_lut:
+      en: "Camera Log LUT"
+      zh-CN: "相机 Log LUT"
+    lut_apple2:
+      en: "Apple Log 2"
+      zh-CN: "Apple Log 2"
+    lut_sony:
+      en: "Sony S-Log3"
+      zh-CN: "Sony S-Log3"
+    lut_dlog:
+      en: "DJI D-Log M"
+      zh-CN: "DJI D-Log M"
+    lut_clog:
+      en: "Canon C-Log3"
+      zh-CN: "Canon C-Log3"
+    active_preset:
+      en: "Active preset"
+      zh-CN: "当前预设"
+    none_applied:
+      en: "None applied"
+      zh-CN: "未应用预设"
+
+  audio:
+    volume:
+      en: "Volume"
+      zh-CN: "音量"
+    fade_in:
+      en: "Fade in"
+      zh-CN: "淡入"
+    fade_out:
+      en: "Fade out"
+      zh-CN: "淡出"
+    speed:
+      en: "Speed"
+      zh-CN: "变速"
+    mute:
+      en: "Mute clip"
+      zh-CN: "静音片段"
+    muted:
+      en: "Muted"
+      zh-CN: "已静音"
+    unmuted:
+      en: "Active"
+      zh-CN: "正常发声"
+
+  effects:
+    empty:
+      en: "No effects applied to this clip yet."
+      zh-CN: "此片段尚未添加特效。"
+    count_one:
+      en: "%{count} effect"
+      zh-CN: "%{count} 个特效"
+    count_other:
+      en: "%{count} effects"
+      zh-CN: "%{count} 个特效"
+    toggle_enable:
+      en: "Enable effect"
+      zh-CN: "启用特效"
+    toggle_disable:
+      en: "Disable effect"
+      zh-CN: "禁用特效"
+    remove_effect:
+      en: "Remove effect"
+      zh-CN: "移除特效"
+    unknown_effect:
+      en: "Custom effect"
+      zh-CN: "自定义特效"
+    prev_option:
+      en: "Previous option"
+      zh-CN: "上一个选项"
+    next_option:
+      en: "Next option"
+      zh-CN: "下一个选项"
+
+  captions:
+    anchor_start:
+      en: "Start anchor"
+      zh-CN: "起始锚点"
+    anchor_end:
+      en: "End anchor"
+      zh-CN: "结束锚点"
+    link_group:
+      en: "Linked group"
+      zh-CN: "联动分组"
+    component_src:
+      en: "Component"
+      zh-CN: "组件源"
+    backend:
+      en: "Renderer"
+      zh-CN: "渲染引擎"
+    variables:
+      en: "Properties"
+      zh-CN: "属性参数"
+    no_anchors:
+      en: "No word anchors linked to this clip."
+      zh-CN: "此片段暂无逐词锚点。"
+
+  ai:
+    empty:
+      en: "No AI analysis results for this clip yet."
+      zh-CN: "此片段暂无 AI 分析结果。"
+    analyzed_spans:
+      en: "Analyzed ranges"
+      zh-CN: "已分析区间"
+    observations:
+      en: "Detected moments"
+      zh-CN: "识别片段"
+    words_count_one:
+      en: "%{count} timed word"
+      zh-CN: "%{count} 个时间对齐词"
+    words_count_other:
+      en: "%{count} timed words"
+      zh-CN: "%{count} 个时间对齐词"
+    jump_to_time:
+      en: "Jump to %{time}s"
+      zh-CN: "跳转至 %{time}s"
+    cat_speech:
+      en: "Speech transcript"
+      zh-CN: "语音转文字"
+    cat_visual:
+      en: "Scene description"
+      zh-CN: "画面内容描述"
+    cat_ocr:
+      en: "On-screen text"
+      zh-CN: "画面文字"
+    cat_audio:
+      en: "Sound & music"
+      zh-CN: "声音与音乐"
+    cat_face:
+      en: "People & faces"
+      zh-CN: "人物与人脸"
+    cat_other:
+      en: "Analysis"
+      zh-CN: "分析结果"
+
+  qa:
+    passed:
+      en: "Passed"
+      zh-CN: "通过"
+    issues_found:
+      en: "Issues found"
+      zh-CN: "发现问题"
+    summary:
+      en: "%{frames} frames · avg brightness %{luma}/255 · %{issues} issues"
+      zh-CN: "抽样 %{frames} 帧 · 平均亮度 %{luma}/255 · 告警 %{issues} 项"
+    audio_summary:
+      en: "%{lufs} LUFS · True peak %{peak} dBFS · %{clips} clipped samples"
+      zh-CN: "%{lufs} LUFS · 真峰值 %{peak} dBFS · 削波 %{clips} 样本"
+    clean:
+      en: "No black frames, freeze frames, flicker, or audio issues detected."
+      zh-CN: "未检测到黑帧、冻结帧、频闪或音频异常。"
+    jump:
+      en: "%{time}s"
+      zh-CN: "%{time}s"
+    severity_error:
+      en: "Error"
+      zh-CN: "错误"
+    severity_warning:
+      en: "Warning"
+      zh-CN: "警告"
+    severity_info:
+      en: "Info"
+      zh-CN: "提示"
+
+  slider:
+    decrement:
+      en: "Decrease %{name}"
+      zh-CN: "减少 %{name}"
+    increment:
+      en: "Increase %{name}"
+      zh-CN: "增加 %{name}"
+    reset:
+      en: "Reset %{name} to default"
+      zh-CN: "重置 %{name} 为默认值"
+    nudge_hint:
+      en: "Drag or use arrow keys (Shift for larger steps, Alt for fine control, Backspace to reset)"
+      zh-CN: "拖动或使用方向键微调（Shift 大步，Alt 精细，退格键重置）"
+
+  status:
+    param_updated:
+      en: "Updated %{effect} %{param} to %{value}"
+      zh-CN: "已调整 %{effect} 的 %{param} = %{value}"
+    param_set:
+      en: "Set %{effect} %{param} to %{value}"
+      zh-CN: "已设置 %{effect} 参数 %{param} = %{value}"
+    volume_updated:
+      en: "Adjusted clip %{clip} volume to %{percent}%"
+      zh-CN: "已调整片段 %{clip} 音量 = %{percent}%"
+    effect_enabled:
+      en: "Enabled effect %{effect}"
+      zh-CN: "已启用特效 %{effect}"
+    effect_disabled:
+      en: "Disabled effect %{effect}"
+      zh-CN: "已禁用特效 %{effect}"
+    effect_removed:
+      en: "Removed effect %{effect} from %{clip}"
+      zh-CN: "已从 %{clip} 移除特效 %{effect}"
+    transform_updated:
+      en: "Updated transform for %{clip}"
+      zh-CN: "已调整片段 %{clip} 画面变换"
+    transform_reset:
+      en: "Reset transform for %{clip}"
+      zh-CN: "已重置片段 %{clip} 画面变换"
+    fade_updated:
+      en: "Updated fade timing for %{clip}"
+      zh-CN: "已调整片段 %{clip} 淡入淡出"
+    speed_updated:
+      en: "Adjusted clip %{clip} speed to %{rate}x"
+      zh-CN: "已调整片段 %{clip} 变速为 %{rate}x"
+    mute_toggled:
+      en: "Updated mute state for %{clip}"
+      zh-CN: "已切换片段 %{clip} 静音状态"
+    qa_jumped:
+      en: "Jumped to review finding [%{check}] at %{time}s"
+      zh-CN: "已跳转至检查告警 [%{check}] (%{time}s)"
