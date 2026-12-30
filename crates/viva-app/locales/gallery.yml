@@ -307,3 +307,6 @@ gallery:
     state_loading:
       en: "Loading"
       zh-CN: "加载中"
+    size_sm:
+      en: "Small"
+      zh-CN: "小尺寸"

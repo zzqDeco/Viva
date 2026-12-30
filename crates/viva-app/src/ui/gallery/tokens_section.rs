@@ -2,9 +2,9 @@
 //! spacing, radii, Lucide icon sizes, and motion timing).
 
 use crate::ui::components::{Icon, IconName, IconSize};
-use crate::ui::theme::{contrast_ratio, VivaTheme};
+use crate::ui::theme::{VivaTheme, contrast_ratio};
 use gpui::{
-    div, AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled,
+    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div,
 };
 use rust_i18n::t;
 
@@ -349,6 +349,12 @@ pub(crate) fn render_colors_section(theme: &VivaTheme) -> AnyElement {
             light: lc.accent_muted,
             dark: dc.accent_muted,
             contrast_pair: None,
+        },
+        SwatchEntry {
+            name: "accent_text",
+            light: lc.accent_text,
+            dark: dc.accent_text,
+            contrast_pair: Some((lc.bg.panel, dc.bg.panel)),
         },
         SwatchEntry {
             name: "danger",

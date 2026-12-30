@@ -13,14 +13,14 @@
 //! On headless environments without a display / Metal device, the test prints `SKIP:`
 //! and exits cleanly with status 0.
 
-use gpui::{px, size, Bounds, VisualTestAppContext, WindowBounds, WindowOptions};
+use gpui::{AppContext, VisualTestAppContext, px, size};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use viva_app::ui::gallery::snapshot_diff::{
-    compare_rgba, DEFAULT_CHANNEL_TOLERANCE, DEFAULT_MAX_DIFF_RATIO,
-};
 use viva_app::ui::gallery::GalleryView;
+use viva_app::ui::gallery::snapshot_diff::{
+    DEFAULT_CHANNEL_TOLERANCE, DEFAULT_MAX_DIFF_RATIO, compare_rgba,
+};
 use viva_app::ui::theme::{ThemeMode, VivaTheme};
 
 const SNAPSHOT_WIDTH: f32 = 1280.0;
@@ -58,18 +58,8 @@ fn render_combo(
     mode: ThemeMode,
     locale: &'static str,
 ) -> anyhow::Result<image::RgbaImage> {
-    let bounds = Bounds::new(
-        gpui::point(px(0.0), px(0.0)),
+    let window = cx.open_offscreen_window(
         size(px(SNAPSHOT_WIDTH), px(SNAPSHOT_HEIGHT)),
-    );
-
-    let window = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            show: false,
-            focus: false,
-            ..Default::default()
-        },
         move |window, cx| {
             let view = cx.new(|cx| GalleryView::new_configured(mode, locale, cx));
             cx.new(|cx| gpui_component::Root::new(view, window, cx))

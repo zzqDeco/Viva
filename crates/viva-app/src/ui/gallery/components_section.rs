@@ -1,15 +1,15 @@
 //! Showcase section for every reusable primitive in `crate::ui::components`.
 
 use crate::ui::components::{
-    toast_error, toast_info, toast_success, toast_warning, Badge, Button, ButtonSize,
-    ButtonVariant, Chip, ContextChip, EmptyState, ErrorState, Icon, IconButton, IconName, IconSize,
-    Kbd, PanelHeader, Section, SegmentItem, SegmentedControl, TaskProgress,
+    Badge, Button, ButtonSize, ButtonVariant, Chip, ContextChip, EmptyState, ErrorState, Icon,
+    IconButton, IconName, IconSize, Kbd, PanelHeader, Section, SegmentItem, SegmentedControl,
+    TaskProgress, toast_error, toast_info, toast_success, toast_warning,
 };
-use crate::ui::gallery::tokens_section::gallery_card;
 use crate::ui::gallery::GalleryView;
+use crate::ui::gallery::tokens_section::gallery_card;
 use crate::ui::theme::VivaTheme;
 use gpui::{
-    div, AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
 };
 use rust_i18n::t;
 
@@ -117,7 +117,11 @@ pub(crate) fn render_components_section(
             .child(div().w(theme.spacing.xxl * 3.0).child(col_header(
                 theme,
                 t!("gallery.section.state_loading").into_owned(),
-            ))),
+            )))
+            .child(col_header(
+                theme,
+                t!("gallery.section.size_sm").into_owned(),
+            )),
     );
 
     let entity_for_ctx = cx.entity().clone();
