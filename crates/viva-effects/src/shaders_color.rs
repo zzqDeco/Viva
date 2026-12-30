@@ -254,13 +254,28 @@ fn sample_palette(stops: &[[f32; 3]], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Dispatches all 53 Color Correction & OCIO/ACES effects. Returns `true` if handled.
+/// Dispatches all 53 Color Correction & OCIO/ACES effects (single-frame path). Returns `true` if handled.
+#[allow(dead_code)]
 pub(crate) fn apply_color_effect(
     frame: &mut RgbaFrame,
     slug: &str,
     p: &BTreeMap<String, Value>,
     t: f64,
 ) -> bool {
+    apply_color_effect_with_temporal(frame, slug, p, t, t.max(1.0), None)
+}
+
+/// Dispatches all 53 Color Correction & OCIO/ACES effects with optional multi-frame temporal
+/// neighbor sampling for `auto-levels-temporal`, `auto-contrast-temporal`, and `auto-color-temporal`.
+pub(crate) fn apply_color_effect_with_temporal(
+    frame: &mut RgbaFrame,
+    slug: &str,
+    p: &BTreeMap<String, Value>,
+    t: f64,
+    dur: f64,
+    sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
+) -> bool {
+    let max_t = dur.max(t).max(0.0);
     match slug {
         // =====================================================================
         // OCIO / ACES / Camera Log / HDR Color Management (11 nodes)
@@ -677,16 +692,24 @@ pub(crate) fn apply_color_effect(
         }
 
         "curves" => {
-            let contrast = (num(p, "contrast", 0.0) / 100.0) as f32;
-            let amt = num(p, "amount", 1.0) as f32;
+            let lift = (num(p, "lift", 0.0) as f32).clamp(-0.5, 0.5);
+            let gamma = (num(p, "gamma", 1.0) as f32).clamp(0.2, 4.0);
+            let gain = (num(p, "gain", num(p, "amount", 1.0)) as f32).clamp(0.2, 4.0);
+            let s_contrast =
+                (num(p, "s_contrast", num(p, "contrast", 0.0) / 100.0) as f32).clamp(-1.0, 1.0);
+            let inv_g = 1.0 / gamma;
             let master_pts = parse_curve_points(p, "points").unwrap_or_else(|| {
-                let s = (contrast * 0.18).clamp(-0.22, 0.22);
+                let eval_pt = |x: f32| -> f32 {
+                    let base = (x * gain + lift).clamp(0.0, 1.0).powf(inv_g);
+                    let s = s_contrast * 0.22;
+                    (base - s * (base * TAU).sin() / TAU).clamp(0.0, 1.0)
+                };
                 vec![
-                    (0.0, 0.0),
-                    (0.25, (0.25 - s).clamp(0.0, 1.0)),
-                    (0.5, (0.5 * amt.clamp(0.2, 2.0)).clamp(0.05, 0.95)),
-                    (0.75, (0.75 + s).clamp(0.0, 1.0)),
-                    (1.0, 1.0),
+                    (0.0, eval_pt(0.0)),
+                    (0.25, eval_pt(0.25)),
+                    (0.5, eval_pt(0.5)),
+                    (0.75, eval_pt(0.75)),
+                    (1.0, eval_pt(1.0)),
                 ]
             });
             let r_pts = parse_curve_points(p, "r_points");
@@ -727,11 +750,12 @@ pub(crate) fn apply_color_effect(
         }
 
         "levels" => {
-            let black_in = (num(p, "black_in", 0.0) as f32).clamp(0.0, 0.95);
-            let white_in = (num(p, "white_in", 1.0) as f32).clamp(black_in + 0.01, 1.0);
+            let black_in = (num(p, "in_black", num(p, "black_in", 0.0)) as f32).clamp(0.0, 0.95);
+            let white_in =
+                (num(p, "in_white", num(p, "white_in", 1.0)) as f32).clamp(black_in + 0.01, 1.0);
             let gamma = (num(p, "gamma", num(p, "amount", 1.0)) as f32).clamp(0.1, 10.0);
-            let black_out = (num(p, "black_out", 0.0) as f32).clamp(0.0, 1.0);
-            let white_out = (num(p, "white_out", 1.0) as f32).clamp(0.0, 1.0);
+            let black_out = (num(p, "out_black", num(p, "black_out", 0.0)) as f32).clamp(0.0, 1.0);
+            let white_out = (num(p, "out_white", num(p, "white_out", 1.0)) as f32).clamp(0.0, 1.0);
             let inv_span = 1.0 / (white_in - black_in).max(1e-4);
             let inv_gamma = 1.0 / gamma;
 
@@ -746,12 +770,32 @@ pub(crate) fn apply_color_effect(
 
         "levels-individual" => {
             let ch_params = |prefix: &str| {
-                let bi = (num(p, &format!("{prefix}_black_in"), 0.0) as f32).clamp(0.0, 0.95);
-                let wi = (num(p, &format!("{prefix}_white_in"), 1.0) as f32).clamp(bi + 0.01, 1.0);
+                let bi = (num(
+                    p,
+                    &format!("{prefix}_in_black"),
+                    num(p, &format!("{prefix}_black_in"), 0.0),
+                ) as f32)
+                    .clamp(0.0, 0.95);
+                let wi = (num(
+                    p,
+                    &format!("{prefix}_in_white"),
+                    num(p, &format!("{prefix}_white_in"), 1.0),
+                ) as f32)
+                    .clamp(bi + 0.01, 1.0);
                 let gm = (num(p, &format!("{prefix}_gamma"), num(p, "amount", 1.0)) as f32)
                     .clamp(0.1, 10.0);
-                let bo = (num(p, &format!("{prefix}_black_out"), 0.0) as f32).clamp(0.0, 1.0);
-                let wo = (num(p, &format!("{prefix}_white_out"), 1.0) as f32).clamp(0.0, 1.0);
+                let bo = (num(
+                    p,
+                    &format!("{prefix}_out_black"),
+                    num(p, &format!("{prefix}_black_out"), 0.0),
+                ) as f32)
+                    .clamp(0.0, 1.0);
+                let wo = (num(
+                    p,
+                    &format!("{prefix}_out_white"),
+                    num(p, &format!("{prefix}_white_out"), 1.0),
+                ) as f32)
+                    .clamp(0.0, 1.0);
                 (bi, 1.0 / (wi - bi).max(1e-4), 1.0 / gm, bo, wo)
             };
             let rp = ch_params("r");
@@ -844,7 +888,7 @@ pub(crate) fn apply_color_effect(
         }
 
         "hue-saturation" => {
-            let hue_shift = (num(p, "hue", num(p, "angle", 0.0)) as f32) / 360.0;
+            let hue_shift = (num(p, "hue_deg", num(p, "hue", num(p, "angle", 0.0))) as f32) / 360.0;
             let sat_scale = (num(p, "saturation", 1.0) as f32).max(0.0);
             let light_shift = (num(p, "lightness", 0.0) as f32).clamp(-1.0, 1.0);
             let colorize = bool_param_val(p, "colorize", false);
@@ -868,19 +912,29 @@ pub(crate) fn apply_color_effect(
 
         "color-balance" => {
             let sh = [
-                num(p, "shadow_r", 0.0) as f32 / 100.0,
-                num(p, "shadow_g", 0.0) as f32 / 100.0,
-                num(p, "shadow_b", 0.0) as f32 / 100.0,
+                num(p, "shadows_r", num(p, "shadow_r", 0.0)) as f32 / 100.0,
+                num(p, "shadows_g", num(p, "shadow_g", 0.0)) as f32 / 100.0,
+                num(p, "shadows_b", num(p, "shadow_b", 0.0)) as f32 / 100.0,
             ];
             let md = [
-                num(p, "midtone_r", (num(p, "amount", 1.0) - 1.0) * 20.0) as f32 / 100.0,
-                num(p, "midtone_g", 0.0) as f32 / 100.0,
-                num(p, "midtone_b", -(num(p, "amount", 1.0) - 1.0) * 20.0) as f32 / 100.0,
+                num(
+                    p,
+                    "midtones_r",
+                    num(p, "midtone_r", (num(p, "amount", 1.0) - 1.0) * 20.0),
+                ) as f32
+                    / 100.0,
+                num(p, "midtones_g", num(p, "midtone_g", 0.0)) as f32 / 100.0,
+                num(
+                    p,
+                    "midtones_b",
+                    num(p, "midtone_b", -(num(p, "amount", 1.0) - 1.0) * 20.0),
+                ) as f32
+                    / 100.0,
             ];
             let hi = [
-                num(p, "highlight_r", 0.0) as f32 / 100.0,
-                num(p, "highlight_g", 0.0) as f32 / 100.0,
-                num(p, "highlight_b", 0.0) as f32 / 100.0,
+                num(p, "highlights_r", num(p, "highlight_r", 0.0)) as f32 / 100.0,
+                num(p, "highlights_g", num(p, "highlight_g", 0.0)) as f32 / 100.0,
+                num(p, "highlights_b", num(p, "highlight_b", 0.0)) as f32 / 100.0,
             ];
             let preserve_luma = bool_param_val(p, "preserve_luminosity", true);
             map_pixels_par(frame, |px| {
@@ -977,8 +1031,16 @@ pub(crate) fn apply_color_effect(
         }
 
         "tint" => {
-            let black_c = parse_hex_rgb(str_param(p, "black_color", "#0A0F1E"));
-            let white_c = parse_hex_rgb(str_param(p, "white_color", "#F5E6D3"));
+            let black_c = parse_hex_rgb(str_param(
+                p,
+                "map_black",
+                str_param(p, "black_color", "#0A0F1E"),
+            ));
+            let white_c = parse_hex_rgb(str_param(
+                p,
+                "map_white",
+                str_param(p, "white_color", "#F5E6D3"),
+            ));
             let amt = (num(p, "amount", 1.0) as f32).clamp(0.0, 1.0);
             map_pixels_par(frame, |px| {
                 let l = luma_709(px[0], px[1], px[2]);
@@ -995,7 +1057,7 @@ pub(crate) fn apply_color_effect(
             let sh = parse_hex_rgb(str_param(p, "shadows", "#0F172A"));
             let md = parse_hex_rgb(str_param(p, "midtones", "#B45309"));
             let hi = parse_hex_rgb(str_param(p, "highlights", "#FEF3C7"));
-            let blend = (num(p, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            let blend = (num(p, "blend", num(p, "amount", 1.0)) as f32).clamp(0.0, 1.0);
             map_pixels_par(frame, |px| {
                 let l = luma_709(px[0], px[1], px[2]).clamp(0.0, 1.0);
                 let mapped = if l < 0.5 {
@@ -1134,7 +1196,7 @@ pub(crate) fn apply_color_effect(
         }
 
         "threshold" => {
-            let thr = (num(p, "level", 0.5) as f32).clamp(0.0, 1.0);
+            let thr = (num(p, "threshold", num(p, "level", 0.5)) as f32).clamp(0.0, 1.0);
             map_pixels_par(frame, |px| {
                 let v = if luma_709(px[0], px[1], px[2]) >= thr {
                     1.0
@@ -1269,14 +1331,41 @@ pub(crate) fn apply_color_effect(
 
         "auto-levels" | "auto-levels-temporal" => {
             let mut hist = [[0u32; 256]; 3];
-            let total = frame.width * frame.height;
-            for px in frame.data.as_chunks::<4>().0 {
-                hist[0][px[0] as usize] += 1;
-                hist[1][px[1] as usize] += 1;
-                hist[2][px[2] as usize] += 1;
+            let mut total = 0u32;
+            let is_temporal = slug.ends_with("-temporal");
+            let accumulate_rgb =
+                |f: &RgbaFrame, wt: u32, hist: &mut [[u32; 256]; 3], tot: &mut u32| {
+                    for px in f.data.as_chunks::<4>().0 {
+                        hist[0][px[0] as usize] += wt;
+                        hist[1][px[1] as usize] += wt;
+                        hist[2][px[2] as usize] += wt;
+                    }
+                    *tot += f.width * f.height * wt;
+                };
+            if is_temporal && let Some(sampler) = sample_frame_at {
+                // Gaussian-weighted temporal window [-2, -1, 0, +1, +2] suppresses exposure flicker
+                let dt = num(p, "frame_step", 1.0 / 30.0)
+                    .abs()
+                    .clamp(1.0 / 120.0, 0.5);
+                let taps: [(f64, u32); 5] = [(-2.0, 1), (-1.0, 2), (0.0, 4), (1.0, 2), (2.0, 1)];
+                for (k, wt) in taps {
+                    if k == 0.0 {
+                        accumulate_rgb(frame, wt, &mut hist, &mut total);
+                    } else {
+                        let tau = (t + k * dt).clamp(0.0, max_t);
+                        if (tau - t).abs() <= 1e-5 {
+                            accumulate_rgb(frame, wt, &mut hist, &mut total);
+                        } else {
+                            let nbr = sampler(tau);
+                            accumulate_rgb(&nbr, wt, &mut hist, &mut total);
+                        }
+                    }
+                }
+            } else {
+                accumulate_rgb(frame, 1, &mut hist, &mut total);
             }
             let clip = (num(p, "clip", 0.005) as f32).clamp(0.0, 0.1);
-            let temporal_damp = if slug.ends_with("-temporal") {
+            let temporal_damp = if is_temporal && sample_frame_at.is_none() {
                 0.75_f32
             } else {
                 1.0_f32
@@ -1300,18 +1389,43 @@ pub(crate) fn apply_color_effect(
 
         "auto-contrast" | "auto-contrast-temporal" => {
             let mut hist = [0u32; 256];
-            let total = frame.width * frame.height;
-            for px in frame.data.as_chunks::<4>().0 {
-                let l = luma_709(
-                    px[0] as f32 / 255.0,
-                    px[1] as f32 / 255.0,
-                    px[2] as f32 / 255.0,
-                );
-                hist[(l.clamp(0.0, 1.0) * 255.0).round() as usize] += 1;
+            let mut total = 0u32;
+            let is_temporal = slug.ends_with("-temporal");
+            let accumulate_luma = |f: &RgbaFrame, wt: u32, hist: &mut [u32; 256], tot: &mut u32| {
+                for px in f.data.as_chunks::<4>().0 {
+                    let l = luma_709(
+                        px[0] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        px[2] as f32 / 255.0,
+                    );
+                    hist[(l.clamp(0.0, 1.0) * 255.0).round() as usize] += wt;
+                }
+                *tot += f.width * f.height * wt;
+            };
+            if is_temporal && let Some(sampler) = sample_frame_at {
+                let dt = num(p, "frame_step", 1.0 / 30.0)
+                    .abs()
+                    .clamp(1.0 / 120.0, 0.5);
+                let taps: [(f64, u32); 5] = [(-2.0, 1), (-1.0, 2), (0.0, 4), (1.0, 2), (2.0, 1)];
+                for (k, wt) in taps {
+                    if k == 0.0 {
+                        accumulate_luma(frame, wt, &mut hist, &mut total);
+                    } else {
+                        let tau = (t + k * dt).clamp(0.0, max_t);
+                        if (tau - t).abs() <= 1e-5 {
+                            accumulate_luma(frame, wt, &mut hist, &mut total);
+                        } else {
+                            let nbr = sampler(tau);
+                            accumulate_luma(&nbr, wt, &mut hist, &mut total);
+                        }
+                    }
+                }
+            } else {
+                accumulate_luma(frame, 1, &mut hist, &mut total);
             }
             let clip = (num(p, "clip", 0.005) as f32).clamp(0.0, 0.1);
             let (lo, hi) = histogram_percentiles(&hist, total, clip, clip);
-            let damp = if slug.ends_with("-temporal") {
+            let damp = if is_temporal && sample_frame_at.is_none() {
                 0.78
             } else {
                 1.0
@@ -1331,14 +1445,44 @@ pub(crate) fn apply_color_effect(
         "auto-color" | "auto-color-temporal" => {
             let mut hist = [[0u32; 256]; 3];
             let mut sum = [0.0_f64; 3];
-            let total = frame.width * frame.height;
-            for px in frame.data.as_chunks::<4>().0 {
-                hist[0][px[0] as usize] += 1;
-                hist[1][px[1] as usize] += 1;
-                hist[2][px[2] as usize] += 1;
-                sum[0] += px[0] as f64 / 255.0;
-                sum[1] += px[1] as f64 / 255.0;
-                sum[2] += px[2] as f64 / 255.0;
+            let mut total = 0u32;
+            let is_temporal = slug.ends_with("-temporal");
+            let accumulate_color = |f: &RgbaFrame,
+                                    wt: u32,
+                                    hist: &mut [[u32; 256]; 3],
+                                    sum: &mut [f64; 3],
+                                    tot: &mut u32| {
+                let wf64 = wt as f64;
+                for px in f.data.as_chunks::<4>().0 {
+                    hist[0][px[0] as usize] += wt;
+                    hist[1][px[1] as usize] += wt;
+                    hist[2][px[2] as usize] += wt;
+                    sum[0] += (px[0] as f64 / 255.0) * wf64;
+                    sum[1] += (px[1] as f64 / 255.0) * wf64;
+                    sum[2] += (px[2] as f64 / 255.0) * wf64;
+                }
+                *tot += f.width * f.height * wt;
+            };
+            if is_temporal && let Some(sampler) = sample_frame_at {
+                let dt = num(p, "frame_step", 1.0 / 30.0)
+                    .abs()
+                    .clamp(1.0 / 120.0, 0.5);
+                let taps: [(f64, u32); 5] = [(-2.0, 1), (-1.0, 2), (0.0, 4), (1.0, 2), (2.0, 1)];
+                for (k, wt) in taps {
+                    if k == 0.0 {
+                        accumulate_color(frame, wt, &mut hist, &mut sum, &mut total);
+                    } else {
+                        let tau = (t + k * dt).clamp(0.0, max_t);
+                        if (tau - t).abs() <= 1e-5 {
+                            accumulate_color(frame, wt, &mut hist, &mut sum, &mut total);
+                        } else {
+                            let nbr = sampler(tau);
+                            accumulate_color(&nbr, wt, &mut hist, &mut sum, &mut total);
+                        }
+                    }
+                }
+            } else {
+                accumulate_color(frame, 1, &mut hist, &mut sum, &mut total);
             }
             let count = (total as f64).max(1.0);
             let mean = [
@@ -1352,12 +1496,13 @@ pub(crate) fn apply_color_effect(
                 (mid / mean[1].max(0.05)).clamp(0.7, 1.4),
                 (mid / mean[2].max(0.05)).clamp(0.7, 1.4),
             ];
+            let clip = (num(p, "clip", 0.005) as f32).clamp(0.0, 0.1);
             let bounds = [
-                histogram_percentiles(&hist[0], total, 0.005, 0.005),
-                histogram_percentiles(&hist[1], total, 0.005, 0.005),
-                histogram_percentiles(&hist[2], total, 0.005, 0.005),
+                histogram_percentiles(&hist[0], total, clip, clip),
+                histogram_percentiles(&hist[1], total, clip, clip),
+                histogram_percentiles(&hist[2], total, clip, clip),
             ];
-            let damp = if slug.ends_with("-temporal") {
+            let damp = if is_temporal && sample_frame_at.is_none() {
                 0.72
             } else {
                 1.0

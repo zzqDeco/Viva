@@ -364,7 +364,21 @@ pub fn apply_transition(
     tr: &TransitionItem,
     raw_progress: f64,
 ) -> RgbaFrame {
+    // Exact boundary identity guarantees zero ghosting or quantization drift at transition endpoints.
+    if raw_progress <= 0.0 {
+        return a.clone();
+    }
+    if raw_progress >= 1.0 {
+        return b.clone();
+    }
+
     let t = eval_easing(raw_progress, str_param(&tr.params, "easing", "smooth"));
+    if t <= 0.0 {
+        return a.clone();
+    }
+    if t >= 1.0 {
+        return b.clone();
+    }
     let dir = str_param(&tr.params, "direction", "left");
     let soft = (num(&tr.params, "softness", 10.0) as f32 / 100.0).clamp(0.005, 0.5);
     let disp = (num(&tr.params, "displacement", 25.0) as f32 / 100.0).clamp(0.0, 2.0);
@@ -520,13 +534,14 @@ pub fn apply_transition(
 
         // 6. Refractive Glass Wipe Transition (fluted optical glass displacement + specular rim)
         "glass-wipe-transition" => {
+            let rim_fade = (t * PI).sin();
             render_xy_par(&mut out, |x, y| {
                 let u = x as f32 / wf;
                 let v = y as f32 / hf;
                 let axis = directional_axis(u, v, dir);
                 let dist = axis - t;
                 let band_w = (soft * 1.6 + 0.08).clamp(0.06, 0.35);
-                let env = (-(dist / band_w).powi(2)).exp();
+                let env = (-(dist / band_w).powi(2)).exp() * rim_fade;
                 let flutes = (v * 34.0 + u * 18.0 + t * 8.0).sin();
                 let refr = env * disp * 0.14 * flutes;
                 let ca = a.sample_bilinear_uv(u + refr, v + refr * 0.55);
@@ -545,11 +560,13 @@ pub fn apply_transition(
         // 7. Block Dissolve Transition
         "block-dissolve-transition" => {
             let block = (num(&tr.params, "block_size", 10.0) as f32).clamp(2.0, 64.0);
+            let half_s = soft * 0.35;
+            let sweep = t * (1.0 + 2.0 * half_s + 0.01) - half_s - 0.005;
             render_xy_par(&mut out, |x, y| {
                 let bx = (x as f32 / block).floor() as i32;
                 let by = (y as f32 / block).floor() as i32;
                 let hval = hash2f(bx, by, 4127);
-                let m = smoothstep(hval - soft * 0.35, hval + soft * 0.35, t);
+                let m = smoothstep(hval - half_s, hval + half_s, sweep);
                 mix_rgba(
                     rgba_u8_to_f(a.get_pixel(x, y)),
                     rgba_u8_to_f(b.get_pixel(x, y)),
@@ -562,15 +579,20 @@ pub fn apply_transition(
         "grid-wipe-transition" => {
             let cols = (num(&tr.params, "tiles", 8.0) as f32).clamp(2.0, 24.0);
             let rows = (cols * hf / wf).max(2.0).round();
+            let half_s = soft * 0.5;
+            let stagger = 0.45_f32;
             render_xy_par(&mut out, |x, y| {
                 let u = x as f32 / wf;
                 let v = y as f32 / hf;
                 let gx = u * cols;
                 let gy = v * rows;
                 let d = ((gx.fract() - 0.5).abs() * 2.0).max((gy.fract() - 0.5).abs() * 2.0);
-                let order = directional_axis(gx.floor() / cols, gy.floor() / rows, dir);
-                let lt = (t * 1.5 - order * 0.5).clamp(0.0, 1.0);
-                let m = 1.0 - smoothstep(lt - soft * 0.5, lt + soft * 0.5, d);
+                let norm_gx = gx.floor() / (cols - 1.0).max(1.0);
+                let norm_gy = gy.floor() / (rows - 1.0).max(1.0);
+                let order = directional_axis(norm_gx, norm_gy, dir).clamp(0.0, 1.0);
+                let lt = (t * (1.0 + stagger) - order * stagger).clamp(0.0, 1.0);
+                let thresh = lt * (1.0 + 2.0 * half_s + 0.02) - half_s - 0.01;
+                let m = 1.0 - smoothstep(thresh - half_s, thresh + half_s, d);
                 mix_rgba(
                     rgba_u8_to_f(a.get_pixel(x, y)),
                     rgba_u8_to_f(b.get_pixel(x, y)),
@@ -598,12 +620,18 @@ pub fn apply_transition(
         "jaws-transition" => {
             let teeth = 10.0_f32;
             let tooth_h = 0.10_f32;
+            let half_s = soft * 0.5;
+            let thresh = t * (1.0 + 2.0 * half_s + 0.01) - half_s - 0.005;
             render_xy_par(&mut out, |x, y| {
                 let u = x as f32 / wf;
                 let v = y as f32 / hf;
                 let saw = ((u * teeth).fract() - 0.5).abs() * 2.0 - 0.5;
-                let dist = (v - 0.5).abs() * 2.0 + saw * tooth_h;
-                let m = 1.0 - smoothstep(t - soft * 0.5, t + soft * 0.5, dist);
+                // Normalize sawtooth jaw distance strictly into [0.0, 1.0] so progress=1.0
+                // (and near 0.999) leaves zero ghost pixels of clip A at the frame edges.
+                let dist = (((v - 0.5).abs() * 2.0 + saw * tooth_h + 0.5 * tooth_h)
+                    / (1.0 + tooth_h))
+                    .clamp(0.0, 1.0);
+                let m = 1.0 - smoothstep(thresh - half_s, thresh + half_s, dist);
                 mix_rgba(
                     rgba_u8_to_f(a.get_pixel(x, y)),
                     rgba_u8_to_f(b.get_pixel(x, y)),
@@ -635,12 +663,14 @@ pub fn apply_transition(
 
         // 12. Line Sweep Transition (Diagonal luminous scanline curtain)
         "line-sweep-transition" => {
+            let line_fade = (t * PI).sin();
             render_xy_par(&mut out, |x, y| {
                 let nx = x as f32 / wf;
                 let ny = y as f32 / hf;
                 let diag = directional_axis(nx, ny, dir) * 0.8 + ny * 0.2;
                 let m = ((t * (1.0 + soft) - diag) / soft).clamp(0.0, 1.0);
-                let edge_line = (-((diag - t) / (soft * 0.7).max(0.015)).powi(2)).exp() * 0.35;
+                let edge_line =
+                    (-((diag - t) / (soft * 0.7).max(0.015)).powi(2)).exp() * 0.35 * line_fade;
                 let pa = rgba_u8_to_f(a.get_pixel(x, y));
                 let pb = rgba_u8_to_f(b.get_pixel(x, y));
                 rgba_f_to_u8([

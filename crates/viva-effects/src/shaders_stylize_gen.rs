@@ -592,6 +592,7 @@ pub(crate) fn apply_stylize_gen_effect(
         "aux-channel-extract" | "extractor" => {
             // Extracts surface normal RGB proxy (aux-channel-extract) or specular/depth pass (extractor)
             let is_normal = slug == "aux-channel-extract";
+            let strength = (num(p, "opacity", 1.0) as f32).clamp(0.1, 4.0);
             let src = frame.clone();
             render_xy_par(frame, |x, y| {
                 let lum = |dx: i32, dy: i32| {
@@ -603,8 +604,8 @@ pub(crate) fn apply_stylize_gen_effect(
                 };
                 let c = rgba_u8_to_f(src.get_pixel(x, y));
                 if is_normal {
-                    let gx = (lum(1, 0) - lum(-1, 0)) * 2.5;
-                    let gy = (lum(0, 1) - lum(0, -1)) * 2.5;
+                    let gx = (lum(1, 0) - lum(-1, 0)) * 2.5 * strength;
+                    let gy = (lum(0, 1) - lum(0, -1)) * 2.5 * strength;
                     let len = (gx * gx + gy * gy + 1.0).sqrt();
                     rgba_f_to_u8([
                         (0.5 + 0.5 * (-gx / len)).clamp(0.0, 1.0),
@@ -614,7 +615,8 @@ pub(crate) fn apply_stylize_gen_effect(
                     ])
                 } else {
                     // Depth/luminance pass extraction
-                    let z = (0.7 * luma_709(c[0], c[1], c[2]) + 0.3 * (1.0 - y as f32 / hf))
+                    let z = ((0.7 * luma_709(c[0], c[1], c[2]) + 0.3 * (1.0 - y as f32 / hf))
+                        * strength)
                         .clamp(0.0, 1.0);
                     rgba_f_to_u8([z, z, z, c[3]])
                 }
@@ -623,11 +625,12 @@ pub(crate) fn apply_stylize_gen_effect(
 
         "identifier" => {
             // Quantized region/object false-color ID visualization
+            let seed = num(p, "distance", 17.0).round() as i32;
             map_pixels_par(frame, |px| {
                 let q = ((px[0] * 3.0).floor() * 16.0
                     + (px[1] * 3.0).floor() * 4.0
                     + (px[2] * 3.0).floor()) as i32;
-                let h = hash2f(q, 17, 409);
+                let h = hash2f(q, seed, 409);
                 let [r, g, b] = hsl_to_rgb(h, 0.78, 0.52);
                 [r, g, b, px[3]]
             });
@@ -943,14 +946,14 @@ pub(crate) fn apply_stylize_gen_effect(
         }
 
         "median" | "median-legacy" => {
-            let rad = (num(p, "radius", 2.0) as f32 * 0.25)
+            let rad = (num(p, "radius", 4.0) as f32 * 0.25)
                 .round()
-                .clamp(1.0, 2.0) as i32;
+                .clamp(1.0, 3.0) as i32;
             let src = frame.clone();
             render_xy_par(frame, |x, y| {
-                let mut rs = Vec::with_capacity(25);
-                let mut gs = Vec::with_capacity(25);
-                let mut bs = Vec::with_capacity(25);
+                let mut rs = Vec::with_capacity(49);
+                let mut gs = Vec::with_capacity(49);
+                let mut bs = Vec::with_capacity(49);
                 for dy in -rad..=rad {
                     let sy = (y as i32 + dy).clamp(0, hi - 1) as u32;
                     for dx in -rad..=rad {
@@ -974,7 +977,7 @@ pub(crate) fn apply_stylize_gen_effect(
         }
 
         "minimax" => {
-            let rad = (num(p, "radius", 2.0) as f32 * 0.25)
+            let rad = (num(p, "radius", 4.0) as f32 * 0.25)
                 .round()
                 .clamp(1.0, 4.0) as i32;
             let use_max = str_param(p, "operation", "maximum") != "minimum";
@@ -999,17 +1002,21 @@ pub(crate) fn apply_stylize_gen_effect(
             });
         }
 
-        "cc-vignette" => {
-            // Optical cosine^4 lens vignetting
-            let amt = (num(p, "intensity", 1.0) as f32 * 0.65).clamp(-1.5, 2.0);
-            let angle_r = (num(p, "radius", 12.0) as f32 / 15.0).clamp(0.3, 2.5);
+        "cc-vignette" | "vignette" => {
+            // Optical radial lens vignetting supporting `amount`/`midpoint`/`roundness`/`feather`
+            // as well as legacy `intensity`/`radius`.
+            let amt = num(p, "amount", num(p, "intensity", 1.0) * 0.65) as f32;
+            let midpoint =
+                (num(p, "midpoint", num(p, "radius", 12.0) / 24.0) as f32).clamp(0.05, 2.0);
+            let roundness = (num(p, "roundness", 1.0) as f32).clamp(0.1, 2.0);
+            let feather = (num(p, "feather", 0.5) as f32).clamp(0.02, 1.5);
             let src = frame.clone();
             render_xy_par(frame, |x, y| {
-                let du = (x as f32 / wf - 0.5) * 2.0 / angle_r;
-                let dv = (y as f32 / hf - 0.5) * 2.0 / angle_r;
-                let r = (du * du + dv * dv).sqrt().min(1.5);
-                let cos_t = (1.0 / (1.0 + r * r).sqrt()).clamp(0.0, 1.0);
-                let falloff = lerp(1.0, cos_t.powi(4), amt.clamp(0.0, 1.0));
+                let du = (x as f32 / wf - 0.5) * 2.0;
+                let dv = (y as f32 / hf - 0.5) * 2.0 / roundness;
+                let r = (du * du + dv * dv).sqrt();
+                let edge = smoothstep(midpoint - feather * 0.5, midpoint + feather * 0.5 + 0.01, r);
+                let falloff = (1.0 - edge * amt).clamp(0.0, 2.0);
                 let c = rgba_u8_to_f(src.get_pixel(x, y));
                 rgba_f_to_u8([
                     (c[0] * falloff).clamp(0.0, 1.0),

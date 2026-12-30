@@ -5,8 +5,10 @@
 
 use crate::catalog::{EffectStage, global_catalog};
 use crate::luts::srgb_to_linear;
+#[cfg(test)]
 use crate::metal_kernels::try_apply_metal_gpu_effect;
-use crate::shaders_color::apply_color_effect;
+use crate::metal_kernels::{build_metal_gpu_passes_for_effect, dispatch_metal_gpu_pass_chain};
+use crate::shaders_color::apply_color_effect_with_temporal;
 use crate::shaders_key_channel::apply_key_channel_effect;
 use crate::shaders_sim_vr_time::apply_sim_vr_time_effect_with_temporal;
 use crate::shaders_spatial::apply_spatial_effect;
@@ -586,35 +588,33 @@ pub fn is_temporal_effect(effect_id: &str) -> bool {
             | "time-displacement"
             | "warp-stabilizer"
             | "cc-wire-frame-offset"
+            | "auto-contrast-temporal"
+            | "auto-color-temporal"
+            | "auto-levels-temporal"
     )
 }
 
 /// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec`.
+///
+/// Consecutive enabled `MetalPixelPass` effects that map to Metal GPU compute kernels are
+/// automatically batched into **one** `viva_apple_sys::metal_dispatch_rgba_chain` call
+/// (1 upload, ping-pong GPU textures inside 1 `MTLCommandBuffer`, 1 readback) while preserving
+/// exact stack order with interleaved CPU/temporal effects.
 pub fn apply_effect_chain(
     frame: &mut RgbaFrame,
     effects: &[EffectInstance],
     local_time_sec: f64,
     clip_duration_sec: f64,
 ) {
-    let catalog = global_catalog();
-    for fx in effects {
-        if !fx.enabled {
-            continue;
-        }
-        let Some(manifest) = catalog.get(&fx.effect_type) else {
-            continue;
-        };
-        if manifest.stage != EffectStage::MetalPixelPass {
-            continue;
-        }
-        let _ = dispatch_pixel_effect(frame, fx, local_time_sec, clip_duration_sec);
-    }
+    apply_effect_chain_inner(frame, effects, local_time_sec, clip_duration_sec, None);
 }
 
 /// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec`, providing a
 /// multi-frame temporal source sampler `sample_frame_at(tau_sec) -> RgbaFrame` so temporal effects
 /// (`echo`, `wide-time`, `timewarp`, `posterize-time`, `time-difference`, `time-displacement`,
-/// `warp-stabilizer`, `cc-wire-frame-offset`) sample genuine historical/neighbor frames.
+/// `warp-stabilizer`, `cc-wire-frame-offset`, `auto-contrast-temporal`, `auto-color-temporal`,
+/// `auto-levels-temporal`) sample genuine historical/neighbor frames, while batching consecutive
+/// GPU-accelerated effects inside **one** `MTLCommandBuffer` per contiguous GPU run.
 pub fn apply_effect_chain_with_temporal<F>(
     frame: &mut RgbaFrame,
     effects: &[EffectInstance],
@@ -624,7 +624,60 @@ pub fn apply_effect_chain_with_temporal<F>(
 ) where
     F: Fn(f64) -> RgbaFrame,
 {
+    apply_effect_chain_inner(
+        frame,
+        effects,
+        local_time_sec,
+        clip_duration_sec,
+        Some(&sample_frame_at),
+    );
+}
+
+fn apply_effect_chain_inner(
+    frame: &mut RgbaFrame,
+    effects: &[EffectInstance],
+    local_time_sec: f64,
+    clip_duration_sec: f64,
+    sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
+) {
+    if frame.width == 0 || frame.height == 0 {
+        return;
+    }
     let catalog = global_catalog();
+    let progress = if clip_duration_sec > 1e-6 {
+        (local_time_sec / clip_duration_sec).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let expected = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(4);
+    let gpu_eligible = frame.width >= 16 && frame.height >= 16 && frame.data.len() == expected;
+
+    let mut pending_passes: Vec<(&'static str, &'static str, Vec<u8>)> = Vec::new();
+    let mut pending_effects: Vec<&EffectInstance> = Vec::new();
+
+    let flush_gpu_run = |frame: &mut RgbaFrame,
+                         passes: &mut Vec<(&'static str, &'static str, Vec<u8>)>,
+                         fx_run: &mut Vec<&EffectInstance>| {
+        if passes.is_empty() {
+            return;
+        }
+        if !dispatch_metal_gpu_pass_chain(frame, passes) {
+            for fx in fx_run.iter() {
+                let _ = dispatch_pixel_effect_cpu_with_temporal(
+                    frame,
+                    fx,
+                    local_time_sec,
+                    clip_duration_sec,
+                    sample_frame_at,
+                );
+            }
+        }
+        passes.clear();
+        fx_run.clear();
+    };
+
     for fx in effects {
         if !fx.enabled {
             continue;
@@ -635,18 +688,42 @@ pub fn apply_effect_chain_with_temporal<F>(
         if manifest.stage != EffectStage::MetalPixelPass {
             continue;
         }
-        let _ = dispatch_pixel_effect_with_temporal(
-            frame,
-            fx,
-            local_time_sec,
-            clip_duration_sec,
-            Some(&sample_frame_at),
-        );
+        let slug = fx
+            .effect_type
+            .strip_prefix("builtin.")
+            .and_then(|s| s.strip_suffix("@1"))
+            .unwrap_or(&fx.effect_type);
+
+        if gpu_eligible
+            && let Some(passes) = build_metal_gpu_passes_for_effect(
+                slug,
+                &fx.params,
+                frame.width,
+                frame.height,
+                local_time_sec,
+                progress,
+            )
+        {
+            pending_passes.extend(passes);
+            pending_effects.push(fx);
+        } else {
+            flush_gpu_run(frame, &mut pending_passes, &mut pending_effects);
+            let _ = dispatch_pixel_effect_cpu_with_temporal(
+                frame,
+                fx,
+                local_time_sec,
+                clip_duration_sec,
+                sample_frame_at,
+            );
+        }
     }
+
+    flush_gpu_run(frame, &mut pending_passes, &mut pending_effects);
 }
 
 /// Dispatches a single pixel-pass `EffectInstance` across Apple Metal GPU kernels and modular
 /// `rayon` shader sub-engines. Returns `true` if handled (no generic fallback).
+#[cfg(test)]
 pub(crate) fn dispatch_pixel_effect(
     frame: &mut RgbaFrame,
     fx: &EffectInstance,
@@ -656,6 +733,7 @@ pub(crate) fn dispatch_pixel_effect(
     dispatch_pixel_effect_with_temporal(frame, fx, t, dur, None)
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_pixel_effect_with_temporal(
     frame: &mut RgbaFrame,
     fx: &EffectInstance,
@@ -679,7 +757,32 @@ pub(crate) fn dispatch_pixel_effect_with_temporal(
     };
 
     try_apply_metal_gpu_effect(frame, slug, p, t, progress)
-        || apply_color_effect(frame, slug, p, t)
+        || dispatch_pixel_effect_cpu_with_temporal(frame, fx, t, dur, sample_frame_at)
+}
+
+fn dispatch_pixel_effect_cpu_with_temporal(
+    frame: &mut RgbaFrame,
+    fx: &EffectInstance,
+    t: f64,
+    dur: f64,
+    sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
+) -> bool {
+    if frame.width == 0 || frame.height == 0 {
+        return true;
+    }
+    let slug = fx
+        .effect_type
+        .strip_prefix("builtin.")
+        .and_then(|s| s.strip_suffix("@1"))
+        .unwrap_or(&fx.effect_type);
+    let p = &fx.params;
+    let progress = if dur > 1e-6 {
+        (t / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    apply_color_effect_with_temporal(frame, slug, p, t, dur, sample_frame_at)
         || apply_spatial_effect(frame, slug, p, t, progress)
         || apply_key_channel_effect(frame, slug, p)
         || apply_stylize_gen_effect(frame, slug, p, t, progress)
@@ -1760,5 +1863,814 @@ LUT_3D_SIZE 2
             "cc-wire-frame-offset must fill from time-shifted clean plate"
         );
         assert_eq!(dirty.get_pixel(32, 14), clean_ref.get_pixel(32, 14));
+    }
+
+    #[test]
+    fn test_issue31_multipass_metal_gpu_chain_batching_and_expanded_coverage() {
+        use crate::metal_kernels::{
+            build_metal_gpu_pass, metal_chain_metrics, reset_metal_chain_metrics,
+        };
+
+        // 1. Verify ALL 46 expanded GPU slugs across all 6 single-frame MSL kernels produce valid passes
+        //    and execute cleanly on Apple Silicon Metal GPU via metal_dispatch_rgba_chain.
+        let gpu_slugs: &[(&str, &str)] = &[
+            // Kernel 0: viva_color_grade_aces
+            ("lumetri-basic", "viva_color_grade_aces"),
+            ("brightness-contrast", "viva_color_grade_aces"),
+            ("exposure", "viva_color_grade_aces"),
+            ("hue-saturation", "viva_color_grade_aces"),
+            ("vibrance", "viva_color_grade_aces"),
+            ("tint", "viva_color_grade_aces"),
+            ("ocio-color-space", "viva_color_grade_aces"),
+            ("ocio-display", "viva_color_grade_aces"),
+            ("ocio-aces-tonemap", "viva_color_grade_aces"),
+            ("hdr-tonemap", "viva_color_grade_aces"),
+            // Kernel 1: viva_spatial_blur
+            ("gaussian-blur", "viva_spatial_blur"),
+            ("blur", "viva_spatial_blur"),
+            ("box-blur", "viva_spatial_blur"),
+            ("fast-box-blur", "viva_spatial_blur"),
+            ("directional-blur", "viva_spatial_blur"),
+            ("sharpen", "viva_spatial_blur"),
+            ("unsharp-mask", "viva_spatial_blur"),
+            // Kernel 2: viva_distort_warp
+            ("transform", "viva_distort_warp"),
+            ("zoom", "viva_distort_warp"),
+            ("mirror", "viva_distort_warp"),
+            ("offset", "viva_distort_warp"),
+            ("twirl", "viva_distort_warp"),
+            ("bulge", "viva_distort_warp"),
+            ("spherize", "viva_distort_warp"),
+            ("wave-warp", "viva_distort_warp"),
+            ("ripple", "viva_distort_warp"),
+            ("turbulent-displace", "viva_distort_warp"),
+            // Kernel 3: viva_keying_channel
+            ("screen-key", "viva_keying_channel"),
+            ("color-key", "viva_keying_channel"),
+            ("luma-key", "viva_keying_channel"),
+            ("spill-suppressor", "viva_keying_channel"),
+            ("invert", "viva_keying_channel"),
+            ("grayscale", "viva_keying_channel"),
+            // Kernel 4: viva_stylize_3d_gen
+            ("glow", "viva_stylize_3d_gen"),
+            ("vignette", "viva_stylize_3d_gen"),
+            ("cc-vignette", "viva_stylize_3d_gen"),
+            ("add-grain", "viva_stylize_3d_gen"),
+            ("noise", "viva_stylize_3d_gen"),
+            ("posterize", "viva_stylize_3d_gen"),
+            ("threshold", "viva_stylize_3d_gen"),
+            ("find-edges", "viva_stylize_3d_gen"),
+            ("emboss", "viva_stylize_3d_gen"),
+            // Kernel 5: viva_vr360_equirect
+            ("vr-rotate-sphere", "viva_vr360_equirect"),
+            ("vr-plane-to-sphere", "viva_vr360_equirect"),
+            ("vr-sphere-to-plane", "viva_vr360_equirect"),
+            ("vr-chromatic-aberrations", "viva_vr360_equirect"),
+            ("vr-chromatic-aberration", "viva_vr360_equirect"),
+            ("vr-glow", "viva_vr360_equirect"),
+        ];
+
+        let base = make_test_frame(32, 32);
+        for &(slug, expected_entry) in gpu_slugs {
+            let (msl, entry, uniforms) =
+                build_metal_gpu_pass(slug, &BTreeMap::new(), 32, 32, 0.5, 0.5)
+                    .unwrap_or_else(|| panic!("build_metal_gpu_pass returned None for '{slug}'"));
+            assert_eq!(entry, expected_entry, "wrong entry point for '{slug}'");
+            assert!(!uniforms.is_empty());
+            let spec = [viva_apple_sys::MetalPassSpec {
+                msl_source: msl,
+                entry_point: entry,
+                uniform_bytes: &uniforms,
+            }];
+            let out = viva_apple_sys::metal_dispatch_rgba_chain(&base.data, 32, 32, &spec)
+                .unwrap_or_else(|e| panic!("Metal GPU dispatch failed for '{slug}': {e}"));
+            assert_eq!(out.len(), base.data.len());
+        }
+
+        // 2. Batch 3 consecutive GPU effects into EXACTLY ONE metal_dispatch_rgba_chain call
+        let chain_3 = vec![
+            EffectInstance {
+                id: "g1".to_string(),
+                effect_type: "builtin.exposure@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("exposure".to_string(), json!(0.8))]),
+            },
+            EffectInstance {
+                id: "g2".to_string(),
+                effect_type: "builtin.gaussian-blur@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("radius".to_string(), json!(4.0))]),
+            },
+            EffectInstance {
+                id: "g3".to_string(),
+                effect_type: "builtin.cc-vignette@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(0.85))]),
+            },
+        ];
+
+        let mut batched = make_test_frame(32, 32);
+        reset_metal_chain_metrics();
+        apply_effect_chain(&mut batched, &chain_3, 0.5, 2.0);
+        let (dispatch_calls, pass_count) = metal_chain_metrics();
+        assert_eq!(
+            dispatch_calls, 1,
+            "3 consecutive GPU effects MUST execute inside 1 MTLCommandBuffer chain call, got {dispatch_calls}"
+        );
+        // exposure (1) + separable gaussian-blur H+V (2) + cc-vignette (1) = 4 passes in 1 command buffer
+        assert_eq!(
+            pass_count, 4,
+            "Expected 4 GPU passes inside 1 command buffer, got {pass_count}"
+        );
+
+        // Verify batched result equals running each effect sequentially one by one
+        let mut sequential = make_test_frame(32, 32);
+        for fx in &chain_3 {
+            apply_effect_chain(&mut sequential, std::slice::from_ref(fx), 0.5, 2.0);
+        }
+        assert_eq!(
+            batched.data, sequential.data,
+            "Batched single-MTLCommandBuffer chain must match sequential per-effect output bit-for-bit"
+        );
+
+        // 3. Interleaved stack order: [GPU_1, GPU_2, CPU_temporal, GPU_3, GPU_4] -> exactly 2 GPU chain calls
+        let interleaved = vec![
+            EffectInstance {
+                id: "i1".to_string(),
+                effect_type: "builtin.brightness-contrast@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("brightness".to_string(), json!(15.0))]),
+            },
+            EffectInstance {
+                id: "i2".to_string(),
+                effect_type: "builtin.sharpen@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(1.2))]),
+            },
+            EffectInstance {
+                id: "i3".to_string(),
+                effect_type: "builtin.auto-contrast-temporal@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(1.0))]),
+            },
+            EffectInstance {
+                id: "i4".to_string(),
+                effect_type: "builtin.twirl@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("angle".to_string(), json!(45.0))]),
+            },
+            EffectInstance {
+                id: "i5".to_string(),
+                effect_type: "builtin.invert@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(0.5))]),
+            },
+        ];
+        assert!(is_temporal_effect("builtin.auto-contrast-temporal@1"));
+        assert!(is_temporal_effect("builtin.auto-color-temporal@1"));
+        assert!(is_temporal_effect("builtin.auto-levels-temporal@1"));
+
+        let mut inter_frame = make_test_frame(32, 32);
+        reset_metal_chain_metrics();
+        apply_effect_chain_with_temporal(&mut inter_frame, &interleaved, 0.5, 2.0, |_| {
+            make_test_frame(32, 32)
+        });
+        let (inter_calls, last_passes) = metal_chain_metrics();
+        assert_eq!(
+            inter_calls, 2,
+            "Interleaved [GPU, GPU, CPU, GPU, GPU] should issue exactly 2 batched GPU chain calls"
+        );
+        assert_eq!(last_passes, 2);
+
+        // 4. Temporal auto-exposure flicker smoothing: a bright spike frame at t=0.5 surrounded by
+        //    dark steady neighbor frames produces a distinctly smoothed histogram vs single-frame mode.
+        let steady_dark = RgbaFrame::new_solid(32, 32, [45, 55, 65, 255]);
+        let mut spike = RgbaFrame::new_solid(32, 32, [190, 195, 200, 255]);
+        for y in 0..16 {
+            for x in 0..32 {
+                spike.set_pixel(x, y, [80, 90, 100, 255]);
+            }
+        }
+        for slug in [
+            "auto-contrast-temporal",
+            "auto-levels-temporal",
+            "auto-color-temporal",
+        ] {
+            let fx = vec![EffectInstance {
+                id: format!("t-{slug}"),
+                effect_type: format!("builtin.{slug}@1"),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(1.0))]),
+            }];
+            let mut single = spike.clone();
+            apply_effect_chain(&mut single, &fx, 0.5, 1.0);
+            let mut temporal = spike.clone();
+            apply_effect_chain_with_temporal(&mut temporal, &fx, 0.5, 1.0, |_| steady_dark.clone());
+            assert_ne!(
+                single.data, temporal.data,
+                "{slug} must incorporate temporal neighbor histograms when sampler is provided"
+            );
+        }
+    }
+
+    #[test]
+    fn test_issue31_all_328_manifest_schemas_aligned_and_first_param_effective() {
+        let cat = global_catalog();
+
+        // 1. Verify audio-delay default mix = 0.35 preserves dry signal
+        let delay_manifest = cat
+            .get("builtin.audio-delay@1")
+            .expect("audio-delay manifest");
+        let mix_spec = delay_manifest
+            .params
+            .iter()
+            .find(|p| p.name == "mix")
+            .expect("audio-delay must expose `mix`");
+        match mix_spec.kind {
+            EffectParamKind::Float { default, .. } => {
+                assert!(
+                    (default - 0.35).abs() < 1e-6,
+                    "audio-delay default mix must be 0.35, got {default}"
+                );
+            }
+            ref other => panic!("audio-delay mix must be Float, got {other:?}"),
+        }
+        let delay_fx = EffectInstance {
+            id: "dly".to_string(),
+            effect_type: "builtin.audio-delay@1".to_string(),
+            enabled: true,
+            params: default_params_for("builtin.audio-delay@1"),
+        };
+        let mut dry_check = vec![[0.0_f32; 2]; 256];
+        dry_check[0] = [1.0, 1.0];
+        apply_audio_effect(&mut dry_check, 48_000, &delay_fx);
+        assert!(
+            (dry_check[0][0] - 0.65).abs() < 1e-3,
+            "audio-delay default mix=0.35 must preserve 65% dry impulse at sample 0, got {}",
+            dry_check[0][0]
+        );
+
+        // Verify explicit Issue #31 schema keys on critical audio, temporal, and color manifests
+        let check_keys = |id: &str, required: &[&str]| {
+            let m = cat.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            let names: Vec<&str> = m.params.iter().map(|p| p.name.as_str()).collect();
+            for &k in required {
+                assert!(
+                    names.contains(&k),
+                    "{id} missing expected param '{k}' (has {names:?})"
+                );
+            }
+        };
+        check_keys(
+            "builtin.audio-delay@1",
+            &["delay_ms", "feedback", "mix", "frequency_hz"],
+        );
+        check_keys("builtin.audio-reverb@1", &["room_size", "damping", "mix"]);
+        check_keys(
+            "builtin.audio-flanger@1",
+            &["rate_hz", "depth_ms", "feedback", "mix"],
+        );
+        check_keys(
+            "builtin.audio-gate@1",
+            &["threshold_db", "attack_ms", "release_ms", "floor_db"],
+        );
+        check_keys(
+            "builtin.echo@1",
+            &["echo_time", "samples", "decay", "operator"],
+        );
+        check_keys("builtin.posterize-time@1", &["fps"]);
+        check_keys(
+            "builtin.wide-time@1",
+            &["samples", "frame_step", "smoothness"],
+        );
+        check_keys(
+            "builtin.timewarp@1",
+            &["samples", "frame_step", "smoothness"],
+        );
+        check_keys("builtin.time-difference@1", &["frame_step", "smoothness"]);
+        check_keys("builtin.time-displacement@1", &["max_shift_sec", "samples"]);
+        check_keys("builtin.warp-stabilizer@1", &["smoothness", "fps"]);
+        check_keys(
+            "builtin.cc-wire-removal@1",
+            &["from_x", "from_y", "to_x", "to_y", "thickness"],
+        );
+        check_keys(
+            "builtin.levels@1",
+            &["in_black", "in_white", "gamma", "out_black", "out_white"],
+        );
+        check_keys("builtin.curves@1", &["lift", "gamma", "gain", "s_contrast"]);
+        check_keys("builtin.threshold@1", &["threshold"]);
+        check_keys("builtin.posterize@1", &["levels"]);
+        check_keys("builtin.exposure@1", &["exposure", "offset", "gamma"]);
+        check_keys("builtin.brightness-contrast@1", &["brightness", "contrast"]);
+        check_keys(
+            "builtin.hue-saturation@1",
+            &["hue_deg", "saturation", "lightness"],
+        );
+        check_keys(
+            "builtin.color-balance@1",
+            &["shadows_r", "midtones_g", "highlights_b"],
+        );
+        check_keys("builtin.tint@1", &["amount", "map_white"]);
+        check_keys(
+            "builtin.tritone@1",
+            &["highlights", "midtones", "shadows", "blend"],
+        );
+        check_keys(
+            "builtin.cc-vignette@1",
+            &["amount", "midpoint", "roundness", "feather"],
+        );
+
+        // 2. Exhaustive test across ALL 328 EffectManifests:
+        //    Tweaking the declared first parameter away from its default produces a measurable
+        //    change (or valid metadata state for MetadataControlPass nodes).
+        let mut rich_frame = make_test_frame(32, 24);
+        // Add a transparent matte corner, green-screen patch, bright highlight, and sharp impulse
+        // pixel so matte chokers, keying, overbrights, dust-scratches, and selective color respond.
+        for y in 0..3 {
+            for x in 0..3 {
+                rich_frame.set_pixel(x, y, [20, 40, 60, 0]);
+            }
+        }
+        for y in 4..10 {
+            for x in 4..10 {
+                rich_frame.set_pixel(x, y, [35, 184, 86, 255]);
+            }
+        }
+        rich_frame.set_pixel(16, 12, [255, 255, 255, 255]);
+        rich_frame.set_pixel(17, 12, [255, 20, 20, 255]);
+        rich_frame.set_pixel(24, 18, [56, 189, 248, 255]);
+
+        let mut base_b = RgbaFrame::new_solid(32, 24, [40, 140, 220, 255]);
+        for y in 0..24 {
+            for x in 0..32 {
+                base_b.set_pixel(x, y, [220 - (x * 5) as u8, 80 + (y * 6) as u8, 180, 255]);
+            }
+        }
+
+        let tweak_value = |kind: &EffectParamKind| -> Value {
+            match kind {
+                EffectParamKind::Float { min, max, default } => {
+                    let span = max - min;
+                    let hi = (*default + span * 0.45).min(*max);
+                    let lo = (*default - span * 0.45).max(*min);
+                    if (hi - default).abs() >= (lo - default).abs() {
+                        json!(hi)
+                    } else {
+                        json!(lo)
+                    }
+                }
+                EffectParamKind::Int { min, max, default } => {
+                    if *default < *max {
+                        json!(*max)
+                    } else {
+                        json!(*min)
+                    }
+                }
+                EffectParamKind::Bool { default } => json!(!default),
+                EffectParamKind::ColorHex { default } => {
+                    if default.eq_ignore_ascii_case("#EF4444") {
+                        json!("#10B981")
+                    } else {
+                        json!("#EF4444")
+                    }
+                }
+                EffectParamKind::Enum { options, default } => {
+                    let alt = options
+                        .iter()
+                        .find(|o| *o != default)
+                        .cloned()
+                        .unwrap_or_else(|| default.clone());
+                    json!(alt)
+                }
+                EffectParamKind::String { default } => json!(format!("{default}_ALT")),
+            }
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+        for &id in ALL_328_EFFECT_IDS {
+            let manifest = cat.get(id).expect("manifest exists");
+            let first = &manifest.params[0];
+            let defaults = default_params_for(id);
+            let mut tweaked = defaults.clone();
+            tweaked.insert(first.name.clone(), tweak_value(&first.kind));
+
+            match manifest.stage {
+                EffectStage::MetalPixelPass => {
+                    let fx_def = EffectInstance {
+                        id: format!("def-{id}"),
+                        effect_type: id.to_string(),
+                        enabled: true,
+                        params: defaults,
+                    };
+                    let fx_twk = EffectInstance {
+                        id: format!("twk-{id}"),
+                        effect_type: id.to_string(),
+                        enabled: true,
+                        params: tweaked,
+                    };
+                    let mut f_def = rich_frame.clone();
+                    let mut f_twk = rich_frame.clone();
+                    apply_effect_chain(&mut f_def, &[fx_def], 1.25, 4.0);
+                    apply_effect_chain(&mut f_twk, &[fx_twk], 1.25, 4.0);
+                    if f_def.data == f_twk.data {
+                        failures.push(format!("pixel {id} (first param '{}')", first.name));
+                    }
+                }
+
+                EffectStage::TransitionBlendPass => {
+                    let tr_def = TransitionItem {
+                        id: format!("tdef-{id}"),
+                        from: "a".to_string(),
+                        to: "b".to_string(),
+                        transition_type: id.to_string(),
+                        start: 0.0,
+                        duration: 1.0,
+                        params: defaults,
+                        audio: "none".to_string(),
+                    };
+                    let tr_twk = TransitionItem {
+                        params: tweaked,
+                        ..tr_def.clone()
+                    };
+                    // Use progress=0.25 where smooth vs linear/ease-in/ease-out all diverge
+                    let out_def = apply_transition(&rich_frame, &base_b, &tr_def, 0.25);
+                    let out_twk = apply_transition(&rich_frame, &base_b, &tr_twk, 0.25);
+                    if out_def.data == out_twk.data {
+                        failures.push(format!("transition {id} (first param '{}')", first.name));
+                    }
+                }
+
+                EffectStage::AudioAcceleratePass => {
+                    let make_pcm = || -> Vec<[f32; 2]> {
+                        // 16384 frames (~341ms at 48kHz) with loud speech, quiet -46dB noise floor,
+                        // and mid-level tail so delay, compressor, deesser, and noise gate all engage.
+                        (0..16_384)
+                            .map(|i| {
+                                let t = i as f32 / 48_000.0;
+                                let env = if i < 5_000 {
+                                    1.0
+                                } else if i < 12_000 {
+                                    0.005
+                                } else {
+                                    0.2
+                                };
+                                let l = env
+                                    * (0.45 * (TAU * 440.0 * t).sin()
+                                        + 0.22 * (TAU * 6500.0 * t).sin());
+                                let r = env * 0.40 * (TAU * 660.0 * t).cos();
+                                [l, r]
+                            })
+                            .collect()
+                    };
+                    let fx_def = EffectInstance {
+                        id: format!("adef-{id}"),
+                        effect_type: id.to_string(),
+                        enabled: true,
+                        params: defaults,
+                    };
+                    let fx_twk = EffectInstance {
+                        id: format!("atwk-{id}"),
+                        effect_type: id.to_string(),
+                        enabled: true,
+                        params: tweaked,
+                    };
+                    let mut s_def = make_pcm();
+                    let mut s_twk = make_pcm();
+                    apply_audio_effect(&mut s_def, 48_000, &fx_def);
+                    apply_audio_effect(&mut s_twk, 48_000, &fx_twk);
+                    let max_diff = s_def
+                        .iter()
+                        .zip(s_twk.iter())
+                        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                        .fold(0.0_f32, f32::max);
+                    if max_diff <= 1e-4 {
+                        failures.push(format!(
+                            "audio {id} (first param '{}', max_diff={max_diff})",
+                            first.name
+                        ));
+                    }
+                }
+
+                EffectStage::MetadataControlPass => {
+                    // Metadata control nodes must validate and leave pixels untouched cleanly
+                    let fx_twk = EffectInstance {
+                        id: format!("ctwk-{id}"),
+                        effect_type: id.to_string(),
+                        enabled: true,
+                        params: tweaked,
+                    };
+                    let mut f = rich_frame.clone();
+                    apply_effect_chain(&mut f, &[fx_twk], 0.5, 2.0);
+                    assert_eq!(f.data, rich_frame.data);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Effects whose declared first parameter had no measurable effect ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_issue31_all_16_transitions_exact_endpoints_and_zero_ghosting() {
+        let a = make_test_frame(40, 32);
+        let mut b = RgbaFrame::new_solid(40, 32, [20, 180, 240, 255]);
+        for y in 0..32 {
+            for x in 0..40 {
+                b.set_pixel(x, y, [20 + (x * 3) as u8, 180 - (y * 2) as u8, 240, 255]);
+            }
+        }
+
+        let transition_slugs = [
+            "dissolve",
+            "linear-dissolve",
+            "push",
+            "wipe",
+            "card-wipe-transition",
+            "glass-wipe-transition",
+            "block-dissolve-transition",
+            "grid-wipe-transition",
+            "iris-wipe-transition",
+            "jaws-transition",
+            "light-wipe-transition",
+            "line-sweep-transition",
+            "radial-scale-wipe-transition",
+            "image-wipe-transition",
+            "twister-transition",
+            "warpomatic-transition",
+        ];
+        assert_eq!(transition_slugs.len(), 16);
+
+        for slug in transition_slugs {
+            let tr = TransitionItem {
+                id: format!("tr-{slug}"),
+                from: "a".to_string(),
+                to: "b".to_string(),
+                transition_type: format!("builtin.{slug}@1"),
+                start: 0.0,
+                duration: 1.0,
+                params: BTreeMap::from([("easing".to_string(), json!("linear"))]),
+                audio: "none".to_string(),
+            };
+
+            let at_start = apply_transition(&a, &b, &tr, 0.0);
+            let at_neg = apply_transition(&a, &b, &tr, -0.25);
+            let at_end = apply_transition(&a, &b, &tr, 1.0);
+            let at_over = apply_transition(&a, &b, &tr, 1.25);
+
+            assert_eq!(
+                at_start.data, a.data,
+                "Transition '{slug}' at progress=0.0 must equal exact clip A"
+            );
+            assert_eq!(
+                at_neg.data, a.data,
+                "Transition '{slug}' at progress<0.0 must equal exact clip A"
+            );
+            assert_eq!(
+                at_end.data, b.data,
+                "Transition '{slug}' at progress=1.0 must equal exact clip B"
+            );
+            assert_eq!(
+                at_over.data, b.data,
+                "Transition '{slug}' at progress>1.0 must equal exact clip B"
+            );
+        }
+
+        // Specifically verify zero ghost pixels of A on grid-wipe-transition & jaws-transition near 0.999
+        let solid_a = RgbaFrame::new_solid(48, 36, [255, 0, 0, 255]);
+        let solid_b = RgbaFrame::new_solid(48, 36, [0, 0, 255, 255]);
+        for slug in ["grid-wipe-transition", "jaws-transition"] {
+            let tr = TransitionItem {
+                id: format!("ghost-{slug}"),
+                from: "a".to_string(),
+                to: "b".to_string(),
+                transition_type: format!("builtin.{slug}@1"),
+                start: 0.0,
+                duration: 1.0,
+                params: BTreeMap::from([
+                    ("easing".to_string(), json!("linear")),
+                    ("softness".to_string(), json!(12.0)),
+                ]),
+                audio: "none".to_string(),
+            };
+            let near_end = apply_transition(&solid_a, &solid_b, &tr, 0.999);
+            assert_eq!(
+                near_end.data, solid_b.data,
+                "Transition '{slug}' at progress=0.999 must leave zero ghost pixels of clip A!"
+            );
+            let near_start = apply_transition(&solid_a, &solid_b, &tr, 0.001);
+            assert_eq!(
+                near_start.data, solid_a.data,
+                "Transition '{slug}' at progress=0.001 must leave zero premature pixels of clip B!"
+            );
+        }
+    }
+
+    #[test]
+    fn test_issue31_all_18_camera_log_presets_distinct_and_monotone() {
+        use crate::luts::{
+            arri_logc3_to_linear, arri_logc4_to_linear, bmd_film_gen5_to_linear,
+            red_log3g10_to_linear,
+        };
+
+        let all = CameraLogPreset::all();
+        assert_eq!(all.len(), 18);
+
+        let mut signatures: Vec<(CameraLogPreset, f32, f32)> = Vec::with_capacity(18);
+        for &preset in all {
+            // Verify monotonicity across [0.0, 1.0]
+            let mut prev = -1.0_f32;
+            for step in 0..=20 {
+                let v = step as f32 / 20.0;
+                let out = preset.transform_rgb([v, v, v]);
+                assert!(
+                    out[0].is_finite() && (0.0..=1.0).contains(&out[0]),
+                    "Preset {:?} produced out-of-range value {:?}",
+                    preset,
+                    out
+                );
+                assert!(
+                    out[0] >= prev - 1e-4,
+                    "Preset {:?} violated monotonicity at v={v}: {} < {prev}",
+                    preset,
+                    out[0]
+                );
+                prev = out[0];
+            }
+
+            let mid = preset.transform_rgb([0.50, 0.50, 0.50])[0];
+            let hi = preset.transform_rgb([0.85, 0.85, 0.85])[0];
+            signatures.push((preset, mid, hi));
+        }
+
+        // Every single pair among the 18 CameraLogPreset curves must produce distinct mid-grey / highlight mappings
+        for i in 0..signatures.len() {
+            for j in (i + 1)..signatures.len() {
+                let (pi, mid_i, hi_i) = signatures[i];
+                let (pj, mid_j, hi_j) = signatures[j];
+                let diff = (mid_i - mid_j).abs() + (hi_i - hi_j).abs();
+                assert!(
+                    diff > 0.005,
+                    "CameraLogPreset {:?} (mid={mid_i:.4}, hi={hi_i:.4}) and {:?} (mid={mid_j:.4}, hi={hi_j:.4}) are too close (diff={diff:.5})",
+                    pi,
+                    pj
+                );
+            }
+        }
+
+        // Also verify the 4 standalone cinema Log transfer functions (ARRI LogC3/4, RED Log3G10, BMD Gen5)
+        let cinema_mids = [
+            arri_logc3_to_linear(0.50),
+            arri_logc4_to_linear(0.50),
+            red_log3g10_to_linear(0.50),
+            bmd_film_gen5_to_linear(0.50),
+        ];
+        for i in 0..cinema_mids.len() {
+            assert!(cinema_mids[i].is_finite() && cinema_mids[i] > 0.0);
+            for j in (i + 1)..cinema_mids.len() {
+                assert!((cinema_mids[i] - cinema_mids[j]).abs() > 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn test_issue31_audio_dsp_state_zero_alloc_and_multiblock_continuity() {
+        use crate::audio_dsp::{AudioDspState, process_audio_block_no_alloc};
+
+        let sr = 48_000_u32;
+
+        // 1. Delay: impulse in block 0 (512 samples) at delay_ms = 20ms (960 samples) rings cleanly
+        //    at sample index 960 - 512 = 448 inside block 1, with identical buffer pointer & capacity.
+        let fx_delay = EffectInstance {
+            id: "dly-rt".to_string(),
+            effect_type: "builtin.audio-delay@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("delay_ms".to_string(), json!(20.0)),
+                ("feedback".to_string(), json!(0.5)),
+                ("mix".to_string(), json!(0.4)),
+                ("frequency_hz".to_string(), json!(8000.0)),
+            ]),
+        };
+        let mut delay_state = AudioDspState::new(sr, &fx_delay);
+        let (ptr_before, cap_before) = delay_state.delay_buffer_ptr_and_cap();
+        assert!(cap_before >= sr as usize * 2);
+
+        let mut blk0 = vec![[0.0_f32; 2]; 512];
+        blk0[0] = [1.0, 1.0];
+        let mut blk1 = vec![[0.0_f32; 2]; 512];
+        let mut blk2 = vec![[0.0_f32; 2]; 1024];
+
+        process_audio_block_no_alloc(&mut delay_state, &mut blk0, sr, &fx_delay);
+        process_audio_block_no_alloc(&mut delay_state, &mut blk1, sr, &fx_delay);
+        process_audio_block_no_alloc(&mut delay_state, &mut blk2, sr, &fx_delay);
+
+        // Zero reallocation proof: backing pointer & capacity strictly unchanged
+        assert_eq!(
+            delay_state.delay_buffer_ptr_and_cap(),
+            (ptr_before, cap_before)
+        );
+
+        // Sample 0 preserves 60% dry signal (mix=0.4)
+        assert!((blk0[0][0] - 0.6).abs() < 1e-4);
+        // Sample 960 (= blk1[448]) receives the exact first delayed repeat (0.4 * 1.0 = 0.4)!
+        assert!(
+            (blk1[448][0] - 0.4).abs() < 1e-3,
+            "Expected delayed impulse 0.4 at blk1[448], got {}",
+            blk1[448][0]
+        );
+        // Verify streaming 3 blocks matches single-shot apply_audio_effect bit-for-bit!
+        let mut single_shot = vec![[0.0_f32; 2]; 2048];
+        single_shot[0] = [1.0, 1.0];
+        apply_audio_effect(&mut single_shot, sr, &fx_delay);
+        let mut streamed = Vec::with_capacity(2048);
+        streamed.extend_from_slice(&blk0);
+        streamed.extend_from_slice(&blk1);
+        streamed.extend_from_slice(&blk2);
+        assert_eq!(
+            streamed, single_shot,
+            "Streaming AudioDspState delay must match single-shot output bit-for-bit"
+        );
+
+        // 2. Schroeder Reverb: impulse in block 0 rings cleanly into block 1 & block 2 with zero realloc
+        let fx_reverb = EffectInstance {
+            id: "rev-rt".to_string(),
+            effect_type: "builtin.audio-reverb@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("room_size".to_string(), json!(0.65)),
+                ("damping".to_string(), json!(0.45)),
+                ("mix".to_string(), json!(0.35)),
+            ]),
+        };
+        let mut rev_state = AudioDspState::new(sr, &fx_reverb);
+        let rev_ptr_before = rev_state
+            .reverb_comb0_ptr_and_cap()
+            .expect("reverb pre-allocated");
+
+        let mut r0 = vec![[0.0_f32; 2]; 1024];
+        r0[0] = [0.95, 0.95];
+        let mut r1 = vec![[0.0_f32; 2]; 1536];
+        let mut r2 = vec![[0.0_f32; 2]; 1536];
+
+        process_audio_block_no_alloc(&mut rev_state, &mut r0, sr, &fx_reverb);
+        process_audio_block_no_alloc(&mut rev_state, &mut r1, sr, &fx_reverb);
+        process_audio_block_no_alloc(&mut rev_state, &mut r2, sr, &fx_reverb);
+
+        assert_eq!(rev_state.reverb_comb0_ptr_and_cap(), Some(rev_ptr_before));
+
+        let tail_r1: f32 = r1.iter().map(|s| s[0] * s[0] + s[1] * s[1]).sum();
+        let tail_r2: f32 = r2.iter().map(|s| s[0] * s[0] + s[1] * s[1]).sum();
+        assert!(
+            tail_r1 > 1e-4 && tail_r2 > 1e-5,
+            "Reverb impulse from block 0 must ring cleanly across block 1 ({tail_r1}) and block 2 ({tail_r2})"
+        );
+
+        let mut rev_single = vec![[0.0_f32; 2]; 4096];
+        rev_single[0] = [0.95, 0.95];
+        apply_audio_effect(&mut rev_single, sr, &fx_reverb);
+        let mut rev_streamed = Vec::with_capacity(4096);
+        rev_streamed.extend_from_slice(&r0);
+        rev_streamed.extend_from_slice(&r1);
+        rev_streamed.extend_from_slice(&r2);
+        assert_eq!(
+            rev_streamed, rev_single,
+            "Streaming AudioDspState reverb must match single-shot output bit-for-bit"
+        );
+
+        // 3. Biquad EQ streaming continuity across block boundary matches single-shot bit-for-bit
+        let fx_eq = EffectInstance {
+            id: "eq-rt".to_string(),
+            effect_type: "builtin.parametric-eq@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("low_gain_db".to_string(), json!(6.0)),
+                ("presence_freq_hz".to_string(), json!(3000.0)),
+                ("presence_cut_db".to_string(), json!(-4.5)),
+                ("high_gain_db".to_string(), json!(3.0)),
+            ]),
+        };
+        let src_wave: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let s = 0.4 * (TAU * 150.0 * t).sin() + 0.3 * (TAU * 3000.0 * t).cos();
+                [s, -s]
+            })
+            .collect();
+        let mut eq_single = src_wave.clone();
+        apply_audio_effect(&mut eq_single, sr, &fx_eq);
+
+        let mut eq_state = AudioDspState::new(sr, &fx_eq);
+        let mut eq_streamed = src_wave;
+        for chunk in eq_streamed.chunks_mut(128) {
+            process_audio_block_no_alloc(&mut eq_state, chunk, sr, &fx_eq);
+        }
+        assert_eq!(
+            eq_streamed, eq_single,
+            "Streaming AudioDspState biquad EQ must match single-shot bit-for-bit across 128-sample blocks"
+        );
     }
 }

@@ -854,7 +854,12 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                 });
             } else {
                 // Single-frame fallback when no temporal source sampler is attached
-                let spread = (num(p, "smoothness", 50.0) as f32 * 0.0012).clamp(0.005, 0.15);
+                let spread = (num_opt(p, "echo_time")
+                    .map(|et| et.abs() * 0.9)
+                    .unwrap_or_else(|| num(p, "smoothness", 50.0) * 0.0012)
+                    as f32)
+                    .clamp(0.005, 0.25);
+                let decay_rate = (num(p, "decay", 0.68) as f32).clamp(0.05, 0.99);
                 let src = frame.clone();
                 render_xy_par(frame, |x, y| {
                     let u = x as f32 / wf;
@@ -869,7 +874,7 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                             acc[ch] += c[ch] * decay;
                         }
                         wsum += decay;
-                        decay *= 0.68;
+                        decay *= decay_rate;
                     }
                     let inv = 1.0 / wsum.max(1e-5);
                     rgba_f_to_u8([acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv])
@@ -1025,16 +1030,16 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                     });
                 }
             } else {
-                // Single-frame cadence proxy fallback
-                let q_step = (t * fps).floor() as u32;
-                let cadence_tint = ((q_step & 1) as f32 - 0.5) * 0.015;
+                // Single-frame cadence proxy fallback (reflects quantized shutter phase smoothly)
+                let hold_frac = (t * fps).fract() as f32;
+                let cadence_shift = (hold_frac - 0.5) * 0.04 + (1.0 / fps as f32) * 0.12;
                 let src = frame.clone();
                 render_xy_par(frame, |x, y| {
                     let c = rgba_u8_to_f(src.get_pixel(x, y));
                     rgba_f_to_u8([
-                        (c[0] + cadence_tint).clamp(0.0, 1.0),
-                        (c[1] + cadence_tint).clamp(0.0, 1.0),
-                        (c[2] + cadence_tint).clamp(0.0, 1.0),
+                        (c[0] + cadence_shift).clamp(0.0, 1.0),
+                        (c[1] + cadence_shift).clamp(0.0, 1.0),
+                        (c[2] + cadence_shift).clamp(0.0, 1.0),
                         c[3],
                     ])
                 });
@@ -1051,10 +1056,10 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
 
         "time-difference" => {
             let gain = (num(p, "gain", num(p, "smoothness", 50.0) * 0.06) as f32).clamp(0.5, 10.0);
+            let dt = num(p, "frame_step", num(p, "time_offset", 1.0 / 30.0))
+                .abs()
+                .clamp(1.0 / 120.0, 1.0);
             if let Some(sampler) = sample_frame_at {
-                let dt = num(p, "time_offset", 1.0 / 30.0)
-                    .abs()
-                    .clamp(1.0 / 120.0, 1.0);
                 let prev = sampler((t - dt).max(0.0));
                 let src = frame.clone();
                 render_xy_par(frame, |x, y| {
@@ -1068,8 +1073,9 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                     ])
                 });
             } else {
-                // Single-frame high-frequency spatial delta fallback
-                let ref_blur = gaussian_blur_separable(frame, 2.5);
+                // Single-frame high-frequency spatial delta fallback scaled by frame_step
+                let sigma = (dt as f32 * 75.0).clamp(0.8, 12.0);
+                let ref_blur = gaussian_blur_separable(frame, sigma);
                 let src = frame.clone();
                 render_xy_par(frame, |x, y| {
                     let a = rgba_u8_to_f(src.get_pixel(x, y));
@@ -1085,14 +1091,18 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
         }
 
         "time-displacement" => {
-            if let Some(sampler) = sample_frame_at {
-                let max_time_shift_sec = num(
+            let max_time_shift_sec = num(
+                p,
+                "max_shift_sec",
+                num(
                     p,
                     "max_displacement",
                     num(p, "max_time_shift", num(p, "smoothness", 50.0) * 0.01),
-                )
-                .abs()
-                .clamp(0.02, 4.0);
+                ),
+            )
+            .abs()
+            .clamp(0.02, 4.0);
+            if let Some(sampler) = sample_frame_at {
                 // Odd slice count guarantees luma=0.5 (l=0.0) hits the exact center frame at `t`
                 let raw_n = (num(p, "samples", 17.0) as usize).clamp(5, 33);
                 let num_slices = if raw_n.is_multiple_of(2) {
@@ -1135,7 +1145,7 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                 });
             } else {
                 // Single-frame luminance-driven horizontal slit-scan fallback
-                let max_disp = (num(p, "smoothness", 50.0) as f32 * 0.0025).clamp(0.01, 0.35);
+                let max_disp = (max_time_shift_sec as f32 * 0.25).clamp(0.01, 0.45);
                 let src = frame.clone();
                 render_xy_par(frame, |x, y| {
                     let c = rgba_u8_to_f(src.get_pixel(x, y));
@@ -1149,8 +1159,10 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
 
         "camera-tracker" | "analysis-track" => {
             // Detects high-cornerness Harris/Shi-Tomasi proxy feature points & draws clean HUD crosshairs
-            let show_markers = num(p, "smoothness", 50.0) > 0.0;
-            if show_markers {
+            let marker_count = (num(p, "markers", num(p, "smoothness", 48.0) * 0.25).round()
+                as usize)
+                .clamp(0, 32);
+            if marker_count > 0 {
                 let src = frame.clone();
                 let mut corners = Vec::new();
                 let step = (w.min(h) / 10).max(4);
@@ -1179,7 +1191,7 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                 } else {
                     [74, 222, 128, 255]
                 };
-                for &(_, cx, cy) in corners.iter().take(12) {
+                for &(_, cx, cy) in corners.iter().take(marker_count) {
                     for d in -3i32..=3 {
                         let px = (cx as i32 + d).clamp(0, wi - 1) as u32;
                         let py = (cy as i32 + d).clamp(0, hi - 1) as u32;
@@ -1369,6 +1381,7 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
 
         "analysis-depth" => {
             // Monocular depth-proxy map combining vertical perspective prior + focus gradient sharpness
+            let gain = (num(p, "amount", 1.0) as f32).clamp(0.1, 4.0);
             let blurred = gaussian_blur_separable(frame, 2.5);
             let src = frame.clone();
             render_xy_par(frame, |x, y| {
@@ -1377,15 +1390,18 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                 let sharpness = ((c[0] - b[0]).abs() + (c[1] - b[1]).abs() + (c[2] - b[2]).abs())
                     .clamp(0.0, 1.0);
                 let vertical_prior = y as f32 / hf;
-                let depth =
-                    (0.55 * vertical_prior + 0.30 * sharpness + 0.15 * luma_709(c[0], c[1], c[2]))
-                        .clamp(0.0, 1.0);
+                let depth = ((0.55 * vertical_prior
+                    + 0.30 * sharpness
+                    + 0.15 * luma_709(c[0], c[1], c[2]))
+                    * gain)
+                    .clamp(0.0, 1.0);
                 rgba_f_to_u8([depth, depth, depth, c[3]])
             });
         }
 
         "analysis-mask" => {
             // Center-weighted color-contrast foreground saliency matte
+            let thresh = (num(p, "threshold", 0.35) as f32).clamp(0.05, 0.85);
             let mut border_sum = [0.0_f64; 3];
             let mut border_n = 0.0_f64;
             for x in 0..w {
@@ -1411,7 +1427,9 @@ pub(crate) fn apply_sim_vr_time_effect_with_temporal(
                 let contrast =
                     ((c[0] - bg[0]).powi(2) + (c[1] - bg[1]).powi(2) + (c[2] - bg[2]).powi(2))
                         .sqrt();
-                let sal = smoothstep(0.18, 0.55, contrast * 0.7 + center_prior * 0.45);
+                let lo = (thresh * 0.5).clamp(0.01, 0.9);
+                let hi = (thresh * 1.55).clamp(lo + 0.05, 1.0);
+                let sal = smoothstep(lo, hi, contrast * 0.7 + center_prior * 0.45);
                 rgba_f_to_u8([c[0], c[1], c[2], c[3] * sal])
             });
         }
