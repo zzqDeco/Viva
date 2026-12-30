@@ -13,7 +13,10 @@
 //!   extracts active speech intervals, merges gaps shorter than `hold_gap_sec`, and writes
 //!   `data-fc-duck` spans onto music `<section>` tracks.
 
-use crate::{Clip, ClipKind, TimelineDocument, VoiceDuckSpan, WordAnchor};
+use crate::{
+    Clip, ClipKind, SpeedCurve, SpeedKey, TimelineDocument, VoiceDuckSpan, VolumeEnvelope,
+    VolumePoint, WordAnchor,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -95,6 +98,77 @@ pub struct RetakeGroup {
     pub takes: Vec<RetakeCandidate>,
 }
 
+/// Slices `orig`'s `speed_curve` and `volume_envelope` for the clip-local sub-span
+/// `[local_offset_sec, local_offset_sec + piece_dur_sec]`, interpolating boundary endpoints at
+/// `0.0` and `piece_dur_sec`, shifting interior keyframe `.t` values by `-local_offset_sec`, and
+/// advancing `piece`'s `media_start` / `playback_start` using the exact speed-curve integral over
+/// `[0, local_offset_sec]` (or linear `offset * rate` when no `speed_curve` is present).
+pub fn slice_clip_curves_for_subspan(
+    orig: &Clip,
+    piece: &mut Clip,
+    local_offset_sec: f64,
+    piece_dur_sec: f64,
+) {
+    let offset = if local_offset_sec.is_finite() {
+        local_offset_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let dur = if piece_dur_sec.is_finite() {
+        piece_dur_sec.max(0.0)
+    } else {
+        0.0
+    };
+
+    let media_advance = if let Some(ref curve) = orig.speed_curve {
+        if curve.reverse {
+            let total_span = curve.consumed_source_duration(orig.duration.max(offset + dur));
+            let end_consumed = curve.consumed_source_duration(offset + dur);
+            (total_span - end_consumed).max(0.0)
+        } else {
+            curve.consumed_source_duration(offset)
+        }
+    } else {
+        offset * linear_rate(orig)
+    };
+
+    match (&orig.kind, &mut piece.kind) {
+        (
+            ClipKind::Video {
+                media_start: orig_ms,
+                ..
+            },
+            ClipKind::Video { media_start, .. },
+        )
+        | (
+            ClipKind::Audio {
+                media_start: orig_ms,
+                ..
+            },
+            ClipKind::Audio { media_start, .. },
+        ) => {
+            *media_start = (*orig_ms + media_advance).max(0.0);
+        }
+        (
+            ClipKind::Component {
+                playback_start: orig_ps,
+                ..
+            },
+            ClipKind::Component { playback_start, .. },
+        ) => {
+            *playback_start = (*orig_ps + media_advance).max(0.0);
+        }
+        _ => {}
+    }
+
+    if let Some(ref curve) = orig.speed_curve {
+        piece.speed_curve = Some(slice_speed_curve(curve, offset, dur));
+    }
+    if let Some(ref env) = orig.volume_envelope {
+        piece.volume_envelope = Some(slice_volume_envelope(env, offset, dur));
+    }
+}
+
 /// Deletes the specified `deleted_word_ids` from clips referencing `asset_id` (plus paired linked
 /// `<audio>`/`<video>` clips), assigns fresh `pair-<hex>` link IDs to split pairs, compacts cuts
 /// with Main-Track Magnet when configured, and updates `data-fc-anchor` / `data-fc-anchor-end`
@@ -170,17 +244,19 @@ pub fn apply_speech_word_deletions(
                 && clip_matches_asset(src, asset_id)
                 && let Some(ref lg) = clip.link_group
             {
-                let rate = effective_rate(clip);
                 let clip_m0 = media_start;
-                let clip_m1 = media_start + clip.duration * rate;
+                let clip_m1 = media_start + clip_consumed_source_span(clip);
                 let mut tl_cuts = Vec::new();
                 for span in &excised_spans {
                     let c0 = span.media_start.max(clip_m0);
                     let c1 = span.media_end.min(clip_m1);
                     if c1 > c0 + EPS {
-                        let t0 = clip.start + (c0 - clip_m0) / rate;
-                        let t1 = clip.start + (c1 - clip_m0) / rate;
-                        tl_cuts.push((t0, t1));
+                        let (l0, l1) = clip_media_range_to_local(clip, clip_m0, c0, c1);
+                        let t0 = clip.start + l0;
+                        let t1 = clip.start + l1;
+                        if t1 > t0 + EPS {
+                            tl_cuts.push((t0, t1));
+                        }
                     }
                 }
                 if !tl_cuts.is_empty() {
@@ -224,9 +300,8 @@ pub fn apply_speech_word_deletions(
                 new_clips.push(clip);
                 continue;
             };
-            let rate = effective_rate(&clip);
             let orig_m0 = orig_media_start;
-            let orig_m1 = orig_media_start + clip.duration * rate;
+            let orig_m1 = orig_media_start + clip_consumed_source_span(&clip);
 
             // Compute surviving segments in `(media_start, media_end)` coordinates.
             let surviving_media = if direct_match {
@@ -239,9 +314,7 @@ pub fn apply_speech_word_deletions(
                 let mapped_cuts: Vec<(f64, f64)> = tl_cuts
                     .iter()
                     .map(|&(t0, t1)| {
-                        let m0 = orig_m0 + (t0 - clip.start) * rate;
-                        let m1 = orig_m0 + (t1 - clip.start) * rate;
-                        (m0, m1)
+                        clip_local_range_to_media(&clip, orig_m0, t0 - clip.start, t1 - clip.start)
                     })
                     .collect();
                 subtract_intervals(orig_m0, orig_m1, &mapped_cuts)
@@ -266,26 +339,35 @@ pub fn apply_speech_word_deletions(
                 continue;
             }
 
-            let is_split = surviving_media.len() > 1;
-            let mut seg_ids_for_clip = Vec::with_capacity(surviving_media.len());
+            // Convert surviving media spans to chronological clip-local spans `(local_offset, local_dur)`.
+            let mut local_segments: Vec<(f64, f64)> = surviving_media
+                .iter()
+                .filter_map(|&(seg_m0, seg_m1)| {
+                    let (local_offset, local_end) =
+                        clip_media_range_to_local(&clip, orig_m0, seg_m0, seg_m1);
+                    let seg_tl_dur = local_end - local_offset;
+                    (seg_tl_dur >= MIN_SURVIVING_CLIP_SEC).then_some((local_offset, seg_tl_dur))
+                })
+                .collect();
+            local_segments
+                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-            for (seg_idx, &(seg_m0, seg_m1)) in surviving_media.iter().enumerate() {
-                let seg_tl_start = clip.start + (seg_m0 - orig_m0) / rate;
-                let seg_tl_dur = (seg_m1 - seg_m0) / rate;
-                if seg_tl_dur < MIN_SURVIVING_CLIP_SEC {
-                    continue;
-                }
+            let is_split = local_segments.len() > 1;
+            let mut seg_ids_for_clip = Vec::with_capacity(local_segments.len());
+
+            for (seg_idx, &(local_offset, seg_tl_dur)) in local_segments.iter().enumerate() {
+                let seg_tl_start = clip.start + local_offset;
 
                 let mut seg = clip.clone();
                 seg.start = seg_tl_start.max(0.0);
                 seg.duration = seg_tl_dur;
-                set_clip_media_start(&mut seg, seg_m0);
+                slice_clip_curves_for_subspan(&clip, &mut seg, local_offset, seg_tl_dur);
 
                 // Preserve fades only on intact clip boundaries.
-                if (seg_m0 - orig_m0).abs() > EPS {
+                if local_offset > EPS {
                     seg.fade_in = None;
                 }
-                if (seg_m1 - orig_m1).abs() > EPS {
+                if (clip.duration - (local_offset + seg_tl_dur)).abs() > EPS {
                     seg.fade_out = None;
                 }
 
@@ -741,27 +823,204 @@ fn clip_media_source(clip: &Clip) -> Option<(&str, f64)> {
     }
 }
 
-fn set_clip_media_start(clip: &mut Clip, new_media_start: f64) {
-    match &mut clip.kind {
-        ClipKind::Video { media_start, .. } | ClipKind::Audio { media_start, .. } => {
-            *media_start = new_media_start.max(0.0);
-        }
-        ClipKind::Image { .. } | ClipKind::Component { .. } => {}
-    }
-}
-
-fn effective_rate(clip: &Clip) -> f64 {
-    if let Some(ref curve) = clip.speed_curve
-        && clip.duration > EPS
-    {
-        let consumed = curve.consumed_source_duration(clip.duration);
-        if consumed.is_finite() && consumed > EPS {
-            return consumed / clip.duration;
-        }
-    }
+fn linear_rate(clip: &Clip) -> f64 {
     clip.playback_rate
         .filter(|r| r.is_finite() && *r > EPS)
         .unwrap_or(1.0)
+}
+
+fn clip_consumed_source_span(clip: &Clip) -> f64 {
+    if let Some(ref curve) = clip.speed_curve {
+        let consumed = curve.consumed_source_duration(clip.duration);
+        if consumed.is_finite() && consumed >= 0.0 {
+            return consumed;
+        }
+    }
+    clip.duration * linear_rate(clip)
+}
+
+fn clip_media_range_to_local(clip: &Clip, orig_m0: f64, m0: f64, m1: f64) -> (f64, f64) {
+    let off0 = (m0 - orig_m0).max(0.0);
+    let off1 = (m1 - orig_m0).max(off0);
+    if let Some(ref curve) = clip.speed_curve {
+        if curve.reverse {
+            let total = curve.consumed_source_duration(clip.duration);
+            let l0 = curve.local_time_for_source_offset((total - off1).max(0.0), clip.duration);
+            let l1 = curve.local_time_for_source_offset((total - off0).max(0.0), clip.duration);
+            (l0.min(l1), l0.max(l1))
+        } else {
+            let l0 = curve.local_time_for_source_offset(off0, clip.duration);
+            let l1 = curve.local_time_for_source_offset(off1, clip.duration);
+            (l0, l1.max(l0))
+        }
+    } else {
+        let rate = linear_rate(clip);
+        let l0 = (off0 / rate).clamp(0.0, clip.duration);
+        let l1 = (off1 / rate).clamp(l0, clip.duration);
+        (l0, l1)
+    }
+}
+
+fn clip_local_range_to_media(clip: &Clip, orig_m0: f64, local0: f64, local1: f64) -> (f64, f64) {
+    let l0 = local0.clamp(0.0, clip.duration);
+    let l1 = local1.clamp(l0, clip.duration);
+    if let Some(ref curve) = clip.speed_curve {
+        if curve.reverse {
+            let total = curve.consumed_source_duration(clip.duration);
+            let m0 = orig_m0 + (total - curve.consumed_source_duration(l1)).max(0.0);
+            let m1 = orig_m0 + (total - curve.consumed_source_duration(l0)).max(0.0);
+            (m0.min(m1), m0.max(m1))
+        } else {
+            let m0 = orig_m0 + curve.consumed_source_duration(l0);
+            let m1 = orig_m0 + curve.consumed_source_duration(l1);
+            (m0, m1.max(m0))
+        }
+    } else {
+        let rate = linear_rate(clip);
+        (orig_m0 + l0 * rate, orig_m0 + l1 * rate)
+    }
+}
+
+fn slice_speed_curve(curve: &SpeedCurve, offset: f64, dur: f64) -> SpeedCurve {
+    if curve.keys.is_empty() {
+        return curve.clone();
+    }
+    let mut sorted = curve.keys.clone();
+    sorted.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    let end = offset + dur;
+    let (start_rate, start_ease) = eval_speed_boundary(&sorted, offset, true);
+    let mut keys = Vec::with_capacity(sorted.len() + 2);
+    keys.push(SpeedKey {
+        t: 0.0,
+        rate: start_rate,
+        ease: start_ease,
+    });
+
+    for k in &sorted {
+        if k.t > offset + EPS && k.t < end - EPS {
+            keys.push(SpeedKey {
+                t: (k.t - offset).clamp(0.0, dur),
+                rate: k.rate,
+                ease: k.ease.clone(),
+            });
+        }
+    }
+
+    if dur > EPS {
+        let (end_rate, end_ease) = eval_speed_boundary(&sorted, end, false);
+        keys.push(SpeedKey {
+            t: dur,
+            rate: end_rate,
+            ease: end_ease,
+        });
+    }
+
+    SpeedCurve {
+        version: curve.version,
+        reverse: curve.reverse,
+        keys,
+    }
+}
+
+fn eval_speed_boundary(sorted: &[SpeedKey], t: f64, prefer_right: bool) -> (f64, String) {
+    if prefer_right {
+        if let Some(exact) = sorted.iter().rev().find(|k| (k.t - t).abs() <= EPS) {
+            return (exact.rate.max(0.0), exact.ease.clone());
+        }
+    } else if let Some(exact) = sorted.iter().find(|k| (k.t - t).abs() <= EPS) {
+        return (exact.rate.max(0.0), exact.ease.clone());
+    }
+
+    if t <= sorted[0].t {
+        return (sorted[0].rate.max(0.0), "linear".to_string());
+    }
+    if let Some(last) = sorted.last()
+        && t >= last.t
+    {
+        return (last.rate.max(0.0), last.ease.clone());
+    }
+
+    for pair in sorted.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if t >= a.t && t <= b.t && b.t - a.t > 1e-9 {
+            let rate = SpeedCurve::eval_segment_rate(a, b, t);
+            return (rate, a.ease.clone());
+        }
+    }
+
+    (1.0, "linear".to_string())
+}
+
+fn slice_volume_envelope(env: &VolumeEnvelope, offset: f64, dur: f64) -> VolumeEnvelope {
+    if env.points.is_empty() {
+        return env.clone();
+    }
+    let mut sorted = env.points.clone();
+    sorted.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    let end = offset + dur;
+    let mut points = Vec::with_capacity(sorted.len() + 2);
+    points.push(VolumePoint {
+        t: 0.0,
+        gain: eval_volume_boundary(&sorted, offset, true),
+    });
+
+    for p in &sorted {
+        if p.t > offset + EPS && p.t < end - EPS {
+            points.push(VolumePoint {
+                t: (p.t - offset).clamp(0.0, dur),
+                gain: p.gain,
+            });
+        }
+    }
+
+    if dur > EPS {
+        points.push(VolumePoint {
+            t: dur,
+            gain: eval_volume_boundary(&sorted, end, false),
+        });
+    }
+
+    VolumeEnvelope {
+        version: env.version,
+        points,
+    }
+}
+
+fn eval_volume_boundary(sorted: &[VolumePoint], t: f64, prefer_right: bool) -> f64 {
+    if prefer_right {
+        if let Some(exact) = sorted.iter().rev().find(|p| (p.t - t).abs() <= EPS) {
+            return exact.gain.max(0.0);
+        }
+    } else if let Some(exact) = sorted.iter().find(|p| (p.t - t).abs() <= EPS) {
+        return exact.gain.max(0.0);
+    }
+
+    if t <= sorted[0].t {
+        return sorted[0].gain.max(0.0);
+    }
+    if let Some(last) = sorted.last()
+        && t >= last.t
+    {
+        return last.gain.max(0.0);
+    }
+
+    for pair in sorted.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if t >= a.t && t <= b.t {
+            let span = b.t - a.t;
+            if span <= 1e-9 {
+                return b.gain.max(0.0);
+            }
+            let frac = ((t - a.t) / span).clamp(0.0, 1.0);
+            return (a.gain + (b.gain - a.gain) * frac).max(0.0);
+        }
+    }
+
+    1.0
 }
 
 fn clip_matches_asset(src: &str, asset_id: &str) -> bool {
@@ -814,12 +1073,14 @@ fn generate_fresh_pair_id(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MappedSpan {
+struct MappedSpan<'a> {
     is_main_or_video: bool,
     tl_start: f64,
+    clip_duration: f64,
     media_start: f64,
     media_end: f64,
     rate: f64,
+    speed_curve: Option<&'a SpeedCurve>,
 }
 
 type WordTimeMap = HashMap<(String, String), f64>;
@@ -830,7 +1091,7 @@ fn build_word_timeline_maps(
     asset_words: &[&TranscriptWord],
     deleted_set: &HashSet<&str>,
 ) -> (WordTimeMap, WordTimeMap) {
-    let mut spans: Vec<MappedSpan> = Vec::new();
+    let mut spans: Vec<MappedSpan<'_>> = Vec::new();
     for track in &doc.tracks {
         let is_main = doc.main_magnet_track_id.as_deref() == Some(track.id.as_str());
         for clip in &track.clips {
@@ -840,14 +1101,16 @@ fn build_word_timeline_maps(
             if let Some((src, m0)) = clip_media_source(clip)
                 && clip_matches_asset(src, asset_id)
             {
-                let rate = effective_rate(clip);
+                let consumed = clip_consumed_source_span(clip);
                 let is_video = matches!(clip.kind, ClipKind::Video { .. });
                 spans.push(MappedSpan {
                     is_main_or_video: is_main || is_video,
                     tl_start: clip.start,
+                    clip_duration: clip.duration,
                     media_start: m0,
-                    media_end: m0 + clip.duration * rate,
-                    rate,
+                    media_end: m0 + consumed,
+                    rate: linear_rate(clip),
+                    speed_curve: clip.speed_curve.as_ref(),
                 });
             }
         }
@@ -873,11 +1136,30 @@ fn build_word_timeline_maps(
             .iter()
             .find(|s| w.start_sec >= s.media_start - 1e-4 && w.start_sec <= s.media_end + 1e-4)
         {
-            let tl_start =
-                (span.tl_start + (w.start_sec - span.media_start).max(0.0) / span.rate).max(0.0);
-            let clamped_end_m = w.end_sec.min(span.media_end);
-            let tl_end = (span.tl_start + (clamped_end_m - span.media_start).max(0.0) / span.rate)
-                .max(tl_start);
+            let clamped_start_m = w.start_sec.clamp(span.media_start, span.media_end);
+            let clamped_end_m = w.end_sec.clamp(clamped_start_m, span.media_end);
+            let (local_start, local_end) = if let Some(curve) = span.speed_curve {
+                let off0 = (clamped_start_m - span.media_start).max(0.0);
+                let off1 = (clamped_end_m - span.media_start).max(off0);
+                if curve.reverse {
+                    let total = curve.consumed_source_duration(span.clip_duration);
+                    let l0 = curve
+                        .local_time_for_source_offset((total - off1).max(0.0), span.clip_duration);
+                    let l1 = curve
+                        .local_time_for_source_offset((total - off0).max(0.0), span.clip_duration);
+                    (l0.min(l1), l0.max(l1))
+                } else {
+                    let l0 = curve.local_time_for_source_offset(off0, span.clip_duration);
+                    let l1 = curve.local_time_for_source_offset(off1, span.clip_duration);
+                    (l0, l1.max(l0))
+                }
+            } else {
+                let l0 = (clamped_start_m - span.media_start).max(0.0) / span.rate;
+                let l1 = (clamped_end_m - span.media_start).max(0.0) / span.rate;
+                (l0, l1.max(l0))
+            };
+            let tl_start = (span.tl_start + local_start).max(0.0);
+            let tl_end = (span.tl_start + local_end).max(tl_start);
             starts.insert(key.clone(), tl_start);
             ends.insert(key, tl_end);
         }
@@ -1816,5 +2098,181 @@ mod tests {
         assert!((bgm_track.duck_spans[0].end - 5.0).abs() < 1e-6);
         assert!((bgm_track.duck_spans[1].start - 7.0).abs() < 1e-6);
         assert!((bgm_track.duck_spans[1].end - 9.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_speech_split_slices_speed_curve_and_volume_envelope_with_exact_integral() {
+        // Original clip: duration 4.0s, linear speed curve 1.0x -> 3.0x (total source consumed = 8.0s),
+        // volume envelope 0.2 -> 1.0 with an interior key at t=1.0 (gain=0.6) and t=3.5 (gain=0.9).
+        let mut vid = make_clip(
+            "ramp-v1",
+            0.0,
+            4.0,
+            ClipKind::Video {
+                src: "@project/media/ramp-aroll.mp4".to_string(),
+                media_start: 1.0,
+                muted: false,
+            },
+        );
+        vid.playback_rate = None;
+        vid.speed_curve = Some(SpeedCurve {
+            version: 1,
+            reverse: false,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: 1.0,
+                    ease: "linear".into(),
+                },
+                SpeedKey {
+                    t: 4.0,
+                    rate: 3.0,
+                    ease: "linear".into(),
+                },
+            ],
+        });
+        vid.volume_envelope = Some(VolumeEnvelope {
+            version: 1,
+            points: vec![
+                VolumePoint { t: 0.0, gain: 0.2 },
+                VolumePoint { t: 1.0, gain: 0.6 },
+                VolumePoint { t: 3.5, gain: 0.9 },
+                VolumePoint { t: 4.0, gain: 1.0 },
+            ],
+        });
+
+        let mut doc = TimelineDocument {
+            id: "curve-speech-test".into(),
+            composition_id: "main".into(),
+            title: "Curve Speech Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 4.0,
+            main_magnet_track_id: Some("video-1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "video-1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![vid.clone()],
+            }],
+        };
+
+        // Source media timeline of `ramp-v1` covers [1.0, 9.0]:
+        //   local t=0..2 -> source offset 0..3.0 -> media [1.0, 4.0] (w1)
+        //   local t=2..3 -> source offset 3.0..5.25 -> media [4.0, 6.25] (w2, deleted!)
+        //   local t=3..4 -> source offset 5.25..8.0 -> media [6.25, 9.0] (w3)
+        let words = vec![
+            TranscriptWord {
+                word_id: "w1".into(),
+                asset_id: "ramp-aroll".into(),
+                text: "Start".into(),
+                start_sec: 1.0,
+                end_sec: 4.0,
+                is_filler: false,
+            },
+            TranscriptWord {
+                word_id: "w2".into(),
+                asset_id: "ramp-aroll".into(),
+                text: "uh".into(),
+                start_sec: 4.0,
+                end_sec: 6.25,
+                is_filler: true,
+            },
+            TranscriptWord {
+                word_id: "w3".into(),
+                asset_id: "ramp-aroll".into(),
+                text: "Finish".into(),
+                start_sec: 6.25,
+                end_sec: 9.0,
+                is_filler: false,
+            },
+        ];
+
+        let report =
+            apply_speech_word_deletions(&mut doc, "ramp-aroll", &["w2".to_string()], &words, 0.0);
+        assert_eq!(report.deleted_word_count, 1);
+
+        let clips = &doc.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+
+        // Piece 1: local [0.0, 2.0] -> duration 2.0, media_start 1.0
+        let p1 = &clips[0];
+        assert!((p1.start - 0.0).abs() < 1e-6);
+        assert!((p1.duration - 2.0).abs() < 1e-6);
+        if let ClipKind::Video { media_start, .. } = &p1.kind {
+            assert!((*media_start - 1.0).abs() < 1e-6);
+        } else {
+            panic!("expected video");
+        }
+        let sc1 = p1.speed_curve.as_ref().expect("p1 speed_curve");
+        assert_eq!(sc1.keys.len(), 2);
+        assert!((sc1.keys[0].t - 0.0).abs() < 1e-6);
+        assert!((sc1.keys[0].rate - 1.0).abs() < 1e-6);
+        assert!((sc1.keys[1].t - 2.0).abs() < 1e-6);
+        assert!((sc1.keys[1].rate - 2.0).abs() < 1e-6);
+        assert!((sc1.consumed_source_duration(p1.duration) - 3.0).abs() < 1e-6);
+
+        let ve1 = p1.volume_envelope.as_ref().expect("p1 volume_envelope");
+        assert_eq!(ve1.points.len(), 3);
+        assert!((ve1.points[0].t - 0.0).abs() < 1e-6);
+        assert!((ve1.points[0].gain - 0.2).abs() < 1e-6);
+        assert!((ve1.points[1].t - 1.0).abs() < 1e-6);
+        assert!((ve1.points[1].gain - 0.6).abs() < 1e-6);
+        assert!((ve1.points[2].t - 2.0).abs() < 1e-6);
+        // Interpolated between (1.0, 0.6) and (3.5, 0.9) at t=2.0 -> 0.6 + 0.3 * (1.0/2.5) = 0.72
+        assert!((ve1.points[2].gain - 0.72).abs() < 1e-6);
+
+        // Piece 2: local [3.0, 4.0] rippled to start=2.0, duration=1.0,
+        // media_start = 1.0 + integral_0^3 (1 + 0.5t) dt = 1.0 + 5.25 = 6.25 (NOT linear 1.0 + 3*2.0 = 7.0!)
+        let p2 = &clips[1];
+        assert!((p2.start - 2.0).abs() < 1e-6);
+        assert!((p2.duration - 1.0).abs() < 1e-6);
+        if let ClipKind::Video { media_start, .. } = &p2.kind {
+            assert!(
+                (*media_start - 6.25).abs() < 1e-5,
+                "Expected exact integral media_start=6.25, got {media_start}"
+            );
+        } else {
+            panic!("expected video");
+        }
+        let sc2 = p2.speed_curve.as_ref().expect("p2 speed_curve");
+        assert_eq!(sc2.keys.len(), 2);
+        assert!((sc2.keys[0].t - 0.0).abs() < 1e-6);
+        assert!((sc2.keys[0].rate - 2.5).abs() < 1e-6);
+        assert!((sc2.keys[1].t - 1.0).abs() < 1e-6);
+        assert!((sc2.keys[1].rate - 3.0).abs() < 1e-6);
+        assert!((sc2.consumed_source_duration(p2.duration) - 2.75).abs() < 1e-6);
+
+        let ve2 = p2.volume_envelope.as_ref().expect("p2 volume_envelope");
+        assert_eq!(ve2.points.len(), 3);
+        assert!((ve2.points[0].t - 0.0).abs() < 1e-6);
+        // Interpolated between (1.0, 0.6) and (3.5, 0.9) at t=3.0 -> 0.6 + 0.3 * (2.0/2.5) = 0.84
+        assert!((ve2.points[0].gain - 0.84).abs() < 1e-6);
+        // Interior key at orig t=3.5 shifted by -3.0 -> t=0.5, gain=0.9
+        assert!((ve2.points[1].t - 0.5).abs() < 1e-6);
+        assert!((ve2.points[1].gain - 0.9).abs() < 1e-6);
+        assert!((ve2.points[2].t - 1.0).abs() < 1e-6);
+        assert!((ve2.points[2].gain - 1.0).abs() < 1e-6);
+
+        // Also test direct call to shared helper `slice_clip_curves_for_subspan`.
+        let mut piece = vid.clone();
+        piece.duration = 1.5;
+        slice_clip_curves_for_subspan(&vid, &mut piece, 1.0, 1.5);
+        // Integral over [0, 1.0] of (1 + 0.5t) = 1.0 * 0.5 * (1.0 + 1.5) = 1.25 -> media_start = 2.25.
+        if let ClipKind::Video { media_start, .. } = &piece.kind {
+            assert!((*media_start - 2.25).abs() < 1e-6);
+        }
+        let sc = piece.speed_curve.as_ref().unwrap();
+        assert!((sc.keys[0].t - 0.0).abs() < 1e-6);
+        assert!((sc.keys[0].rate - 1.5).abs() < 1e-6);
+        assert!((sc.keys[1].t - 1.5).abs() < 1e-6);
+        assert!((sc.keys[1].rate - 2.25).abs() < 1e-6);
     }
 }

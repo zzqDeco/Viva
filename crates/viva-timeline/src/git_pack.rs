@@ -136,6 +136,7 @@ pub struct UnpackedProjectBundle {
     pub pack_checksum_sha1: String,
     pub manifest: PackManifestIndex,
     pub files: BTreeMap<String, Vec<u8>>,
+    pub object_count: usize,
 }
 
 // ===========================================================================
@@ -482,8 +483,27 @@ fn decompress_zlib_object(input: &[u8], expected_size: usize) -> Result<(Vec<u8>
 
 /// Packs a deterministic map of relative project file paths -> bytes into a content-addressed
 /// Git `PACK` v2 binary buffer using `OBJ_BLOB = 3` objects (index manifest blob + deduplicated
-/// content blobs).
+/// content blobs) with canonical epoch `timestamp_unix = 0` for byte-reproducible output.
 pub fn pack_project_files(files: &BTreeMap<String, Vec<u8>>, message: &str) -> Result<Vec<u8>> {
+    pack_project_files_with_timestamp(files, message, 0)
+}
+
+/// Packs a deterministic map of relative project file paths -> bytes into a content-addressed
+/// Git `PACK` v2 binary buffer with an explicit `timestamp_unix` embedded in `PackManifestIndex`.
+pub fn pack_project_files_with_timestamp(
+    files: &BTreeMap<String, Vec<u8>>,
+    message: &str,
+    timestamp_unix: u64,
+) -> Result<Vec<u8>> {
+    Ok(pack_project_files_with_summary(files, message, timestamp_unix)?.0)
+}
+
+/// Packs `files` once and returns `(pack_bytes, GitPackSummary)` without decompressing the pack.
+pub(crate) fn pack_project_files_with_summary(
+    files: &BTreeMap<String, Vec<u8>>,
+    message: &str,
+    timestamp_unix: u64,
+) -> Result<(Vec<u8>, GitPackSummary)> {
     let mut entries = Vec::with_capacity(files.len());
     let mut blob_objects: Vec<GitPackObject> = Vec::new();
     let mut seen_oids: HashMap<[u8; 20], usize> = HashMap::new();
@@ -503,15 +523,10 @@ pub fn pack_project_files(files: &BTreeMap<String, Vec<u8>>, message: &str) -> R
         }
     }
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
     let index = PackManifestIndex {
         format: PACK_MANIFEST_FORMAT.to_string(),
         message: message.to_string(),
-        timestamp_unix: now,
+        timestamp_unix,
         files: entries,
     };
     let index_bytes = serde_json::to_vec(&index)?;
@@ -520,7 +535,17 @@ pub fn pack_project_files(files: &BTreeMap<String, Vec<u8>>, message: &str) -> R
     all_objects.push(GitPackObject::blob(index_bytes));
     all_objects.extend(blob_objects);
 
-    write_git_pack(&all_objects)
+    let object_count = all_objects.len();
+    let file_count = files.len();
+    let pack_bytes = write_git_pack(&all_objects)?;
+    let pack_checksum_sha1 = hex::encode(&pack_bytes[pack_bytes.len() - 20..]);
+    let summary = GitPackSummary {
+        pack_checksum_sha1,
+        object_count,
+        file_count,
+        pack_bytes: pack_bytes.len(),
+    };
+    Ok((pack_bytes, summary))
 }
 
 /// Unpacks and cryptographically verifies a project `.pack` bundle produced by
@@ -528,6 +553,7 @@ pub fn pack_project_files(files: &BTreeMap<String, Vec<u8>>, message: &str) -> R
 /// and every file's Git blob SHA-1 OID + byte size).
 pub fn unpack_project_files(pack_bytes: &[u8]) -> Result<UnpackedProjectBundle> {
     let bundle = read_git_pack(pack_bytes)?;
+    let object_count = bundle.objects.len();
     let Some(first) = bundle.objects.first() else {
         bail!("Git PACK project bundle is empty (missing manifest blob)");
     };
@@ -576,6 +602,7 @@ pub fn unpack_project_files(pack_bytes: &[u8]) -> Result<UnpackedProjectBundle> 
         pack_checksum_sha1: bundle.checksum_hex(),
         manifest,
         files,
+        object_count,
     })
 }
 
@@ -771,5 +798,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src_dir);
         let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn test_export_git_pack_is_byte_deterministic_across_seconds() {
+        let dir = unique_temp_dir("deterministic");
+        let ws = ProjectWorkspace::init_or_open(&dir, "Deterministic Pack Project").unwrap();
+
+        let pack_first = ws.export_git_pack("Release checkpoint").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let pack_second = ws.export_git_pack("Release checkpoint").unwrap();
+
+        assert_eq!(
+            pack_first, pack_second,
+            "Consecutive export_git_pack calls on unchanged source/ must be byte-identical"
+        );
+
+        let unpacked = unpack_project_files(&pack_first).unwrap();
+        assert_eq!(unpacked.manifest.timestamp_unix, 0);
+        assert!(unpacked.object_count >= 2);
+
+        // Explicit timestamp variant still embeds custom unix timestamp when requested.
+        let mut files = BTreeMap::new();
+        files.insert("source/a.txt".to_string(), b"hello".to_vec());
+        let stamped = pack_project_files_with_timestamp(&files, "custom", 1_700_000_000).unwrap();
+        let unpacked_stamped = unpack_project_files(&stamped).unwrap();
+        assert_eq!(unpacked_stamped.manifest.timestamp_unix, 1_700_000_000);
+        assert_eq!(unpacked_stamped.object_count, 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

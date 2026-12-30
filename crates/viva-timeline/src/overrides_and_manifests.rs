@@ -358,6 +358,20 @@ pub(crate) fn strip_overrides_from_style(style: &str) -> (Option<String>, Option
     (Some(trimmed.to_string()), None)
 }
 
+/// Repeatedly strips any internal `--fc-overrides:{...}` / `data-fc-overrides:{...}` pseudo-CSS
+/// segments from `style`, returning only genuine CSS declarations (if any remain).
+pub(crate) fn strip_all_overrides_from_style(style: &str) -> Option<String> {
+    let mut current = Some(style.to_string());
+    while let Some(ref s) = current {
+        let (clean_css, raw_ov) = strip_overrides_from_style(s);
+        if raw_ov.is_none() {
+            return clean_css;
+        }
+        current = clean_css;
+    }
+    None
+}
+
 /// Combines an optional CSS `style` attribute and optional `data-fc-overrides` attribute into
 /// `Clip::style`.
 pub(crate) fn merge_style_and_overrides(
@@ -584,7 +598,7 @@ fn validate_component_manifest_impl(
     }
     if !matches!(
         manifest.backend.as_str(),
-        "native" | "web" | "remotion" | "hyperframes"
+        "native" | "timeline" | "web" | "remotion" | "hyperframes"
     ) {
         diags.push(TimelineDiagnostic {
             code: "FC2008".to_string(),
@@ -1084,6 +1098,11 @@ pub enum SequenceAction {
 }
 
 /// Checks a [`TimelineDocument`] for `FC2016` (no timeline-referencing-timeline).
+///
+/// Per Flova Protocol v2, `FC2016` forbids referencing a top-level sequence timeline
+/// (`timelines/*.html`, `flova.html`, `viva.html`, or any sequence `href` listed in
+/// `source/flova.html`). A `ComponentBackend::Timeline` clip referencing a reusable
+/// sub-composition under `components/<slug>/...` is valid.
 pub fn validate_no_timeline_references(
     doc: &TimelineDocument,
     manifest: Option<&ProjectManifest>,
@@ -1107,15 +1126,22 @@ pub fn validate_no_timeline_references(
             } = &clip.kind
             {
                 let norm = normalize_rel_path(composition_src);
+                let rel_in_source = norm.strip_prefix("source/").unwrap_or(&norm);
                 let targets_timeline_path = norm.starts_with("timelines/")
                     || norm.contains("/timelines/")
                     || norm == "flova.html"
                     || norm.ends_with("/flova.html")
                     || norm == "viva.html"
                     || norm.ends_with("/viva.html")
-                    || known_hrefs.contains(&norm);
+                    || known_hrefs.contains(&norm)
+                    || known_hrefs.contains(rel_in_source);
 
-                if *backend == ComponentBackend::Timeline || targets_timeline_path {
+                let is_valid_subcomposition = is_safe_relative_path(rel_in_source)
+                    && rel_in_source.starts_with("components/");
+
+                if targets_timeline_path
+                    || (*backend == ComponentBackend::Timeline && !is_valid_subcomposition)
+                {
                     diags.push(TimelineDiagnostic {
                         code: "FC2016".to_string(),
                         severity: DiagnosticSeverity::Error,
@@ -1543,7 +1569,7 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn is_safe_relative_path(path: &str) -> bool {
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('/')
@@ -1556,7 +1582,7 @@ fn is_safe_relative_path(path: &str) -> bool {
     !trimmed.split('/').any(|seg| seg == "..")
 }
 
-fn normalize_rel_path(path: &str) -> String {
+pub(crate) fn normalize_rel_path(path: &str) -> String {
     path.trim()
         .trim_start_matches("./")
         .trim_start_matches("@project/")
