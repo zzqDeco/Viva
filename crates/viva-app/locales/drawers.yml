@@ -1,0 +1,428 @@
+_version: 2
+
+drawers:
+  rail:
+    assets:
+      en: "Assets"
+      zh-CN: "素材"
+    effects:
+      en: "Effects"
+      zh-CN: "特效"
+    ai_models:
+      en: "AI Tools"
+      zh-CN: "AI 工具"
+
+  assets:
+    title:
+      en: "Media library"
+      zh-CN: "素材库"
+    count:
+      one:
+        en: "%{count} item"
+        zh-CN: "%{count} 项"
+      other:
+        en: "%{count} items"
+        zh-CN: "%{count} 项"
+    import:
+      en: "Import media…"
+      zh-CN: "导入素材…"
+    add_to_timeline:
+      en: "Add to track"
+      zh-CN: "添加到轨道"
+    view_list:
+      en: "List view"
+      zh-CN: "列表视图"
+    view_grid:
+      en: "Grid view"
+      zh-CN: "网格视图"
+    empty_title:
+      en: "No media yet"
+      zh-CN: "暂无素材"
+    empty_description:
+      en: "Drop video, audio, or image files here, or click Import media."
+      zh-CN: "拖入视频、音频或图片文件，或点击「导入素材…」。"
+    drop_active:
+      en: "Drop to import media"
+      zh-CN: "松开即可导入素材"
+    meta_detail:
+      en: "%{duration} · %{width}×%{height}"
+      zh-CN: "%{duration} · %{width}×%{height}"
+    meta_audio:
+      en: "%{duration} · Audio"
+      zh-CN: "%{duration} · 音频"
+    meta_words:
+      en: "%{count} words"
+      zh-CN: "%{count} 词"
+    meta_layers:
+      en: "%{count} analyzed"
+      zh-CN: "已分析 %{count} 层"
+    drag_hint:
+      en: "Drag onto the timeline to add a clip"
+      zh-CN: "拖到时间线即可添加片段"
+    kind_video:
+      en: "Video"
+      zh-CN: "视频"
+    kind_audio:
+      en: "Audio"
+      zh-CN: "音频"
+    kind_image:
+      en: "Image"
+      zh-CN: "图片"
+    import_unsupported:
+      en: "No supported media files found in dropped items."
+      zh-CN: "拖入的文件中没有受支持的媒体格式。"
+    import_failed:
+      en: "Could not import %{name}: %{error}"
+      zh-CN: "无法导入 %{name}：%{error}"
+    import_success:
+      en: "Imported %{name}"
+      zh-CN: "已导入 %{name}"
+    import_file_missing:
+      en: "Media file not found: %{path}"
+      zh-CN: "本地素材文件不存在：%{path}"
+    import_opening_picker:
+      en: "Opening macOS file picker…"
+      zh-CN: "正在打开 macOS 文件选择器…"
+    import_imported_clip:
+      en: "Imported %{name} (%{kind}) -> clip %{clip_id}"
+      zh-CN: "已导入素材 %{name} (%{kind}) -> 片段 %{clip_id}"
+    import_commit_msg:
+      en: "Import media %{name} (%{kind})"
+      zh-CN: "导入素材 %{name} (%{kind})"
+    import_cancelled:
+      en: "Media import cancelled"
+      zh-CN: "已取消导入素材"
+    import_picker_failed:
+      en: "Could not open file picker: %{error}"
+      zh-CN: "无法打开系统文件选择器：%{error}"
+    append_commit_msg:
+      en: "Add %{name} as clip %{clip_id}"
+      zh-CN: "添加素材 %{name} 为片段 %{clip_id}"
+    append_failed:
+      en: "Could not add asset to track: %{error}"
+      zh-CN: "无法将素材添加到轨道：%{error}"
+    picker_prompt:
+      en: "Choose media to import into Viva (.png, .jpg, .mp4, .mov, .wav)"
+      zh-CN: "选择要导入到 Viva 的素材 (.png/.jpg/.mp4/.mov/.wav)"
+
+  effects:
+    title:
+      en: "Effects & Transitions"
+      zh-CN: "特效与转场"
+    search_placeholder:
+      en: "Search effects, LUTs, transitions…"
+      zh-CN: "搜索特效、调色、转场…"
+    clear_search:
+      en: "Clear search"
+      zh-CN: "清除搜索"
+    match_count:
+      en: "%{shown} of %{total}"
+      zh-CN: "%{shown} / %{total}"
+    apply:
+      en: "Apply effect"
+      zh-CN: "应用特效"
+    empty_title:
+      en: "No matching effects"
+      zh-CN: "未找到匹配的特效"
+    empty_description:
+      en: "Try a different keyword or reset your filters."
+      zh-CN: "请尝试其他关键词或重置筛选条件。"
+    reset_filters:
+      en: "Reset filters"
+      zh-CN: "重置筛选"
+    preview_hint_idle:
+      en: "Hover for details · Drag to clip"
+      zh-CN: "悬停看详情 · 点击或拖至片段"
+    preview_hint_params:
+      en: "%{count} controls"
+      zh-CN: "%{count} 个参数"
+    no_clip_selected:
+      en: "Select a clip first to apply an effect."
+      zh-CN: "请先选择一个片段再应用特效。"
+    preset:
+      blur:
+        en: "Blur & Glow"
+        zh-CN: "模糊与发光"
+      color_lut:
+        en: "Color & LUT"
+        zh-CN: "调色 / LUT"
+      grain_glow:
+        en: "Film Grain"
+        zh-CN: "胶片颗粒"
+      keying:
+        en: "Cutout"
+        zh-CN: "抠像 / 遮罩"
+      text:
+        en: "Text"
+        zh-CN: "文字"
+      transitions:
+        en: "Transitions"
+        zh-CN: "转场"
+      audio_eq:
+        en: "Audio EQ"
+        zh-CN: "音频 EQ"
+    filter:
+      all:
+        en: "All"
+        zh-CN: "全部"
+      color_ocio:
+        en: "Color / LUT"
+        zh-CN: "调色 / LUT"
+      keying:
+        en: "Cutout"
+        zh-CN: "抠像"
+      distort_blur:
+        en: "Blur & Warp"
+        zh-CN: "模糊与变形"
+      sim_3d_vr:
+        en: "Particle & 3D"
+        zh-CN: "粒子与 3D"
+      transitions:
+        en: "Transitions"
+        zh-CN: "转场"
+      audio_dsp:
+        en: "Audio effects"
+        zh-CN: "音频处理"
+    category:
+      color_correction:
+        en: "Color"
+        zh-CN: "色彩校正"
+      color_management_ocio:
+        en: "Color Management"
+        zh-CN: "色彩管理"
+      blur_and_sharpen:
+        en: "Blur & Sharpen"
+        zh-CN: "模糊与锐化"
+      distort_and_transform:
+        en: "Distort & Transform"
+        zh-CN: "扭曲与变换"
+      keying_and_matte:
+        en: "Keying & Cutout"
+        zh-CN: "抠像与遮罩"
+      channel_and_composite:
+        en: "Blend & Channels"
+        zh-CN: "通道与混合"
+      perspective_and_3d:
+        en: "Perspective & 3D"
+        zh-CN: "透视与 3D"
+      stylize_and_grain:
+        en: "Stylize & Film"
+        zh-CN: "风格化与颗粒"
+      generate_and_text:
+        en: "Generate & Text"
+        zh-CN: "生成与文字"
+      simulation_and_particles:
+        en: "Particle & 3D"
+        zh-CN: "粒子与物理"
+      time_and_tracking:
+        en: "Time & Tracking"
+        zh-CN: "时间与跟踪"
+      immersive_vr_360:
+        en: "360° & VR"
+        zh-CN: "360° 全景"
+      transition_two_input:
+        en: "Transition"
+        zh-CN: "双片段转场"
+      clip_wipe_reveal:
+        en: "Wipe Reveal"
+        zh-CN: "擦除显露"
+      audio_dsp:
+        en: "Audio effects"
+        zh-CN: "音频处理"
+      utility_and_controls:
+        en: "Utility"
+        zh-CN: "工具"
+
+  ai:
+    title:
+      en: "AI Tools"
+      zh-CN: "AI 工具"
+    subtitle:
+      en: "Built-in on Mac · Offline"
+      zh-CN: "本机原生 · 无需下载"
+    show_more:
+      en: "Legacy (%{count})"
+      zh-CN: "兼容 (%{count})"
+    show_primary:
+      en: "Core only"
+      zh-CN: "仅常用"
+    run:
+      en: "Run"
+      zh-CN: "运行"
+    running_stage:
+      en: "Running %{name}…"
+      zh-CN: "正在运行 %{name}…"
+    cancelled:
+      en: "Stopped waiting for %{name}."
+      zh-CN: "已停止等待 %{name}。"
+    status_ready:
+      en: "Ready"
+      zh-CN: "就绪"
+    status_unavailable:
+      en: "Unavailable"
+      zh-CN: "不可用"
+    status_running:
+      en: "Running"
+      zh-CN: "运行中"
+    badge_compat:
+      en: "Legacy"
+      zh-CN: "兼容"
+    badge_more:
+      en: "+%{count}"
+      zh-CN: "+%{count}"
+    no_tools:
+      en: "No AI tools in this category."
+      zh-CN: "此分类下暂无可用工具。"
+    group:
+      all:
+        en: "All"
+        zh-CN: "全部"
+      speech:
+        en: "Speech & Text"
+        zh-CN: "语音与文字"
+      audio:
+        en: "Audio & Music"
+        zh-CN: "音频与音乐"
+      vision:
+        en: "Visual"
+        zh-CN: "画面分析"
+      enhance:
+        en: "People & Enhance"
+        zh-CN: "人物与画质"
+      system:
+        en: "Built-in on Mac"
+        zh-CN: "Mac 本地原生"
+    cap:
+      transcribe:
+        en: "Transcribe speech"
+        zh-CN: "语音转文字"
+      word_alignment:
+        en: "Sync words to audio"
+        zh-CN: "逐词时间对齐"
+      voice_activity:
+        en: "Remove silences"
+        zh-CN: "智能去停顿"
+      speaker_diarization:
+        en: "Identify speakers"
+        zh-CN: "区分说话人"
+      speech_synthesis:
+        en: "Text to speech"
+        zh-CN: "文字转语音"
+      voice_cloning:
+        en: "Voice cloning"
+        zh-CN: "声音克隆"
+      audio_understanding:
+        en: "Detect sound events"
+        zh-CN: "识别环境音"
+      music_tagging:
+        en: "Tag music style"
+        zh-CN: "识别音乐风格"
+      beat_tracking:
+        en: "Detect beats"
+        zh-CN: "音乐节拍卡点"
+      speech_denoise:
+        en: "Clean up voice"
+        zh-CN: "人声降噪"
+      vocal_separation:
+        en: "Separate voice & music"
+        zh-CN: "分离人声与伴奏"
+      visual_decision:
+        en: "Find highlights"
+        zh-CN: "挑选高光镜头"
+      visual_description:
+        en: "Describe scenes"
+        zh-CN: "描述画面内容"
+      image_text_embedding:
+        en: "Visual search"
+        zh-CN: "以文搜画面"
+      ocr:
+        en: "Read text on screen"
+        zh-CN: "提取画面文字"
+      face_detection:
+        en: "Track faces"
+        zh-CN: "人脸追踪"
+      face_recognition:
+        en: "Follow people"
+        zh-CN: "人物跟随"
+      matting:
+        en: "Remove background"
+        zh-CN: "智能人像抠像"
+      super_resolution:
+        en: "Enhance resolution (4×)"
+        zh-CN: "画质超分（4×）"
+      native_system_runtime:
+        en: "Built-in on Mac"
+        zh-CN: "Mac 本地原生"
+    op:
+      transcribe_name:
+        en: "Transcribe speech"
+        zh-CN: "语音转文字"
+      transcribe_desc:
+        en: "Turn spoken dialogue into word-timed text for captions and text cuts."
+        zh-CN: "将口播对话转为逐词时间轴文字，用于字幕和文字稿剪辑。"
+      vad_name:
+        en: "Remove silences"
+        zh-CN: "智能去停顿"
+      vad_desc:
+        en: "Spot spoken phrases and quiet pauses to tighten pacing automatically."
+        zh-CN: "识别有效说话区间与静音停顿，方便紧凑剪辑节奏。"
+      diarization_name:
+        en: "Identify speakers"
+        zh-CN: "区分说话人"
+      diarization_desc:
+        en: "Group voices in interviews and podcasts as separate speakers."
+        zh-CN: "自动区分访谈或播客中的不同发言者。"
+      beats_name:
+        en: "Detect beats"
+        zh-CN: "音乐节拍卡点"
+      beats_desc:
+        en: "Find tempo, beats, and downbeats to cut smoothly to music."
+        zh-CN: "识别速度、节拍与重拍，方便卡点剪辑。"
+      audio_clean_name:
+        en: "Clean up voice & music"
+        zh-CN: "人声降噪与分轨"
+      audio_clean_desc:
+        en: "Reduce background noise or separate vocals from background music."
+        zh-CN: "降低环境噪声，或将人声与背景音乐分离。"
+      denoise_name:
+        en: "Clean up voice"
+        zh-CN: "人声降噪"
+      denoise_desc:
+        en: "Reduce hiss, hum, and room noise so speech sounds clear."
+        zh-CN: "减少嘶声与环境底噪，让人声更清晰。"
+      vocal_split_name:
+        en: "Separate voice & music"
+        zh-CN: "分离人声与伴奏"
+      vocal_split_desc:
+        en: "Split a stereo mix into separate voice and music tracks."
+        zh-CN: "将立体声混音拆分为独立人声轨与伴奏轨。"
+      ocr_name:
+        en: "Read text on screen"
+        zh-CN: "提取画面文字"
+      ocr_desc:
+        en: "Extract signs, slides, and on-screen titles across video frames."
+        zh-CN: "识别视频画面中的文字、招牌与幻灯片内容。"
+      faces_name:
+        en: "Follow people"
+        zh-CN: "人物跟随"
+      faces_desc:
+        en: "Detect faces and group recurring people within this project."
+        zh-CN: "检测人脸并在当前项目中按人物自动分组。"
+      matte_name:
+        en: "Remove background"
+        zh-CN: "智能人像抠像"
+      matte_desc:
+        en: "Isolate people or the foreground subject with a clean cutout mask."
+        zh-CN: "自动生成人像或前景主体的精细抠像遮罩。"
+      upscale_name:
+        en: "Enhance resolution (4×)"
+        zh-CN: "画质超分（4×）"
+      upscale_desc:
+        en: "Sharpen and enlarge low-resolution clips or images on Apple Silicon."
+        zh-CN: "在 Apple Silicon 上对低分辨率画面进行 4 倍清晰放大。"
+      scratch_tts_name:
+        en: "Draft voiceover"
+        zh-CN: "生成草稿配音"
+      scratch_tts_desc:
+        en: "Create a quick placeholder narration while rough-cutting."
+        zh-CN: "在粗剪阶段快速生成占位旁白音轨。"
