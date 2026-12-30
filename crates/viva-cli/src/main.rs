@@ -17,7 +17,7 @@ use viva_timeline::ProjectWorkspace;
 #[derive(Parser)]
 #[command(
     name = "viva",
-    version = "0.1.0",
+    version = env!("CARGO_PKG_VERSION"),
     about = "Viva — Pure Rust + GPUI + Apple CoreAI Video Workbench"
 )]
 struct Cli {
@@ -119,10 +119,13 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Doctor => {
             let hw = query_coreai_hardware_status()?;
+            let model_cat = global_model_catalog();
             let out = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
                 "hardware": hw,
                 "registered_builtin_effects": global_catalog().len(),
-                "registered_coreai_models": global_model_catalog().len(),
+                "primary_native_operators": model_cat.primary_operators().len(),
+                "registered_coreai_models": model_cat.len(),
                 "registered_mcp_tools": VivaMcpDispatcher::list_tools().len(),
                 "detected_acp_agents": discover_acp_agents(),
             });
@@ -146,7 +149,7 @@ async fn main() -> Result<()> {
             let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
             let doc = ws.load_active_timeline()?;
             let cat = global_catalog();
-            let diags = doc.validate(|id| cat.contains(id));
+            let diags = doc.validate_in_workspace(&ws.root, |id| cat.contains(id));
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -195,8 +198,9 @@ async fn main() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "count": cat.len(),
-                        "models": cat.all()
+                        "primary_operator_count": cat.primary_operators().len(),
+                        "primary_operators": cat.primary_operators(),
+                        "legacy_compatible_count": cat.len(),
                     }))?
                 );
             }

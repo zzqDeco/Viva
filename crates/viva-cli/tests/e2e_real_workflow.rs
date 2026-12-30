@@ -22,9 +22,11 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use viva_acp::VivaMcpDispatcher;
-use viva_apple_sys::{probe_media_file, tts_synthesize_to_wav, vision_recognize_text};
+use viva_apple_sys::{
+    NativeVideoCodec, decode_audio_pcm_f32, encode_video_avassetwriter, probe_media_file,
+    tts_synthesize_to_wav, vision_recognize_text,
+};
 use viva_coreai::{WavAudio, write_wav_pcm16};
 use viva_effects::global_catalog;
 use viva_render::{
@@ -54,40 +56,47 @@ fn write_stereo_bgm_wav(path: &Path, duration_sec: f64) {
 }
 
 fn mux_real_talking_head_mp4(speech_wav: &Path, out_mp4: &Path, dur_sec: f64) {
-    let dur_arg = format!("{:.2}", dur_sec.max(1.5));
-    let status = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("testsrc2=size=1280x720:rate=30:duration={dur_arg}"),
-            "-i",
-        ])
-        .arg(speech_wav)
-        .args([
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "3M",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-shortest",
-        ])
-        .arg(out_mp4)
-        .status()
-        .expect("spawn ffmpeg to build talking_head.mp4");
-    assert!(status.success(), "ffmpeg mux talking_head.mp4 failed");
+    let w = 1280_u32;
+    let h = 720_u32;
+    let fps = 15_u32;
+    let total_frames = ((dur_sec.max(1.5) * fps as f64).ceil() as usize).max(24);
+    let stereo_48k =
+        decode_audio_pcm_f32(speech_wav, 48_000, 2).expect("decode speech_wav via AVAssetReader");
+
+    encode_video_avassetwriter(
+        out_mp4,
+        NativeVideoCodec::H264,
+        w,
+        h,
+        fps,
+        total_frames,
+        &stereo_48k,
+        &mut |frame_idx| {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            let shift = ((frame_idx * 6) % 240) as u32;
+            for y in 0..h {
+                let row_off = (y * w * 4) as usize;
+                for x in 0..w {
+                    let off = row_off + (x * 4) as usize;
+                    // Distinct centered foreground subject card on a dark studio backdrop
+                    let in_subject = (360..920).contains(&x) && (120..520).contains(&y);
+                    if in_subject {
+                        rgba[off] = (210 + ((x + shift) % 35)) as u8;
+                        rgba[off + 1] = (145 + (y % 60)) as u8;
+                        rgba[off + 2] = 75;
+                        rgba[off + 3] = 255;
+                    } else {
+                        rgba[off] = 24;
+                        rgba[off + 1] = 32;
+                        rgba[off + 2] = 48;
+                        rgba[off + 3] = 255;
+                    }
+                }
+            }
+            rgba
+        },
+    )
+    .expect("encode talking_head.mp4 via native AVAssetWriter");
 }
 
 #[test]
@@ -127,9 +136,9 @@ fn e2e_mandarin_talking_head_ane_asr_speech_cut_coretext_ocr_gpu_and_exports() {
     let bgm_wav = raw_dir.join("bgm.wav");
     write_stereo_bgm_wav(&bgm_wav, wav_probe.duration_sec + 1.0);
 
-    // 2. Initialize Viva workspace & MCP dispatcher (verifying all 34 Flova-parity MCP tools!)
+    // 2. Initialize Viva workspace & MCP dispatcher (verifying all 35 Flova-parity MCP tools!)
     let mut mcp = VivaMcpDispatcher::open(&project_dir).expect("open VivaMcpDispatcher");
-    assert_eq!(VivaMcpDispatcher::list_tools().len(), 34);
+    assert_eq!(VivaMcpDispatcher::list_tools().len(), 35);
 
     let imp_video = mcp
         .call_tool(
@@ -603,13 +612,40 @@ fn e2e_mandarin_talking_head_ane_asr_speech_cut_coretext_ocr_gpu_and_exports() {
         export_sequence(&comp, &after_doc, fmt, &p, Some(&ws.root)).expect("NLE export");
         assert!(p.exists(), "missing exported NLE artifact {}", p.display());
     }
+    let fcpxml_txt = fs::read_to_string(ws.root.join("outputs/master.fcpxml")).unwrap();
+    assert!(
+        fcpxml_txt.contains("<asset ") && fcpxml_txt.contains("lane="),
+        "FCPXML 1.11 must declare <asset> resources and multi-track lanes"
+    );
+    let jy_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ws.root.join("outputs/jianying-draft/draft_content.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !jy_json["materials"]["videos"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            && !jy_json["materials"]["audios"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "Jianying draft must populate materials.videos and materials.audios"
+    );
 
-    // Pure-Rust Git PACK v2 cryptographic snapshot export & unpack verification
-    let pack_path = ws.root.join("outputs/snapshot.pack");
-    let pack_summary = ws
-        .export_git_pack_file(&pack_path, "E2E verified release checkpoint")
-        .expect("export Git PACK v2");
-    assert!(pack_summary.object_count >= 2);
+    // Pure-Rust deterministic Git PACK v2 via MCP `git_pack` tool & unpack verification
+    let pack_mcp = mcp
+        .call_tool(
+            "git_pack",
+            &json!({
+                "action": "export",
+                "path": "outputs/mcp-snapshot.pack",
+                "message": "E2E MCP Git PACK v2 checkpoint"
+            }),
+        )
+        .expect("MCP git_pack export");
+    assert_eq!(pack_mcp["ok"], true);
+    let pack_path = ws.root.join("outputs/mcp-snapshot.pack");
     let raw_pack = fs::read(&pack_path).unwrap();
     assert_eq!(&raw_pack[0..4], b"PACK");
     let unpacked = unpack_project_files(&raw_pack).expect("unpack & verify SHA-1 Git PACK v2");
