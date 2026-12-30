@@ -1,0 +1,6 @@
+_version: 2
+
+shell:
+  placeholder:
+    en: "Shell"
+    zh-CN: "外壳"

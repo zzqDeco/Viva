@@ -1,0 +1,6 @@
+_version: 2
+
+inspector:
+  placeholder:
+    en: "Inspector"
+    zh-CN: "属性面板"

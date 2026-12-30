@@ -1,0 +1,6 @@
+_version: 2
+
+palette:
+  placeholder:
+    en: "Command Palette"
+    zh-CN: "命令面板"

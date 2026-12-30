@@ -1,0 +1,6 @@
+_version: 2
+
+common:
+  placeholder:
+    en: "Common"
+    zh-CN: "通用"

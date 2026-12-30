@@ -1,0 +1,6 @@
+_version: 2
+
+timeline:
+  placeholder:
+    en: "Timeline"
+    zh-CN: "时间线"

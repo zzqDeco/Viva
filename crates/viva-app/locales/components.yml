@@ -1,0 +1,6 @@
+_version: 2
+
+components:
+  placeholder:
+    en: "Components"
+    zh-CN: "组件"
