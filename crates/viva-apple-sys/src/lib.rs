@@ -3315,4 +3315,58 @@ mod tests {
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
         println!("1080p 2-pass pooled Metal chain avg: {avg_ms:.2} ms/frame");
     }
+
+    #[test]
+    fn test_video_stream_pool_low_fps_nonsequential_eof_jump_does_not_reuse_frame_zero() {
+        let w = 128u32;
+        let h = 128u32;
+        let fps = 4u32;
+        let total_frames = 12usize;
+        let mp4 = TempFileGuard::new("low_fps_eof_jump", "mp4");
+
+        let mut red_frame = vec![0u8; (w * h * 4) as usize];
+        for px in red_frame.as_chunks_mut::<4>().0 {
+            *px = [255, 0, 0, 255];
+        }
+        let mut blue_frame = vec![0u8; (w * h * 4) as usize];
+        for px in blue_frame.as_chunks_mut::<4>().0 {
+            *px = [0, 60, 245, 255];
+        }
+
+        encode_video_avassetwriter(
+            &mp4.path,
+            NativeVideoCodec::H264,
+            w,
+            h,
+            fps,
+            total_frames,
+            &[],
+            &mut |idx| {
+                if idx == 0 {
+                    red_frame.clone()
+                } else {
+                    blue_frame.clone()
+                }
+            },
+        )
+        .expect("encode 128x128 4fps 12-frame H.264 failed");
+
+        let f0 =
+            decode_video_frame_rgba(&mp4.path, 0.0, 0, 0).expect("decode frame at t=0.0 failed");
+        assert_eq!((f0.width, f0.height), (w, h));
+        let px0 = pixel_at(&f0.rgba, f0.width, w / 2, h / 2);
+        assert!(
+            px0[0] > 200 && px0[2] < 60,
+            "expected frame 0 center pixel to be RED (r > 200 && b < 60), got {px0:?}"
+        );
+
+        let f_eof =
+            decode_video_frame_rgba(&mp4.path, 2.98, 0, 0).expect("decode frame at t=2.98 failed");
+        assert_eq!((f_eof.width, f_eof.height), (w, h));
+        let px_eof = pixel_at(&f_eof.rgba, f_eof.width, w / 2, h / 2);
+        assert!(
+            px_eof[2] > 180 && px_eof[0] < 60,
+            "expected near-EOF jump at t=2.98 center pixel to be BLUE (b > 180 && r < 60), got {px_eof:?}"
+        );
+    }
 }
