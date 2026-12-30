@@ -1,0 +1,61 @@
+_version: 2
+
+theme:
+  menu:
+    app:
+      en: "Viva"
+      zh-CN: "Viva"
+    services:
+      en: "Services"
+      zh-CN: "服务"
+    quit:
+      en: "Quit Viva"
+      zh-CN: "退出 Viva"
+    file:
+      en: "File"
+      zh-CN: "文件"
+    import_media:
+      en: "Import Media..."
+      zh-CN: "导入素材…"
+    export_mp4:
+      en: "Export MP4"
+      zh-CN: "导出 MP4"
+    edit:
+      en: "Edit"
+      zh-CN: "编辑"
+    undo:
+      en: "Undo"
+      zh-CN: "撤销"
+    redo:
+      en: "Redo"
+      zh-CN: "重做"
+    split_clip:
+      en: "Split Selected Clip"
+      zh-CN: "分割选中片段"
+    delete_clip:
+      en: "Ripple Delete Selected Clip"
+      zh-CN: "波纹删除选中片段"
+    add_marker:
+      en: "Add Marker at Playhead"
+      zh-CN: "在播放头添加标记"
+    search_effects:
+      en: "Search Effects Library"
+      zh-CN: "搜索特效库"
+    command_palette:
+      en: "Command Palette..."
+      zh-CN: "命令面板..."
+    view:
+      en: "View"
+      zh-CN: "视图"
+    toggle_play:
+      en: "Play / Pause"
+      zh-CN: "播放 / 暂停"
+    toggle_safe_zones:
+      en: "Toggle Safe Zones"
+      zh-CN: "切换安全区参考线"
+    zoom_in_timeline:
+      en: "Zoom In Timeline"
+      zh-CN: "放大时间线"
+    zoom_out_timeline:
+      en: "Zoom Out Timeline"
+      zh-CN: "缩小时间线"

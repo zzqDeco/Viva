@@ -17,3 +17,10 @@
   - When multiple subagents share this checkout, each subagent owns strictly disjoint crate/directory paths and commits **only** its explicitly assigned paths/IDs (`but commit -b feat/<scope> -m "<type>(<scope>): <subject>" <assigned-paths>`), never bare `but commit`, `but absorb`, or `but discard @`.
 - **Verification Discipline**:
   - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before finalizing any branch.
+- **UI Rules (`crates/viva-app`)**:
+  - **Tokens only**: Use colors, typography, spacing, radii, icon sizes, and motion durations strictly from `ui::theme` — no `rgb(0x..)`, `rgba(0x..)`, `hsla(..)`, or bare `px(<digits>)` outside `src/ui/theme/`.
+  - **Components first**: Reuse `gpui-component` widgets and `ui::components` primitives before building new UI primitives.
+  - **i18n only**: Pass all user-visible strings through `t!("<area>.<section>.<key>")` in `locales/<area>.yml` (`_version: 2`, `en` default + `zh-CN`), following `docs/design/glossary.md` (no jargon like `VAD`/`ASR` in primary labels).
+  - **Lucide icons only**: Use Lucide icons via `gpui-component` at sizes `14`/`16`/`20` — never emoji as icons.
+  - **Gallery parity**: Every new reusable component must be added to `src/ui/gallery/` with its states in Light/Dark × `en`/`zh-CN`.
+  - **Lint check**: Run `scripts/ui-lint.sh` (see `docs/design/README.md` and `scripts/ui-lint.allow`) on UI changes; do not regress counts.

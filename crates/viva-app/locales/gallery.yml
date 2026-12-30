@@ -1,0 +1,312 @@
+_version: 2
+
+gallery:
+  title:
+    en: "Viva Component Gallery"
+    zh-CN: "Viva 组件画廊"
+  subtitle:
+    en: "Live design tokens and reusable UI primitives"
+    zh-CN: "实时设计 Token 与可复用界面组件"
+  toolbar:
+    light:
+      en: "Light"
+      zh-CN: "浅色"
+    dark:
+      en: "Dark"
+      zh-CN: "深色"
+    english:
+      en: "EN"
+      zh-CN: "EN"
+    chinese:
+      en: "中文"
+      zh-CN: "中文"
+    reduce_motion:
+      en: "Reduce Motion"
+      zh-CN: "减弱动态效果"
+    motion_on:
+      en: "Motion on"
+      zh-CN: "动态效果开启"
+    motion_off:
+      en: "Motion reduced"
+      zh-CN: "动态效果已减弱"
+  nav:
+    all:
+      en: "All"
+      zh-CN: "全部"
+    colors:
+      en: "Colors"
+      zh-CN: "颜色"
+    typography:
+      en: "Typography"
+      zh-CN: "字体"
+    layout:
+      en: "Layout"
+      zh-CN: "布局"
+    icons_motion:
+      en: "Icons & Motion"
+      zh-CN: "图标与动效"
+    components:
+      en: "Components"
+      zh-CN: "组件"
+  section:
+    colors:
+      en: "Semantic Colors"
+      zh-CN: "语义颜色"
+    colors_desc:
+      en: "Neutral gray Light and Dark palettes rendered side by side. Text tokens display WCAG 2.1 contrast against their paired surface."
+      zh-CN: "中性灰浅色与深色色板并排展示。文本 Token 显示与对应背景的 WCAG 2.1 对比度。"
+    col_token:
+      en: "Token"
+      zh-CN: "Token"
+    col_light:
+      en: "Light"
+      zh-CN: "浅色"
+    col_dark:
+      en: "Dark"
+      zh-CN: "深色"
+    group_surfaces:
+      en: "Surfaces"
+      zh-CN: "背景表面"
+    group_borders:
+      en: "Borders"
+      zh-CN: "边框"
+    group_text:
+      en: "Text"
+      zh-CN: "文本"
+    group_accent_status:
+      en: "Accent & Status"
+      zh-CN: "强调色与状态"
+    group_tracks:
+      en: "Timeline Tracks"
+      zh-CN: "时间线轨道"
+    group_diff:
+      en: "Revision Diff"
+      zh-CN: "版本差异高亮"
+    typography:
+      en: "Typography Scale"
+      zh-CN: "字号层级"
+    typography_desc:
+      en: "SF system font scale used across panels, inspectors, and chat."
+      zh-CN: "应用于面板、检查器与对话界面的系统字体字号层级。"
+    sample_headline:
+      en: "Build your edit in plain words"
+      zh-CN: "用自然语言完成你的剪辑"
+    sample_title:
+      en: "Timeline & Transcript"
+      zh-CN: "时间线与文字稿"
+    sample_body:
+      en: "Remove silences between scenes and add bilingual captions automatically."
+      zh-CN: "自动移除镜头间停顿，并生成双语字幕。"
+    sample_label:
+      en: "Clip duration"
+      zh-CN: "片段时长"
+    sample_caption:
+      en: "Saved as revision 12"
+      zh-CN: "已保存为版本 12"
+    spacing:
+      en: "Spacing Scale"
+      zh-CN: "间距刻度"
+    spacing_desc:
+      en: "Six discrete spacing steps for padding, gaps, and layout rhythm."
+      zh-CN: "六档离散间距刻度，用于内边距、元素间距与布局节奏。"
+    radii:
+      en: "Corner Radii"
+      zh-CN: "圆角刻度"
+    radii_desc:
+      en: "Consistent corner curvature across chips, buttons, cards, and pills."
+      zh-CN: "用于标签、按钮、卡片与胶囊元素的统一圆角刻度。"
+    icons:
+      en: "Lucide Icon Sizes"
+      zh-CN: "Lucide 图标尺寸"
+    icons_desc:
+      en: "Lucide vector icons only, strictly limited to 14px, 16px, and 20px."
+      zh-CN: "仅使用 Lucide 矢量图标，尺寸严格限定为 14px、16px、20px。"
+    icon_sm_desc:
+      en: "Inline labels, badges, compact actions"
+      zh-CN: "行内标签、角标、紧凑按钮"
+    icon_md_desc:
+      en: "Standard buttons, list rows, headers"
+      zh-CN: "标准按钮、列表行、面板标题"
+    icon_lg_desc:
+      en: "Icon rail, empty states, modals"
+      zh-CN: "图标栏、空状态、模态框"
+    motion:
+      en: "Motion Timing"
+      zh-CN: "动效时长"
+    motion_desc:
+      en: "Two timing tiers honoring macOS Reduce Motion."
+      zh-CN: "两档动效时长，并响应 macOS 减弱动态效果设置。"
+    motion_fast_use:
+      en: "Hover, press, focus ring, chips, tooltips"
+      zh-CN: "悬停、按下、焦点环、标签、提示"
+    motion_normal_use:
+      en: "Drawer slide, inspector enter, timeline collapse"
+      zh-CN: "抽屉滑出、检查器进出、时间线折叠"
+    motion_reduced_badge:
+      en: "Reduced to 0 ms"
+      zh-CN: "已减弱为 0 ms"
+    components:
+      en: "Shared Primitives"
+      zh-CN: "共享基础组件"
+    components_desc:
+      en: "Interactive showcase of every reusable control from ui::components across states."
+      zh-CN: "来自 ui::components 的全部可复用控件及交互状态展示。"
+    comp_buttons:
+      en: "Button (variants × sizes × states)"
+      zh-CN: "按钮（变体 × 尺寸 × 状态）"
+    comp_icon_buttons:
+      en: "IconButton"
+      zh-CN: "图标按钮"
+    comp_badges_chips:
+      en: "Badge, Chip & ContextChip"
+      zh-CN: "角标、标签与上下文标签"
+    comp_segmented:
+      en: "SegmentedControl"
+      zh-CN: "分段切换控件"
+    comp_header_section:
+      en: "PanelHeader & Collapsible Section"
+      zh-CN: "面板标题栏与可折叠分区"
+    comp_kbd_icons:
+      en: "Kbd & Icon"
+      zh-CN: "快捷键标签与图标"
+    comp_progress:
+      en: "TaskProgress"
+      zh-CN: "任务进度条"
+    comp_states:
+      en: "EmptyState & ErrorState"
+      zh-CN: "空状态与错误状态"
+    comp_toast:
+      en: "Toast Notifications"
+      zh-CN: "轻提示通知"
+    variant_primary:
+      en: "Primary"
+      zh-CN: "主操作"
+    variant_secondary:
+      en: "Secondary"
+      zh-CN: "次操作"
+    variant_ghost:
+      en: "Ghost"
+      zh-CN: "幽灵"
+    variant_danger:
+      en: "Danger"
+      zh-CN: "危险"
+    demo_timeline:
+      en: "Timeline"
+      zh-CN: "时间线"
+    demo_transcript:
+      en: "Transcript"
+      zh-CN: "文字稿"
+    demo_panel_title:
+      en: "Inspector"
+      zh-CN: "检查器"
+    demo_panel_subtitle:
+      en: "Intro clip · 00:12.4"
+      zh-CN: "片头片段 · 00:12.4"
+    demo_section_title:
+      en: "Color & LUT"
+      zh-CN: "调色 / LUT"
+    demo_section_meta:
+      en: "2 adjustments"
+      zh-CN: "2 项调整"
+    demo_section_body:
+      en: "Click the header or press Enter / Space to collapse with motion honoring Reduce Motion."
+      zh-CN: "点击标题或按 Enter / Space 折叠，动效自动响应减弱动态效果设置。"
+    demo_chip_filter:
+      en: "Audio only"
+      zh-CN: "仅音频"
+    demo_chip_context:
+      en: "Clip · Intro"
+      zh-CN: "片段 · 片头"
+    demo_chip_restored:
+      en: "Restore chip"
+      zh-CN: "恢复标签"
+    demo_progress_det:
+      en: "Exporting MP4"
+      zh-CN: "正在导出 MP4"
+    demo_progress_det_detail:
+      en: "64% · 1080p"
+      zh-CN: "64% · 1080p"
+    demo_progress_ind:
+      en: "Thinking…"
+      zh-CN: "思考中…"
+    demo_empty_title:
+      en: "No clips yet"
+      zh-CN: "暂无片段"
+    demo_empty_desc:
+      en: "Drop media here or describe your edit."
+      zh-CN: "拖入素材，或直接告诉 Viva 你想怎么剪。"
+    demo_error_title:
+      en: "Could not load preview"
+      zh-CN: "无法加载预览"
+    demo_error_msg:
+      en: "The source file moved or is temporarily unavailable."
+      zh-CN: "源文件已移动或暂时不可用。"
+    demo_toast_info:
+      en: "Show info toast"
+      zh-CN: "显示提示"
+    demo_toast_success:
+      en: "Show success toast"
+      zh-CN: "显示成功"
+    demo_toast_warning:
+      en: "Show warning toast"
+      zh-CN: "显示警告"
+    demo_toast_error:
+      en: "Show error toast"
+      zh-CN: "显示错误"
+    demo_toast_msg_info:
+      en: "Saved as revision 12"
+      zh-CN: "已保存为版本 12"
+    demo_toast_msg_success:
+      en: "Removed 3 silences"
+      zh-CN: "已移除 3 处停顿"
+    demo_toast_msg_warning:
+      en: "Track A1 is locked"
+      zh-CN: "轨道 A1 已锁定"
+    demo_toast_msg_error:
+      en: "Export interrupted"
+      zh-CN: "导出已中断"
+    badge_neutral:
+      en: "Draft"
+      zh-CN: "草稿"
+    badge_accent:
+      en: "Active"
+      zh-CN: "使用中"
+    badge_info:
+      en: "Info"
+      zh-CN: "提示"
+    badge_success:
+      en: "Passed"
+      zh-CN: "通过"
+    badge_warning:
+      en: "Review"
+      zh-CN: "待检查"
+    badge_danger:
+      en: "Failed"
+      zh-CN: "未通过"
+    badge_outline:
+      en: "Optional"
+      zh-CN: "可选"
+    state_default:
+      en: "Default"
+      zh-CN: "默认"
+    state_hover:
+      en: "Hover"
+      zh-CN: "悬停"
+    state_pressed:
+      en: "Pressed"
+      zh-CN: "按下"
+    state_focus:
+      en: "Focus"
+      zh-CN: "焦点"
+    state_disabled:
+      en: "Disabled"
+      zh-CN: "禁用"
+    state_selected:
+      en: "Selected"
+      zh-CN: "选中"
+    state_loading:
+      en: "Loading"
+      zh-CN: "加载中"
+    size_sm:
+      en: "Small"
+      zh-CN: "小尺寸"

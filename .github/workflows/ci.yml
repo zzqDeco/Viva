@@ -24,3 +24,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Workspace & Architecture Boundary Tests
         run: cargo test --workspace
+      - name: UI Static Lint
+        env:
+          UI_LINT_ENFORCE: "1"
+        run: bash scripts/ui-lint.sh

@@ -1,0 +1,285 @@
+_version: 2
+
+timeline:
+  tab:
+    timeline:
+      en: "Timeline"
+      zh-CN: "时间线"
+    transcript:
+      en: "Transcript"
+      zh-CN: "文字稿"
+  strip:
+    expand:
+      en: "Expand timeline"
+      zh-CN: "展开时间线"
+    collapse:
+      en: "Collapse timeline"
+      zh-CN: "收起时间线"
+    clips_one:
+      en: "%{count} clip"
+      zh-CN: "%{count} 个片段"
+    clips_other:
+      en: "%{count} clips"
+      zh-CN: "%{count} 个片段"
+    no_clips:
+      en: "No clips yet"
+      zh-CN: "暂无片段"
+    changes_badge_one:
+      en: "%{count} recent change"
+      zh-CN: "%{count} 处新修改"
+    changes_badge_other:
+      en: "%{count} recent changes"
+      zh-CN: "%{count} 处新修改"
+  toolbar:
+    add_marker:
+      en: "Add marker"
+      zh-CN: "添加标记"
+    split:
+      en: "Split"
+      zh-CN: "分割"
+    nudge_start_earlier:
+      en: "Move clip start earlier (-0.2s)"
+      zh-CN: "将片段起点前移 (-0.2s)"
+    nudge_start_later:
+      en: "Move clip start later (+0.2s)"
+      zh-CN: "将片段起点后移 (+0.2s)"
+    nudge_dur_shorter:
+      en: "Shorten clip duration (-0.2s)"
+      zh-CN: "缩短片段时长 (-0.2s)"
+    nudge_dur_longer:
+      en: "Extend clip duration (+0.2s)"
+      zh-CN: "延长片段时长 (+0.2s)"
+    zoom_out:
+      en: "Zoom out"
+      zh-CN: "缩小"
+    zoom_in:
+      en: "Zoom in"
+      zh-CN: "放大"
+    playhead:
+      en: "Playhead %{time}"
+      zh-CN: "播放头 %{time}"
+    playhead_label:
+      en: "Playhead"
+      zh-CN: "播放头"
+    selected:
+      en: "Selected: %{name}"
+      zh-CN: "选中：%{name}"
+    no_selection:
+      en: "None"
+      zh-CN: "无选中"
+    toggle_changes:
+      en: "Changes"
+      zh-CN: "修改高亮"
+    toggle_changes_tooltip:
+      en: "Highlight regions changed by the latest assistant turn"
+      zh-CN: "高亮显示上一轮 AI 助手修改的区域"
+  track:
+    header_count:
+      en: "Tracks (%{count})"
+      zh-CN: "轨道（%{count}）"
+    main_track_tooltip:
+      en: "Main track (automatically closes gaps on delete)"
+      zh-CN: "主轨道（删除片段时自动吸附空隙）"
+    hide:
+      en: "Hide track"
+      zh-CN: "隐藏轨道"
+    show:
+      en: "Show track"
+      zh-CN: "显示轨道"
+    mute:
+      en: "Mute track"
+      zh-CN: "静音轨道"
+    unmute:
+      en: "Unmute track"
+      zh-CN: "取消静音"
+    lock:
+      en: "Lock track"
+      zh-CN: "锁定轨道"
+    unlock:
+      en: "Unlock track"
+      zh-CN: "解锁轨道"
+  clip:
+    fx_badge:
+      en: "FX ×%{count}"
+      zh-CN: "特效 ×%{count}"
+    trim_left_tooltip:
+      en: "Drag to trim in-point (click to nudge, Shift+click to extend)"
+      zh-CN: "拖动裁切入点（单击微调，Shift+单击向外延长）"
+    trim_right_tooltip:
+      en: "Drag to trim out-point (click to nudge, Shift+click to extend)"
+      zh-CN: "拖动裁切出点（单击微调，Shift+单击向外延长）"
+    drop_effect_hint:
+      en: "Drop effect to apply"
+      zh-CN: "松开以应用特效"
+    drop_asset_hint:
+      en: "Drop media to add to track"
+      zh-CN: "松开以添加素材到轨道"
+    disabled_badge:
+      en: "Hidden"
+      zh-CN: "已隐藏"
+  marker:
+    default_label:
+      en: "Marker #%{index} (%{time})"
+      zh-CN: "标记 #%{index}（%{time}）"
+    jump_status:
+      en: "Jumped to marker '%{label}' (%{time})"
+      zh-CN: "已跳转至标记「%{label}」（%{time}）"
+    commit_add:
+      en: "Add marker '%{label}' at %{time}"
+      zh-CN: "在 %{time} 添加标记「%{label}」"
+    commit_delete:
+      en: "Delete marker '%{label}'"
+      zh-CN: "删除标记「%{label}」"
+  status:
+    track_locked_move:
+      en: "Track '%{track}' is locked. Unlock it to move clips."
+      zh-CN: "轨道「%{track}」已锁定，解锁后才可移动片段"
+    track_locked_trim:
+      en: "Track '%{track}' is locked. Unlock it to trim clips."
+      zh-CN: "轨道「%{track}」已锁定，解锁后才可裁切片段"
+    track_locked_nudge:
+      en: "Track '%{track}' is locked. Unlock it to nudge clip start."
+      zh-CN: "轨道「%{track}」已锁定，解锁后才可微调起点"
+    select_clip_first:
+      en: "Select a clip on the timeline first."
+      zh-CN: "请先在时间线选择一个片段"
+    trim_edge_in:
+      en: "in"
+      zh-CN: "入点"
+    trim_edge_out:
+      en: "out"
+    commit_trim:
+      en: "Trim clip %{clip} %{edge}"
+      zh-CN: "裁切片段 %{clip} %{edge}"
+    commit_move:
+      en: "Move clip %{clip} to %{time}"
+      zh-CN: "移动片段 %{clip} 至 %{time}"
+    commit_nudge_start:
+      en: "Nudge clip %{clip} start (%{delta})"
+      zh-CN: "微调片段 %{clip} 起点（%{delta}）"
+    commit_nudge_edge:
+      en: "Nudge clip %{clip} %{edge} (%{delta})"
+      zh-CN: "微调片段 %{clip} %{edge}（%{delta}）"
+    commit_hide_track:
+      en: "Hide track %{track}"
+      zh-CN: "隐藏轨道 %{track}"
+    commit_show_track:
+      en: "Show track %{track}"
+      zh-CN: "显示轨道 %{track}"
+    commit_mute_track:
+      en: "Mute track %{track}"
+      zh-CN: "静音轨道 %{track}"
+    commit_unmute_track:
+      en: "Unmute track %{track}"
+      zh-CN: "取消静音轨道 %{track}"
+    commit_lock_track:
+      en: "Lock track %{track}"
+      zh-CN: "锁定轨道 %{track}"
+    commit_unlock_track:
+      en: "Unlock track %{track}"
+      zh-CN: "解锁轨道 %{track}"
+    transition_status:
+      en: "Transition %{kind} (%{from} → %{to}, %{start} – %{end})"
+      zh-CN: "转场 %{kind}（%{from} → %{to}，%{start} – %{end}）"
+    asset_dropped:
+      en: "Added '%{name}' to timeline"
+      zh-CN: "已添加「%{name}」到时间线"
+    effect_dropped:
+      en: "Applied effect '%{name}' to %{clip}"
+      zh-CN: "已为片段 %{clip} 应用特效「%{name}」"
+  diff:
+    added:
+      en: "Added"
+      zh-CN: "新增"
+    removed:
+      en: "Removed"
+      zh-CN: "删除"
+    changed:
+      en: "Changed"
+      zh-CN: "修改"
+  empty:
+    title:
+      en: "Empty timeline"
+      zh-CN: "空时间线"
+    description:
+      en: "Import media or ask the assistant to build your first cut."
+      zh-CN: "导入素材，或告诉 AI 助手帮你完成初剪。"
+  transcript:
+    subtitle:
+      en: "Click a word to seek, Shift+click to select a range, or delete words to cut the video."
+      zh-CN: "单击词语跳转，Shift+单击连续选中，删除词语即可同步剪辑视频。"
+    transcribe_action:
+      en: "Transcribe speech"
+      zh-CN: "语音转文字"
+    transcribing:
+      en: "Transcribing speech…"
+      zh-CN: "正在识别语音…"
+    empty_title:
+      en: "No transcript yet"
+      zh-CN: "暂无文字稿"
+    empty_description:
+      en: "Transcribe an audio or video clip to edit your video by editing text."
+      zh-CN: "对音视频素材进行语音转文字，即可像编辑文档一样剪辑视频。"
+    no_media_hint:
+      en: "Import a video or audio clip first to generate a transcript."
+      zh-CN: "请先导入音视频素材以生成文字稿。"
+    asset_meta:
+      en: "%{duration}s · %{count} words"
+      zh-CN: "%{duration}s · %{count} 词"
+    speaker_default:
+      en: "Speaker"
+      zh-CN: "说话人"
+    remove_phrase:
+      en: "Remove phrase"
+      zh-CN: "剔除此句"
+    remove_word:
+      en: "Remove word"
+      zh-CN: "删除此词"
+    words_header:
+      en: "Transcript words (%{count})"
+      zh-CN: "逐词文字稿（%{count} 词）"
+    selection_one:
+      en: "%{count} word selected (%{start} – %{end})"
+      zh-CN: "已选中 %{count} 个词（%{start} – %{end}）"
+    selection_other:
+      en: "%{count} words selected (%{start} – %{end})"
+      zh-CN: "已选中 %{count} 个词（%{start} – %{end}）"
+    delete_selected:
+      en: "Delete selected"
+      zh-CN: "删除所选"
+    clear_selection:
+      en: "Clear"
+      zh-CN: "清除"
+    seek_selection:
+      en: "Jump to start"
+      zh-CN: "跳到起点"
+    status_phrase_not_found:
+      en: "Transcript phrase '%{id}' not found."
+      zh-CN: "未找到文字稿句段「%{id}」"
+    status_phrase_no_overlap:
+      en: "This phrase does not overlap the main track (or the track is locked)."
+      zh-CN: "该句段未与主轨道重叠（或主轨道已锁定），未执行剔除"
+    status_phrase_excised:
+      en: "Removed phrase (split %{split}, trimmed %{trimmed}, removed %{removed})"
+      zh-CN: "已剔除句段（分割 %{split} / 裁切 %{trimmed} / 移除 %{removed}）"
+    status_word_not_found:
+      en: "Transcript word '%{word}' not found."
+      zh-CN: "未找到词语「%{word}」"
+    status_word_no_hit:
+      en: "Selected word does not match any unlocked clip on the timeline."
+      zh-CN: "所选词语未命中未锁定的时间线片段"
+    status_word_excised_one:
+      en: "Removed %{count} word (%{links} linked pairs, %{anchors} captions aligned)"
+      zh-CN: "已删除 %{count} 个词（联动 %{links} 组音画 / 对齐 %{anchors} 处字幕）"
+    status_word_excised_other:
+      en: "Removed %{count} words (%{links} linked pairs, %{anchors} captions aligned)"
+      zh-CN: "已删除 %{count} 个词（联动 %{links} 组音画 / 对齐 %{anchors} 处字幕）"
+    err_asset_not_found:
+      en: "Media asset '%{id}' was not found in the library."
+      zh-CN: "未在素材库中找到素材「%{id}」"
+    err_path_unresolved:
+      en: "Could not resolve media path: %{path}"
+      zh-CN: "无法解析素材路径：%{path}"
+    err_file_missing:
+      en: "Media file not found (%{path}). Import a local file first before transcribing."
+      zh-CN: "本地音视频文件不存在（%{path}），请先在素材库导入文件后再转写"
