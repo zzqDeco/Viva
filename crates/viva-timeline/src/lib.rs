@@ -20,7 +20,8 @@ pub mod speech_editing;
 pub use git_pack::{
     GitObjectType, GitPackBundle, GitPackImportReport, GitPackObject, GitPackSummary,
     PackManifestEntry, PackManifestIndex, Sha1Hasher, UnpackedProjectBundle, git_object_id,
-    pack_project_files, read_git_pack, sha1_digest, sha1_hex, unpack_project_files, write_git_pack,
+    pack_project_files, pack_project_files_with_timestamp, read_git_pack, sha1_digest, sha1_hex,
+    unpack_project_files, write_git_pack,
 };
 pub use overrides_and_manifests::{
     CanvasOverrideSet, ComponentManifest, ComponentMediaSlot, ComponentResourceItem,
@@ -36,7 +37,7 @@ pub use overrides_and_manifests::{
 pub use speech_editing::{
     RetakeCandidate, RetakeGroup, SpeechCutSpan, SpeechEditReport, TakeTranscript, TranscriptWord,
     apply_speech_word_deletions, apply_voice_ducking_to_track, compute_voice_ducking_spans,
-    detect_retake_groups,
+    detect_retake_groups, slice_clip_curves_for_subspan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,36 +144,157 @@ pub struct SpeedCurve {
 }
 
 impl SpeedCurve {
-    /// Integrates the piecewise speed curve over `[0, clip_duration]` to compute required source media span.
+    /// Integrates the piecewise speed curve over `[0, clip_duration]` to compute required source
+    /// media span, matching `viva-render`'s exact analytic easing antiderivatives.
     pub fn consumed_source_duration(&self, clip_duration: f64) -> f64 {
+        let tau = if clip_duration.is_finite() {
+            clip_duration.max(0.0)
+        } else {
+            0.0
+        };
+        if tau <= 0.0 {
+            return 0.0;
+        }
         if self.keys.is_empty() {
-            return clip_duration;
+            return tau;
         }
+
+        let sorted_storage;
+        let keys = if self.keys.windows(2).all(|w| w[0].t <= w[1].t) {
+            self.keys.as_slice()
+        } else {
+            let mut cloned = self.keys.clone();
+            cloned.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            sorted_storage = cloned;
+            sorted_storage.as_slice()
+        };
+
         let mut total = 0.0;
-        let first = &self.keys[0];
+        let first = &keys[0];
         if first.t > 0.0 {
-            total += first.t.min(clip_duration) * first.rate;
+            total += tau.min(first.t) * first.rate.max(0.0);
         }
-        for pair in self.keys.windows(2) {
+        for pair in keys.windows(2) {
             let a = &pair[0];
             let b = &pair[1];
-            if a.t >= clip_duration {
+            if a.t >= tau {
                 break;
             }
-            let end_t = b.t.min(clip_duration);
+            let span = b.t - a.t;
+            if span <= 1e-9 {
+                continue;
+            }
+            let end_t = b.t.min(tau);
             let dt = (end_t - a.t).max(0.0);
-            if a.ease == "hold" {
-                total += dt * a.rate;
-            } else {
-                total += dt * 0.5 * (a.rate + b.rate);
+            let ra = a.rate.max(0.0);
+            let rb = b.rate.max(0.0);
+            let u = (dt / span).clamp(0.0, 1.0);
+
+            match a.ease.as_str() {
+                "hold" => {
+                    total += dt * ra;
+                }
+                "ease-in" => {
+                    total += span * (ra * u + (rb - ra) * (u * u * u / 3.0));
+                }
+                "ease-out" => {
+                    total += span * (ra * u + (rb - ra) * (u * u - u * u * u / 3.0));
+                }
+                "ease-in-out" | "smooth" => {
+                    total += span * (ra * u + (rb - ra) * (u * u * u - 0.5 * u * u * u * u));
+                }
+                _ => {
+                    let r_end = ra + (rb - ra) * u;
+                    total += dt * 0.5 * (ra + r_end);
+                }
             }
         }
-        if let Some(last) = self.keys.last()
-            && clip_duration > last.t
+        if let Some(last) = keys.last()
+            && tau > last.t
         {
-            total += (clip_duration - last.t) * last.rate;
+            total += (tau - last.t) * last.rate.max(0.0);
         }
         total
+    }
+
+    /// Evaluates the instantaneous playback rate at clip-local `local_t`.
+    pub fn rate_at(&self, local_t: f64) -> f64 {
+        if self.keys.is_empty() || !local_t.is_finite() {
+            return 1.0;
+        }
+        let sorted_storage;
+        let keys = if self.keys.windows(2).all(|w| w[0].t <= w[1].t) {
+            self.keys.as_slice()
+        } else {
+            let mut cloned = self.keys.clone();
+            cloned.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            sorted_storage = cloned;
+            sorted_storage.as_slice()
+        };
+
+        if local_t <= keys[0].t {
+            return keys[0].rate.max(0.0);
+        }
+        if let Some(last) = keys.last()
+            && local_t >= last.t
+        {
+            return last.rate.max(0.0);
+        }
+        for pair in keys.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            if local_t >= a.t && local_t <= b.t {
+                return Self::eval_segment_rate(a, b, local_t);
+            }
+        }
+        1.0
+    }
+
+    pub(crate) fn eval_segment_rate(a: &SpeedKey, b: &SpeedKey, t: f64) -> f64 {
+        let span = b.t - a.t;
+        let ra = a.rate.max(0.0);
+        let rb = b.rate.max(0.0);
+        if span <= 1e-9 {
+            return rb;
+        }
+        let u = ((t - a.t) / span).clamp(0.0, 1.0);
+        match a.ease.as_str() {
+            "hold" => ra,
+            "ease-in" => ra + (rb - ra) * (u * u),
+            "ease-out" => ra + (rb - ra) * (2.0 * u - u * u),
+            "ease-in-out" | "smooth" => ra + (rb - ra) * (3.0 * u * u - 2.0 * u * u * u),
+            _ => ra + (rb - ra) * u,
+        }
+    }
+
+    /// Inverts [`Self::consumed_source_duration`] to find the clip-local time in `[0, clip_duration]`
+    /// corresponding to `source_offset` elapsed source media seconds.
+    pub fn local_time_for_source_offset(&self, source_offset: f64, clip_duration: f64) -> f64 {
+        if !clip_duration.is_finite()
+            || clip_duration <= 0.0
+            || !source_offset.is_finite()
+            || source_offset <= 0.0
+        {
+            return 0.0;
+        }
+        let total = self.consumed_source_duration(clip_duration);
+        if total <= 1e-12 {
+            return 0.0;
+        }
+        if source_offset >= total {
+            return clip_duration;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = clip_duration;
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if self.consumed_source_duration(mid) < source_offset {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
     }
 }
 
@@ -186,6 +308,46 @@ pub struct VolumePoint {
 pub struct VolumeEnvelope {
     pub version: u32,
     pub points: Vec<VolumePoint>,
+}
+
+impl VolumeEnvelope {
+    /// Evaluates this piecewise-linear volume envelope at clip-local `local_t`.
+    pub fn gain_at(&self, local_t: f64) -> f64 {
+        if self.points.is_empty() || !local_t.is_finite() {
+            return 1.0;
+        }
+        let sorted_storage;
+        let pts = if self.points.windows(2).all(|w| w[0].t <= w[1].t) {
+            self.points.as_slice()
+        } else {
+            let mut cloned = self.points.clone();
+            cloned.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            sorted_storage = cloned;
+            sorted_storage.as_slice()
+        };
+
+        if local_t <= pts[0].t {
+            return pts[0].gain.max(0.0);
+        }
+        if let Some(last) = pts.last()
+            && local_t >= last.t
+        {
+            return last.gain.max(0.0);
+        }
+        for pair in pts.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            if local_t >= a.t && local_t <= b.t {
+                let span = b.t - a.t;
+                if span <= 1e-9 {
+                    return b.gain.max(0.0);
+                }
+                let frac = ((local_t - a.t) / span).clamp(0.0, 1.0);
+                return (a.gain + (b.gain - a.gain) * frac).max(0.0);
+            }
+        }
+        1.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -730,14 +892,17 @@ impl TimelineDocument {
         self.recompute_duration();
     }
 
-    /// Reconciles `data-fc-anchor` word-anchored clips against updated word timestamps `(asset_id, word_id) -> start_sec`.
+    /// Reconciles both `data-fc-anchor` (`anchor_start`) and `data-fc-anchor-end` (`anchor_end`)
+    /// word-anchored clips against updated word timestamps `(asset_id, word_id) -> timestamp_sec`.
     pub fn reconcile_word_anchors(&mut self, word_times: &HashMap<(String, String), f64>) -> usize {
-        let mut moved = 0;
+        let mut updated = 0;
         for track in &mut self.tracks {
             if track.locked {
                 continue;
             }
             for clip in &mut track.clips {
+                let mut clip_changed = false;
+
                 if let Some(ref raw) = clip.anchor_start
                     && let Ok(anchor) = WordAnchor::parse(raw)
                     && let Some(&word_t) = word_times.get(&(anchor.asset_id, anchor.word_id))
@@ -745,16 +910,143 @@ impl TimelineDocument {
                     let target = (word_t + anchor.offset_sec).max(0.0);
                     if (clip.start - target).abs() > 1e-4 {
                         clip.start = target;
-                        moved += 1;
+                        clip_changed = true;
                     }
+                }
+
+                if let Some(ref raw_end) = clip.anchor_end
+                    && let Ok(anchor) = WordAnchor::parse(raw_end)
+                    && let Some(&word_t) = word_times.get(&(anchor.asset_id, anchor.word_id))
+                {
+                    let resolved_end = (word_t + anchor.offset_sec).max(0.0);
+                    if resolved_end > clip.start {
+                        let target_dur = (resolved_end - clip.start).max(0.04);
+                        if (clip.duration - target_dur).abs() > 1e-4 {
+                            clip.duration = target_dur;
+                            clip_changed = true;
+                        }
+                    }
+                }
+
+                if clip_changed {
+                    if clip.end() > self.duration {
+                        self.duration = clip.end();
+                    }
+                    updated += 1;
                 }
             }
         }
-        moved
+        updated
     }
 
     /// Runs compiler-grade static `lint` and `validate` checks (`FC1xxx` / `FC2xxx`).
-    pub fn validate<F>(&self, mut effect_exists: F) -> Vec<TimelineDiagnostic>
+    pub fn validate<F>(&self, effect_exists: F) -> Vec<TimelineDiagnostic>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.validate_core(None, effect_exists)
+    }
+
+    /// Runs all static checks from [`Self::validate`] PLUS workspace-aware validation against
+    /// `project_root`:
+    /// - loads `source/flova.html` (when present) to enforce `FC2016` against all declared
+    ///   sequences;
+    /// - inspects every `ClipKind::Component`'s `source/<composition_src>` parent `manifest.json`
+    ///   (when present on disk) and validates `FC2008`–`FC2010`, `FC2032`–`FC2036` via
+    ///   `validate_component_manifest_in_dir` and `validate_component_variable_values`.
+    pub fn validate_in_workspace<F: Fn(&str) -> bool>(
+        &self,
+        project_root: &Path,
+        effect_exists: F,
+    ) -> Vec<TimelineDiagnostic> {
+        let project_manifest = fs::read_to_string(project_root.join("source/flova.html"))
+            .ok()
+            .and_then(|html| overrides_and_manifests::parse_project_manifest_html(&html).ok());
+
+        let mut diags = self.validate_core(project_manifest.as_ref(), &effect_exists);
+
+        // Cache parsed manifests per on-disk manifest path so manifest-level diagnostics are
+        // emitted once while variable-value validation runs for every component clip instance.
+        let mut parsed_manifests: HashMap<PathBuf, Option<ComponentManifest>> = HashMap::new();
+
+        for track in &self.tracks {
+            for clip in &track.clips {
+                let ClipKind::Component {
+                    composition_src,
+                    variables,
+                    ..
+                } = &clip.kind
+                else {
+                    continue;
+                };
+
+                let Some((comp_dir, manifest_path)) =
+                    resolve_component_manifest_path(project_root, composition_src)
+                else {
+                    continue;
+                };
+
+                let cached_manifest = parsed_manifests
+                    .entry(manifest_path.clone())
+                    .or_insert_with(|| match fs::read_to_string(&manifest_path) {
+                        Err(err) => {
+                            diags.push(TimelineDiagnostic {
+                                code: "FC2008".to_string(),
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "FC2008: failed to read component manifest '{}': {err}",
+                                    manifest_path.display()
+                                ),
+                                target_id: Some(clip.id.clone()),
+                            });
+                            None
+                        }
+                        Ok(raw) => {
+                            match overrides_and_manifests::parse_component_manifest_json(&raw) {
+                                Err(err) => {
+                                    diags.push(TimelineDiagnostic {
+                                        code: "FC2008".to_string(),
+                                        severity: DiagnosticSeverity::Error,
+                                        message: err.to_string(),
+                                        target_id: Some(clip.id.clone()),
+                                    });
+                                    None
+                                }
+                                Ok(manifest) => {
+                                    let mut m_diags =
+                                        overrides_and_manifests::validate_component_manifest_in_dir(
+                                            &manifest, &comp_dir,
+                                        );
+                                    for d in &mut m_diags {
+                                        if d.target_id.is_none() {
+                                            d.target_id = Some(clip.id.clone());
+                                        }
+                                    }
+                                    diags.extend(m_diags);
+                                    Some(manifest)
+                                }
+                            }
+                        }
+                    });
+
+                if let Some(manifest) = cached_manifest {
+                    diags.extend(overrides_and_manifests::validate_component_variable_values(
+                        manifest,
+                        variables,
+                        Some(&clip.id),
+                    ));
+                }
+            }
+        }
+
+        diags
+    }
+
+    fn validate_core<F>(
+        &self,
+        project_manifest: Option<&ProjectManifest>,
+        mut effect_exists: F,
+    ) -> Vec<TimelineDiagnostic>
     where
         F: FnMut(&str) -> bool,
     {
@@ -927,7 +1219,8 @@ impl TimelineDocument {
             }
         }
         diags.extend(overrides_and_manifests::validate_no_timeline_references(
-            self, None,
+            self,
+            project_manifest,
         ));
         diags
     }
@@ -935,6 +1228,15 @@ impl TimelineDocument {
     /// Serializes this timeline into canonical Protocol v2 HTML5 (`timelines/<name>.html`),
     /// always writing full closing tags (`</video>`, `</audio>`, `</div>`) per FC1008/FC1120.
     pub fn to_html(&self) -> String {
+        let mut ir_doc = self.clone();
+        for track in &mut ir_doc.tracks {
+            for clip in &mut track.clips {
+                if let Some(style) = clip.style.as_deref() {
+                    clip.style = overrides_and_manifests::strip_all_overrides_from_style(style);
+                }
+            }
+        }
+
         let mut out = String::with_capacity(4096);
         out.push_str("<!DOCTYPE html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n");
         out.push_str(&format!(
@@ -948,7 +1250,7 @@ impl TimelineDocument {
         out.push_str(&format!("  <title>{}</title>\n", escape_html(&self.title)));
         out.push_str(&format!(
             "  <script type=\"application/json\" id=\"viva-ir\">{}</script>\n",
-            serde_json::to_string(self)
+            serde_json::to_string(&ir_doc)
                 .unwrap_or_default()
                 .replace("</script>", "<\\/script>")
         ));
@@ -1513,32 +1815,28 @@ impl ProjectWorkspace {
         git_pack::pack_project_files(&files, message)
     }
 
-    /// Exports `source/` into a `.pack` file on disk and returns its cryptographic summary.
+    /// Exports `source/` into a `.pack` file on disk and returns its cryptographic summary in a
+    /// single pass without redundant zlib decompression.
     pub fn export_git_pack_file(
         &self,
         out_path: impl AsRef<Path>,
         message: &str,
     ) -> Result<GitPackSummary> {
-        let pack_bytes = self.export_git_pack(message)?;
-        let bundle = git_pack::read_git_pack(&pack_bytes)?;
-        let unpacked = git_pack::unpack_project_files(&pack_bytes)?;
+        let mut files = BTreeMap::new();
+        git_pack::collect_dir_files_recursive(&self.root, &self.root.join("source"), &mut files)?;
+        let (pack_bytes, summary) = git_pack::pack_project_files_with_summary(&files, message, 0)?;
         if let Some(parent) = out_path.as_ref().parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
         fs::write(out_path.as_ref(), &pack_bytes)?;
-        Ok(GitPackSummary {
-            pack_checksum_sha1: bundle.checksum_hex(),
-            object_count: bundle.objects.len(),
-            file_count: unpacked.files.len(),
-            pack_bytes: pack_bytes.len(),
-        })
+        Ok(summary)
     }
 
-    /// Verifies and imports an immutable Git `PACK` v2 bundle into this workspace.
+    /// Verifies and imports an immutable Git `PACK` v2 bundle into this workspace in a single
+    /// decompression pass.
     pub fn import_git_pack(&self, pack_bytes: &[u8]) -> Result<GitPackImportReport> {
-        let bundle = git_pack::read_git_pack(pack_bytes)?;
         let unpacked = git_pack::unpack_project_files(pack_bytes)?;
         let mut restored_files = Vec::with_capacity(unpacked.files.len());
 
@@ -1556,7 +1854,7 @@ impl ProjectWorkspace {
             pack_checksum_sha1: unpacked.pack_checksum_sha1,
             message: unpacked.manifest.message,
             restored_files,
-            object_count: bundle.objects.len(),
+            object_count: unpacked.object_count,
         })
     }
 
@@ -1574,6 +1872,17 @@ impl ProjectWorkspace {
         TimelineDocument::from_html(&html)
     }
 
+    /// Loads the active timeline and runs workspace-aware validation (`validate_in_workspace`),
+    /// enforcing static `FC1xxx`/`FC2xxx` rules plus on-disk component `manifest.json` checks
+    /// (`FC2008`–`FC2010`, `FC2032`–`FC2036`) and `source/flova.html` `FC2016` sequence checks.
+    pub fn validate_active_timeline<F: Fn(&str) -> bool>(
+        &self,
+        effect_exists: F,
+    ) -> Result<Vec<TimelineDiagnostic>> {
+        let doc = self.load_active_timeline()?;
+        Ok(doc.validate_in_workspace(&self.root, effect_exists))
+    }
+
     pub fn write_active_timeline(
         &self,
         doc: &TimelineDocument,
@@ -1587,50 +1896,78 @@ impl ProjectWorkspace {
     pub fn save_revision(&self, doc: &TimelineDocument, message: &str) -> Result<RevisionRecord> {
         let html = doc.to_html();
         let bundle_hash = doc.seal_bundle_hash();
-        let now = std::time::SystemTime::now()
+        let rev_dir = self.root.join(".viva/revisions");
+        fs::create_dir_all(&rev_dir)?;
+
+        let mut max_existing_seq = 0u64;
+        let mut max_existing_ms = 0u128;
+        for entry in fs::read_dir(&rev_dir)?.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                let meta = parse_revision_filename(fname);
+                max_existing_ms = max_existing_ms.max(meta.timestamp_ms);
+                if let Some(seq) = meta.seq {
+                    max_existing_seq = max_existing_seq.max(seq);
+                }
+            }
+        }
+
+        let next_seq = max_existing_seq.saturating_add(1);
+        let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
+        let unix_ms = now_ms.max(max_existing_ms);
+        let timestamp_unix = (unix_ms / 1000) as u64;
+
         let mut h = Sha256::new();
         h.update(bundle_hash.as_bytes());
-        h.update(now.to_le_bytes());
+        h.update(unix_ms.to_le_bytes());
+        h.update(next_seq.to_le_bytes());
         h.update(message.as_bytes());
         let rev_id = format!("rev_{}", &hex::encode(h.finalize())[..12]);
         let rec = RevisionRecord {
             revision_id: rev_id.clone(),
             message: message.to_string(),
-            timestamp_unix: now,
+            timestamp_unix,
             bundle_hash,
             timeline_html: html,
         };
-        let rev_dir = self.root.join(".viva/revisions");
-        fs::create_dir_all(&rev_dir)?;
         fs::write(
-            rev_dir.join(format!("{now:012}_{rev_id}.json")),
+            rev_dir.join(format!("{unix_ms:015}_{next_seq:06}_{rev_id}.json")),
             serde_json::to_vec_pretty(&rec)?,
         )?;
         Ok(rec)
     }
 
     pub fn list_revisions(&self) -> Result<Vec<RevisionRecord>> {
-        let rev_dir = self.root.join(".viva/revisions");
-        if !rev_dir.exists() {
-            return Ok(vec![]);
+        Ok(self
+            .list_revision_entries()?
+            .into_iter()
+            .map(|(_, rec)| rec)
+            .collect())
+    }
+
+    /// Deletes all revision snapshots strictly newer than `keep_through_revision_id`, returning
+    /// the number of removed revision files (used to discard redo history when a new edit occurs
+    /// after undoing).
+    pub fn truncate_revisions_after(&self, keep_through_revision_id: &str) -> Result<usize> {
+        let entries = self.list_revision_entries()?;
+        let keep_idx = entries
+            .iter()
+            .rposition(|(_, rec)| rec.revision_id == keep_through_revision_id)
+            .ok_or_else(|| anyhow::anyhow!("Revision '{keep_through_revision_id}' not found"))?;
+
+        let mut removed = 0usize;
+        for (path, _) in &entries[keep_idx + 1..] {
+            fs::remove_file(path)
+                .with_context(|| format!("Failed to remove revision {}", path.display()))?;
+            removed += 1;
         }
-        let mut paths: Vec<PathBuf> = fs::read_dir(rev_dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-            .collect();
-        paths.sort();
-        let mut out = Vec::with_capacity(paths.len());
-        for p in paths {
-            if let Ok(bytes) = fs::read(&p)
-                && let Ok(rec) = serde_json::from_slice::<RevisionRecord>(&bytes)
-            {
-                out.push(rec);
-            }
-        }
-        Ok(out)
+        Ok(removed)
     }
 
     pub fn restore_revision(&self, revision_id: &str) -> Result<TimelineDocument> {
@@ -1643,6 +1980,111 @@ impl ProjectWorkspace {
         fs::write(self.active_timeline_path(), &rec.timeline_html)?;
         Ok(doc)
     }
+
+    fn list_revision_entries(&self) -> Result<Vec<(PathBuf, RevisionRecord)>> {
+        let rev_dir = self.root.join(".viva/revisions");
+        if !rev_dir.exists() {
+            return Ok(vec![]);
+        }
+        let mut paths: Vec<PathBuf> = fs::read_dir(rev_dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        paths.sort_by(|a, b| {
+            let fa = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let fb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let ka = parse_revision_filename(fa);
+            let kb = parse_revision_filename(fb);
+            ka.timestamp_ms
+                .cmp(&kb.timestamp_ms)
+                .then_with(|| ka.seq.unwrap_or(0).cmp(&kb.seq.unwrap_or(0)))
+                .then_with(|| ka.file_name.cmp(kb.file_name))
+        });
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            if let Ok(bytes) = fs::read(&p)
+                && let Ok(rec) = serde_json::from_slice::<RevisionRecord>(&bytes)
+            {
+                out.push((p, rec));
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct RevisionFileMeta<'a> {
+    timestamp_ms: u128,
+    seq: Option<u64>,
+    file_name: &'a str,
+}
+
+fn parse_revision_filename(file_name: &str) -> RevisionFileMeta<'_> {
+    let stem = file_name.strip_suffix(".json").unwrap_or(file_name);
+    if let Some((first, rest)) = stem.split_once('_')
+        && !first.is_empty()
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(ts) = first.parse::<u128>()
+    {
+        if let Some((second, third)) = rest.split_once('_')
+            && !second.is_empty()
+            && !third.is_empty()
+            && second.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(seq) = second.parse::<u64>()
+        {
+            return RevisionFileMeta {
+                timestamp_ms: ts,
+                seq: Some(seq),
+                file_name,
+            };
+        }
+        // Backward-compatible legacy `{unix_sec:012}_{rev_id}.json` naming.
+        return RevisionFileMeta {
+            timestamp_ms: ts.saturating_mul(1000),
+            seq: None,
+            file_name,
+        };
+    }
+    RevisionFileMeta {
+        timestamp_ms: 0,
+        seq: None,
+        file_name,
+    }
+}
+
+fn resolve_component_manifest_path(
+    project_root: &Path,
+    composition_src: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let norm = overrides_and_manifests::normalize_rel_path(composition_src);
+    let rel_in_source = norm.strip_prefix("source/").unwrap_or(&norm);
+    if !overrides_and_manifests::is_safe_relative_path(rel_in_source) {
+        return None;
+    }
+    let source_dir = project_root.join("source");
+    let components_root = source_dir.join("components");
+    let candidate = source_dir.join(rel_in_source);
+
+    let start_dir = if candidate.is_dir() {
+        candidate
+    } else {
+        candidate.parent()?.to_path_buf()
+    };
+
+    let mut cur = start_dir.as_path();
+    while cur != source_dir.as_path() && cur.starts_with(&source_dir) {
+        if cur == components_root.as_path() {
+            break;
+        }
+        let manifest_path = cur.join("manifest.json");
+        if manifest_path.is_file() {
+            return Some((cur.to_path_buf(), manifest_path));
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
 }
 
 pub(crate) fn find_tag_close(s: &str) -> Option<usize> {
@@ -1792,5 +2234,323 @@ mod tests {
         let bad = "<main data-composition-id=\"main\"><section id=\"v\"><video id=\"a\" src=\"x.mp4\" /></section></main>";
         let err = TimelineDocument::from_html(bad).unwrap_err().to_string();
         assert!(err.contains("FC1008"));
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("viva-lib-{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_monotonic_revisions_sub_ms_ordering_legacy_compat_and_truncate() {
+        let dir = unique_temp_dir("revs");
+        let ws = ProjectWorkspace::init_or_open(&dir, "Rev Ordering Test").unwrap();
+
+        // Remove the auto-created initial snapshot so we can test both legacy + exact 1..=20 ordering.
+        let rev_dir = dir.join(".viva/revisions");
+        for entry in fs::read_dir(&rev_dir).unwrap().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+
+        // Seed a legacy `{sec:012}_{rev_id}.json` revision from the past.
+        let doc = ws.load_active_timeline().unwrap();
+        let legacy = RevisionRecord {
+            revision_id: "rev_legacy000001".into(),
+            message: "Legacy snapshot 0".into(),
+            timestamp_unix: 1_700_000_000,
+            bundle_hash: doc.seal_bundle_hash(),
+            timeline_html: doc.to_html(),
+        };
+        fs::write(
+            rev_dir.join("001700000000_rev_legacy000001.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        // Save 20 revisions in a tight sub-millisecond loop.
+        let mut saved_ids = Vec::with_capacity(20);
+        for i in 1..=20usize {
+            let mut d = doc.clone();
+            d.title = format!("Step {i}");
+            let rec = ws.save_revision(&d, &format!("Edit #{i}")).unwrap();
+            saved_ids.push(rec.revision_id);
+        }
+
+        let listed = ws.list_revisions().unwrap();
+        assert_eq!(listed.len(), 21);
+        assert_eq!(listed[0].revision_id, "rev_legacy000001");
+        for i in 1..=20usize {
+            assert_eq!(
+                listed[i].message,
+                format!("Edit #{i}"),
+                "Revision at index {i} out of order"
+            );
+            assert_eq!(listed[i].revision_id, saved_ids[i - 1]);
+        }
+
+        // Truncate redo history after Edit #10 -> removes Edit #11..=#20 (10 files).
+        let keep_id = &saved_ids[9];
+        let removed = ws.truncate_revisions_after(keep_id).unwrap();
+        assert_eq!(removed, 10);
+
+        let after_trunc = ws.list_revisions().unwrap();
+        assert_eq!(after_trunc.len(), 11);
+        assert_eq!(after_trunc.last().unwrap().revision_id, *keep_id);
+        assert_eq!(after_trunc.last().unwrap().message, "Edit #10");
+
+        // Truncating after the latest revision is a no-op (0 removed); unknown ID errors.
+        assert_eq!(ws.truncate_revisions_after(keep_id).unwrap(), 0);
+        assert!(ws.truncate_revisions_after("rev_doesnotexist").is_err());
+
+        // Saving a new revision after truncating sorts strictly after Edit #10.
+        let mut branched = doc.clone();
+        branched.title = "Branched Edit".into();
+        let after_branch = ws
+            .save_revision(&branched, "New branch after undo")
+            .unwrap();
+        let final_revs = ws.list_revisions().unwrap();
+        assert_eq!(final_revs.len(), 12);
+        assert_eq!(
+            final_revs.last().unwrap().revision_id,
+            after_branch.revision_id
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_in_workspace_component_manifests_and_timeline_backend_fc2016() {
+        let dir = unique_temp_dir("ws-validate");
+        let ws = ProjectWorkspace::init_or_open(&dir, "Workspace Validation").unwrap();
+
+        // 1. Valid reusable ComponentBackend::Timeline sub-composition under `components/sub/index.html`
+        let sub_dir = dir.join("source/components/sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("index.html"), "<!DOCTYPE html><div>sub</div>").unwrap();
+        fs::write(
+            sub_dir.join("manifest.json"),
+            r#"{
+                "id": "sub-comp",
+                "name": "Reusable Sub-Composition",
+                "version": 1,
+                "backend": "timeline",
+                "entry": "index.html",
+                "duration": 4.0,
+                "variables": {
+                    "headline": { "type": "string", "required": true }
+                },
+                "resources": {
+                    "complete": true,
+                    "items": [
+                        { "id": "res-index", "path": "index.html", "type": "html" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 2. Broken component manifest on disk triggering FC2008 (empty id) and FC2035 (remote resource path + bad sha256)
+        let bad_dir = dir.join("source/components/broken");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(
+            bad_dir.join("manifest.json"),
+            r#"{
+                "id": "",
+                "name": "Broken Comp",
+                "version": 1,
+                "backend": "web",
+                "entry": "index.html",
+                "resources": {
+                    "complete": true,
+                    "items": [
+                        {
+                            "id": "bad-remote",
+                            "path": "https://example.com/font.woff2",
+                            "type": "font",
+                            "sha256": "invalid-digest"
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let make_comp_clip =
+            |id: &str,
+             start: f64,
+             src: &str,
+             backend: ComponentBackend,
+             vars: BTreeMap<String, serde_json::Value>| Clip {
+                id: id.into(),
+                label: None,
+                start,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Component {
+                    composition_src: src.into(),
+                    backend,
+                    playback_start: 0.0,
+                    variables: vars,
+                },
+            };
+
+        // Case A: valid ComponentBackend::Timeline under `components/sub/index.html` -> ZERO errors!
+        let mut doc = TimelineDocument::default_demo("WS Validate");
+        doc.tracks[0].clips = vec![make_comp_clip(
+            "sub-ok",
+            0.0,
+            "components/sub/index.html",
+            ComponentBackend::Timeline,
+            BTreeMap::from([("headline".into(), serde_json::json!("Hello Sub"))]),
+        )];
+        fs::write(ws.active_timeline_path(), doc.to_html()).unwrap();
+        let clean_diags = ws.validate_active_timeline(|_| true).unwrap();
+        assert!(
+            clean_diags
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error),
+            "Expected ComponentBackend::Timeline under components/sub/index.html to be valid, got: {clean_diags:?}"
+        );
+
+        // Case B: add broken manifest component + timeline reference `timelines/other.html`
+        doc.tracks[0].clips.push(make_comp_clip(
+            "broken-comp",
+            3.0,
+            "components/broken/index.html",
+            ComponentBackend::Web,
+            BTreeMap::new(),
+        ));
+        doc.tracks[0].clips.push(make_comp_clip(
+            "bad-tl-ref",
+            6.0,
+            "timelines/other.html",
+            ComponentBackend::Timeline,
+            BTreeMap::new(),
+        ));
+        let diags = doc.validate_in_workspace(&dir, |_| true);
+        let codes: std::collections::HashSet<&str> =
+            diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains("FC2008"), "Expected FC2008 in {diags:?}");
+        assert!(codes.contains("FC2035"), "Expected FC2035 in {diags:?}");
+        assert!(codes.contains("FC2016"), "Expected FC2016 in {diags:?}");
+
+        // Case C: referencing `flova.html` also triggers FC2016
+        doc.tracks[0].clips = vec![make_comp_clip(
+            "bad-flova-ref",
+            0.0,
+            "flova.html",
+            ComponentBackend::Web,
+            BTreeMap::new(),
+        )];
+        let flova_diags = doc.validate_in_workspace(&dir, |_| true);
+        assert!(
+            flova_diags.iter().any(|d| d.code == "FC2016"),
+            "Expected FC2016 for flova.html ref, got: {flova_diags:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reconcile_word_anchors_updates_both_start_and_end_and_clean_viva_ir() {
+        let mut doc = TimelineDocument::default_demo("Anchors and Clean IR");
+
+        // Configure cap-1 with BOTH anchor_start (with +0.1 offset) and anchor_end.
+        doc.tracks[1].clips[0].anchor_start = Some("asset:aroll-01#w:w1@+0.1".into());
+        doc.tracks[1].clips[0].anchor_end = Some("asset:aroll-01#w:w5".into());
+        // Configure cap-2 with only anchor_end resolving very close after start -> clamps to 0.04s.
+        doc.tracks[1].clips[1].start = 5.0;
+        doc.tracks[1].clips[1].duration = 3.0;
+        doc.tracks[1].clips[1].anchor_start = None;
+        doc.tracks[1].clips[1].anchor_end = Some("asset:aroll-01#w:w9".into());
+
+        let mut word_times = HashMap::new();
+        word_times.insert(("aroll-01".into(), "w1".into()), 1.2);
+        word_times.insert(("aroll-01".into(), "w5".into()), 3.8);
+        word_times.insert(("aroll-01".into(), "w9".into()), 5.01);
+
+        let updated = doc.reconcile_word_anchors(&word_times);
+        assert_eq!(updated, 2);
+        // cap-1: start = 1.2 + 0.1 = 1.3, end = 3.8 -> duration = 2.5
+        assert!((doc.tracks[1].clips[0].start - 1.3).abs() < 1e-6);
+        assert!((doc.tracks[1].clips[0].duration - 2.5).abs() < 1e-6);
+        // cap-2: start = 5.0, resolved_end = 5.01 -> clamped duration = 0.04
+        assert!((doc.tracks[1].clips[1].start - 5.0).abs() < 1e-6);
+        assert!((doc.tracks[1].clips[1].duration - 0.04).abs() < 1e-6);
+
+        // Attach CSS style + CanvasOverrideSet and verify `<script id="viva-ir">` contains zero `--fc-overrides:`
+        // while `from_html(doc.to_html())` round-trips `parse_clip_overrides` identically!
+        let ov = CanvasOverrideSet {
+            version: 1,
+            x: Some(42.0),
+            y: Some(18.0),
+            scale_x: Some(-1.0),
+            opacity: Some(0.75),
+            ..Default::default()
+        };
+        doc.tracks[2].clips[0].style = Some("z-index: 2; border-radius: 8px".into());
+        set_clip_overrides(&mut doc.tracks[2].clips[0], &ov).unwrap();
+
+        // Also test a clip that has ONLY overrides (no regular CSS).
+        doc.tracks[2].clips[1].style = None;
+        set_clip_overrides(&mut doc.tracks[2].clips[1], &ov).unwrap();
+
+        let html = doc.to_html();
+        let ir_json = extract_between(
+            &html,
+            "<script type=\"application/json\" id=\"viva-ir\">",
+            "</script>",
+        )
+        .expect("missing viva-ir script tag");
+        assert!(
+            !ir_json.contains("--fc-overrides:"),
+            "viva-ir must not leak internal --fc-overrides pseudo-CSS: {ir_json}"
+        );
+        assert!(
+            !ir_json.contains("data-fc-overrides:"),
+            "viva-ir must not leak internal data-fc-overrides pseudo-CSS: {ir_json}"
+        );
+        let ir_doc: TimelineDocument = serde_json::from_str(ir_json).expect("valid viva-ir JSON");
+        assert_eq!(
+            ir_doc.tracks[2].clips[0].style.as_deref(),
+            Some("z-index: 2; border-radius: 8px")
+        );
+        assert_eq!(ir_doc.tracks[2].clips[1].style, None);
+
+        // Full HTML round-trip preserves BOTH clean CSS and CanvasOverrideSet via `data-fc-overrides`.
+        let reparsed = TimelineDocument::from_html(&html).expect("from_html failed");
+        assert_eq!(
+            parse_clip_overrides(&reparsed.tracks[2].clips[0]).unwrap(),
+            Some(ov.clone())
+        );
+        assert_eq!(
+            parse_clip_overrides(&reparsed.tracks[2].clips[1]).unwrap(),
+            Some(ov)
+        );
+        assert_eq!(
+            overrides_and_manifests::strip_overrides_from_style(
+                reparsed.tracks[2].clips[0].style.as_deref().unwrap()
+            )
+            .0
+            .as_deref(),
+            Some("z-index: 2; border-radius: 8px")
+        );
     }
 }
