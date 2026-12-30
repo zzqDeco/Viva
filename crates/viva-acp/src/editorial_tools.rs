@@ -25,6 +25,7 @@ use viva_render::{CompositorOptions, RouteCCompositor, compare_frames_tile_diff,
 use viva_timeline::{
     Clip, ClipKind, DiagnosticSeverity, SpeedCurve, SpeedKey, TimelineDocument, Track,
     TranscriptWord, VoiceDuckSpan, WordAnchor, apply_speech_word_deletions,
+    slice_clip_curves_for_subspan,
 };
 
 /// Persistent metadata entry for a registered Markdown script, storyboard, or editorial artifact.
@@ -1262,6 +1263,215 @@ fn restore_anchor_asset_keys(
     }
 }
 
+fn clip_consumed_source_duration(clip: &Clip) -> f64 {
+    let dur = if clip.duration.is_finite() {
+        clip.duration.max(0.0)
+    } else {
+        0.0
+    };
+    if let Some(ref curve) = clip.speed_curve {
+        let consumed = curve.consumed_source_duration(dur);
+        if consumed.is_finite() && consumed >= 0.0 {
+            return consumed;
+        }
+    }
+    let rate = clip
+        .playback_rate
+        .filter(|r| r.is_finite() && *r > 1e-4)
+        .unwrap_or(1.0);
+    dur * rate
+}
+
+fn compute_clip_source_time(clip: &Clip, local_offset: f64) -> f64 {
+    let media_start = clip_media_source(clip)
+        .map(|(_, ms)| if ms.is_finite() { ms.max(0.0) } else { 0.0 })
+        .unwrap_or(0.0);
+    let dur = if clip.duration.is_finite() {
+        clip.duration.max(0.0)
+    } else {
+        0.0
+    };
+    let clamped_local = if local_offset.is_finite() {
+        local_offset.clamp(0.0, dur)
+    } else {
+        0.0
+    };
+    if let Some(ref curve) = clip.speed_curve {
+        let offset = curve.consumed_source_duration(clamped_local);
+        if curve.reverse {
+            let total_span = curve.consumed_source_duration(dur);
+            (media_start + (total_span - offset).max(0.0)).max(0.0)
+        } else {
+            (media_start + offset).max(0.0)
+        }
+    } else {
+        let rate = clip.playback_rate.filter(|r| r.is_finite()).unwrap_or(1.0);
+        if rate < 0.0 {
+            (media_start + (dur - clamped_local) * rate.abs()).max(0.0)
+        } else {
+            (media_start + clamped_local * rate).max(0.0)
+        }
+    }
+}
+
+fn clip_media_range_to_local(clip: &Clip, orig_m0: f64, m0: f64, m1: f64) -> (f64, f64) {
+    let off0 = (m0 - orig_m0).max(0.0);
+    let off1 = (m1 - orig_m0).max(off0);
+    if let Some(ref curve) = clip.speed_curve {
+        if curve.reverse {
+            let total = curve.consumed_source_duration(clip.duration);
+            let l0 = curve.local_time_for_source_offset((total - off1).max(0.0), clip.duration);
+            let l1 = curve.local_time_for_source_offset((total - off0).max(0.0), clip.duration);
+            (l0.min(l1), l0.max(l1))
+        } else {
+            let l0 = curve.local_time_for_source_offset(off0, clip.duration);
+            let l1 = curve.local_time_for_source_offset(off1, clip.duration);
+            (l0, l1.max(l0))
+        }
+    } else {
+        let rate = clip
+            .playback_rate
+            .filter(|r| r.is_finite() && *r > 1e-4)
+            .unwrap_or(1.0);
+        let l0 = (off0 / rate).clamp(0.0, clip.duration);
+        let l1 = (off1 / rate).clamp(l0, clip.duration);
+        (l0, l1)
+    }
+}
+
+/// Reconciles `data-fc-anchor` (`anchor_start`) and `data-fc-anchor-end` (`anchor_end`) clips
+/// across all unlocked tracks against surviving `MediaMap` `WordTimestamp` spans using
+/// `TimelineDocument::reconcile_word_anchor_spans`, aligning `anchor_start` to each word's start
+/// timestamp and `anchor_end` to each word's end timestamp in timeline coordinates.
+fn reconcile_media_map_word_anchors(doc: &mut TimelineDocument, media_map: &MediaMap) -> usize {
+    let has_anchored = doc.tracks.iter().any(|t| {
+        !t.locked
+            && t.clips
+                .iter()
+                .any(|c| c.anchor_start.is_some() || c.anchor_end.is_some())
+    });
+    if !has_anchored || media_map.assets.is_empty() {
+        return 0;
+    }
+
+    struct MappedClipSpan<'a> {
+        tl_start: f64,
+        clip_duration: f64,
+        media_start: f64,
+        media_end: f64,
+        rate: f64,
+        speed_curve: Option<&'a SpeedCurve>,
+        src: &'a str,
+        is_main_or_video: bool,
+    }
+
+    let map_media_instant_to_tl = |span: &MappedClipSpan<'_>, media_t: f64| -> f64 {
+        let clamped_m = media_t.clamp(span.media_start, span.media_end);
+        let local_t = if let Some(curve) = span.speed_curve {
+            let off = (clamped_m - span.media_start).max(0.0);
+            if curve.reverse {
+                let total = curve.consumed_source_duration(span.clip_duration);
+                curve.local_time_for_source_offset((total - off).max(0.0), span.clip_duration)
+            } else {
+                curve.local_time_for_source_offset(off, span.clip_duration)
+            }
+        } else {
+            (clamped_m - span.media_start).max(0.0) / span.rate
+        };
+        (span.tl_start + local_t).max(0.0)
+    };
+
+    let mut word_spans: HashMap<(String, String), (f64, f64)> = HashMap::new();
+    let main_magnet_id = doc.main_magnet_track_id.as_deref();
+
+    for asset in media_map.assets.values() {
+        if asset.words.is_empty() {
+            continue;
+        }
+        let mut spans: Vec<MappedClipSpan<'_>> = Vec::new();
+        for track in &doc.tracks {
+            let is_main = main_magnet_id == Some(track.id.as_str());
+            for clip in &track.clips {
+                if clip.disabled {
+                    continue;
+                }
+                if let Some((src, media_start)) = clip_media_source(clip)
+                    && (clip_matches_asset_key(src, &asset.asset_id)
+                        || clip_matches_asset_key(src, &asset.media_path))
+                {
+                    let consumed = clip_consumed_source_duration(clip);
+                    let rate = clip
+                        .playback_rate
+                        .filter(|r| r.is_finite() && *r > 1e-4)
+                        .unwrap_or(1.0);
+                    spans.push(MappedClipSpan {
+                        tl_start: clip.start,
+                        clip_duration: clip.duration,
+                        media_start,
+                        media_end: media_start + consumed,
+                        rate,
+                        speed_curve: clip.speed_curve.as_ref(),
+                        src,
+                        is_main_or_video: is_main || matches!(clip.kind, ClipKind::Video { .. }),
+                    });
+                }
+            }
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        spans.sort_by(|a, b| {
+            b.is_main_or_video.cmp(&a.is_main_or_video).then_with(|| {
+                a.tl_start
+                    .partial_cmp(&b.tl_start)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+
+        for w in &asset.words {
+            if w.end_sec <= w.start_sec {
+                continue;
+            }
+            let start_span = spans
+                .iter()
+                .find(|s| w.start_sec >= s.media_start - 1e-4 && w.start_sec <= s.media_end + 1e-4);
+            let end_span = spans
+                .iter()
+                .find(|s| w.end_sec >= s.media_start - 1e-4 && w.end_sec <= s.media_end + 1e-4)
+                .or(start_span);
+            let Some(s_span) = start_span else {
+                continue;
+            };
+            let e_span = end_span.unwrap_or(s_span);
+            let tl_start = map_media_instant_to_tl(s_span, w.start_sec);
+            let tl_end = map_media_instant_to_tl(e_span, w.end_sec);
+            let (norm_start, norm_end) =
+                if s_span.speed_curve.is_some_and(|c| c.reverse) && std::ptr::eq(s_span, e_span) {
+                    (tl_start.min(tl_end), tl_start.max(tl_end))
+                } else {
+                    (tl_start, tl_end.max(tl_start))
+                };
+
+            let span_val = (norm_start, norm_end);
+            word_spans.insert((asset.asset_id.clone(), w.word_id.clone()), span_val);
+            if asset.media_path != asset.asset_id {
+                word_spans.insert((asset.media_path.clone(), w.word_id.clone()), span_val);
+            }
+            if let Some(stripped) = asset.media_path.strip_prefix("@project/") {
+                word_spans.insert((stripped.to_string(), w.word_id.clone()), span_val);
+            }
+            if s_span.src != asset.asset_id && s_span.src != asset.media_path {
+                word_spans.insert((s_span.src.to_string(), w.word_id.clone()), span_val);
+            }
+        }
+    }
+
+    if word_spans.is_empty() {
+        return 0;
+    }
+    doc.reconcile_word_anchor_spans(&word_spans)
+}
+
 fn word_exists_on_timeline(doc: &TimelineDocument, asset: &MediaAssetEntry, word_id: &str) -> bool {
     let Some(w) = asset.words.iter().find(|w| w.word_id == word_id) else {
         return false;
@@ -1275,8 +1485,7 @@ fn word_exists_on_timeline(doc: &TimelineDocument, asset: &MediaAssetEntry, word
                 && (clip_matches_asset_key(src, &asset.asset_id)
                     || clip_matches_asset_key(src, &asset.media_path))
             {
-                let rate = clip.playback_rate.unwrap_or(1.0).max(1e-4);
-                let m1 = m0 + clip.duration * rate;
+                let m1 = m0 + clip_consumed_source_duration(clip);
                 if w.end_sec > m0 + 1e-4 && w.start_sec < m1 - 1e-4 {
                     return true;
                 }
@@ -1552,6 +1761,8 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
             doc.main_magnet_track_id = saved_magnet;
         }
 
+        updated_anchors_count += reconcile_media_map_word_anchors(&mut doc, &dispatcher.media_map);
+
         let edited_assets: Vec<&MediaAssetEntry> = per_asset_word_ids
             .keys()
             .filter_map(|aid| dispatcher.media_map.assets.get(aid))
@@ -1585,14 +1796,15 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
                         {
                             continue;
                         }
-                        let rate = clip.playback_rate.unwrap_or(1.0).max(1e-4);
-                        let clip_src_end = media_start + clip.duration * rate;
+                        let clip_src_end = media_start + clip_consumed_source_duration(clip);
                         let ov_start = (s - pad_sec).max(media_start);
                         let ov_end = (e + pad_sec).min(clip_src_end);
                         if ov_end > ov_start + 1e-4 {
-                            let tl_start = clip.start + (ov_start - media_start) / rate;
-                            let tl_end = clip.start + (ov_end - media_start) / rate;
-                            timeline_cuts.push((tl_start, tl_end));
+                            let (l0, l1) =
+                                clip_media_range_to_local(clip, media_start, ov_start, ov_end);
+                            if l1 > l0 + 1e-4 {
+                                timeline_cuts.push((clip.start + l0, clip.start + l1));
+                            }
                         }
                     }
                 }
@@ -1636,20 +1848,27 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
                 if seg_dur <= 1e-3 {
                     continue;
                 }
-                let offset = seg_start - orig.start;
+                let seg_offset = round3((seg_start - orig.start).max(0.0));
                 let piece_id = if idx == 0 {
                     orig.id.clone()
                 } else {
                     allocate_unique_id(&format!("{}-p{}", orig.id, idx + 1), &mut existing_ids)
                 };
+                let piece_dur = round3(seg_dur);
                 let mut piece = orig.clone();
                 piece.id = piece_id.clone();
                 piece.start = round3(seg_start);
-                piece.duration = round3(seg_dur);
+                piece.duration = piece_dur;
                 if idx > 0 {
                     piece.link_group = None;
                 }
-                advance_clip_media_start(&mut piece, offset);
+                if seg_offset > 1e-4 {
+                    piece.fade_in = None;
+                }
+                if (orig.duration - (seg_offset + piece_dur)).abs() > 1e-4 {
+                    piece.fade_out = None;
+                }
+                slice_clip_curves_for_subspan(&orig, &mut piece, seg_offset, piece_dur);
                 piece_ids.push(piece_id);
                 new_clips.push(piece);
             }
@@ -1691,6 +1910,14 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
             }
         } else {
             doc.recompute_duration();
+        }
+
+        let range_anchors_updated =
+            reconcile_media_map_word_anchors(&mut doc, &dispatcher.media_map);
+        updated_anchors_count += range_anchors_updated;
+        if range_anchors_updated > 0 {
+            let all_assets: Vec<&MediaAssetEntry> = dispatcher.media_map.assets.values().collect();
+            reconcile_anchored_track_overlaps(&mut doc, &all_assets);
         }
 
         let clip_ends: HashMap<String, f64> = doc
@@ -2530,7 +2757,13 @@ fn tool_set_speed_curve(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Res
                     }
                     if !matches!(
                         ease.as_str(),
-                        "linear" | "hold" | "ease" | "ease-in" | "ease-out" | "ease-in-out"
+                        "linear"
+                            | "hold"
+                            | "ease"
+                            | "ease-in"
+                            | "ease-out"
+                            | "ease-in-out"
+                            | "smooth"
                     ) {
                         bail!("Unsupported speed curve ease '{ease}'");
                     }
@@ -2583,6 +2816,12 @@ fn tool_set_speed_curve(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Res
 
     if !found_clip {
         bail!("Video clip '{clip_id}' not found in active timeline");
+    }
+
+    let updated_anchors = reconcile_media_map_word_anchors(&mut doc, &dispatcher.media_map);
+    if updated_anchors > 0 {
+        let all_assets: Vec<&MediaAssetEntry> = dispatcher.media_map.assets.values().collect();
+        reconcile_anchored_track_overlaps(&mut doc, &all_assets);
     }
 
     let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
@@ -2687,13 +2926,24 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
     // 2. Split the video clip at time_sec, insert the <img> freeze clip, and shift downstream clips
     let eps = 1e-4;
     let local_offset = (time_sec - orig_clip.start).clamp(0.0, orig_clip.duration);
+    let split_offset = round3(local_offset);
+    let is_interior_split = split_offset > eps && split_offset < orig_clip.duration - eps;
+    let freeze_source_time_sec = compute_clip_source_time(
+        &orig_clip,
+        if is_interior_split {
+            split_offset
+        } else {
+            local_offset
+        },
+    );
     let orig_end = orig_clip.end();
+    let freeze_dur = round3(duration_sec);
 
-    let freeze_clip = Clip {
+    let mut freeze_clip = Clip {
         id: freeze_clip_id.clone(),
         label: Some(format!("Freeze @ {:.2}s", time_sec)),
         start: round3(time_sec),
-        duration: round3(duration_sec),
+        duration: freeze_dur,
         playback_rate: None,
         volume: None,
         fade_in: None,
@@ -2721,22 +2971,26 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
 
     let mut split_right_id: Option<String> = None;
 
-    if local_offset > eps && local_offset < orig_clip.duration - eps {
+    if is_interior_split {
         // Interior split: left <video> -> freeze <img> -> right <video>
+        let freeze_start = round3(orig_clip.start + split_offset);
+        freeze_clip.start = freeze_start;
+
         let mut left = orig_clip.clone();
-        left.duration = round3(local_offset);
+        left.duration = split_offset;
+        left.fade_out = None;
+        slice_clip_curves_for_subspan(&orig_clip, &mut left, 0.0, split_offset);
 
         let right_clip_id =
             allocate_unique_id(&format!("{}-after", orig_clip.id), &mut existing_ids);
+        let right_dur = round3((orig_clip.duration - split_offset).max(0.0));
         let mut right = orig_clip.clone();
         right.id = right_clip_id.clone();
-        right.start = round3(time_sec + duration_sec);
-        right.duration = round3(orig_clip.duration - local_offset);
+        right.start = round3(freeze_start + freeze_dur);
+        right.duration = right_dur;
         right.link_group = None;
-        advance_clip_media_start(&mut right, local_offset);
-        if let Some(ref mut sc) = right.speed_curve {
-            shift_speed_curve_keys(sc, local_offset);
-        }
+        right.fade_in = None;
+        slice_clip_curves_for_subspan(&orig_clip, &mut right, split_offset, right_dur);
 
         left_id = Some(left.id.clone());
         right_id = Some(right.id.clone());
@@ -2749,7 +3003,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
                 rebuilt.push(right.clone());
             } else {
                 if c.start >= orig_end - eps {
-                    c.start = round3(c.start + duration_sec);
+                    c.start = round3(c.start + freeze_dur);
                     shifted_clip_ids.push(c.id.clone());
                     if let Some(ref lg) = c.link_group {
                         shifted_link_groups.insert(lg.clone());
@@ -2761,7 +3015,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
     } else if local_offset <= eps {
         // Insert freeze right at clip start; shift original clip + downstream clips
         let mut shifted_orig = orig_clip.clone();
-        shifted_orig.start = round3(orig_clip.start + duration_sec);
+        shifted_orig.start = round3(orig_clip.start + freeze_dur);
         shifted_clip_ids.push(shifted_orig.id.clone());
         if let Some(ref lg) = shifted_orig.link_group {
             shifted_link_groups.insert(lg.clone());
@@ -2778,7 +3032,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
                 rebuilt.push(shifted_orig.clone());
             } else {
                 if c.start >= orig_end - eps {
-                    c.start = round3(c.start + duration_sec);
+                    c.start = round3(c.start + freeze_dur);
                     shifted_clip_ids.push(c.id.clone());
                     if let Some(ref lg) = c.link_group {
                         shifted_link_groups.insert(lg.clone());
@@ -2801,7 +3055,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
                 rebuilt.push(freeze_at_end.clone());
             } else {
                 if c.start >= orig_end - eps {
-                    c.start = round3(c.start + duration_sec);
+                    c.start = round3(c.start + freeze_dur);
                     shifted_clip_ids.push(c.id.clone());
                     if let Some(ref lg) = c.link_group {
                         shifted_link_groups.insert(lg.clone());
@@ -2829,7 +3083,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
                 if let Some(ref lg) = clip.link_group
                     && shifted_link_groups.contains(lg)
                 {
-                    clip.start = round3(clip.start + duration_sec);
+                    clip.start = round3(clip.start + freeze_dur);
                 }
             }
         }
@@ -2843,8 +3097,14 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
             tr.from = rid.clone();
         }
         if tr.start >= time_sec - eps || tr.from == split_right_id.as_deref().unwrap_or("") {
-            tr.start = round3(tr.start + duration_sec);
+            tr.start = round3(tr.start + freeze_dur);
         }
+    }
+
+    let updated_anchors_count = reconcile_media_map_word_anchors(&mut doc, &dispatcher.media_map);
+    if updated_anchors_count > 0 {
+        let all_assets: Vec<&MediaAssetEntry> = dispatcher.media_map.assets.values().collect();
+        reconcile_anchored_track_overlaps(&mut doc, &all_assets);
     }
 
     doc.recompute_duration();
@@ -2856,7 +3116,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
             asset_id: freeze_clip_id.clone(),
             display_name: format!("{freeze_clip_id}.png"),
             media_path: freeze_media_ref.clone(),
-            duration_sec: round3(duration_sec),
+            duration_sec: freeze_dur,
             width: Some(doc.width),
             height: Some(doc.height),
             words: vec![],
@@ -2895,7 +3155,8 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
         "freeze_png": freeze_path,
         "media_ref": freeze_media_ref,
         "time_sec": round3(time_sec),
-        "duration_sec": round3(duration_sec),
+        "source_time_sec": round3(freeze_source_time_sec),
+        "duration_sec": freeze_dur,
         "width": doc.width,
         "height": doc.height,
         "split_into": {
@@ -2903,6 +3164,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
             "right_clip_id": right_id
         },
         "shifted_clips": shifted_clip_ids,
+        "updated_anchors_count": updated_anchors_count,
         "new_timeline_duration": doc.duration,
         "revision_id": rev.revision_id,
         "bundle_hash": rev.bundle_hash
@@ -3281,37 +3543,6 @@ fn clip_media_source(clip: &Clip) -> Option<(&str, f64)> {
         ClipKind::Image { src } => Some((src.as_str(), 0.0)),
         ClipKind::Component { .. } => None,
     }
-}
-
-fn advance_clip_media_start(clip: &mut Clip, timeline_offset: f64) {
-    if timeline_offset <= 0.0 {
-        return;
-    }
-    let media_advance = if let Some(ref sc) = clip.speed_curve {
-        sc.consumed_source_duration(timeline_offset)
-    } else {
-        timeline_offset * clip.playback_rate.unwrap_or(1.0)
-    };
-    match &mut clip.kind {
-        ClipKind::Video { media_start, .. } | ClipKind::Audio { media_start, .. } => {
-            *media_start = round3(*media_start + media_advance);
-        }
-        ClipKind::Component { playback_start, .. } => {
-            *playback_start = round3(*playback_start + media_advance);
-        }
-        ClipKind::Image { .. } => {}
-    }
-}
-
-fn shift_speed_curve_keys(sc: &mut SpeedCurve, offset: f64) {
-    let mut shifted = Vec::new();
-    for mut k in sc.keys.drain(..) {
-        if k.t >= offset {
-            k.t = round3(k.t - offset);
-            shifted.push(k);
-        }
-    }
-    sc.keys = shifted;
 }
 
 fn merge_intervals(mut intervals: Vec<(f64, f64)>, gap: f64) -> Vec<(f64, f64)> {
@@ -4242,6 +4473,450 @@ mod tests {
                 &json!({ "start_sec": 9.0, "end_sec": 10.0 })
             )
             .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_freeze_frame_preserves_nonlinear_speed_curve_and_volume_envelope() {
+        let root = unique_project_dir("freeze-nonlinear-curves");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        let orig_curve = SpeedCurve {
+            version: 1,
+            reverse: false,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: 1.0,
+                    ease: "ease-in-out".to_string(),
+                },
+                SpeedKey {
+                    t: 4.0,
+                    rate: 3.0,
+                    ease: "linear".to_string(),
+                },
+            ],
+        };
+        let orig_vol = viva_timeline::VolumeEnvelope {
+            version: 1,
+            points: vec![
+                viva_timeline::VolumePoint { t: 0.0, gain: 0.2 },
+                viva_timeline::VolumePoint { t: 4.0, gain: 1.0 },
+            ],
+        };
+
+        // 1. Forward ease-in-out SpeedCurve + VolumeEnvelope split at t=1.5s
+        let mut doc = TimelineDocument::default_demo("Freeze Nonlinear Curve Test");
+        doc.width = 320;
+        doc.height = 180;
+        doc.fps = 15;
+        doc.transitions.clear();
+        doc.tracks = vec![Track {
+            id: "video-1".to_string(),
+            name: "Main Video".to_string(),
+            hidden: false,
+            muted: false,
+            locked: false,
+            duck_spans: vec![],
+            clips: vec![Clip {
+                id: "shot-ramp".to_string(),
+                label: Some("Ramp Shot".to_string()),
+                start: 0.0,
+                duration: 4.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: Some(orig_curve.clone()),
+                volume_envelope: Some(orig_vol.clone()),
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Video {
+                    src: "@project/media/ramp.mp4".to_string(),
+                    media_start: 1.0,
+                    muted: false,
+                },
+            }],
+        }];
+        doc.recompute_duration();
+        mcp.workspace
+            .write_active_timeline(&doc, "Setup ease-in-out ramp clip")
+            .unwrap();
+
+        let orig_consumed = orig_curve.consumed_source_duration(4.0);
+        let expected_left_consumed = orig_curve.consumed_source_duration(1.5);
+        let expected_source_t = 1.0 + expected_left_consumed;
+        // Confirm non-linear integral differs meaningfully from linear 1.0 + 1.5 = 2.5
+        assert!((expected_source_t - 2.5).abs() > 0.15);
+
+        let freeze = mcp
+            .call_tool(
+                "freeze_frame",
+                &json!({
+                    "clip_id": "shot-ramp",
+                    "time_sec": 1.5,
+                    "duration_sec": 1.0
+                }),
+            )
+            .expect("freeze_frame on ease-in-out clip should succeed");
+        assert_eq!(freeze["split_into"]["left_clip_id"], "shot-ramp");
+        assert_eq!(freeze["split_into"]["right_clip_id"], "shot-ramp-after");
+        assert!(
+            (freeze["source_time_sec"].as_f64().unwrap() - expected_source_t).abs() < 2e-3,
+            "Expected exact integrated source_time_sec={expected_source_t:.4}, got {}",
+            freeze["source_time_sec"]
+        );
+
+        let lint = mcp.call_tool("lint_and_validate", &json!({})).unwrap();
+        assert_eq!(lint["valid"], true, "lint diagnostics: {lint}");
+        assert_eq!(lint["error_count"], 0);
+
+        let updated = mcp.workspace.load_active_timeline().unwrap();
+        let v1 = &updated.tracks[0];
+        let left = v1.clips.iter().find(|c| c.id == "shot-ramp").unwrap();
+        let right = v1.clips.iter().find(|c| c.id == "shot-ramp-after").unwrap();
+        assert!((left.duration - 1.5).abs() < 1e-3);
+        assert!((right.duration - 2.5).abs() < 1e-3);
+
+        // Verify media_start on both pieces
+        let left_ms = clip_media_source(left).unwrap().1;
+        let right_ms = clip_media_source(right).unwrap().1;
+        assert!((left_ms - 1.0).abs() < 2e-3);
+        assert!(
+            (right_ms - expected_source_t).abs() < 2e-3,
+            "Expected right media_start={expected_source_t:.4}, got {right_ms:.4}"
+        );
+
+        // Verify conserved source duration across left + right SpeedCurves
+        let left_sc = left.speed_curve.as_ref().expect("left keeps speed_curve");
+        let right_sc = right.speed_curve.as_ref().expect("right keeps speed_curve");
+        let left_consumed = left_sc.consumed_source_duration(left.duration);
+        let right_consumed = right_sc.consumed_source_duration(right.duration);
+        assert!(
+            (left_consumed - expected_left_consumed).abs() < 1e-3,
+            "left consumed mismatch: {left_consumed} vs {expected_left_consumed}"
+        );
+        assert!(
+            ((left_consumed + right_consumed) - orig_consumed).abs() < 1e-3,
+            "total source duration must be conserved: left={left_consumed} + right={right_consumed} vs orig={orig_consumed}"
+        );
+
+        // Verify VolumeEnvelope preserved & continuous at split boundary (0.2 + 0.8 * 1.5/4.0 = 0.5)
+        let left_ve = left
+            .volume_envelope
+            .as_ref()
+            .expect("left keeps volume_envelope");
+        let right_ve = right
+            .volume_envelope
+            .as_ref()
+            .expect("right keeps volume_envelope");
+        assert!((left_ve.points.first().unwrap().gain - 0.2).abs() < 1e-3);
+        assert!((left_ve.points.last().unwrap().gain - 0.5).abs() < 1e-3);
+        assert!((right_ve.points.first().unwrap().gain - 0.5).abs() < 1e-3);
+        assert!((right_ve.points.last().unwrap().gain - 1.0).abs() < 1e-3);
+
+        // 2. Reverse ease-in-out SpeedCurve split at t=1.5s
+        let mut rev_curve = orig_curve.clone();
+        rev_curve.reverse = true;
+        doc.tracks[0].clips[0].speed_curve = Some(rev_curve.clone());
+        mcp.workspace
+            .write_active_timeline(&doc, "Setup reversed ease-in-out ramp clip")
+            .unwrap();
+
+        let rev_freeze = mcp
+            .call_tool(
+                "freeze_frame",
+                &json!({
+                    "clip_id": "shot-ramp",
+                    "time_sec": 1.5,
+                    "duration_sec": 1.0
+                }),
+            )
+            .expect("freeze_frame on reversed ease-in-out clip should succeed");
+        let expected_rev_source_t = 1.0 + (orig_consumed - expected_left_consumed);
+        assert!(
+            (rev_freeze["source_time_sec"].as_f64().unwrap() - expected_rev_source_t).abs() < 2e-3,
+            "Expected reversed source_time_sec={expected_rev_source_t:.4}, got {}",
+            rev_freeze["source_time_sec"]
+        );
+
+        let rev_doc = mcp.workspace.load_active_timeline().unwrap();
+        let rev_left = rev_doc.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.id == "shot-ramp")
+            .unwrap();
+        let rev_right = rev_doc.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.id == "shot-ramp-after")
+            .unwrap();
+        let rev_left_ms = clip_media_source(rev_left).unwrap().1;
+        let rev_right_ms = clip_media_source(rev_right).unwrap().1;
+        assert!(
+            (rev_left_ms - expected_rev_source_t).abs() < 2e-3,
+            "Reversed left media_start should equal {expected_rev_source_t:.4}, got {rev_left_ms:.4}"
+        );
+        assert!(
+            (rev_right_ms - 1.0).abs() < 2e-3,
+            "Reversed right media_start should remain 1.0, got {rev_right_ms:.4}"
+        );
+        let rev_l_sc = rev_left.speed_curve.as_ref().unwrap();
+        let rev_r_sc = rev_right.speed_curve.as_ref().unwrap();
+        assert!(rev_l_sc.reverse && rev_r_sc.reverse);
+        let rev_total = rev_l_sc.consumed_source_duration(rev_left.duration)
+            + rev_r_sc.consumed_source_duration(rev_right.duration);
+        assert!(
+            (rev_total - orig_consumed).abs() < 1e-3,
+            "Reversed total source duration must be conserved: {rev_total} vs {orig_consumed}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_word_anchor_end_spans_and_cut_ranges_curve_preservation() {
+        let root = unique_project_dir("word-end-anchors-and-cut-ranges");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        mcp.media_map.assets.insert(
+            "talk-01".to_string(),
+            MediaAssetEntry {
+                asset_id: "talk-01".to_string(),
+                display_name: "talk-01.mp4".to_string(),
+                media_path: "@project/media/talk-01.mp4".to_string(),
+                duration_sec: 8.0,
+                width: Some(320),
+                height: Some(180),
+                words: vec![
+                    viva_coreai::WordTimestamp {
+                        word_id: "w1".to_string(),
+                        text: "Intro".to_string(),
+                        start_sec: 0.0,
+                        end_sec: 0.4,
+                        confidence: 0.99,
+                    },
+                    viva_coreai::WordTimestamp {
+                        word_id: "w2".to_string(),
+                        text: "Hello".to_string(),
+                        start_sec: 1.0,
+                        end_sec: 1.6,
+                        confidence: 0.99,
+                    },
+                    viva_coreai::WordTimestamp {
+                        word_id: "w3".to_string(),
+                        text: "World".to_string(),
+                        start_sec: 2.0,
+                        end_sec: 2.9,
+                        confidence: 0.99,
+                    },
+                ],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        save_media_map(&root, &mcp.media_map).unwrap();
+
+        let ramp_curve = SpeedCurve {
+            version: 1,
+            reverse: false,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: 1.0,
+                    ease: "ease-in-out".to_string(),
+                },
+                SpeedKey {
+                    t: 4.0,
+                    rate: 1.5,
+                    ease: "linear".to_string(),
+                },
+            ],
+        };
+        let vol_env = viva_timeline::VolumeEnvelope {
+            version: 1,
+            points: vec![
+                viva_timeline::VolumePoint { t: 0.0, gain: 0.4 },
+                viva_timeline::VolumePoint { t: 4.0, gain: 0.8 },
+            ],
+        };
+
+        let doc = TimelineDocument {
+            id: "anchor-span-test".to_string(),
+            composition_id: "main".to_string(),
+            title: "Anchor Span Test".to_string(),
+            format_version: 2,
+            fps: 15,
+            width: 320,
+            height: 180,
+            duration: 4.0,
+            main_magnet_track_id: Some("video-1".to_string()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "captions".to_string(),
+                    name: "Captions".to_string(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "cap-span".to_string(),
+                        label: Some("Hello World".to_string()),
+                        start: 1.0,
+                        duration: 1.9,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: Some("asset:talk-01#w:w2".to_string()),
+                        anchor_end: Some("asset:talk-01#w:w3".to_string()),
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-caption/index.html".to_string(),
+                            backend: viva_timeline::ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([("text".to_string(), json!("Hello World"))]),
+                        },
+                    }],
+                },
+                Track {
+                    id: "video-1".to_string(),
+                    name: "Main Video".to_string(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "talk-v".to_string(),
+                        label: Some("Talk".to_string()),
+                        start: 0.0,
+                        duration: 4.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: Some(ramp_curve.clone()),
+                        volume_envelope: Some(vol_env.clone()),
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Video {
+                            src: "@project/media/talk-01.mp4".to_string(),
+                            media_start: 0.0,
+                            muted: false,
+                        },
+                    }],
+                },
+            ],
+        };
+        mcp.workspace
+            .write_active_timeline(&doc, "Setup word-end anchor timeline")
+            .unwrap();
+
+        // 1. Cut [0.0, 0.5] via cut_ranges -> preserves speed_curve & volume_envelope AND snaps
+        //    anchor_start to w2.start_sec and anchor_end to w3.end_sec (NOT w3.start_sec)!
+        let cut_res = mcp
+            .call_tool(
+                "apply_speech_edit",
+                &json!({
+                    "track_id": "video-1",
+                    "cut_ranges": [{ "start_sec": 0.0, "end_sec": 0.5 }],
+                    "apply_magnet": true
+                }),
+            )
+            .expect("apply_speech_edit cut_ranges should succeed");
+        assert!(cut_res["updated_anchors_count"].as_u64().unwrap() >= 1);
+
+        let after_cut = mcp.workspace.load_active_timeline().unwrap();
+        let vid = after_cut.tracks[1]
+            .clips
+            .iter()
+            .find(|c| c.id == "talk-v")
+            .unwrap();
+        let expected_ms = ramp_curve.consumed_source_duration(0.5);
+        assert!((clip_media_source(vid).unwrap().1 - expected_ms).abs() < 2e-3);
+        let sliced_sc = vid
+            .speed_curve
+            .as_ref()
+            .expect("cut_ranges keeps speed_curve");
+        let sliced_ve = vid
+            .volume_envelope
+            .as_ref()
+            .expect("cut_ranges keeps volume_envelope");
+        assert!((sliced_ve.points.first().unwrap().gain - 0.45).abs() < 1e-3);
+        assert!((sliced_ve.points.last().unwrap().gain - 0.8).abs() < 1e-3);
+
+        let cap = after_cut.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.id == "cap-span")
+            .unwrap();
+        let expected_w2_tl_start =
+            sliced_sc.local_time_for_source_offset(1.0 - expected_ms, vid.duration);
+        let expected_w3_tl_end =
+            sliced_sc.local_time_for_source_offset(2.9 - expected_ms, vid.duration);
+        let wrong_w3_tl_start =
+            sliced_sc.local_time_for_source_offset(2.0 - expected_ms, vid.duration);
+        assert!(
+            (cap.start - expected_w2_tl_start).abs() < 5e-3,
+            "anchor_start mismatch: got {}, expected {}",
+            cap.start,
+            expected_w2_tl_start
+        );
+        assert!(
+            (cap.end() - expected_w3_tl_end).abs() < 5e-3,
+            "anchor_end must snap to w3.end_sec ({expected_w3_tl_end}), not w3.start_sec ({wrong_w3_tl_start}), got {}",
+            cap.end()
+        );
+        assert!((cap.end() - wrong_w3_tl_start).abs() > 0.4);
+
+        // 2. Insert a 1.0s freeze frame at t=0.2s (before w2) -> caption shifts by +1.0s and keeps
+        //    anchor_end snapped to w3.end_sec!
+        let freeze_res = mcp
+            .call_tool(
+                "freeze_frame",
+                &json!({
+                    "clip_id": "talk-v",
+                    "time_sec": 0.2,
+                    "duration_sec": 1.0
+                }),
+            )
+            .expect("freeze_frame should succeed and reconcile word anchors");
+        assert!(freeze_res["updated_anchors_count"].as_u64().unwrap() >= 1);
+
+        let after_freeze = mcp.workspace.load_active_timeline().unwrap();
+        let cap_after_freeze = after_freeze.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.id == "cap-span")
+            .unwrap();
+        assert!(
+            (cap_after_freeze.start - (expected_w2_tl_start + 1.0)).abs() < 5e-3,
+            "Caption start should shift by +1.0s after freeze_frame: got {}, expected {}",
+            cap_after_freeze.start,
+            expected_w2_tl_start + 1.0
+        );
+        assert!(
+            (cap_after_freeze.end() - (expected_w3_tl_end + 1.0)).abs() < 5e-3,
+            "Caption end should remain snapped to w3.end_sec + 1.0s: got {}, expected {}",
+            cap_after_freeze.end(),
+            expected_w3_tl_end + 1.0
         );
 
         let _ = fs::remove_dir_all(&root);

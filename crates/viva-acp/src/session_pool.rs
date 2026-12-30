@@ -863,10 +863,12 @@ pub(crate) fn evaluate_permission_request(
         .and_then(Value::as_str)
         .map(String::from);
 
-    let is_read_only_kind = matches!(
-        tool_kind.to_ascii_lowercase().as_str(),
-        "read" | "search" | "think"
-    );
+    let is_command_exec = is_command_execution_request(params, tool_kind);
+    let is_read_only_kind = !is_command_exec
+        && matches!(
+            tool_kind.to_ascii_lowercase().as_str(),
+            "read" | "search" | "think"
+        );
 
     let find_outside_target = |read_only: bool| -> Option<String> {
         let candidate_paths = extract_permission_paths(params);
@@ -905,6 +907,15 @@ pub(crate) fn evaluate_permission_request(
                     false,
                     format!("Permission targeting outside project root denied: {escaped}"),
                 )
+            } else if is_command_exec {
+                match validate_workspace_execute_permission(params, project_root) {
+                    Ok(()) => (
+                        true,
+                        "Approved workspace-scoped execute command by AutoApproveWorkspace policy"
+                            .to_string(),
+                    ),
+                    Err(denial_reason) => (false, denial_reason),
+                }
             } else {
                 (true, "Approved by AutoApproveWorkspace policy".to_string())
             }
@@ -957,9 +968,331 @@ pub(crate) fn evaluate_permission_request(
     (reply, decision)
 }
 
+fn visit_permission_objects(params: &Value, mut f: impl FnMut(&Value)) {
+    if let Some(tc) = params.get("toolCall") {
+        f(tc);
+        if let Some(raw_input) = tc.get("rawInput") {
+            f(raw_input);
+            if let Some(raw_str) = raw_input.as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw_str)
+            {
+                f(&parsed);
+            }
+        }
+    }
+    f(params);
+    if let Some(raw_input) = params.get("rawInput") {
+        f(raw_input);
+        if let Some(raw_str) = raw_input.as_str()
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw_str)
+        {
+            f(&parsed);
+        }
+    }
+}
+
+fn is_execute_identifier(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "execute" | "bash" | "shell" | "terminal" | "run_command" | "cmd"
+    )
+}
+
+fn is_command_execution_request(params: &Value, tool_kind: &str) -> bool {
+    if is_execute_identifier(tool_kind) {
+        return true;
+    }
+    let mut detected = false;
+    visit_permission_objects(params, |obj| {
+        if detected {
+            return;
+        }
+        for key in ["kind", "name", "toolName", "tool_name", "tool", "title"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str)
+                && is_execute_identifier(val)
+            {
+                detected = true;
+                return;
+            }
+        }
+        if obj.get("command").is_some_and(|v| !v.is_null())
+            || obj.get("cmd").is_some_and(|v| !v.is_null())
+        {
+            detected = true;
+        }
+    });
+    detected
+}
+
+const FORBIDDEN_SHELL_PATTERNS: &[&str] = &[
+    "..", "~/", "$HOME", "${HOME}", ">", "<", "|", ";", "&", "`", "$(", "\n", "\r", "\0",
+];
+
+fn validate_workspace_execute_permission(
+    params: &Value,
+    project_root: &Path,
+) -> std::result::Result<(), String> {
+    let mut cwds: Vec<String> = Vec::new();
+    let mut cmd_strings: Vec<String> = Vec::new();
+    let mut cmd_argv: Vec<String> = Vec::new();
+    let mut arg_items: Vec<String> = Vec::new();
+    let mut parse_err: Option<String> = None;
+
+    visit_permission_objects(params, |obj| {
+        if parse_err.is_some() {
+            return;
+        }
+        for cwd_key in ["cwd", "directory", "working_directory", "workingDirectory"] {
+            if let Some(val) = obj.get(cwd_key)
+                && !val.is_null()
+            {
+                if let Some(s) = val.as_str() {
+                    if s.trim().is_empty() {
+                        parse_err = Some(
+                            "Execute permission denied in AutoApproveWorkspace: empty cwd"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    cwds.push(s.to_string());
+                } else {
+                    parse_err = Some(format!(
+                        "Execute permission denied in AutoApproveWorkspace: non-string '{cwd_key}'"
+                    ));
+                    return;
+                }
+            }
+        }
+
+        for cmd_key in ["command", "cmd"] {
+            if let Some(val) = obj.get(cmd_key)
+                && !val.is_null()
+            {
+                if let Some(s) = val.as_str() {
+                    cmd_strings.push(s.to_string());
+                } else if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            cmd_argv.push(s.to_string());
+                        } else {
+                            parse_err = Some(format!(
+                                "Execute permission denied in AutoApproveWorkspace: non-string element in '{cmd_key}'"
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    parse_err = Some(format!(
+                        "Execute permission denied in AutoApproveWorkspace: unsupported '{cmd_key}' value"
+                    ));
+                    return;
+                }
+            }
+        }
+
+        if let Some(args_val) = obj.get("args")
+            && !args_val.is_null()
+        {
+            if let Some(arr) = args_val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        arg_items.push(s.to_string());
+                    } else {
+                        parse_err = Some(
+                            "Execute permission denied in AutoApproveWorkspace: non-string element in 'args'"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+            } else if let Some(s) = args_val.as_str() {
+                cmd_strings.push(s.to_string());
+            } else {
+                parse_err = Some(
+                    "Execute permission denied in AutoApproveWorkspace: unsupported 'args' value"
+                        .to_string(),
+                );
+            }
+        }
+    });
+
+    if let Some(err) = parse_err {
+        return Err(err);
+    }
+
+    // 1. Require explicit `cwd` / `directory` / `working_directory` inside `project_root`.
+    if cwds.is_empty() {
+        return Err(
+            "Execute permission denied in AutoApproveWorkspace: missing explicit workspace cwd"
+                .to_string(),
+        );
+    }
+    for cwd in &cwds {
+        if resolve_sandboxed_write_path(project_root, cwd).is_err() {
+            return Err(format!(
+                "Execute permission denied in AutoApproveWorkspace: cwd outside project root: {cwd}"
+            ));
+        }
+    }
+
+    // 2. Require a non-empty command and deny shell escapes / redirection / chaining / outside paths.
+    let has_non_empty_command = cmd_strings
+        .iter()
+        .chain(cmd_argv.iter())
+        .any(|s| !s.trim().is_empty());
+    if !has_non_empty_command {
+        return Err("Execute permission denied in AutoApproveWorkspace: empty command".to_string());
+    }
+
+    for raw in cmd_strings
+        .iter()
+        .chain(cmd_argv.iter())
+        .chain(arg_items.iter())
+    {
+        for pat in FORBIDDEN_SHELL_PATTERNS {
+            if raw.contains(pat) {
+                return Err(format!(
+                    "Execute permission denied in AutoApproveWorkspace: forbidden shell token '{pat}'"
+                ));
+            }
+        }
+    }
+
+    for cmd_str in &cmd_strings {
+        for tok in split_command_tokens(cmd_str) {
+            validate_execute_token(project_root, &tok)?;
+        }
+    }
+
+    for raw_arg in cmd_argv.iter().chain(arg_items.iter()) {
+        validate_execute_token(project_root, raw_arg)?;
+        // If `raw_arg` is already a validated whole path (e.g. inside a workspace whose path
+        // contains spaces), do not split it on whitespace; otherwise also inspect sub-tokens
+        // so `args: ["-c", "cat /etc/passwd"]` cannot smuggle outside paths.
+        let is_validated_whole_path = raw_arg.starts_with('/')
+            || raw_arg.starts_with("@external/")
+            || raw_arg.starts_with("@project/")
+            || raw_arg.starts_with("file://");
+        if !is_validated_whole_path {
+            for tok in split_command_tokens(raw_arg) {
+                validate_execute_token(project_root, &tok)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn split_command_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn validate_execute_token(project_root: &Path, tok: &str) -> std::result::Result<(), String> {
+    for pat in FORBIDDEN_SHELL_PATTERNS {
+        if tok.contains(pat) {
+            return Err(format!(
+                "Execute permission denied in AutoApproveWorkspace: forbidden shell token '{pat}'"
+            ));
+        }
+    }
+
+    check_execute_path_candidate(project_root, tok)?;
+
+    if let Some((_, rhs)) = tok.split_once('=') {
+        let trimmed_rhs = rhs
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| rhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(rhs);
+        if !trimmed_rhs.is_empty() {
+            check_execute_path_candidate(project_root, trimmed_rhs)?;
+        }
+    }
+
+    if tok.starts_with('-')
+        && tok.len() > 2
+        && tok.as_bytes()[1].is_ascii_alphabetic()
+        && tok.as_bytes()[2] == b'/'
+    {
+        check_execute_path_candidate(project_root, &tok[2..])?;
+    }
+
+    Ok(())
+}
+
+fn check_execute_path_candidate(
+    project_root: &Path,
+    cand: &str,
+) -> std::result::Result<(), String> {
+    if cand.is_empty() {
+        return Ok(());
+    }
+    if cand == "~" || cand.starts_with('~') {
+        return Err(format!(
+            "Execute permission denied in AutoApproveWorkspace: home directory path '{cand}'"
+        ));
+    }
+    let is_explicit_path_ref = cand.starts_with('/')
+        || cand.starts_with("@external/")
+        || cand.starts_with("@project/")
+        || cand.starts_with("file://");
+    if is_explicit_path_ref || project_root.exists() {
+        resolve_sandboxed_read_path(project_root, cand).map_err(|_| {
+            format!(
+                "Execute permission denied in AutoApproveWorkspace: path outside project root: {cand}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn extract_permission_paths(params: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    let mut collect_from_obj = |obj: &Value| {
+    visit_permission_objects(params, |obj| {
         out.extend(
             extract_locations(obj)
                 .into_iter()
@@ -976,6 +1309,8 @@ fn extract_permission_paths(params: &Value) -> Vec<String> {
             "destPath",
             "cwd",
             "directory",
+            "working_directory",
+            "workingDirectory",
         ] {
             if let Some(p) = obj.get(key).and_then(Value::as_str)
                 && !p.trim().is_empty()
@@ -994,20 +1329,7 @@ fn extract_permission_paths(params: &Value) -> Vec<String> {
                 }
             }
         }
-    };
-
-    if let Some(tc) = params.get("toolCall") {
-        collect_from_obj(tc);
-        if let Some(raw_input) = tc.get("rawInput") {
-            collect_from_obj(raw_input);
-            if let Some(raw_str) = raw_input.as_str()
-                && let Ok(parsed) = serde_json::from_str::<Value>(raw_str)
-            {
-                collect_from_obj(&parsed);
-            }
-        }
-    }
-    collect_from_obj(params);
+    });
     out
 }
 
@@ -2520,6 +2842,307 @@ for raw in sys.stdin:
         );
 
         session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_auto_approve_workspace_hardens_execute_permission_requests() {
+        let base = unique_temp_dir("perm-execute-harden");
+        let workspace = base.join("nested").join("project");
+        let external_dir = base.join("external_media");
+        std::fs::create_dir_all(workspace.join("outputs")).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::write(workspace.join("outputs/clip.txt"), "inside-workspace").unwrap();
+
+        let outside_secret = base.join("outside_secret.txt");
+        std::fs::write(&outside_secret, "top-secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, workspace.join("escape_link.txt")).unwrap();
+
+        let authorized_ext = external_dir.join("imported_asset.txt");
+        std::fs::write(&authorized_ext, "authorized-ext").unwrap();
+        let canon_auth = std::fs::canonicalize(&authorized_ext).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_auth
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let mut media_map = viva_coreai::MediaMap::default();
+        media_map.assets.insert(
+            "ext-read".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "ext-read".to_string(),
+                display_name: "imported_asset.txt".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 1.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: std::collections::HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&workspace, &media_map).unwrap();
+
+        let std_options = json!([
+            { "optionId": "allow_once", "kind": "allow_once", "name": "Allow" },
+            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+        ]);
+        let ws_str = workspace.to_string_lossy().to_string();
+
+        // 1. Pathless `toolCall.kind == "execute"` (`{ "command": "whoami" }` without `cwd`) -> DENIED
+        let (reply_no_cwd, dec_no_cwd) = evaluate_permission_request(
+            &json!(1),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-exec-no-cwd",
+                    "title": "Run whoami",
+                    "kind": "execute",
+                    "rawInput": { "command": "whoami" }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(
+            !dec_no_cwd.approved,
+            "Pathless execute without cwd must be denied"
+        );
+        assert_eq!(reply_no_cwd["result"]["outcome"]["optionId"], "reject_once");
+
+        // 2. Execute with outside cwd (`/tmp`, `..`) or empty command -> DENIED
+        for (label, raw_input) in [
+            ("outside_cwd_tmp", json!({ "command": "ls", "cwd": "/tmp" })),
+            ("outside_cwd_rel", json!({ "command": "ls", "cwd": ".." })),
+            ("empty_cmd", json!({ "command": "   ", "cwd": ws_str })),
+            ("missing_cmd", json!({ "cwd": ws_str })),
+        ] {
+            let (reply, dec) = evaluate_permission_request(
+                &json!(2),
+                &json!({
+                    "toolCall": {
+                        "toolCallId": format!("tc-{label}"),
+                        "title": label,
+                        "kind": "execute",
+                        "rawInput": raw_input
+                    },
+                    "options": std_options
+                }),
+                &workspace,
+                PermissionMode::AutoApproveWorkspace,
+            );
+            assert!(
+                !dec.approved,
+                "Case '{label}' must be denied in AutoApproveWorkspace"
+            );
+            assert_eq!(reply["result"]["outcome"]["optionId"], "reject_once");
+        }
+
+        // 3. Execute with workspace cwd but traversal, redirection, chaining, subshell, or outside paths -> DENIED
+        let dangerous_commands = [
+            "cat ../../secret",
+            "echo pwn > /tmp/pwn",
+            "cat < /etc/hosts",
+            "ls outputs | head",
+            "ls outputs; whoami",
+            "ls outputs && whoami",
+            "echo `whoami`",
+            "echo $(whoami)",
+            "cat ~/secret.txt",
+            "echo $HOME",
+            "ls outputs\nwhoami",
+            "ls outputs\rwhoami",
+            "cat /etc/passwd",
+            "cat '/etc/passwd'",
+            "dd if=/etc/passwd",
+        ];
+        for (idx, cmd) in dangerous_commands.iter().enumerate() {
+            let (reply, dec) = evaluate_permission_request(
+                &json!(10 + idx),
+                &json!({
+                    "toolCall": {
+                        "toolCallId": format!("tc-danger-{idx}"),
+                        "title": "Dangerous shell command",
+                        "kind": "execute",
+                        "rawInput": { "command": cmd, "cwd": ws_str }
+                    },
+                    "options": std_options
+                }),
+                &workspace,
+                PermissionMode::AutoApproveWorkspace,
+            );
+            assert!(
+                !dec.approved,
+                "Dangerous execute command '{cmd}' must be denied"
+            );
+            assert_eq!(reply["result"]["outcome"]["optionId"], "reject_once");
+        }
+
+        // Args smuggling & symlink escape inside workspace -> DENIED
+        let (reply_args_smuggle, dec_args_smuggle) = evaluate_permission_request(
+            &json!(40),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-args-smuggle",
+                    "kind": "execute",
+                    "rawInput": {
+                        "command": "sh",
+                        "args": ["-c", "cat /etc/passwd"],
+                        "cwd": ws_str
+                    }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(!dec_args_smuggle.approved);
+        assert_eq!(
+            reply_args_smuggle["result"]["outcome"]["optionId"],
+            "reject_once"
+        );
+
+        #[cfg(unix)]
+        {
+            let (reply_sym, dec_sym) = evaluate_permission_request(
+                &json!(41),
+                &json!({
+                    "toolCall": {
+                        "toolCallId": "tc-exec-sym",
+                        "kind": "execute",
+                        "rawInput": { "command": "cat escape_link.txt", "cwd": ws_str }
+                    },
+                    "options": std_options
+                }),
+                &workspace,
+                PermissionMode::AutoApproveWorkspace,
+            );
+            assert!(
+                !dec_sym.approved,
+                "Execute referencing symlink pointing outside workspace must be denied"
+            );
+            assert_eq!(reply_sym["result"]["outcome"]["optionId"], "reject_once");
+        }
+
+        // 4. Disguised command execution (`kind: "other"` or `kind: "read"` with `command`, or `name: "bash"`) -> DENIED
+        for (idx, tc) in [
+            json!({
+                "toolCallId": "tc-disguise-other",
+                "kind": "other",
+                "rawInput": { "command": "cat /etc/passwd" }
+            }),
+            json!({
+                "toolCallId": "tc-disguise-read",
+                "kind": "read",
+                "rawInput": { "command": "cat /etc/passwd", "cwd": ws_str }
+            }),
+            json!({
+                "toolCallId": "tc-disguise-bash-name",
+                "name": "bash",
+                "kind": "other",
+                "rawInput": { "cmd": "whoami" }
+            }),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for mode in [
+                PermissionMode::AutoApproveWorkspace,
+                PermissionMode::ReadOnly,
+            ] {
+                let (reply, dec) = evaluate_permission_request(
+                    &json!(50 + idx),
+                    &json!({ "toolCall": tc, "options": std_options }),
+                    &workspace,
+                    mode,
+                );
+                assert!(
+                    !dec.approved,
+                    "Disguised execute request #{idx} must be denied in {mode:?}"
+                );
+                assert_eq!(reply["result"]["outcome"]["optionId"], "reject_once");
+            }
+        }
+
+        // 5. Safe workspace-scoped execute with explicit in-workspace cwd and clean relative args -> APPROVED
+        let (reply_safe, dec_safe) = evaluate_permission_request(
+            &json!(60),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-exec-safe",
+                    "title": "List workspace outputs",
+                    "kind": "execute",
+                    "rawInput": {
+                        "command": "ls",
+                        "args": ["-la", "outputs"],
+                        "cwd": ws_str
+                    }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(
+            dec_safe.approved,
+            "Safe workspace-scoped execute must be approved: {}",
+            dec_safe.reason
+        );
+        assert_eq!(reply_safe["result"]["outcome"]["optionId"], "allow_once");
+
+        // Same safe execute must still be DENIED in ReadOnly mode
+        let (reply_ro, dec_ro) = evaluate_permission_request(
+            &json!(61),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-exec-ro",
+                    "kind": "execute",
+                    "rawInput": {
+                        "command": "ls",
+                        "args": ["-la", "outputs"],
+                        "working_directory": "."
+                    }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::ReadOnly,
+        );
+        assert!(!dec_ro.approved);
+        assert_eq!(reply_ro["result"]["outcome"]["optionId"], "reject_once");
+
+        // Safe execute referencing in-workspace absolute path & authorized @external read asset -> APPROVED
+        let inside_abs = workspace
+            .join("outputs/clip.txt")
+            .to_string_lossy()
+            .to_string();
+        let (reply_abs_ok, dec_abs_ok) = evaluate_permission_request(
+            &json!(62),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-exec-abs-ok",
+                    "kind": "execute",
+                    "rawInput": {
+                        "command": "wc",
+                        "args": ["-l", inside_abs, canon_auth.to_string_lossy()],
+                        "working_directory": "."
+                    }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(
+            dec_abs_ok.approved,
+            "Execute with in-workspace absolute path + authorized @external read asset should be approved: {}",
+            dec_abs_ok.reason
+        );
+        assert_eq!(reply_abs_ok["result"]["outcome"]["optionId"], "allow_once");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
