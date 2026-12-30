@@ -1,13 +1,12 @@
 //! Empty / new-project canvas state: drop-media zone + slot for `chat`'s large composer.
 
 use gpui::{
-    Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, Window, div, px,
+    ClickEvent, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, Window, div, px,
 };
-use gpui_component::Icon;
-use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
+use crate::ui::components::{Button, ButtonVariant, Icon, IconName, IconSize};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::workbench::VivaWorkbench;
 
@@ -75,7 +74,6 @@ impl VivaWorkbench {
         let theme = cx.viva_theme().clone();
         let accent = theme.colors.accent;
         let accent_muted = theme.colors.accent_muted;
-        let focus_color = theme.colors.border.focus;
         let composer_el = self.render_empty_composer(window, cx);
 
         div()
@@ -143,8 +141,8 @@ impl VivaWorkbench {
                             .gap(theme.spacing.sm)
                             .child(
                                 Icon::new(IconName::CloudUpload)
-                                    .size(theme.icons.lg)
-                                    .text_color(theme.colors.text.secondary),
+                                    .size(IconSize::Lg)
+                                    .color(theme.colors.text.secondary),
                             )
                             .child(
                                 div()
@@ -155,36 +153,14 @@ impl VivaWorkbench {
                                     )),
                             )
                             .child(
-                                div()
-                                    .id("shell-empty-import-btn")
-                                    .mt(theme.spacing.xs)
-                                    .px(theme.spacing.md)
-                                    .py(theme.spacing.sm)
-                                    .rounded(theme.radii.md)
-                                    .cursor_pointer()
-                                    .bg(theme.colors.accent)
-                                    .hover(|s| s.bg(theme.colors.accent_hover))
-                                    .focus_visible(move |s| s.border_color(focus_color))
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme.spacing.xs)
-                                    .text_size(theme.typography.label)
-                                    .text_color(theme.colors.text.on_accent)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                            this.trigger_local_media_import(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::FolderOpen)
-                                            .size(theme.icons.sm)
-                                            .text_color(theme.colors.text.on_accent),
-                                    )
-                                    .child(SharedString::from(
-                                        t!("shell.empty.import_button").into_owned(),
-                                    )),
+                                Button::new("shell-empty-import-btn")
+                                    .md()
+                                    .variant(ButtonVariant::Primary)
+                                    .icon(IconName::FolderOpen)
+                                    .label(t!("shell.empty.import_button").into_owned())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.trigger_local_media_import(cx);
+                                    })),
                             ),
                     ),
             )

@@ -43,8 +43,17 @@ shell:
       en: "Switch appearance"
       zh-CN: "切换外观"
     toggle_locale:
-      en: "EN / 中文"
-      zh-CN: "EN / 中文"
+      en: "Switch language"
+      zh-CN: "切换语言"
+    undo_tooltip:
+      en: "Undo (⌘Z)"
+      zh-CN: "撤销 (⌘Z)"
+    redo_tooltip:
+      en: "Redo (⌘⇧Z)"
+      zh-CN: "重做 (⌘⇧Z)"
+    commands_tooltip:
+      en: "Command palette (⌘K)"
+      zh-CN: "命令面板 (⌘K)"
   rail:
     assets:
       en: "Assets"
@@ -58,6 +67,12 @@ shell:
     toggle_bottom:
       en: "Timeline"
       zh-CN: "时间线"
+    toggle_bottom_show:
+      en: "Show timeline"
+      zh-CN: "展开时间线"
+    toggle_bottom_hide:
+      en: "Hide timeline"
+      zh-CN: "收起时间线"
     close_drawer:
       en: "Close drawer"
       zh-CN: "收起侧栏"
@@ -244,3 +259,42 @@ shell:
     sequence_create_failed:
       en: "Failed to create sequence: %{error}"
       zh-CN: "创建序列失败：%{error}"
+    sequence_portrait_name:
+      en: "Vertical 9:16 #%{idx}"
+      zh-CN: "竖屏序列 9:16 #%{idx}"
+    sequence_landscape_name:
+      en: "Landscape 16:9 #%{idx}"
+      zh-CN: "横屏序列 16:9 #%{idx}"
+    effect_added:
+      en: "Added effect %{effect} to '%{clip}'"
+      zh-CN: "已为片段「%{clip}」添加特效 %{effect}"
+    lut_changed:
+      en: "Changed Color LUT to %{preset}"
+      zh-CN: "已切换调色 LUT 为 %{preset}"
+    export_log:
+      en: "Exported %{format} -> %{path}"
+      zh-CN: "导出 %{format} -> %{path}"
+    ai_done_with_asset:
+      en: "AI task [%{model}] complete · saved to %{asset}"
+      zh-CN: "AI 任务 [%{model}] 完成 · 已写入素材「%{asset}」"
+    ai_log:
+      en: "AI %{model}: %{summary}"
+      zh-CN: "AI %{model}：%{summary}"
+    ai_log_with_asset:
+      en: "AI %{model} -> %{asset}: %{summary}"
+      zh-CN: "AI %{model} -> %{asset}：%{summary}"
+    init_ready:
+      en: "Ready: %{effects} effects + %{models} built-in AI models (%{device})"
+      zh-CN: "就绪：已加载 %{effects} 个特效 + %{models} 个原生 AI 模型（%{device}）"
+    init_timeline_path:
+      en: "Timeline source: %{path}"
+      zh-CN: "时间线文件：%{path}"
+    init_no_agent:
+      en: "No external AI assistant found on PATH"
+      zh-CN: "未在本机 PATH 检测到外部 AI 助手"
+    init_agents_found:
+      en: "Found %{count} assistant(s) (active: %{name})"
+      zh-CN: "已发现 %{count} 个 AI 助手（当前：%{name}）"
+    init_cli_ready:
+      en: "Viva CLI ready: %{path}"
+      zh-CN: "Viva CLI 就绪：%{path}"

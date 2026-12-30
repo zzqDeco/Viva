@@ -1128,27 +1128,41 @@ impl VivaWorkbench {
         );
         let preview_image = rgba_frame_to_gpui_image(&first_frame);
 
+        let device_name = hardware
+            .as_ref()
+            .map(|h| h.metal_device.as_str())
+            .unwrap_or("Apple Silicon");
+        let timeline_path = workspace.active_timeline_path().display().to_string();
         let mut initial_notes = vec![
-            format!(
-                "就绪：已加载 328 个 AE 级特效 + 46 个 Apple 原生 CoreAI 模型（{}）",
-                hardware
-                    .as_ref()
-                    .map(|h| h.metal_device.as_str())
-                    .unwrap_or("Apple Silicon")
-            ),
-            format!("时间线源码：{}", workspace.active_timeline_path().display()),
+            t!(
+                "shell.status.init_ready",
+                effects = ALL_328_EFFECT_IDS.len(),
+                models = ALL_46_MODEL_IDS.len(),
+                device = device_name
+            )
+            .into_owned(),
+            t!(
+                "shell.status.init_timeline_path",
+                path = timeline_path.as_str()
+            )
+            .into_owned(),
         ];
         if acp_agents.is_empty() {
-            initial_notes.push("未在本机 PATH 检测到外部 ACP Agent".to_string());
+            initial_notes.push(t!("shell.status.init_no_agent").into_owned());
         } else {
-            initial_notes.push(format!(
-                "已发现 {} 个标准 ACP Agent（当前选中：{}）",
-                acp_agents.len(),
-                acp_agents[0].display_name
-            ));
+            initial_notes.push(
+                t!(
+                    "shell.status.init_agents_found",
+                    count = acp_agents.len(),
+                    name = acp_agents[0].display_name.as_str()
+                )
+                .into_owned(),
+            );
         }
         if let Some(ref cli) = resolved_viva_cli {
-            initial_notes.push(format!("Viva MCP CLI 就绪：{}", cli.display()));
+            let cli_str = cli.display().to_string();
+            initial_notes
+                .push(t!("shell.status.init_cli_ready", path = cli_str.as_str()).into_owned());
         }
 
         let media_map = load_media_map(&workspace.root);
@@ -1199,7 +1213,7 @@ impl VivaWorkbench {
             preview_image,
             pending_old_image: None,
             last_qa: None,
-            status_banner: t!("shell.footer.ready_hint").into_owned(),
+            status_banner: String::new(),
             background_job_busy: false,
             active_coreai_model: None,
             acp_agents,
@@ -1351,12 +1365,22 @@ impl VivaWorkbench {
                     &self.media_map,
                 );
                 self.status_banner = format!(
-                    "{err_count} Errors · 已保存快照 {} · {}",
-                    rev.revision_id, msg
+                    "{} · {}",
+                    if err_count == 1 {
+                        t!("shell.footer.errors_one", count = err_count)
+                    } else {
+                        t!("shell.footer.errors_other", count = err_count)
+                    },
+                    t!(
+                        "shell.status.saved_revision",
+                        rev = rev.revision_id.as_str(),
+                        message = msg
+                    )
                 );
             }
             Err(e) => {
-                self.status_banner = format!("保存失败: {e}");
+                self.status_banner =
+                    t!("shell.status.save_failed", error = e.to_string()).into_owned();
             }
         }
         self.refresh_preview();
@@ -1765,20 +1789,27 @@ impl VivaWorkbench {
                             .ok()
                             .and_then(|r| r.len().checked_sub(1));
                         self.last_param_edit = None;
-                        self.status_banner = format!(
-                            "已切换序列: {} ({}×{} @ {}fps)",
-                            self.doc.title, self.doc.width, self.doc.height, self.doc.fps
-                        );
+                        self.status_banner = t!(
+                            "shell.status.switched_sequence",
+                            title = self.doc.title.as_str(),
+                            w = self.doc.width,
+                            h = self.doc.height,
+                            fps = self.doc.fps
+                        )
+                        .into_owned();
                         self.refresh_preview();
                         self.refresh_missing_waveforms(cx);
                     }
                     Err(e) => {
-                        self.status_banner = format!("加载序列时间线失败: {e}");
+                        self.status_banner =
+                            t!("shell.status.sequence_load_failed", error = e.to_string())
+                                .into_owned();
                     }
                 }
             }
             Err(e) => {
-                self.status_banner = format!("切换序列失败: {e}");
+                self.status_banner =
+                    t!("shell.status.sequence_switch_failed", error = e.to_string()).into_owned();
             }
         }
         cx.notify();
@@ -1801,9 +1832,17 @@ impl VivaWorkbench {
             idx += 1;
         };
         let (width, height, name) = if portrait_9_16 {
-            (1080, 1920, format!("竖屏序列 9:16 #{idx}"))
+            (
+                1080,
+                1920,
+                t!("shell.status.sequence_portrait_name", idx = idx).into_owned(),
+            )
         } else {
-            (1920, 1080, format!("横屏序列 16:9 #{idx}"))
+            (
+                1920,
+                1080,
+                t!("shell.status.sequence_landscape_name", idx = idx).into_owned(),
+            )
         };
 
         match self.workspace.manage_sequences(SequenceAction::Create {
@@ -1833,13 +1872,20 @@ impl VivaWorkbench {
                         .ok()
                         .and_then(|r| r.len().checked_sub(1));
                     self.last_param_edit = None;
-                    self.status_banner = format!("已新建并切换序列: {name} ({width}×{height})");
+                    self.status_banner = t!(
+                        "shell.status.sequence_created",
+                        name = name.as_str(),
+                        w = width,
+                        h = height
+                    )
+                    .into_owned();
                     self.refresh_preview();
                     self.refresh_missing_waveforms(cx);
                 }
             }
             Err(e) => {
-                self.status_banner = format!("创建新序列失败: {e}");
+                self.status_banner =
+                    t!("shell.status.sequence_create_failed", error = e.to_string()).into_owned();
             }
         }
         cx.notify();
@@ -1848,23 +1894,33 @@ impl VivaWorkbench {
     pub(crate) fn split_selected_at_playhead(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
         let Some(ref target_id) = self.selected_clip_id.clone() else {
-            self.status_banner = "请先在时间线上点击选择一个片段".into();
+            self.status_banner = t!("shell.status.select_clip_first").into_owned();
             cx.notify();
             return;
         };
         let t = self.playhead_sec;
         match split_clip_in_doc(&mut self.doc, target_id, t) {
             SplitClipOutcome::Split { .. } => {
-                self.commit_doc(&format!("在 {:.2}s 分割片段 {}", t, target_id));
+                let time_str = format!("{t:.2}");
+                self.commit_doc(
+                    &t!(
+                        "shell.status.split_done",
+                        clip = target_id.as_str(),
+                        time = time_str.as_str()
+                    )
+                    .into_owned(),
+                );
             }
             SplitClipOutcome::TrackLocked(track_name) => {
-                self.status_banner = format!("轨道 '{}' 已锁定，无法分割片段", track_name);
+                self.status_banner =
+                    t!("shell.status.track_locked", name = track_name.as_str()).into_owned();
             }
             SplitClipOutcome::OutOfRange | SplitClipOutcome::NotFound => {
-                self.status_banner = format!(
-                    "播放头 ({:.2}s) 不在选中片段 '{}' 内部可分割区间",
-                    t, target_id
-                );
+                self.status_banner = t!(
+                    "shell.status.playhead_outside_clip",
+                    clip = target_id.as_str()
+                )
+                .into_owned();
             }
         }
         cx.notify();
@@ -1879,7 +1935,8 @@ impl VivaWorkbench {
         for track in &mut self.doc.tracks {
             if track.clips.iter().any(|c| &c.id == target_id) {
                 if track.locked {
-                    self.status_banner = format!("轨道 '{}' 已锁定，无法删除片段", track.name);
+                    self.status_banner =
+                        t!("shell.status.track_locked", name = track.name.as_str()).into_owned();
                     cx.notify();
                     return;
                 }
@@ -1897,14 +1954,16 @@ impl VivaWorkbench {
             self.doc.apply_main_track_magnet();
             self.selected_clip_id = None;
             self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-            self.commit_doc(&format!("波纹删除片段 {target_id}"));
+            self.commit_doc(
+                &t!("shell.status.delete_done", clip = target_id.as_str()).into_owned(),
+            );
             cx.notify();
         }
     }
 
     pub(crate) fn apply_effect_to_selected(&mut self, effect_id: &str, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
-            self.status_banner = "请先在下方时间线点击选择一个片段后再添加特效".into();
+            self.status_banner = t!("shell.status.select_clip_first").into_owned();
             cx.notify();
             return;
         };
@@ -1920,7 +1979,8 @@ impl VivaWorkbench {
         for track in &mut self.doc.tracks {
             if let Some(clip) = track.clips.iter_mut().find(|c| &c.id == clip_id) {
                 if track.locked {
-                    self.status_banner = format!("轨道 '{}' 已锁定，无法添加特效", track.name);
+                    self.status_banner =
+                        t!("shell.status.track_locked", name = track.name.as_str()).into_owned();
                     cx.notify();
                     return;
                 }
@@ -1935,7 +1995,14 @@ impl VivaWorkbench {
             }
         }
         if attached {
-            self.commit_doc(&format!("为 {clip_id} 添加特效 {effect_id}"));
+            self.commit_doc(
+                &t!(
+                    "shell.status.effect_added",
+                    clip = clip_id.as_str(),
+                    effect = effect_id
+                )
+                .into_owned(),
+            );
             cx.notify();
         }
     }
@@ -1948,7 +2015,8 @@ impl VivaWorkbench {
         for track in &mut self.doc.tracks {
             if let Some(clip) = track.clips.iter_mut().find(|c| &c.id == clip_id) {
                 if track.locked {
-                    self.status_banner = format!("轨道 '{}' 已锁定，无法切换 LUT", track.name);
+                    self.status_banner =
+                        t!("shell.status.track_locked", name = track.name.as_str()).into_owned();
                     cx.notify();
                     return;
                 }
@@ -1973,7 +2041,7 @@ impl VivaWorkbench {
             }
         }
         if applied {
-            self.commit_doc(&format!("切换相机 Log LUT 为 {preset}"));
+            self.commit_doc(&t!("shell.status.lut_changed", preset = preset).into_owned());
             cx.notify();
         }
     }
@@ -1993,20 +2061,22 @@ impl VivaWorkbench {
                     self.media_map = load_media_map(&self.workspace.root);
                 }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-                self.status_banner = format!(
-                    "已撤销至快照 {}/{total} · {} ({})",
-                    idx + 1,
-                    rev.revision_id,
-                    rev.message
-                );
+                self.status_banner = t!(
+                    "shell.status.undone",
+                    idx = idx + 1,
+                    total = total,
+                    rev = rev.revision_id.as_str()
+                )
+                .into_owned();
                 self.refresh_preview();
                 self.refresh_missing_waveforms(cx);
             }
             Ok(None) => {
-                self.status_banner = "当前已是初始版本快照，无可继续撤销".into();
+                self.status_banner = t!("shell.status.undo_at_start").into_owned();
             }
             Err(e) => {
-                self.status_banner = format!("撤销失败: {e}");
+                self.status_banner =
+                    t!("shell.status.undo_failed", error = e.to_string()).into_owned();
             }
         }
         cx.notify();
@@ -2027,20 +2097,22 @@ impl VivaWorkbench {
                     self.media_map = load_media_map(&self.workspace.root);
                 }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-                self.status_banner = format!(
-                    "已重做至快照 {}/{total} · {} ({})",
-                    idx + 1,
-                    rev.revision_id,
-                    rev.message
-                );
+                self.status_banner = t!(
+                    "shell.status.redone",
+                    idx = idx + 1,
+                    total = total,
+                    rev = rev.revision_id.as_str()
+                )
+                .into_owned();
                 self.refresh_preview();
                 self.refresh_missing_waveforms(cx);
             }
             Ok(None) => {
-                self.status_banner = "当前已是最新版本快照，无可重做操作".into();
+                self.status_banner = t!("shell.status.redo_at_latest").into_owned();
             }
             Err(e) => {
-                self.status_banner = format!("重做失败: {e}");
+                self.status_banner =
+                    t!("shell.status.redo_failed", error = e.to_string()).into_owned();
             }
         }
         cx.notify();
@@ -2073,15 +2145,22 @@ impl VivaWorkbench {
                 view.background_job_busy = false;
                 match outcome {
                     Ok(out) => {
-                        view.status_banner = format!("导出成功: {}", out.output_path.display());
-                        view.chat.push_system(format!(
-                            "导出 {:?} -> {}",
-                            out.format,
-                            out.output_path.display()
-                        ));
+                        let out_path_str = out.output_path.display().to_string();
+                        let fmt_str = format!("{:?}", out.format);
+                        view.status_banner =
+                            t!("shell.status.exported", path = out_path_str.as_str()).into_owned();
+                        view.chat.push_system(
+                            t!(
+                                "shell.status.export_log",
+                                format = fmt_str.as_str(),
+                                path = out_path_str.as_str()
+                            )
+                            .into_owned(),
+                        );
                     }
                     Err(e) => {
-                        let msg = format!("导出失败: {e}");
+                        let msg =
+                            t!("shell.status.export_failed", error = e.to_string()).into_owned();
                         view.status_banner = msg.clone();
                         view.chat.push_system(msg);
                     }
@@ -2116,13 +2195,18 @@ impl VivaWorkbench {
 
             let _ = this.update(cx, |view, cx| {
                 view.background_job_busy = false;
-                view.status_banner = format!(
-                    "QA Review: {} (抽样 {} 帧, 平均亮度 {:.1}, 告警 {} 项)",
-                    if qa.passed { "通过" } else { "存在错误" },
-                    qa.frames_sampled,
-                    qa.mean_luma,
-                    qa.issues.len()
-                );
+                let result_label = if qa.passed {
+                    t!("shell.status.review_passed").into_owned()
+                } else {
+                    t!("shell.status.review_failed").into_owned()
+                };
+                view.status_banner = t!(
+                    "shell.status.review_done",
+                    result = result_label.as_str(),
+                    frames = qa.frames_sampled,
+                    issues = qa.issues.len()
+                )
+                .into_owned();
                 view.last_qa = Some(qa);
                 cx.notify();
             });
@@ -2159,6 +2243,9 @@ impl VivaWorkbench {
 
         self.background_job_busy = true;
         self.active_coreai_model = Some(model_id.clone());
+        if self.drawers_ui.ai_cancelled_model_id.as_deref() == Some(model_id.as_str()) {
+            self.drawers_ui.ai_cancelled_model_id = None;
+        }
         self.status_banner = t!("shell.status.ai_running", model = model_id.as_str()).into_owned();
         cx.notify();
 
@@ -2234,6 +2321,11 @@ impl VivaWorkbench {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if view.drawers_ui.ai_cancelled_model_id.as_deref() == Some(model_id.as_str()) {
+                    view.drawers_ui.ai_cancelled_model_id = None;
+                    cx.notify();
+                    return;
+                }
                 view.background_job_busy = false;
                 view.active_coreai_model = None;
                 match outcome {
@@ -2243,19 +2335,41 @@ impl VivaWorkbench {
                         if let Some((asset_id, updated_map)) = maybe_updated {
                             view.media_map = updated_map;
                             view.sync_current_revision_media_map_snapshot();
-                            view.status_banner =
-                                format!("CoreAI [{model_id}] 完成 · 已写入 MediaMap [{asset_id}]");
-                            view.chat.push_system(format!(
-                                "CoreAI {model_id} -> MediaMap[{asset_id}]: {clipped}"
-                            ));
+                            view.status_banner = t!(
+                                "shell.status.ai_done_with_asset",
+                                model = model_id.as_str(),
+                                asset = asset_id.as_str()
+                            )
+                            .into_owned();
+                            view.chat.push_system(
+                                t!(
+                                    "shell.status.ai_log_with_asset",
+                                    model = model_id.as_str(),
+                                    asset = asset_id.as_str(),
+                                    summary = clipped.as_str()
+                                )
+                                .into_owned(),
+                            );
                         } else {
-                            view.status_banner = format!("CoreAI [{model_id}] 执行完成");
-                            view.chat
-                                .push_system(format!("CoreAI {model_id}: {clipped}"));
+                            view.status_banner =
+                                t!("shell.status.ai_done", model = model_id.as_str()).into_owned();
+                            view.chat.push_system(
+                                t!(
+                                    "shell.status.ai_log",
+                                    model = model_id.as_str(),
+                                    summary = clipped.as_str()
+                                )
+                                .into_owned(),
+                            );
                         }
                     }
                     Err(e) => {
-                        let msg = format!("CoreAI {model_id} 提示: {e}");
+                        let msg = t!(
+                            "shell.status.ai_failed",
+                            model = model_id.as_str(),
+                            error = e.to_string()
+                        )
+                        .into_owned();
                         view.status_banner = msg.clone();
                         view.chat.push_system(msg);
                     }
