@@ -8,18 +8,19 @@
 //!   visual telemetry & shot-quality decisions even when `SystemLanguageModel` is disabled
 
 use anyhow::{Context, Result, bail};
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use viva_apple_sys::{
     FoundationModelReply, VisionFaceObservation, foundation_model_respond, metalfx_upscale_rgba,
     vision_detect_faces, vision_image_feature_print, vision_recognize_text,
 };
 
 static TEMP_CROP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static TEMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // 1. real-esrgan-x4 & realesr-general-x4v3 (SuperResolution 4×)
@@ -82,8 +83,88 @@ fn build_catmull_rom_table(src_len: usize, dst_len: usize) -> Vec<Tap4> {
     table
 }
 
-/// Performs 4× separable Catmull-Rom bicubic interpolation followed by edge-directed
-/// anti-ringing unsharp detail synthesis directly on `image::RgbaImage`.
+#[inline]
+fn fill_luma_row(rgba: &[u8], row: usize, out_w: usize, dst: &mut [f32]) {
+    let row_bytes = &rgba[row * out_w * 4..(row + 1) * out_w * 4];
+    for (dst_px, px) in dst.iter_mut().zip(row_bytes.as_chunks::<4>().0.iter()) {
+        *dst_px = 0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]);
+    }
+}
+
+/// Low-memory separable Catmull-Rom 4× CPU fallback writing straight RGBA8 bytes using a
+/// 4-row rolling horizontal staging cache (`O(out_w)` working memory, never full-frame `f32`).
+fn catmull_rom_upscale_rgba_low_mem(src: &RgbaImage, out_w_u: usize, out_h_u: usize) -> Vec<u8> {
+    let (in_w, in_h) = src.dimensions();
+    let in_w_u = in_w as usize;
+    let in_h_u = in_h as usize;
+    let h_table = build_catmull_rom_table(in_w_u, out_w_u);
+    let v_table = build_catmull_rom_table(in_h_u, out_h_u);
+    let raw = src.as_raw();
+
+    // 4-slot horizontal row cache keyed by `src_y % 4` (v_table accesses at most 4 consecutive rows).
+    let mut h_cache: [(Option<usize>, Vec<[f32; 4]>); 4] = [
+        (None, vec![[0.0_f32; 4]; out_w_u]),
+        (None, vec![[0.0_f32; 4]; out_w_u]),
+        (None, vec![[0.0_f32; 4]; out_w_u]),
+        (None, vec![[0.0_f32; 4]; out_w_u]),
+    ];
+
+    let mut out_rgba = vec![0u8; out_w_u * out_h_u * 4];
+    for (y, v_tap) in v_table.iter().enumerate() {
+        for &src_y in &v_tap.indices {
+            let slot = src_y % 4;
+            if h_cache[slot].0 != Some(src_y) {
+                let row_src = src_y * in_w_u * 4;
+                let dst_row = &mut h_cache[slot].1;
+                for (x, h_tap) in h_table.iter().enumerate() {
+                    let mut acc = [0.0_f32; 4];
+                    for k in 0..4 {
+                        let p_off = row_src + h_tap.indices[k] * 4;
+                        let w = h_tap.weights[k];
+                        acc[0] += f32::from(raw[p_off]) * w;
+                        acc[1] += f32::from(raw[p_off + 1]) * w;
+                        acc[2] += f32::from(raw[p_off + 2]) * w;
+                        acc[3] += f32::from(raw[p_off + 3]) * w;
+                    }
+                    dst_row[x] = acc;
+                }
+                h_cache[slot].0 = Some(src_y);
+            }
+        }
+
+        let s0 = v_tap.indices[0] % 4;
+        let s1 = v_tap.indices[1] % 4;
+        let s2 = v_tap.indices[2] % 4;
+        let s3 = v_tap.indices[3] % 4;
+        let [w0, w1, w2, w3] = v_tap.weights;
+        let dst_row_bytes = &mut out_rgba[y * out_w_u * 4..(y + 1) * out_w_u * 4];
+        for x in 0..out_w_u {
+            let p0 = h_cache[s0].1[x];
+            let p1 = h_cache[s1].1[x];
+            let p2 = h_cache[s2].1[x];
+            let p3 = h_cache[s3].1[x];
+            let off = x * 4;
+            dst_row_bytes[off] = (p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            dst_row_bytes[off + 1] = (p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            dst_row_bytes[off + 2] = (p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            dst_row_bytes[off + 3] = (p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+        }
+    }
+    out_rgba
+}
+
+/// Performs 4× Apple Silicon GPU `MetalFX` (`MTLFXSpatialScaler` / `CoreImage` Lanczos)
+/// super-resolution followed by a low-memory 3-row rolling-buffer edge-directed anti-ringing
+/// unsharp detail pass directly over the RGBA8 output (`3 * out_w` `f32`s = ~46 KB at 4K,
+/// eliminating multi-hundred-megabyte full-frame CPU float allocations).
 pub fn upscale_image_x4(src: &RgbaImage, model_id: &str) -> Result<RgbaImage> {
     let (in_w, in_h) = src.dimensions();
     if in_w == 0 || in_h == 0 {
@@ -92,99 +173,62 @@ pub fn upscale_image_x4(src: &RgbaImage, model_id: &str) -> Result<RgbaImage> {
     let out_w = in_w.saturating_mul(4);
     let out_h = in_h.saturating_mul(4);
 
-    let in_w_u = in_w as usize;
-    let in_h_u = in_h as usize;
     let out_w_u = out_w as usize;
     let out_h_u = out_h as usize;
 
-    let mut bicubic = vec![[0.0_f32; 4]; out_w_u * out_h_u];
-    let mut luma = vec![0.0_f32; out_w_u * out_h_u];
-
     // Prefer Apple Silicon GPU MetalFX Spatial Scaler (`MTLFXSpatialScaler` / `CILanczosScaleTransform`),
-    // falling back to separable CPU Catmull-Rom only if GPU context is unavailable.
-    if let Ok(gpu_rgba) = metalfx_upscale_rgba(src.as_raw(), in_w, in_h, out_w, out_h)
-        && gpu_rgba.len() == out_w_u * out_h_u * 4
-    {
-        for (idx, px) in gpu_rgba.as_chunks::<4>().0.iter().enumerate() {
-            let r = f32::from(px[0]);
-            let g = f32::from(px[1]);
-            let b = f32::from(px[2]);
-            let a = f32::from(px[3]);
-            bicubic[idx] = [r, g, b, a];
-            luma[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        }
-    } else {
-        let h_table = build_catmull_rom_table(in_w_u, out_w_u);
-        let v_table = build_catmull_rom_table(in_h_u, out_h_u);
+    // falling back to low-memory separable CPU Catmull-Rom only if GPU context is unavailable.
+    let base_rgba = match metalfx_upscale_rgba(src.as_raw(), in_w, in_h, out_w, out_h) {
+        Ok(gpu_rgba) if gpu_rgba.len() == out_w_u * out_h_u * 4 => gpu_rgba,
+        _ => catmull_rom_upscale_rgba_low_mem(src, out_w_u, out_h_u),
+    };
 
-        let raw = src.as_raw();
-        let mut horiz = vec![[0.0_f32; 4]; out_w_u * in_h_u];
-        for y in 0..in_h_u {
-            let row_src = y * in_w_u * 4;
-            let row_dst = y * out_w_u;
-            for (x, tap) in h_table.iter().enumerate() {
-                let mut acc = [0.0_f32; 4];
-                for k in 0..4 {
-                    let p_off = row_src + tap.indices[k] * 4;
-                    let w = tap.weights[k];
-                    acc[0] += f32::from(raw[p_off]) * w;
-                    acc[1] += f32::from(raw[p_off + 1]) * w;
-                    acc[2] += f32::from(raw[p_off + 2]) * w;
-                    acc[3] += f32::from(raw[p_off + 3]) * w;
-                }
-                horiz[row_dst + x] = acc;
-            }
-        }
-
-        for (y, tap) in v_table.iter().enumerate() {
-            let dst_row = y * out_w_u;
-            let r0 = tap.indices[0] * out_w_u;
-            let r1 = tap.indices[1] * out_w_u;
-            let r2 = tap.indices[2] * out_w_u;
-            let r3 = tap.indices[3] * out_w_u;
-            let [w0, w1, w2, w3] = tap.weights;
-            for x in 0..out_w_u {
-                let p0 = horiz[r0 + x];
-                let p1 = horiz[r1 + x];
-                let p2 = horiz[r2 + x];
-                let p3 = horiz[r3 + x];
-                let r = (p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3).clamp(0.0, 255.0);
-                let g = (p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3).clamp(0.0, 255.0);
-                let b = (p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3).clamp(0.0, 255.0);
-                let a = (p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3).clamp(0.0, 255.0);
-                let idx = dst_row + x;
-                bicubic[idx] = [r, g, b, a];
-                luma[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            }
-        }
-    }
-
-    // Pass 3: Edge-directed unsharp detail synthesis with local min/max anti-ringing clamping.
+    // Pass 2: Edge-directed unsharp detail synthesis with local min/max anti-ringing clamping,
+    // computing luminance on-the-fly inside a tiny 3-row rolling ring buffer (`3 * out_w` f32s).
     let (base_amount, edge_boost, noise_thresh) = if model_id == "realesr-general-x4v3" {
         (0.45_f32, 0.30_f32, 4.0_f32)
     } else {
-        // real-esrgan-x4: stronger micro-contrast detail synthesis
+        // upscale / real-esrgan-x4: stronger micro-contrast detail synthesis
         (0.62_f32, 0.40_f32, 3.0_f32)
     };
 
-    let mut out_img = RgbaImage::new(out_w, out_h);
+    let mut luma_ring: [Vec<f32>; 3] = [
+        vec![0.0_f32; out_w_u],
+        vec![0.0_f32; out_w_u],
+        vec![0.0_f32; out_w_u],
+    ];
+    fill_luma_row(&base_rgba, 0, out_w_u, &mut luma_ring[0]);
+    if out_h_u > 1 {
+        fill_luma_row(&base_rgba, 1, out_w_u, &mut luma_ring[1]);
+    }
+
+    let mut out_rgba = vec![0u8; out_w_u * out_h_u * 4];
     for y in 0..out_h_u {
         let ym = y.saturating_sub(1);
         let yp = (y + 1).min(out_h_u - 1);
+        if y >= 1 && y + 1 < out_h_u {
+            fill_luma_row(&base_rgba, yp, out_w_u, &mut luma_ring[yp % 3]);
+        }
+
+        let top_slot = ym % 3;
+        let mid_slot = y % 3;
+        let bot_slot = yp % 3;
+        let src_row_bytes = &base_rgba[y * out_w_u * 4..(y + 1) * out_w_u * 4];
+        let dst_row_bytes = &mut out_rgba[y * out_w_u * 4..(y + 1) * out_w_u * 4];
+
         for x in 0..out_w_u {
             let xm = x.saturating_sub(1);
             let xp = (x + 1).min(out_w_u - 1);
 
-            let idx = y * out_w_u + x;
-            let tl = luma[ym * out_w_u + xm];
-            let tc = luma[ym * out_w_u + x];
-            let tr = luma[ym * out_w_u + xp];
-            let ml = luma[y * out_w_u + xm];
-            let mc = luma[idx];
-            let mr = luma[y * out_w_u + xp];
-            let bl = luma[yp * out_w_u + xm];
-            let bc = luma[yp * out_w_u + x];
-            let br = luma[yp * out_w_u + xp];
+            let tl = luma_ring[top_slot][xm];
+            let tc = luma_ring[top_slot][x];
+            let tr = luma_ring[top_slot][xp];
+            let ml = luma_ring[mid_slot][xm];
+            let mc = luma_ring[mid_slot][x];
+            let mr = luma_ring[mid_slot][xp];
+            let bl = luma_ring[bot_slot][xm];
+            let bc = luma_ring[bot_slot][x];
+            let br = luma_ring[bot_slot][xp];
 
             // 3×3 Gaussian blur of luminance
             let blur = (tl + tr + bl + br + 2.0 * (tc + ml + mr + bc) + 4.0 * mc) * (1.0 / 16.0);
@@ -221,41 +265,45 @@ pub fn upscale_image_x4(src: &RgbaImage, model_id: &str) -> Result<RgbaImage> {
                 .clamp((local_min - 8.0).max(0.0), (local_max + 8.0).min(255.0));
             let delta = target_luma - mc;
 
-            let px = bicubic[idx];
-            let r = (px[0] + delta).clamp(0.0, 255.0).round() as u8;
-            let g = (px[1] + delta).clamp(0.0, 255.0).round() as u8;
-            let b = (px[2] + delta).clamp(0.0, 255.0).round() as u8;
-            let a = px[3].clamp(0.0, 255.0).round() as u8;
-            out_img.put_pixel(x as u32, y as u32, Rgba([r, g, b, a]));
+            let off = x * 4;
+            dst_row_bytes[off] = (f32::from(src_row_bytes[off]) + delta)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            dst_row_bytes[off + 1] = (f32::from(src_row_bytes[off + 1]) + delta)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            dst_row_bytes[off + 2] = (f32::from(src_row_bytes[off + 2]) + delta)
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            dst_row_bytes[off + 3] = src_row_bytes[off + 3];
         }
     }
 
-    Ok(out_img)
+    RgbaImage::from_raw(out_w, out_h, out_rgba)
+        .ok_or_else(|| anyhow::anyhow!("Failed to construct upscaled RgbaImage ({out_w}x{out_h})"))
 }
 
-/// Runs 4× super-resolution (`real-esrgan-x4` / `realesr-general-x4v3`), saving the upscaled PNG
-/// to `output_path` (or `<stem>_x4.png` beside input when `output_path` is `None`).
-pub fn run_super_resolution_x4(
+/// Runs 4× super-resolution on an already-decoded `RgbaImage` (e.g. a video keyframe),
+/// saving the upscaled PNG to `output_path` (or `<stem>_x4.png` beside `source_hint`).
+pub fn run_super_resolution_x4_rgba(
     model_id: &str,
-    input_path: &Path,
+    img: &RgbaImage,
+    source_hint: &Path,
     output_path: Option<&Path>,
 ) -> Result<SuperResolutionResult> {
-    let img = image::open(input_path)
-        .with_context(|| format!("Failed to open image {}", input_path.display()))?
-        .to_rgba8();
     let (input_width, input_height) = img.dimensions();
-    let upscaled = upscale_image_x4(&img, model_id)?;
+    let upscaled = upscale_image_x4(img, model_id)?;
     let (output_width, output_height) = upscaled.dimensions();
 
     let resolved_out = match output_path {
         Some(p) => p.to_path_buf(),
         None => {
-            let parent = input_path
+            let parent = source_hint
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(std::env::temp_dir);
-            let stem = input_path
+            let stem = source_hint
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
@@ -280,6 +328,19 @@ pub fn run_super_resolution_x4(
         output_height,
         output_path: resolved_out,
     })
+}
+
+/// Runs 4× super-resolution (`upscale` / `real-esrgan-x4` / `realesr-general-x4v3`), saving the
+/// upscaled PNG to `output_path` (or `<stem>_x4.png` beside input when `output_path` is `None`).
+pub fn run_super_resolution_x4(
+    model_id: &str,
+    input_path: &Path,
+    output_path: Option<&Path>,
+) -> Result<SuperResolutionResult> {
+    let img = image::open(input_path)
+        .with_context(|| format!("Failed to open image {}", input_path.display()))?
+        .to_rgba8();
+    run_super_resolution_x4_rgba(model_id, &img, input_path, output_path)
 }
 
 // ============================================================================
@@ -422,12 +483,108 @@ impl Default for FaceEntityRegistry {
     }
 }
 
+/// Extracts all Apple Vision faces and their ANE `VNGenerateImageFeaturePrintRequest` embeddings
+/// from `image_path` without holding any shared lock.
+pub fn extract_face_embeddings_from_image(
+    image_path: &Path,
+) -> Result<Vec<(VisionFaceObservation, Vec<f32>)>> {
+    let faces = vision_detect_faces(image_path)?;
+    if faces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rgba = image::open(image_path)
+        .with_context(|| format!("Failed to open image {}", image_path.display()))?
+        .to_rgba8();
+    let (img_w, img_h) = rgba.dimensions();
+    if img_w == 0 || img_h == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut extracted = Vec::with_capacity(faces.len());
+    for face in faces {
+        // Convert Vision normalized bottom-left coordinates into image top-left pixel bounds
+        let pad_x = face.width * 0.12;
+        let pad_y = face.height * 0.12;
+        let norm_x0 = (face.x - pad_x).clamp(0.0, 1.0);
+        let norm_y_top = (1.0 - (face.y + face.height + pad_y)).clamp(0.0, 1.0);
+        let norm_w = (face.width + 2.0 * pad_x).clamp(0.02, 1.0 - norm_x0);
+        let norm_h = (face.height + 2.0 * pad_y).clamp(0.02, 1.0 - norm_y_top);
+
+        let px = ((norm_x0 * f64::from(img_w)).floor() as u32).min(img_w.saturating_sub(1));
+        let py = ((norm_y_top * f64::from(img_h)).floor() as u32).min(img_h.saturating_sub(1));
+        let pw = ((norm_w * f64::from(img_w)).ceil() as u32)
+            .max(1)
+            .min(img_w - px);
+        let ph = ((norm_h * f64::from(img_h)).ceil() as u32)
+            .max(1)
+            .min(img_h - py);
+
+        let crop = image::imageops::crop_imm(&rgba, px, py, pw, ph).to_image();
+        let emb = extract_crop_feature_print(&crop)?;
+        extracted.push((face, emb));
+    }
+    Ok(extracted)
+}
+
 impl FaceEntityRegistry {
     pub fn new(similarity_threshold: f32) -> Self {
         Self {
             similarity_threshold: similarity_threshold.clamp(0.1, 0.999),
             entities: Vec::new(),
         }
+    }
+
+    /// Returns `<project_root>/.viva/face-entities.json`.
+    pub fn project_store_path(project_root: &Path) -> PathBuf {
+        project_root.join(".viva").join("face-entities.json")
+    }
+
+    /// Loads the project-scoped face identity registry from `<project_root>/.viva/face-entities.json`,
+    /// returning an empty default registry when the file does not yet exist.
+    pub fn load_from_project(project_root: &Path) -> Result<Self> {
+        let store_path = Self::project_store_path(project_root);
+        match fs::read_to_string(&store_path) {
+            Ok(raw) => serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "Failed to parse project face entity registry {}",
+                    store_path.display()
+                )
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "Failed to read project face entity registry {}",
+                    store_path.display()
+                )
+            }),
+        }
+    }
+
+    /// Persists the face entity registry atomically to `<project_root>/.viva/face-entities.json`.
+    pub fn save_to_project(&self, project_root: &Path) -> Result<PathBuf> {
+        let store_path = Self::project_store_path(project_root);
+        if let Some(parent) = store_path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create project .viva dir {}", parent.display())
+            })?;
+        }
+        let seq = TEMP_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = store_path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        let payload = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp_path, payload).with_context(|| {
+            format!(
+                "Failed to write temporary face entity registry {}",
+                tmp_path.display()
+            )
+        })?;
+        fs::rename(&tmp_path, &store_path).with_context(|| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "Failed to atomically persist face entity registry {}",
+                store_path.display()
+            )
+        })?;
+        Ok(store_path)
     }
 
     pub fn entities(&self) -> &[FaceEntityProfile] {
@@ -474,6 +631,27 @@ impl FaceEntityRegistry {
         (entity_id, 1.0, true)
     }
 
+    /// Matches pre-extracted `(VisionFaceObservation, embedding)` pairs into this registry.
+    pub fn match_extracted_faces(
+        &mut self,
+        extracted: Vec<(VisionFaceObservation, Vec<f32>)>,
+    ) -> Vec<RecognizedFace> {
+        extracted
+            .into_iter()
+            .map(|(face, emb)| {
+                let embedding_dim = emb.len();
+                let (entity_id, similarity, is_new_entity) = self.match_or_register(&emb);
+                RecognizedFace {
+                    entity_id,
+                    similarity,
+                    is_new_entity,
+                    embedding_dim,
+                    face,
+                }
+            })
+            .collect()
+    }
+
     /// Extracts an Apple Vision feature print for `crop` and assigns a persistent `person_N` ID.
     pub fn recognize_crop(&mut self, crop: &RgbaImage) -> Result<(String, f32, bool, usize)> {
         let emb = extract_crop_feature_print(crop)?;
@@ -485,64 +663,56 @@ impl FaceEntityRegistry {
     /// Detects faces via Apple Vision (`vision_detect_faces`), crops each face with 12% margin,
     /// computes `vision_image_feature_print`, and assigns persistent `person_1`, `person_2`, ... IDs.
     pub fn recognize_faces_in_image(&mut self, image_path: &Path) -> Result<Vec<RecognizedFace>> {
-        let faces = vision_detect_faces(image_path)?;
-        if faces.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rgba = image::open(image_path)
-            .with_context(|| format!("Failed to open image {}", image_path.display()))?
-            .to_rgba8();
-        let (img_w, img_h) = rgba.dimensions();
-        if img_w == 0 || img_h == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut results = Vec::with_capacity(faces.len());
-        for face in faces {
-            // Convert Vision normalized bottom-left coordinates into image top-left pixel bounds
-            let pad_x = face.width * 0.12;
-            let pad_y = face.height * 0.12;
-            let norm_x0 = (face.x - pad_x).clamp(0.0, 1.0);
-            let norm_y_top = (1.0 - (face.y + face.height + pad_y)).clamp(0.0, 1.0);
-            let norm_w = (face.width + 2.0 * pad_x).clamp(0.02, 1.0 - norm_x0);
-            let norm_h = (face.height + 2.0 * pad_y).clamp(0.02, 1.0 - norm_y_top);
-
-            let px = ((norm_x0 * f64::from(img_w)).floor() as u32).min(img_w.saturating_sub(1));
-            let py = ((norm_y_top * f64::from(img_h)).floor() as u32).min(img_h.saturating_sub(1));
-            let pw = ((norm_w * f64::from(img_w)).ceil() as u32)
-                .max(1)
-                .min(img_w - px);
-            let ph = ((norm_h * f64::from(img_h)).ceil() as u32)
-                .max(1)
-                .min(img_h - py);
-
-            let crop = image::imageops::crop_imm(&rgba, px, py, pw, ph).to_image();
-            let (entity_id, similarity, is_new_entity, embedding_dim) =
-                self.recognize_crop(&crop)?;
-            results.push(RecognizedFace {
-                entity_id,
-                similarity,
-                is_new_entity,
-                embedding_dim,
-                face,
-            });
-        }
-        Ok(results)
+        let extracted = extract_face_embeddings_from_image(image_path)?;
+        Ok(self.match_extracted_faces(extracted))
     }
 }
 
-static GLOBAL_FACE_REGISTRY: OnceLock<Mutex<FaceEntityRegistry>> = OnceLock::new();
-
-pub fn global_face_registry() -> &'static Mutex<FaceEntityRegistry> {
-    GLOBAL_FACE_REGISTRY.get_or_init(|| Mutex::new(FaceEntityRegistry::default()))
+/// Discovers the nearest ancestor directory containing a `.viva/` metadata folder for `path`,
+/// if the media file already resides inside an initialized Viva project workspace.
+fn find_viva_project_root_for_path(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent()?;
+    loop {
+        if cur.join(".viva").is_dir() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
 }
 
-/// Executes `sface` cross-image persistent face recognition against the global entity registry.
+/// Executes project-scoped `faces` / `sface` recognition without any process-global state or
+/// lock held across disk I/O or Vision ANE FFI calls.
+///
+/// When `project_root` is `Some(root)` (or inferred from an enclosing `.viva/` project directory),
+/// face identity clusters are loaded from and persisted to `<root>/.viva/face-entities.json`.
+/// Otherwise an isolated ephemeral registry is used so distinct projects never leak state.
+pub fn run_sface_recognition_in_project(
+    image_path: &Path,
+    project_root: Option<&Path>,
+) -> Result<Vec<RecognizedFace>> {
+    // Run Vision ANE detection & feature-print extraction first with zero locks held.
+    let extracted = extract_face_embeddings_from_image(image_path)?;
+    let effective_root = project_root
+        .map(Path::to_path_buf)
+        .or_else(|| find_viva_project_root_for_path(image_path));
+
+    let mut registry = match effective_root.as_deref() {
+        Some(root) => FaceEntityRegistry::load_from_project(root)?,
+        None => FaceEntityRegistry::default(),
+    };
+    let recognized = registry.match_extracted_faces(extracted);
+    if !recognized.is_empty()
+        && let Some(root) = effective_root.as_deref()
+    {
+        registry.save_to_project(root)?;
+    }
+    Ok(recognized)
+}
+
+/// Executes `faces` / `sface` face recognition using enclosing project-scoped persistence when
+/// available, or an isolated ephemeral registry (never leaking state across unrelated projects).
 pub fn run_sface_recognition(image_path: &Path) -> Result<Vec<RecognizedFace>> {
-    let mut guard = global_face_registry()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("FaceEntityRegistry mutex poisoned"))?;
-    guard.recognize_faces_in_image(image_path)
+    run_sface_recognition_in_project(image_path, None)
 }
 
 // ============================================================================

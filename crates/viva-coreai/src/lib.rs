@@ -30,13 +30,14 @@ pub use media_map::{
 pub use models::{
     ALL_46_MODEL_IDS, AppleCoreAiDriver, CoreAiCapability, CoreAiExecutionOutput,
     CoreAiExecutionRequest, CoreAiModelCatalog, CoreAiModelSpec, CoreAiRuntime,
-    global_model_catalog,
+    PRIMARY_NATIVE_OPERATOR_IDS, global_model_catalog, resolve_legacy_model_alias,
 };
 pub use vision_upscale::{
     FaceEntityProfile, FaceEntityRegistry, RecognizedFace, SuperResolutionResult,
     VisualAnalysisReport, VisualImageTelemetry, cosine_similarity, extract_crop_feature_print,
-    global_face_registry, run_sface_recognition, run_super_resolution_x4,
-    run_visual_analysis_on_image, upscale_image_x4,
+    extract_face_embeddings_from_image, run_sface_recognition, run_sface_recognition_in_project,
+    run_super_resolution_x4, run_super_resolution_x4_rgba, run_visual_analysis_on_image,
+    upscale_image_x4,
 };
 
 #[cfg(test)]
@@ -467,12 +468,12 @@ mod pipeline_tests {
         let audio = synthesize_test_stereo_wav(16_000, false, 0.01);
         write_wav_pcm16(&wav_path, &audio).expect("write speech wav");
 
-        // 1. sensevoice-small-int8 with ITN + clean filler removal
+        // 1. sensevoice-small-int8 with non-destructive percentage ITN + token-boundary filler removal
         let sv_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
             model_id: "sensevoice-small-int8".into(),
             input_path: Some(wav_path.clone()),
             output_path: None,
-            text_prompt: Some("嗯，Viva 内置三百二十八个特效与四十六个 CoreAI 模型".into()),
+            text_prompt: Some("嗯，Viva 千万别错过，进度百分之五十，十分精彩".into()),
             language: Some("zh-CN".into()),
             custom_coreai_bundle: None,
         })
@@ -493,18 +494,22 @@ mod pipeline_tests {
                     .iter()
                     .map(|w| w.text.as_str())
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join("");
                 assert!(
-                    joined_words.contains("328"),
-                    "ITN failed on 三百二十八: {joined_words}"
+                    joined_words.contains("千万别错过"),
+                    "Non-destructive ITN must keep 千万别错过 intact: {joined_words}"
                 );
                 assert!(
-                    joined_words.contains("46"),
-                    "ITN failed on 四十六: {joined_words}"
+                    joined_words.contains("十分精彩"),
+                    "Non-destructive ITN must keep 十分精彩 intact: {joined_words}"
+                );
+                assert!(
+                    joined_words.contains("50%"),
+                    "Unambiguous explicit percentage 百分之五十 must normalize to 50%: {joined_words}"
                 );
                 assert!(
                     !joined_words.contains('嗯'),
-                    "Clean mode must strip filler '嗯'"
+                    "Clean mode must strip standalone filler '嗯'"
                 );
             }
             other => panic!("Expected Transcript output, got {other:?}"),
@@ -904,6 +909,7 @@ mod pipeline_tests {
                 model_id,
                 estimated_bpm,
                 beats_sec,
+                downbeats_sec,
             } => {
                 assert_eq!(model_id, "beat-this");
                 assert!(
@@ -914,6 +920,16 @@ mod pipeline_tests {
                     beats_sec.len() >= 6,
                     "Expected >= 6 detected beats, got {beats_sec:?}"
                 );
+                assert!(
+                    !downbeats_sec.is_empty(),
+                    "Expected non-empty downbeats_sec alongside beats_sec"
+                );
+                for db in &downbeats_sec {
+                    assert!(
+                        beats_sec.contains(db),
+                        "Every downbeat {db} must belong to beats_sec"
+                    );
+                }
             }
             other => panic!("Expected BeatAnalysis output, got {other:?}"),
         }
@@ -949,7 +965,7 @@ mod pipeline_tests {
                 input_path: Some(wav_path.clone()),
                 output_path: None,
                 text_prompt: None, // pure audio-only acoustic syllable segmentation too!
-                language: None,
+                language: Some("zh-CN".into()),
                 custom_coreai_bundle: None,
             })
             .unwrap_or_else(|e| panic!("Model {model_id} failed: {e}"));
@@ -1448,5 +1464,813 @@ mod pipeline_tests {
             }
             other => panic!("Expected Transcript output from .m4a, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_issue21_primary_native_operators_aliases_deprecation_and_full_embeddings() {
+        let cat = global_model_catalog();
+        assert_eq!(PRIMARY_NATIVE_OPERATOR_IDS.len(), 10);
+        assert_eq!(cat.primary_operators().len(), 10);
+        assert_eq!(cat.len(), 46);
+        assert_eq!(ALL_46_MODEL_IDS.len(), 46);
+
+        for &op_id in PRIMARY_NATIVE_OPERATOR_IDS {
+            let spec = cat
+                .get(op_id)
+                .unwrap_or_else(|| panic!("Missing canonical operator {op_id}"));
+            assert!(!spec.is_legacy_alias);
+            assert!(spec.zero_download_system_ready);
+            assert_eq!(spec.canonical_operator_id.as_deref(), Some(op_id));
+            assert_eq!(cat.resolve_operator_id(op_id), Some(op_id));
+        }
+
+        // Secondary canonical audio aliases & all 46 legacy IDs resolve transparently
+        assert_eq!(cat.resolve_operator_id("denoise"), Some("audio_clean"));
+        assert_eq!(cat.resolve_operator_id("vocal_split"), Some("audio_clean"));
+        assert_eq!(
+            resolve_legacy_model_alias("sensevoice-small-int8"),
+            Some("transcribe")
+        );
+        assert_eq!(resolve_legacy_model_alias("beat-this"), Some("beats"));
+        assert_eq!(resolve_legacy_model_alias("ppocr-v4"), Some("ocr"));
+        assert_eq!(resolve_legacy_model_alias("sface"), Some("faces"));
+        assert_eq!(
+            resolve_legacy_model_alias("mediapipe-selfie"),
+            Some("matte")
+        );
+        assert_eq!(
+            resolve_legacy_model_alias("real-esrgan-x4"),
+            Some("upscale")
+        );
+        assert_eq!(
+            resolve_legacy_model_alias("qwen3-tts-0-6b-mlx8"),
+            Some("scratch_tts")
+        );
+        for &legacy_id in ALL_46_MODEL_IDS {
+            let spec = cat
+                .get(legacy_id)
+                .unwrap_or_else(|| panic!("Missing legacy alias {legacy_id}"));
+            assert!(spec.is_legacy_alias);
+        }
+
+        let dir = TempTestDir::new("issue21_ops");
+        let img_path = dir.path().join("subject.png");
+        let mask_path = dir.path().join("matte.png");
+        let wav_path = dir.path().join("mix.wav");
+        let tts_path = dir.path().join("scratch.wav");
+        synthesize_test_png(128, 96, true)
+            .save(&img_path)
+            .expect("save png");
+        write_wav_pcm16(&wav_path, &synthesize_test_stereo_wav(48_000, true, 0.02))
+            .expect("write wav");
+
+        // Deprecated non-model runtime IDs MUST reject media input_path cleanly (never parse as .mlmodelc)
+        for runtime_id in [
+            "node",
+            "ffmpeg",
+            "chrome-headless-shell",
+            "yt-dlp",
+            "mlx-python",
+            "litert-python",
+            "claude-agent-sdk",
+            "cua-driver",
+        ] {
+            let err = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+                model_id: runtime_id.into(),
+                input_path: Some(img_path.clone()),
+                output_path: None,
+                text_prompt: None,
+                language: None,
+                custom_coreai_bundle: None,
+            });
+            assert!(
+                err.is_err(),
+                "Deprecated non-model runtime '{runtime_id}' must reject media input_path"
+            );
+            let status_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+                model_id: runtime_id.into(),
+                input_path: None,
+                output_path: None,
+                text_prompt: None,
+                language: None,
+                custom_coreai_bundle: None,
+            })
+            .expect("hardware status on runtime ID with no input_path");
+            assert!(matches!(
+                status_out,
+                CoreAiExecutionOutput::HardwareStatus { .. }
+            ));
+        }
+
+        // Canonical operators: audio_clean (default denoise & vocal_split mode), denoise, vocal_split
+        let clean_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "audio_clean".into(),
+            input_path: Some(wav_path.clone()),
+            output_path: Some(dir.path().join("clean_48k.wav")),
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("audio_clean denoise");
+        assert!(matches!(
+            clean_out,
+            CoreAiExecutionOutput::SpeechDenoised {
+                sample_rate: 48_000,
+                ..
+            }
+        ));
+
+        let split_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "audio_clean".into(),
+            input_path: Some(wav_path.clone()),
+            output_path: Some(dir.path().join("split_stems.wav")),
+            text_prompt: Some("vocal_split".into()),
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("audio_clean vocal_split");
+        assert!(matches!(
+            split_out,
+            CoreAiExecutionOutput::VocalSeparated {
+                sample_rate: 48_000,
+                ..
+            }
+        ));
+
+        // Canonical "matte" operator falls back from person segmentation to foreground subject mask
+        let matte_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "matte".into(),
+            input_path: Some(img_path.clone()),
+            output_path: Some(mask_path.clone()),
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("matte operator");
+        assert!(matches!(
+            matte_out,
+            CoreAiExecutionOutput::MattingMask {
+                png_bytes_len,
+                ..
+            } if png_bytes_len > 64
+        ));
+        assert!(mask_path.exists());
+
+        // Canonical "scratch_tts" operator
+        let tts_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "scratch_tts".into(),
+            input_path: None,
+            output_path: Some(tts_path.clone()),
+            text_prompt: Some("草稿配音测试".into()),
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("scratch_tts operator");
+        assert!(matches!(
+            tts_out,
+            CoreAiExecutionOutput::SpeechSynthesized {
+                frames_written,
+                ..
+            } if frames_written > 100
+        ));
+        assert!(tts_path.exists());
+
+        // Full un-truncated embeddings with distinct vector_space tags!
+        let img_emb = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "embeddinggemma-2-740m-litert".into(),
+            input_path: Some(img_path),
+            output_path: None,
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("image feature print embedding");
+        match img_emb {
+            CoreAiExecutionOutput::ImageEmbedding {
+                vector_space,
+                dimension,
+                vector,
+                vector_preview,
+                ..
+            } => {
+                assert!(
+                    dimension > 16,
+                    "Expected full FeaturePrint dimension (>16), got {dimension}"
+                );
+                assert_eq!(vector.len(), dimension, "vector must NOT be truncated");
+                assert_eq!(
+                    vector_preview.len(),
+                    dimension,
+                    "vector_preview must NOT be truncated to 16"
+                );
+                assert_eq!(
+                    vector_space,
+                    format!("apple.vision.feature_print.{dimension}")
+                );
+            }
+            other => panic!("Expected ImageEmbedding, got {other:?}"),
+        }
+
+        let txt_emb = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "embeddinggemma-2-740m-litert".into(),
+            input_path: None,
+            output_path: None,
+            text_prompt: Some("Apple Silicon native video editor".into()),
+            language: Some("en-US".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("text sentence embedding");
+        match txt_emb {
+            CoreAiExecutionOutput::TextEmbedding {
+                vector_space,
+                dimension,
+                vector,
+                vector_preview,
+                ..
+            } => {
+                assert!(
+                    dimension > 16,
+                    "Expected full NLEmbedding dimension (>16), got {dimension}"
+                );
+                assert_eq!(vector.len(), dimension, "vector must NOT be truncated");
+                assert_eq!(
+                    vector_preview.len(),
+                    dimension,
+                    "vector_preview must NOT be truncated to 16"
+                );
+                assert_eq!(
+                    vector_space,
+                    format!("apple.nl.sentence_embedding.{dimension}")
+                );
+            }
+            other => panic!("Expected TextEmbedding, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_issue22_chinese_itn_and_filler_regressions_and_word_consistency() {
+        // 1. Direct ITN preservation on natural Chinese words & idioms
+        for (phrase, must_contain) in [
+            ("千万别错过", "千万别错过"),
+            ("十分精彩", "十分精彩"),
+            ("百里挑一", "百里挑一"),
+            ("万一失败了怎么办", "万一失败了怎么办"),
+            ("预算是一万二左右", "一万二"),
+        ] {
+            let out = apply_itn(phrase, "zh-CN");
+            assert!(
+                out.contains(must_contain),
+                "apply_itn corrupted '{phrase}' into '{out}'"
+            );
+            assert!(
+                !out.contains("10000000")
+                    && !out.contains("100里")
+                    && !out.contains("10分")
+                    && !out.contains("10001")
+                    && !out.contains("10002"),
+                "Destructive Chinese numeral ITN detected on '{phrase}': '{out}'"
+            );
+        }
+
+        // Explicit unambiguous percentage normalization still works cleanly
+        assert_eq!(apply_itn("完成度百分之五十", "zh-CN"), "完成度50%。");
+        assert_eq!(apply_itn("提升百分之十二点五", "zh-CN"), "提升12.5%。");
+
+        // 2. Token-boundary filler policy NEVER corrupts "呃逆反应"
+        assert_eq!(
+            apply_filler_policy("呃逆反应", TranscriptStyle::Clean),
+            "呃逆反应"
+        );
+        assert_eq!(
+            apply_filler_policy("患者出现呃逆反应，需要观察", TranscriptStyle::Clean),
+            "患者出现呃逆反应，需要观察"
+        );
+        assert_eq!(
+            apply_filler_policy("呃，患者出现呃逆反应", TranscriptStyle::Clean),
+            "患者出现呃逆反应"
+        );
+        assert_eq!(
+            apply_filler_policy("嗯，千万别错过，呃，十分精彩", TranscriptStyle::Clean),
+            "千万别错过，十分精彩"
+        );
+        assert_eq!(
+            apply_filler_policy("um, hello uh world", TranscriptStyle::Clean),
+            "hello world"
+        );
+        assert_eq!(
+            apply_filler_policy("嗯，呃逆反应", TranscriptStyle::Verbatim),
+            "嗯，呃逆反应"
+        );
+
+        // 3. End-to-end canonical "transcribe" execution: zero ITN/filler corruption & segments==words
+        let dir = TempTestDir::new("issue22_itn_e2e");
+        let wav_path = dir.path().join("speech.wav");
+        let single_utt = synthesize_voiced_harmonic_reference(
+            16_000,
+            2.4,
+            160.0,
+            &[(520.0, 140.0), (1400.0, 220.0), (2450.0, 300.0)],
+        );
+        write_wav_pcm16(&wav_path, &single_utt).expect("write wav");
+
+        let out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "transcribe".into(),
+            input_path: Some(wav_path),
+            output_path: None,
+            text_prompt: Some(
+                "嗯，千万别错过，十分精彩，百里挑一，患者没有呃逆反应，进度百分之五十".into(),
+            ),
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("transcribe execution");
+
+        match out {
+            CoreAiExecutionOutput::Transcript { transcript, .. } => {
+                let seg_joined: String = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                let words_joined: String = transcript
+                    .words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                for expected in ["千万别错过", "十分精彩", "百里挑一", "呃逆反应", "50%"]
+                {
+                    assert!(
+                        seg_joined.contains(expected),
+                        "Segment text missing '{expected}': '{seg_joined}'"
+                    );
+                    assert!(
+                        words_joined.contains(expected),
+                        "Words missing '{expected}': '{words_joined}'"
+                    );
+                }
+                assert!(!seg_joined.contains('嗯') && !words_joined.contains('嗯'));
+
+                let strip_punct = |s: &str| -> String {
+                    s.chars()
+                        .filter(|c| {
+                            !matches!(
+                                c,
+                                ',' | '.'
+                                    | '!'
+                                    | '?'
+                                    | ';'
+                                    | ':'
+                                    | '，'
+                                    | '。'
+                                    | '！'
+                                    | '？'
+                                    | '、'
+                                    | '；'
+                                    | '：'
+                            ) && (c.is_alphanumeric() || *c == '%')
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    strip_punct(&seg_joined),
+                    strip_punct(&words_joined),
+                    "segments[].text and words[] MUST be 100% textually consistent"
+                );
+            }
+            other => panic!("Expected Transcript output, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_issue22_strict_uninstalled_locale_error_and_single_pass_mp4_transcribe() {
+        let dir = TempTestDir::new("issue22_locale_mp4");
+        let zh_wav = dir.path().join("mandarin.wav");
+        viva_apple_sys::tts_synthesize_to_wav("欢迎使用纯原生视频剪辑工作台", "zh-CN", &zh_wav)
+            .expect("synthesize mandarin wav");
+
+        // 1. Strict locale error propagation: requesting an uninstalled locale MUST fail cleanly
+        // instead of silently falling back to fake "syl_1_1" tokens!
+        let bad_locale = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "transcribe".into(),
+            input_path: Some(zh_wav.clone()),
+            output_path: None,
+            text_prompt: None,
+            language: Some("xx-ZZ".into()),
+            custom_coreai_bundle: None,
+        });
+        assert!(
+            bad_locale.is_err(),
+            "Uninstalled locale 'xx-ZZ' MUST return Err instead of silent syl_ fallback, got {bad_locale:?}"
+        );
+        let err_msg = bad_locale.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("requested_locale_not_installed")
+                || err_msg.contains("unsupported_speech_locale"),
+            "Expected locale error detail, got: {err_msg}"
+        );
+
+        // 2. Single-pass MP4 decode + ASR via canonical "transcribe" operator
+        let short_zh_wav = dir.path().join("short_mandarin.wav");
+        viva_apple_sys::tts_synthesize_to_wav("欢迎使用视频剪辑", "zh-CN", &short_zh_wav)
+            .expect("synthesize short mandarin wav");
+        let mp4_path = dir.path().join("mandarin_clip.mp4");
+        let wav_audio = read_wav(&short_zh_wav).expect("read short mandarin wav");
+        let wav_48k = wav_audio.resample(48_000);
+        let (left, right) = wav_48k.split_stereo();
+        let fps = 30u32;
+        let samples_per_frame = 48_000usize / fps as usize; // exact 1600 samples/frame @ 30fps
+        let total_frames = wav_48k.frame_count().div_ceil(samples_per_frame).max(15);
+        let padded_audio_frames = total_frames * samples_per_frame;
+        let mut stereo_samples = Vec::with_capacity(padded_audio_frames * 2);
+        for i in 0..padded_audio_frames {
+            stereo_samples.push(left.get(i).copied().unwrap_or(0.0));
+            stereo_samples.push(right.get(i).copied().unwrap_or(0.0));
+        }
+        let frame_rgba = synthesize_test_png(320, 180, true).into_raw();
+        viva_apple_sys::encode_video_avassetwriter(
+            &mp4_path,
+            viva_apple_sys::NativeVideoCodec::H264,
+            320,
+            180,
+            fps,
+            total_frames,
+            &stereo_samples,
+            &mut |_| frame_rgba.clone(),
+        )
+        .expect("encode test mp4 with audio");
+        assert!(mp4_path.exists());
+
+        let mp4_asr = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "transcribe".into(),
+            input_path: Some(mp4_path),
+            output_path: None,
+            text_prompt: None,
+            language: Some("zh-CN".into()),
+            custom_coreai_bundle: None,
+        })
+        .expect("single-pass MP4 transcribe");
+        match mp4_asr {
+            CoreAiExecutionOutput::Transcript { transcript, .. } => {
+                let text: String = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    text.contains("欢迎") || text.contains("视频") || text.contains("剪辑"),
+                    "Expected real Mandarin transcript from MP4, got '{text}'"
+                );
+                assert!(
+                    transcript.words.iter().all(|w| !w.text.starts_with("syl_")),
+                    "Zero synthetic syl_ tokens allowed on real speech MP4"
+                );
+            }
+            other => panic!("Expected Transcript output from MP4, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_issue23_single_frame_media_map_unknown_gaps_video_keyframes_and_idempotency() {
+        let dir = TempTestDir::new("issue23_mediamap");
+        let project_root = dir.path().join("demo_project");
+        let media_dir = project_root.join("media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+
+        // Render a crisp frame with readable text using macOS CoreText so Vision OCR detects it
+        let cap_rgba = viva_apple_sys::coretext_render_caption_rgba(
+            "VIVA COREAI",
+            320,
+            180,
+            0.5,
+            0.5,
+            34.0,
+            [255, 255, 255, 255],
+            Some([15, 23, 42, 255]),
+        )
+        .expect("render caption rgba");
+        let still_png = dir.path().join("single_frame.png");
+        RgbaImage::from_raw(320, 180, cap_rgba.clone())
+            .expect("rgba image")
+            .save(&still_png)
+            .expect("save still png");
+
+        // Encode a 2-second MP4 inside <project_root>/media/clip.mp4
+        let mp4_path = media_dir.join("clip.mp4");
+        viva_apple_sys::encode_video_avassetwriter(
+            &mp4_path,
+            viva_apple_sys::NativeVideoCodec::H264,
+            320,
+            180,
+            24,
+            48,
+            &[],
+            &mut |_| cap_rgba.clone(),
+        )
+        .expect("encode video mp4");
+
+        // 1. Single-frame visual analysis on a multi-second video asset MUST NOT mark 0..10s continuous!
+        let mut map = MediaMap::default();
+        map.assets.insert(
+            "vid-single".into(),
+            MediaAssetEntry {
+                asset_id: "vid-single".into(),
+                display_name: "long_video.mp4".into(),
+                media_path: "@project/media/long_video.mp4".into(),
+                duration_sec: 10.0,
+                width: Some(320),
+                height: Some(180),
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: HashSet::new(),
+            },
+        );
+        CoreAiRuntime::execute_into_media_map_with_root(
+            &mut map,
+            "vid-single",
+            &CoreAiExecutionRequest {
+                model_id: "ocr".into(),
+                input_path: Some(still_png.clone()),
+                output_path: None,
+                text_prompt: None,
+                language: None,
+                custom_coreai_bundle: None,
+            },
+            Some(&project_root),
+        )
+        .expect("single-frame OCR on video asset");
+
+        let single_spans = &map.assets.get("vid-single").unwrap().analyzed_spans;
+        assert_eq!(single_spans.len(), 1);
+        assert!(
+            !single_spans[0].continuous,
+            "Single-frame visual span on multi-second video MUST have continuous == false"
+        );
+        assert!(
+            single_spans[0].end_sec <= 0.1,
+            "Single-frame span must only cover [0.0, ~0.04], got {:?}",
+            single_spans[0]
+        );
+
+        // Unseen text on video MUST be TruthValue::Unknown (NOT ProvenFalse!) with explicit gaps
+        let q_unseen = map.query(&MediaMapQuery {
+            asset_id: Some("vid-single".into()),
+            analysis_key: Some("visual.ocr".into()),
+            text_contains: Some("NONEXISTENT_TEXT".into()),
+            include_candidates_from_unknown: false,
+        });
+        assert_eq!(q_unseen.truth, TruthValue::Unknown);
+        assert!(!q_unseen.gaps.is_empty());
+
+        // Wire check for include_candidates_from_unknown:
+        // - false: filters unverified non-continuous frame candidates
+        // - true: returns partial observations alongside gaps while keeping truth == Unknown
+        let q_strict = map.query(&MediaMapQuery {
+            asset_id: Some("vid-single".into()),
+            analysis_key: Some("visual.ocr".into()),
+            text_contains: Some("VIVA".into()),
+            include_candidates_from_unknown: false,
+        });
+        assert_eq!(q_strict.truth, TruthValue::Unknown);
+        assert!(
+            q_strict.matches.is_empty(),
+            "include_candidates_from_unknown=false must filter unverified gap candidates"
+        );
+        assert!(!q_strict.gaps.is_empty());
+
+        let q_with_candidates = map.query(&MediaMapQuery {
+            asset_id: Some("vid-single".into()),
+            analysis_key: Some("visual.ocr".into()),
+            text_contains: Some("VIVA".into()),
+            include_candidates_from_unknown: true,
+        });
+        assert_eq!(q_with_candidates.truth, TruthValue::Unknown);
+        assert!(
+            !q_with_candidates.matches.is_empty(),
+            "include_candidates_from_unknown=true must return partial frame observation alongside gaps"
+        );
+        assert!(!q_with_candidates.gaps.is_empty());
+
+        // 2. @project/ path resolution + automatic video keyframe decoding + idempotent upsert!
+        map.assets.insert(
+            "vid-mp4".into(),
+            MediaAssetEntry {
+                asset_id: "vid-mp4".into(),
+                display_name: "clip.mp4".into(),
+                media_path: "@project/media/clip.mp4".into(),
+                duration_sec: 2.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: HashSet::new(),
+            },
+        );
+        let ocr_req = CoreAiExecutionRequest {
+            model_id: "ocr".into(),
+            input_path: None, // auto-resolved from @project/media/clip.mp4!
+            output_path: None,
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        };
+        CoreAiRuntime::execute_into_media_map_with_root(
+            &mut map,
+            "vid-mp4",
+            &ocr_req,
+            Some(&project_root),
+        )
+        .expect("first @project video OCR");
+
+        let spans_after_1 = map.assets.get("vid-mp4").unwrap().analyzed_spans.len();
+        let obs_after_1 = map
+            .observations
+            .iter()
+            .filter(|o| o.asset_id == "vid-mp4" && o.analysis_key == "visual.ocr")
+            .count();
+        assert!(
+            spans_after_1 >= 2,
+            "Expected multiple sampled keyframe spans from 2s MP4, got {spans_after_1}"
+        );
+        assert!(
+            map.assets
+                .get("vid-mp4")
+                .unwrap()
+                .analyzed_spans
+                .iter()
+                .all(|s| !s.continuous),
+            "Sampled video keyframe spans must stay continuous=false"
+        );
+        assert!(
+            obs_after_1 >= 1,
+            "Expected OCR observations from MP4 keyframes"
+        );
+
+        // Re-running the exact same OCR MUST be 100% idempotent (zero duplicate spans/observations)
+        CoreAiRuntime::execute_into_media_map_with_root(
+            &mut map,
+            "vid-mp4",
+            &ocr_req,
+            Some(&project_root),
+        )
+        .expect("second @project video OCR");
+        assert_eq!(
+            map.assets.get("vid-mp4").unwrap().analyzed_spans.len(),
+            spans_after_1,
+            "Re-running OCR must NOT duplicate AnalyzedSpan entries"
+        );
+        assert_eq!(
+            map.observations
+                .iter()
+                .filter(|o| o.asset_id == "vid-mp4" && o.analysis_key == "visual.ocr")
+                .count(),
+            obs_after_1,
+            "Re-running OCR must NOT duplicate MediaObservation entries"
+        );
+
+        // Verify @external/<abs> resolution and video upscale / matte without image::open crash!
+        let ext_uri = format!(
+            "@external/{}",
+            mp4_path.to_string_lossy().trim_start_matches('/')
+        );
+        map.assets.insert(
+            "vid-ext".into(),
+            MediaAssetEntry {
+                asset_id: "vid-ext".into(),
+                display_name: "ext_clip.mp4".into(),
+                media_path: ext_uri,
+                duration_sec: 2.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: HashSet::new(),
+            },
+        );
+        let upscale_out_png = dir.path().join("ext_upscaled_x4.png");
+        let sr_res = CoreAiRuntime::execute_into_media_map_with_root(
+            &mut map,
+            "vid-ext",
+            &CoreAiExecutionRequest {
+                model_id: "upscale".into(),
+                input_path: None,
+                output_path: Some(upscale_out_png.clone()),
+                text_prompt: None,
+                language: None,
+                custom_coreai_bundle: None,
+            },
+            None,
+        )
+        .expect("@external MP4 upscale");
+        assert!(matches!(
+            sr_res,
+            CoreAiExecutionOutput::SuperResolution {
+                input_width: 320,
+                input_height: 180,
+                output_width: 1280,
+                output_height: 720,
+                ..
+            }
+        ));
+        assert!(upscale_out_png.exists());
+
+        let subject_mp4 = dir.path().join("subject_clip.mp4");
+        let subject_rgba = synthesize_test_png(160, 120, true).into_raw();
+        viva_apple_sys::encode_video_avassetwriter(
+            &subject_mp4,
+            viva_apple_sys::NativeVideoCodec::H264,
+            160,
+            120,
+            10,
+            10,
+            &[],
+            &mut |_| subject_rgba.clone(),
+        )
+        .expect("encode subject mp4 for matte");
+
+        let matte_out = CoreAiRuntime::execute(&CoreAiExecutionRequest {
+            model_id: "matte".into(),
+            input_path: Some(subject_mp4),
+            output_path: Some(dir.path().join("vid_matte.png")),
+            text_prompt: None,
+            language: None,
+            custom_coreai_bundle: None,
+        })
+        .expect("matte on MP4 video");
+        assert!(matches!(
+            matte_out,
+            CoreAiExecutionOutput::MattingMask {
+                png_bytes_len,
+                ..
+            } if png_bytes_len > 64
+        ));
+    }
+
+    #[test]
+    fn test_issue23_project_scoped_face_registry_isolation_and_rolling_upscale() {
+        let dir = TempTestDir::new("issue23_faces_upscale");
+        let proj_a = dir.path().join("project_a");
+        let proj_b = dir.path().join("project_b");
+        fs::create_dir_all(&proj_a).expect("mkdir proj_a");
+        fs::create_dir_all(&proj_b).expect("mkdir proj_b");
+
+        let crop_warm = synthesize_test_png(64, 64, true);
+        let crop_cool = synthesize_test_png(64, 64, false);
+
+        // Project A registers crop_warm as person_1 and persists to <proj_a>/.viva/face-entities.json
+        let mut reg_a = FaceEntityRegistry::load_from_project(&proj_a).expect("load empty proj_a");
+        assert!(reg_a.entities().is_empty());
+        let (id_a1, _sim, is_new_a1, _) = reg_a.recognize_crop(&crop_warm).expect("crop warm A");
+        assert_eq!(id_a1, "person_1");
+        assert!(is_new_a1);
+        let saved_a = reg_a.save_to_project(&proj_a).expect("save proj_a");
+        assert_eq!(saved_a, proj_a.join(".viva").join("face-entities.json"));
+        assert!(saved_a.exists());
+
+        // Reloading Project A recognizes crop_warm as existing person_1 and crop_cool as person_2
+        let mut reg_a_reloaded =
+            FaceEntityRegistry::load_from_project(&proj_a).expect("reload proj_a");
+        let (id_a1_again, sim_a1, is_new_again, _) = reg_a_reloaded
+            .recognize_crop(&crop_warm)
+            .expect("crop warm A again");
+        assert_eq!(id_a1_again, "person_1");
+        assert!(!is_new_again);
+        assert!(sim_a1 >= 0.99);
+        let (id_a2, _, is_new_a2, _) = reg_a_reloaded
+            .recognize_crop(&crop_cool)
+            .expect("crop cool A");
+        assert_eq!(id_a2, "person_2");
+        assert!(is_new_a2);
+        reg_a_reloaded.save_to_project(&proj_a).expect("resave A");
+
+        // Project B MUST be 100% isolated from Project A (starts empty, crop_cool becomes B's person_1!)
+        let mut reg_b = FaceEntityRegistry::load_from_project(&proj_b).expect("load empty proj_b");
+        assert!(
+            reg_b.entities().is_empty(),
+            "Project B must not inherit Project A face entities"
+        );
+        let (id_b1, _, is_new_b1, _) = reg_b.recognize_crop(&crop_cool).expect("crop cool B");
+        assert_eq!(id_b1, "person_1");
+        assert!(is_new_b1);
+        let saved_b = reg_b.save_to_project(&proj_b).expect("save proj_b");
+        assert_eq!(saved_b, proj_b.join(".viva").join("face-entities.json"));
+        assert!(saved_b.exists());
+        assert_ne!(saved_a, saved_b);
+
+        // Verify 3-row rolling-buffer upscale_image_x4 on both primary "upscale" & legacy variant
+        let src = synthesize_test_png(128, 72, true);
+        let up_primary = upscale_image_x4(&src, "upscale").expect("rolling upscale primary");
+        let up_v3 = upscale_image_x4(&src, "realesr-general-x4v3").expect("rolling upscale v3");
+        assert_eq!(up_primary.dimensions(), (512, 288));
+        assert_eq!(up_v3.dimensions(), (512, 288));
+        // Alpha preserved intact and edges remain crisp (non-uniform pixels)
+        assert!(up_primary.pixels().all(|p| p[3] == 255));
+        let unique_luma: HashSet<u8> = up_primary.pixels().map(|p| p[0]).collect();
+        assert!(
+            unique_luma.len() > 16,
+            "Upscaled image should retain rich tonal gradation"
+        );
     }
 }
