@@ -1,28 +1,36 @@
-//! Multi-Track 48kHz Stereo Audio Mixer, WAV Writer & ITU-R BS.1770-4 / EBU R128 Loudness QA.
+//! Multi-Track 48kHz Stereo Audio Mixer, Window-Sliced Live Mixer, WAV Writer &
+//! ITU-R BS.1770-4 / EBU R128 Loudness QA.
 //!
-//! Decodes active `<audio>` and unmuted `<video>` clips (without speed curves), applies
-//! `playback_rate`, `volume`, `fade_in`/`fade_out`, `volume_envelope` linear interpolation,
-//! track-level `VoiceDuckSpan` ducking, and enabled `viva_effects::apply_audio_effect` DSP nodes,
-//! mixes into a 48kHz stereo `f32` bus, writes 16-bit PCM stereo WAV, and measures real
-//! BS.1770-4 / EBU R128 K-weighted integrated LUFS, 4× oversampled True Peak dBFS, sample
-//! clipping count, and silence intervals.
+//! Decodes active `<audio>` and unmuted `<video>` clips natively in Rust (`.wav`) and via macOS
+//! `AVAssetReader` (`viva_apple_sys::decode_audio_pcm_f32` for `.mp4`, `.mov`, `.m4a`, `.mp3`,
+//! `.aiff`, with optional `ffmpeg` fallback ONLY if `AVAssetReader` fails on `.webm`/`.mkv`).
+//! Supports piecewise `SpeedCurve`, negative `playback_rate` / `reverse`, WSOLA pitch-preserving
+//! time-stretch, real overlapping source handles for equal-power `cos`/`sin` crossfade transitions,
+//! natural `audio-reverb`/`audio-delay` DSP ring-out tails (up to 1.5s), pre-sorted O(1)
+//! `VolumeEnvelope` evaluation, track-level `VoiceDuckSpan` ducking, and BS.1770-4 / EBU R128 QA.
 
-use crate::video_decoder::resolve_media_path;
+use crate::video_decoder::{integrate_speed_curve, resolve_media_path};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use viva_effects::{EffectStage, apply_audio_effect, global_catalog};
-use viva_timeline::{ClipKind, TimelineDocument, VoiceDuckSpan, VolumeEnvelope};
+use viva_timeline::{
+    Clip, ClipKind, SpeedCurve, TimelineDocument, VoiceDuckSpan, VolumeEnvelope, VolumePoint,
+};
 
 /// Canonical broadcast sample rate for Viva's stereo audio mix bus.
 pub const MIX_SAMPLE_RATE: u32 = 48_000;
 
 /// Silent floor sentinel in dBFS / LUFS (kept finite for clean JSON serialization).
 pub const SILENCE_FLOOR_DB: f64 = -120.0;
+
+/// Maximum DSP ring-out tail allowed past `clip.end()` for reverb/delay effects.
+const DSP_TAIL_MAX_SEC: f64 = 1.5;
 
 #[derive(Debug, Clone)]
 pub struct AudioMixResult {
@@ -56,11 +64,49 @@ pub fn mix_timeline_audio(
     doc: &TimelineDocument,
     project_root: Option<&Path>,
 ) -> Result<AudioMixResult> {
-    let total_frames = ((doc.duration.max(0.0) * MIX_SAMPLE_RATE as f64).ceil() as usize).max(1);
+    mix_timeline_audio_window(doc, 0.0, doc.duration, project_root)
+}
+
+/// Mixes an arbitrary timeline window `[start_sec, start_sec + duration_sec]` into a 48kHz stereo
+/// `f32` buffer without decoding or rendering clips that fall completely outside the window.
+pub fn mix_timeline_audio_window(
+    doc: &TimelineDocument,
+    start_sec: f64,
+    duration_sec: f64,
+    project_root: Option<&Path>,
+) -> Result<AudioMixResult> {
+    let win_start = if start_sec.is_finite() {
+        start_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let win_dur = if duration_sec.is_finite() {
+        duration_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let win_end = win_start + win_dur;
+    let sr_f = MIX_SAMPLE_RATE as f64;
+    let total_frames = ((win_dur * sr_f).ceil() as usize).max(1);
+    let win_start_frame = (win_start * sr_f).round() as usize;
+    let doc_end_sec = doc.duration.max(win_end);
+
     let mut master = vec![[0.0_f32; 2]; total_frames];
     let mut active_clips_mixed = 0usize;
     let mut missing_media_sources = Vec::new();
     let catalog = global_catalog();
+
+    // Per-call decoded source PCM cache so multiple clips sharing a source file decode once.
+    let mut source_pcm_cache: HashMap<PathBuf, Vec<[f32; 2]>> = HashMap::new();
+
+    // Pre-index clip metadata for crossfade handle calculation across adjacent clips.
+    struct ClipHandleMeta {
+        start: f64,
+        end: f64,
+        head_avail_sec: f64,
+        tail_avail_sec: f64,
+    }
+    let mut clip_handles: HashMap<&str, ClipHandleMeta> = HashMap::new();
 
     for track in &doc.tracks {
         if track.muted {
@@ -70,20 +116,112 @@ pub fn mix_timeline_audio(
             if clip.disabled || clip.duration <= 0.0 {
                 continue;
             }
-            let (src, media_start) = match &clip.kind {
-                ClipKind::Audio { src, media_start } => (src.as_str(), *media_start),
-                ClipKind::Video {
-                    src,
-                    media_start,
-                    muted,
-                } => {
-                    if *muted || clip.speed_curve.is_some() {
-                        continue;
-                    }
-                    (src.as_str(), *media_start)
-                }
-                ClipKind::Image { .. } | ClipKind::Component { .. } => continue,
+            let Some((src, media_start)) = active_audio_clip_source(clip) else {
+                continue;
             };
+            let rate = clip_nominal_abs_rate(clip);
+            let is_rev = clip_is_reversed(clip);
+            let head_avail_sec = if !is_rev && clip.speed_curve.is_none() {
+                media_start.max(0.0) / rate
+            } else {
+                0.0
+            };
+
+            // Determine whether any outgoing crossfade needs a tail handle from this clip.
+            let max_needed_tail = doc
+                .transitions
+                .iter()
+                .filter(|tr| tr.audio == "crossfade" && tr.from == clip.id)
+                .map(|tr| (tr.start + tr.duration - clip.end()).max(0.0))
+                .fold(0.0_f64, f64::max);
+
+            let tail_avail_sec = if max_needed_tail > 1e-6 {
+                if let Some(resolved) = resolve_media_path(src, project_root)
+                    && resolved.exists()
+                {
+                    if let Ok(pcm) = get_or_decode_source(&resolved, &mut source_pcm_cache) {
+                        let src_dur_sec = pcm.len() as f64 / sr_f;
+                        let consumed = clip_consumed_source_sec(clip);
+                        let remaining_src =
+                            (src_dur_sec - (media_start.max(0.0) + consumed)).max(0.0);
+                        if !is_rev && clip.speed_curve.is_none() {
+                            (remaining_src / rate).min(max_needed_tail)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            clip_handles.insert(
+                clip.id.as_str(),
+                ClipHandleMeta {
+                    start: clip.start,
+                    end: clip.end(),
+                    head_avail_sec,
+                    tail_avail_sec,
+                },
+            );
+        }
+    }
+
+    for track in &doc.tracks {
+        if track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip.disabled || clip.duration <= 0.0 {
+                continue;
+            }
+            let Some((src, media_start)) = active_audio_clip_source(clip) else {
+                continue;
+            };
+
+            let has_tail_dsp = clip_has_tail_dsp(clip);
+            let dsp_tail_sec = if has_tail_dsp {
+                DSP_TAIL_MAX_SEC.min((doc_end_sec - clip.end()).max(0.0))
+            } else {
+                0.0
+            };
+
+            // Crossfade handle extensions pulled from real source audio before/after cut points.
+            let wanted_head = doc
+                .transitions
+                .iter()
+                .filter(|tr| tr.audio == "crossfade" && tr.to == clip.id)
+                .map(|tr| (clip.start - tr.start).max(0.0))
+                .fold(0.0_f64, f64::max);
+            let wanted_tail = doc
+                .transitions
+                .iter()
+                .filter(|tr| tr.audio == "crossfade" && tr.from == clip.id)
+                .map(|tr| (tr.start + tr.duration - clip.end()).max(0.0))
+                .fold(0.0_f64, f64::max);
+
+            let (head_handle_sec, tail_handle_sec) = clip_handles
+                .get(clip.id.as_str())
+                .map(|m| {
+                    (
+                        wanted_head.min(m.head_avail_sec),
+                        wanted_tail.min(m.tail_avail_sec),
+                    )
+                })
+                .unwrap_or((0.0, 0.0));
+
+            let eff_clip_start = (clip.start - head_handle_sec).max(0.0);
+            let actual_head_sec = (clip.start - eff_clip_start).max(0.0);
+            let eff_clip_end = clip.end() + tail_handle_sec + dsp_tail_sec;
+
+            // Window culling: skip decoding clips completely outside [win_start, win_end]
+            if eff_clip_end <= win_start || eff_clip_start >= win_end {
+                continue;
+            }
 
             let Some(resolved) = resolve_media_path(src, project_root) else {
                 missing_media_sources.push(src.to_string());
@@ -94,18 +232,59 @@ pub fn mix_timeline_audio(
                 continue;
             }
 
-            let playback_rate = clip.playback_rate.unwrap_or(1.0).abs().clamp(0.125, 16.0);
-            let mut clip_samples = decode_audio_to_48k_stereo(
-                &resolved,
+            let source_pcm = get_or_decode_source(&resolved, &mut source_pcm_cache)?;
+            if source_pcm.is_empty() {
+                continue;
+            }
+
+            // Render dry clip samples (including real source pre-roll / tail crossfade handles,
+            // SpeedCurve piecewise time-warping, negative playback_rate / reverse, and WSOLA).
+            let mut clip_samples = render_clip_audio_dry(
+                source_pcm,
+                clip,
                 media_start.max(0.0),
-                clip.duration,
-                playback_rate,
-            )?;
+                actual_head_sec,
+                tail_handle_sec,
+            );
             if clip_samples.is_empty() {
                 continue;
             }
 
-            // Apply every enabled Audio DSP effect node on this clip
+            let dry_len = clip_samples.len();
+            let dsp_tail_frames = if has_tail_dsp && dsp_tail_sec > 1e-6 {
+                (dsp_tail_sec * sr_f).round() as usize
+            } else {
+                0
+            };
+
+            // Apply clip dry fade_in/fade_out BEFORE reverb/delay when tail DSP is active so the
+            // dry sound decays naturally into the ringing reverb/delay tail.
+            let fade_in = clip.fade_in.unwrap_or(0.0).max(0.0);
+            let fade_out = clip.fade_out.unwrap_or(0.0).max(0.0);
+            let apply_fades_pre_dsp = dsp_tail_frames > 0 && (fade_in > 0.0 || fade_out > 0.0);
+            if apply_fades_pre_dsp {
+                for (i, sample) in clip_samples.iter_mut().enumerate() {
+                    let local_t = i as f64 / sr_f - actual_head_sec;
+                    let mut f_gain = 1.0_f64;
+                    if fade_in > 0.0 && local_t >= 0.0 && local_t < fade_in {
+                        f_gain *= (local_t / fade_in).clamp(0.0, 1.0);
+                    }
+                    if fade_out > 0.0
+                        && local_t > clip.duration - fade_out
+                        && local_t <= clip.duration
+                    {
+                        f_gain *= ((clip.duration - local_t) / fade_out).clamp(0.0, 1.0);
+                    }
+                    let g = f_gain as f32;
+                    sample[0] *= g;
+                    sample[1] *= g;
+                }
+            }
+
+            // Apply every enabled Audio DSP effect node on this clip in exact stack order,
+            // appending the zero-padded ring-out tail right before the first reverb/delay node
+            // (so any preceding `audio-reverse` only reverses the dry audio, not the tail!).
+            let mut tail_appended = false;
             for fx in &clip.effects {
                 if !fx.enabled {
                     continue;
@@ -113,57 +292,138 @@ pub fn mix_timeline_audio(
                 if let Some(manifest) = catalog.get(&fx.effect_type)
                     && manifest.stage == EffectStage::AudioAcceleratePass
                 {
+                    if dsp_tail_frames > 0 && !tail_appended && is_tail_dsp_slug(&fx.effect_type) {
+                        clip_samples.resize(clip_samples.len() + dsp_tail_frames, [0.0, 0.0]);
+                        tail_appended = true;
+                    }
                     apply_audio_effect(&mut clip_samples, MIX_SAMPLE_RATE, fx);
                 }
             }
 
-            let base_vol = clip.volume.unwrap_or(1.0).max(0.0);
-            let fade_in = clip.fade_in.unwrap_or(0.0).max(0.0);
-            let fade_out = clip.fade_out.unwrap_or(0.0).max(0.0);
-            let clip_start_frame = (clip.start.max(0.0) * MIX_SAMPLE_RATE as f64).round() as usize;
+            // Pre-sort VolumeEnvelope keys ONCE before the 48 kHz per-sample loop (zero inner allocs!)
+            let sorted_env: Option<Vec<VolumePoint>> =
+                clip.volume_envelope.as_ref().and_then(|env| {
+                    if env.points.is_empty() {
+                        None
+                    } else if env.points.windows(2).all(|w| w[0].t <= w[1].t) {
+                        Some(env.points.clone())
+                    } else {
+                        let mut pts = env.points.clone();
+                        pts.sort_by(|a, b| {
+                            a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        Some(pts)
+                    }
+                });
 
-            // Collect any audio crossfade transitions touching this clip
-            let active_audio_transitions: Vec<(f64, f64, bool)> = doc
+            // Compute exact crossfade overlap intervals `[xf_start, xf_end]` for equal-power cos/sin.
+            struct CrossfadeWindow {
+                xf_start: f64,
+                xf_end: f64,
+                is_from: bool,
+            }
+            let active_audio_transitions: Vec<CrossfadeWindow> = doc
                 .transitions
                 .iter()
                 .filter(|tr| tr.audio == "crossfade" && (tr.from == clip.id || tr.to == clip.id))
-                .map(|tr| (tr.start, tr.duration, tr.from == clip.id))
+                .map(|tr| {
+                    let is_from = tr.from == clip.id;
+                    let tr_start = tr.start;
+                    let tr_end = tr.start + tr.duration;
+                    let from_eff_end = clip_handles
+                        .get(tr.from.as_str())
+                        .map(|m| (m.end + m.tail_avail_sec).min(tr_end))
+                        .unwrap_or(tr_end);
+                    let to_eff_start = clip_handles
+                        .get(tr.to.as_str())
+                        .map(|m| (m.start - m.head_avail_sec).max(tr_start))
+                        .unwrap_or(tr_start);
+
+                    // Use real overlapping span when both clips provide audio there; otherwise fall
+                    // back cleanly to the transition span so there is never an unsmoothed click.
+                    let (xf_start, xf_end) = if from_eff_end > to_eff_start + 1e-4 {
+                        (to_eff_start, from_eff_end)
+                    } else {
+                        (tr_start, tr_end)
+                    };
+                    CrossfadeWindow {
+                        xf_start,
+                        xf_end,
+                        is_from,
+                    }
+                })
                 .collect();
 
-            for (i, sample) in clip_samples.iter().enumerate() {
-                let dst_idx = clip_start_frame + i;
+            let base_vol = clip.volume.unwrap_or(1.0).max(0.0);
+            let clip_eff_start_frame = (eff_clip_start * sr_f).round() as usize;
+            let tail_fade_samples = ((0.015 * sr_f).round() as usize).max(1);
+            let total_clip_len = clip_samples.len();
+
+            // Monotonic O(1) envelope cursor (zero allocation / zero binary search in 48 kHz loop)
+            let mut env_cursor = 0usize;
+
+            let i_start = win_start_frame.saturating_sub(clip_eff_start_frame);
+            let i_end = (win_start_frame + total_frames)
+                .saturating_sub(clip_eff_start_frame)
+                .min(total_clip_len);
+
+            for (i, sample) in clip_samples.iter().enumerate().take(i_end).skip(i_start) {
+                let abs_frame = clip_eff_start_frame + i;
+                let dst_idx = abs_frame - win_start_frame;
                 if dst_idx >= total_frames {
                     break;
                 }
-                let local_t = i as f64 / MIX_SAMPLE_RATE as f64;
-                let timeline_t = clip.start + local_t;
+                let sample_offset_sec = i as f64 / sr_f;
+                let local_t = sample_offset_sec - actual_head_sec;
+                let timeline_t = eff_clip_start + sample_offset_sec;
+                let in_dsp_tail = i >= dry_len;
 
                 let mut gain = base_vol;
 
-                if fade_in > 0.0 && local_t < fade_in {
-                    gain *= (local_t / fade_in).clamp(0.0, 1.0);
-                }
-                if fade_out > 0.0 && local_t > clip.duration - fade_out {
-                    gain *= ((clip.duration - local_t) / fade_out).clamp(0.0, 1.0);
+                if !in_dsp_tail && !apply_fades_pre_dsp {
+                    if fade_in > 0.0 && local_t >= 0.0 && local_t < fade_in {
+                        gain *= (local_t / fade_in).clamp(0.0, 1.0);
+                    }
+                    if fade_out > 0.0
+                        && local_t > clip.duration - fade_out
+                        && local_t <= clip.duration
+                    {
+                        gain *= ((clip.duration - local_t) / fade_out).clamp(0.0, 1.0);
+                    }
                 }
 
-                if let Some(ref env) = clip.volume_envelope {
-                    gain *= eval_volume_envelope(env, local_t);
+                if in_dsp_tail {
+                    // Gentle 15ms click-free fade at the very end of the 1.5s DSP ring-out tail
+                    let rem = total_clip_len.saturating_sub(i);
+                    if rem < tail_fade_samples {
+                        let frac = rem as f64 / tail_fade_samples as f64;
+                        gain *= (frac * FRAC_PI_2).sin();
+                    }
+                }
+
+                if let Some(ref pts) = sorted_env {
+                    let clamped_t = local_t.clamp(0.0, clip.duration);
+                    gain *= eval_sorted_volume_points(pts, clamped_t, &mut env_cursor);
                 }
 
                 if !track.duck_spans.is_empty() {
                     gain *= eval_duck_gain(&track.duck_spans, timeline_t);
                 }
 
-                for &(tr_start, tr_dur, is_from) in &active_audio_transitions {
-                    if timeline_t >= tr_start && timeline_t <= tr_start + tr_dur {
-                        let prog = ((timeline_t - tr_start) / tr_dur.max(1e-4)).clamp(0.0, 1.0);
-                        let tr_gain = if is_from {
-                            (1.0 - prog).sqrt()
-                        } else {
-                            prog.sqrt()
-                        };
-                        gain *= tr_gain;
+                if !in_dsp_tail {
+                    for tr in &active_audio_transitions {
+                        if timeline_t >= tr.xf_start && timeline_t <= tr.xf_end {
+                            let prog = ((timeline_t - tr.xf_start)
+                                / (tr.xf_end - tr.xf_start).max(1e-4))
+                            .clamp(0.0, 1.0);
+                            let angle = prog * FRAC_PI_2;
+                            let tr_gain = if tr.is_from { angle.cos() } else { angle.sin() };
+                            gain *= tr_gain;
+                        } else if (tr.is_from && timeline_t > tr.xf_end)
+                            || (!tr.is_from && timeline_t < tr.xf_start)
+                        {
+                            gain = 0.0;
+                        }
                     }
                 }
 
@@ -198,6 +458,389 @@ pub fn render_timeline_audio_wav(
         mix.sample_rate,
         mix.active_clips_mixed,
     ))
+}
+
+/// Mixes an arbitrary timeline time window `[start_sec, start_sec + duration_sec]` into a 48kHz
+/// 16-bit stereo WAV file at `destination` (for fast live playback without rendering the full
+/// timeline) and returns its measured EBU R128 / BS.1770-4 audio quality metrics.
+pub fn render_timeline_audio_window_wav(
+    doc: &TimelineDocument,
+    start_sec: f64,
+    duration_sec: f64,
+    destination: &Path,
+    project_root: Option<&Path>,
+) -> Result<AudioQaMetrics> {
+    let mix = mix_timeline_audio_window(doc, start_sec, duration_sec, project_root)?;
+    write_wav_pcm16_stereo(destination, &mix.samples, mix.sample_rate)?;
+    Ok(measure_audio_qa(
+        &mix.samples,
+        mix.sample_rate,
+        mix.active_clips_mixed,
+    ))
+}
+
+fn active_audio_clip_source(clip: &Clip) -> Option<(&str, f64)> {
+    match &clip.kind {
+        ClipKind::Audio { src, media_start } => Some((src.as_str(), *media_start)),
+        ClipKind::Video {
+            src,
+            media_start,
+            muted,
+        } => {
+            if *muted {
+                None
+            } else {
+                Some((src.as_str(), *media_start))
+            }
+        }
+        ClipKind::Image { .. } | ClipKind::Component { .. } => None,
+    }
+}
+
+fn clip_is_reversed(clip: &Clip) -> bool {
+    if let Some(ref curve) = clip.speed_curve {
+        curve.reverse
+    } else {
+        clip.playback_rate.is_some_and(|r| r.is_finite() && r < 0.0)
+    }
+}
+
+fn clip_nominal_abs_rate(clip: &Clip) -> f64 {
+    let r = clip.playback_rate.unwrap_or(1.0);
+    if r.is_finite() {
+        r.abs().clamp(0.125, 16.0)
+    } else {
+        1.0
+    }
+}
+
+fn clip_consumed_source_sec(clip: &Clip) -> f64 {
+    if let Some(ref curve) = clip.speed_curve {
+        integrate_speed_curve(curve, clip.duration.max(0.0))
+    } else {
+        clip.duration.max(0.0) * clip_nominal_abs_rate(clip)
+    }
+}
+
+fn is_tail_dsp_slug(effect_type: &str) -> bool {
+    let slug = effect_type
+        .trim()
+        .strip_prefix("builtin.")
+        .unwrap_or(effect_type.trim())
+        .split('@')
+        .next()
+        .unwrap_or("");
+    matches!(slug, "audio-reverb" | "audio-delay")
+}
+
+fn clip_has_tail_dsp(clip: &Clip) -> bool {
+    clip.effects
+        .iter()
+        .any(|fx| fx.enabled && is_tail_dsp_slug(&fx.effect_type))
+}
+
+fn get_or_decode_source<'a>(
+    resolved: &Path,
+    cache: &'a mut HashMap<PathBuf, Vec<[f32; 2]>>,
+) -> Result<&'a [[f32; 2]]> {
+    let key = resolved.to_path_buf();
+    if !cache.contains_key(&key) {
+        let pcm = decode_full_source_48k_stereo(resolved)?;
+        cache.insert(key.clone(), pcm);
+    }
+    Ok(cache.get(&key).map(Vec::as_slice).unwrap_or(&[]))
+}
+
+/// Renders dry 48kHz stereo clip audio from decoded `source_pcm`, handling `SpeedCurve`,
+/// negative `playback_rate` / `reverse`, WSOLA pitch-preserving time-stretch, and real
+/// pre-roll / tail crossfade handles.
+fn render_clip_audio_dry(
+    source_pcm: &[[f32; 2]],
+    clip: &Clip,
+    media_start: f64,
+    head_handle_sec: f64,
+    tail_handle_sec: f64,
+) -> Vec<[f32; 2]> {
+    if let Some(ref curve) = clip.speed_curve {
+        return render_speed_curve_wsola(source_pcm, curve, media_start, clip.duration);
+    }
+
+    let raw_rate = clip.playback_rate.unwrap_or(1.0);
+    let reverse = raw_rate.is_finite() && raw_rate < 0.0;
+    let abs_rate = if raw_rate.is_finite() {
+        raw_rate.abs().clamp(0.125, 16.0)
+    } else {
+        1.0
+    };
+
+    let eff_media_start = if reverse {
+        media_start.max(0.0)
+    } else {
+        (media_start - head_handle_sec * abs_rate).max(0.0)
+    };
+    let eff_dur = (head_handle_sec + clip.duration + tail_handle_sec).max(0.0);
+    let signed_rate = if reverse { -abs_rate } else { abs_rate };
+
+    slice_and_stretch_48k(source_pcm, eff_media_start, eff_dur, signed_rate)
+}
+
+/// Extracts `[media_start ..]` from 48kHz stereo `source_pcm` and applies optional reversal
+/// and WSOLA pitch-preserving time-stretch for constant `signed_playback_rate`.
+fn slice_and_stretch_48k(
+    source_pcm: &[[f32; 2]],
+    media_start: f64,
+    clip_duration: f64,
+    signed_playback_rate: f64,
+) -> Vec<[f32; 2]> {
+    if source_pcm.is_empty() || clip_duration <= 0.0 {
+        return Vec::new();
+    }
+    let sr_f = MIX_SAMPLE_RATE as f64;
+    let reverse = signed_playback_rate.is_finite() && signed_playback_rate < 0.0;
+    let rate = if signed_playback_rate.is_finite() {
+        signed_playback_rate.abs().clamp(0.125, 16.0)
+    } else {
+        1.0
+    };
+
+    let target_frames = (clip_duration * sr_f).round() as usize;
+    if target_frames == 0 {
+        return Vec::new();
+    }
+
+    let start_idx = (media_start.max(0.0) * sr_f).round() as usize;
+    if start_idx >= source_pcm.len() {
+        return Vec::new();
+    }
+
+    let needed_src = ((clip_duration * rate) * sr_f).ceil() as usize;
+    let end_idx = (start_idx.saturating_add(needed_src)).min(source_pcm.len());
+    if end_idx <= start_idx {
+        return Vec::new();
+    }
+
+    let mut seg = source_pcm[start_idx..end_idx].to_vec();
+    if reverse {
+        seg.reverse();
+    }
+
+    if (rate - 1.0).abs() < 1e-4 {
+        seg.truncate(target_frames);
+        return seg;
+    }
+
+    // Clamp output length to what available source audio can genuinely cover at `rate`
+    let max_out_frames = ((seg.len() as f64 / rate).round() as usize).min(target_frames);
+    wsola_time_stretch_constant(&seg, max_out_frames, rate)
+}
+
+/// Time-varying WSOLA pitch-preserving time-stretch driven by a piecewise `SpeedCurve`
+/// (and optional `curve.reverse`), keeping audio synchronized with `integrate_speed_curve`.
+fn render_speed_curve_wsola(
+    source_pcm: &[[f32; 2]],
+    curve: &SpeedCurve,
+    media_start: f64,
+    clip_duration: f64,
+) -> Vec<[f32; 2]> {
+    if source_pcm.is_empty() || clip_duration <= 0.0 {
+        return Vec::new();
+    }
+    let sr_f = MIX_SAMPLE_RATE as f64;
+    let target_frames = (clip_duration * sr_f).round() as usize;
+    if target_frames == 0 {
+        return Vec::new();
+    }
+
+    let start_idx = (media_start.max(0.0) * sr_f).round() as usize;
+    if start_idx >= source_pcm.len() {
+        return Vec::new();
+    }
+
+    let total_src_span_sec = integrate_speed_curve(curve, clip_duration);
+    let span_frames = (total_src_span_sec * sr_f).ceil().max(1.0) as usize;
+    let end_idx = (start_idx.saturating_add(span_frames)).min(source_pcm.len());
+    if end_idx <= start_idx {
+        return Vec::new();
+    }
+
+    let mut seg = source_pcm[start_idx..end_idx].to_vec();
+    if curve.reverse {
+        seg.reverse();
+    }
+
+    // Fast path: unity forward/reverse curve with constant rate 1.0
+    let is_unity = curve.keys.is_empty() || curve.keys.iter().all(|k| (k.rate - 1.0).abs() < 1e-4);
+    if is_unity {
+        seg.truncate(target_frames);
+        return seg;
+    }
+
+    let win_len = 1024usize;
+    let syn_hop = win_len / 2;
+    let delta_max = 192isize;
+    let hann = build_hann_window(win_len);
+
+    let mut out = vec![[0.0_f32; 2]; target_frames + win_len];
+    let mut norm = vec![0.0_f32; target_frames + win_len];
+    let mut prev_natural_pos: isize = 0;
+
+    let mut out_pos = 0usize;
+    while out_pos < target_frames {
+        let t0 = out_pos as f64 / sr_f;
+        let t1 = ((out_pos + syn_hop) as f64 / sr_f).min(clip_duration);
+        let src_t0 = integrate_speed_curve(curve, t0);
+        let src_t1 = integrate_speed_curve(curve, t1);
+        let nominal_ana = (src_t0 * sr_f).round() as isize;
+        let hop_src_advance = (src_t1 - src_t0) * sr_f;
+
+        if nominal_ana >= seg.len() as isize {
+            break;
+        }
+
+        // Freeze frames (near-zero speed) emit smooth silence rather than comb buzz
+        if hop_src_advance < 2.0 {
+            for k in 0..win_len {
+                norm[out_pos + k] += hann[k];
+            }
+            out_pos += syn_hop;
+            continue;
+        }
+
+        let chosen = if out_pos == 0 {
+            nominal_ana.clamp(0, seg.len().saturating_sub(1) as isize) as usize
+        } else {
+            find_wsola_best_pos(&seg, prev_natural_pos, nominal_ana, syn_hop, delta_max)
+        };
+
+        for k in 0..win_len {
+            let s_idx = (chosen + k).min(seg.len() - 1);
+            let w = hann[k];
+            out[out_pos + k][0] += seg[s_idx][0] * w;
+            out[out_pos + k][1] += seg[s_idx][1] * w;
+            norm[out_pos + k] += w;
+        }
+
+        prev_natural_pos = chosen as isize + syn_hop as isize;
+        out_pos += syn_hop;
+    }
+
+    out.truncate(target_frames);
+    for (i, frame) in out.iter_mut().enumerate() {
+        let n = norm[i];
+        if n > 1e-5 {
+            frame[0] /= n;
+            frame[1] /= n;
+        }
+    }
+    out
+}
+
+/// WSOLA (Waveform Similarity Overlap-Add) pitch-preserving time-stretch for constant `rate`.
+fn wsola_time_stretch_constant(seg: &[[f32; 2]], target_frames: usize, rate: f64) -> Vec<[f32; 2]> {
+    if seg.is_empty() || target_frames == 0 {
+        return Vec::new();
+    }
+    let win_len = 1024usize;
+    let syn_hop = win_len / 2;
+    let delta_max = 192isize;
+    let hann = build_hann_window(win_len);
+
+    let mut out = vec![[0.0_f32; 2]; target_frames + win_len];
+    let mut norm = vec![0.0_f32; target_frames + win_len];
+    let mut prev_natural_pos: isize = 0;
+
+    let mut out_pos = 0usize;
+    while out_pos < target_frames {
+        let nominal_ana = (out_pos as f64 * rate).round() as isize;
+        if nominal_ana >= seg.len() as isize {
+            break;
+        }
+
+        let chosen = if out_pos == 0 {
+            nominal_ana.clamp(0, seg.len().saturating_sub(1) as isize) as usize
+        } else {
+            find_wsola_best_pos(seg, prev_natural_pos, nominal_ana, syn_hop, delta_max)
+        };
+
+        for k in 0..win_len {
+            let s_idx = (chosen + k).min(seg.len() - 1);
+            let w = hann[k];
+            out[out_pos + k][0] += seg[s_idx][0] * w;
+            out[out_pos + k][1] += seg[s_idx][1] * w;
+            norm[out_pos + k] += w;
+        }
+
+        prev_natural_pos = chosen as isize + syn_hop as isize;
+        out_pos += syn_hop;
+    }
+
+    out.truncate(target_frames);
+    for (i, frame) in out.iter_mut().enumerate() {
+        let n = norm[i];
+        if n > 1e-5 {
+            frame[0] /= n;
+            frame[1] /= n;
+        }
+    }
+    out
+}
+
+fn build_hann_window(len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|k| (0.5 * (1.0 - (2.0 * PI * k as f64 / len as f64).cos())) as f32)
+        .collect()
+}
+
+/// Finds the source offset near `nominal_ana` (±`delta_max`) whose waveform best aligns with
+/// the natural continuation starting at `ref_pos` over `cmp_len` samples.
+fn find_wsola_best_pos(
+    seg: &[[f32; 2]],
+    ref_pos: isize,
+    nominal_ana: isize,
+    cmp_len: usize,
+    delta_max: isize,
+) -> usize {
+    let max_valid = seg.len().saturating_sub(1) as isize;
+    let clamped_nom = nominal_ana.clamp(0, max_valid);
+    if ref_pos < 0 || (ref_pos as usize) + cmp_len > seg.len() {
+        return clamped_nom as usize;
+    }
+    let ref_u = ref_pos as usize;
+
+    let min_cand = (nominal_ana - delta_max).max(0);
+    let max_cand = (nominal_ana + delta_max).min((seg.len().saturating_sub(cmp_len)) as isize);
+    if max_cand < min_cand {
+        return clamped_nom as usize;
+    }
+
+    let mut best_pos = clamped_nom.clamp(min_cand, max_cand) as usize;
+    let mut best_score = f32::NEG_INFINITY;
+
+    // Stride-4 mono correlation with step-2 search keeps WSOLA fast & phase-locked
+    let mut cand = min_cand;
+    while cand <= max_cand {
+        let c_u = cand as usize;
+        let mut dot = 0.0_f32;
+        let mut norm_r = 0.0_f32;
+        let mut norm_c = 0.0_f32;
+        let mut k = 0usize;
+        while k < cmp_len {
+            let r_s = 0.5 * (seg[ref_u + k][0] + seg[ref_u + k][1]);
+            let c_s = 0.5 * (seg[c_u + k][0] + seg[c_u + k][1]);
+            dot += r_s * c_s;
+            norm_r += r_s * r_s;
+            norm_c += c_s * c_s;
+            k += 4;
+        }
+        let denom = (norm_r * norm_c).sqrt();
+        let score = if denom > 1e-8 { dot / denom } else { 0.0 };
+        if score > best_score {
+            best_score = score;
+            best_pos = c_u;
+        }
+        cand += 2;
+    }
+    best_pos
 }
 
 /// Writes stereo `f32` samples (clamped to `[-1.0, 1.0]`) as a standard 16-bit PCM RIFF/WAVE file.
@@ -248,6 +891,37 @@ pub fn write_wav_pcm16_stereo(
     Ok(())
 }
 
+/// Evaluates a pre-sorted slice of `VolumePoint`s at monotonically increasing `local_t` in O(1)
+/// amortized time with zero heap allocations.
+#[inline]
+fn eval_sorted_volume_points(pts: &[VolumePoint], local_t: f64, cursor: &mut usize) -> f64 {
+    if pts.is_empty() {
+        return 1.0;
+    }
+    if local_t <= pts[0].t {
+        return pts[0].gain.max(0.0);
+    }
+    let last_idx = pts.len() - 1;
+    if local_t >= pts[last_idx].t {
+        return pts[last_idx].gain.max(0.0);
+    }
+    // Reset cursor if called out-of-order, then advance monotonically
+    if *cursor >= last_idx || local_t < pts[*cursor].t {
+        *cursor = 0;
+    }
+    while *cursor + 1 < last_idx && pts[*cursor + 1].t < local_t {
+        *cursor += 1;
+    }
+    let a = &pts[*cursor];
+    let b = &pts[*cursor + 1];
+    let span = b.t - a.t;
+    if span <= 1e-9 {
+        return b.gain.max(0.0);
+    }
+    let frac = ((local_t - a.t) / span).clamp(0.0, 1.0);
+    (a.gain + (b.gain - a.gain) * frac).max(0.0)
+}
+
 /// Evaluates a piecewise-linear `VolumeEnvelope` at clip-local time `local_t`.
 pub fn eval_volume_envelope(env: &VolumeEnvelope, local_t: f64) -> f64 {
     if env.points.is_empty() {
@@ -264,28 +938,8 @@ pub fn eval_volume_envelope(env: &VolumeEnvelope, local_t: f64) -> f64 {
         sorted_storage.as_slice()
     };
 
-    if local_t <= pts[0].t {
-        return pts[0].gain.max(0.0);
-    }
-    if let Some(last) = pts.last()
-        && local_t >= last.t
-    {
-        return last.gain.max(0.0);
-    }
-
-    for pair in pts.windows(2) {
-        let a = &pair[0];
-        let b = &pair[1];
-        if local_t >= a.t && local_t <= b.t {
-            let span = b.t - a.t;
-            if span <= 1e-9 {
-                return b.gain.max(0.0);
-            }
-            let frac = ((local_t - a.t) / span).clamp(0.0, 1.0);
-            return (a.gain + (b.gain - a.gain) * frac).max(0.0);
-        }
-    }
-    1.0
+    let mut cursor = 0usize;
+    eval_sorted_volume_points(pts, local_t, &mut cursor)
 }
 
 /// Evaluates combined track-level voice ducking gain at `timeline_t`, using a smooth 15ms
@@ -314,35 +968,77 @@ pub fn eval_duck_gain(spans: &[VoiceDuckSpan], timeline_t: f64) -> f64 {
 }
 
 /// Decodes a segment of an audio or video file to 48kHz stereo `f32` PCM.
-/// Reads standard PCM/IEEE-float `.wav` files directly in Rust; falls back to `ffmpeg` for all
-/// other formats and codecs.
+///
+/// Uses direct Rust RIFF/WAVE decoding for `.wav`, macOS native `AVAssetReader`
+/// (`viva_apple_sys::decode_audio_pcm_f32`) for `.mp4`, `.mov`, `.m4a`, `.mp3`, `.aiff`, and
+/// optional `ffmpeg` fallback ONLY if `AVAssetReader` fails on a non-Apple container such as
+/// `.webm`/`.mkv`. Supports negative `playback_rate` (reverse) and WSOLA pitch-preserving
+/// time-stretching consistently across all formats.
 pub fn decode_audio_to_48k_stereo(
     path: &Path,
     media_start: f64,
     clip_duration: f64,
     playback_rate: f64,
 ) -> Result<Vec<[f32; 2]>> {
-    let is_wav = path
+    let full = decode_full_source_48k_stereo(path)?;
+    Ok(slice_and_stretch_48k(
+        &full,
+        media_start,
+        clip_duration,
+        playback_rate,
+    ))
+}
+
+/// Decodes an entire local audio/video file to 48kHz stereo `f32` PCM natively (Rust WAV or
+/// macOS `AVAssetReader`), falling back to `ffmpeg` ONLY if `AVAssetReader` fails on a non-Apple
+/// container (e.g., `.webm`/`.mkv`).
+fn decode_full_source_48k_stereo(path: &Path) -> Result<Vec<[f32; 2]>> {
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
 
-    if is_wav
-        && let Some(decoded) =
-            try_decode_wav_direct(path, media_start, clip_duration, playback_rate)
+    if ext == "wav"
+        && let Some(decoded) = try_decode_wav_full_48k_stereo(path)
     {
         return Ok(decoded);
     }
 
-    decode_audio_ffmpeg(path, media_start, clip_duration, playback_rate)
+    match viva_apple_sys::decode_audio_pcm_f32(path, MIX_SAMPLE_RATE, 2) {
+        Ok(interleaved) => {
+            let mut frames = Vec::with_capacity(interleaved.len() / 2);
+            for pair in interleaved.as_chunks::<2>().0 {
+                frames.push([pair[0], pair[1]]);
+            }
+            return Ok(frames);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            // Video-only container with no audio track is valid and yields empty audio (zero ffmpeg!)
+            if msg.contains("no_audio_track") || msg.contains("no audio track") {
+                return Ok(Vec::new());
+            }
+            // Optional ffmpeg fallback ONLY for non-Apple containers (e.g. .webm / .mkv / .ogg)
+            let allow_ffmpeg_fallback = matches!(
+                ext.as_str(),
+                "webm" | "mkv" | "ogg" | "opus" | "avi" | "flv" | "ts"
+            );
+            if !allow_ffmpeg_fallback {
+                return Err(err).with_context(|| {
+                    format!(
+                        "AVAssetReader failed to decode audio from '{}'",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    decode_full_audio_ffmpeg_fallback(path)
 }
 
-fn try_decode_wav_direct(
-    path: &Path,
-    media_start: f64,
-    clip_duration: f64,
-    playback_rate: f64,
-) -> Option<Vec<[f32; 2]>> {
+fn try_decode_wav_full_48k_stereo(path: &Path) -> Option<Vec<[f32; 2]>> {
     let bytes = fs::read(path).ok()?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -390,7 +1086,6 @@ fn try_decode_wav_direct(
         return Some(Vec::new());
     }
 
-    // Parse raw PCM / IEEE-float frames into stereo f32
     let mut src_stereo = Vec::with_capacity(src_frames);
     match (audio_format, bits_per_sample) {
         (1, 16) => {
@@ -459,18 +1154,18 @@ fn try_decode_wav_direct(
         _ => return None,
     }
 
-    // Resample & time-stretch from [media_start ..] into 48kHz stereo
-    let target_frames = (clip_duration.max(0.0) * MIX_SAMPLE_RATE as f64).round() as usize;
-    let start_pos = media_start.max(0.0) * src_sample_rate as f64;
-    let step = (src_sample_rate as f64 / MIX_SAMPLE_RATE as f64) * playback_rate.max(0.125);
+    if src_sample_rate == MIX_SAMPLE_RATE {
+        return Some(src_stereo);
+    }
 
-    let mut out = Vec::with_capacity(target_frames);
+    // Linear resample to 48kHz stereo
+    let out_len = ((src_stereo.len() as f64 * MIX_SAMPLE_RATE as f64) / src_sample_rate as f64)
+        .round() as usize;
+    let step = src_sample_rate as f64 / MIX_SAMPLE_RATE as f64;
     let max_idx = src_stereo.len().saturating_sub(1);
-    for i in 0..target_frames {
-        let pos = start_pos + (i as f64) * step;
-        if pos >= src_stereo.len() as f64 {
-            break;
-        }
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * step;
         let idx0 = (pos.floor() as usize).min(max_idx);
         let idx1 = (idx0 + 1).min(max_idx);
         let frac = (pos - pos.floor()) as f32;
@@ -481,53 +1176,18 @@ fn try_decode_wav_direct(
     Some(out)
 }
 
-fn build_atempo_filter_chain(playback_rate: f64) -> Option<String> {
-    if (playback_rate - 1.0).abs() < 1e-4 {
-        return None;
-    }
-    let mut rem = playback_rate.clamp(0.125, 16.0);
-    let mut stages = Vec::new();
-    while rem > 2.0 {
-        stages.push("atempo=2.0".to_string());
-        rem /= 2.0;
-    }
-    while rem < 0.5 {
-        stages.push("atempo=0.5".to_string());
-        rem /= 0.5;
-    }
-    stages.push(format!("atempo={rem:.6}"));
-    Some(stages.join(","))
-}
-
-fn decode_audio_ffmpeg(
-    path: &Path,
-    media_start: f64,
-    clip_duration: f64,
-    playback_rate: f64,
-) -> Result<Vec<[f32; 2]>> {
-    let rate = playback_rate.clamp(0.125, 16.0);
-    let source_dur = (clip_duration * rate).max(0.001);
-    let ss = format!("{:.6}", media_start.max(0.0));
-    let dur_str = format!("{source_dur:.6}");
-
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin", "-ss", &ss, "-t", &dur_str, "-i"])
+fn decode_full_audio_ffmpeg_fallback(path: &Path) -> Result<Vec<[f32; 2]>> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
-        .args(["-vn"]);
-
-    if let Some(af) = build_atempo_filter_chain(rate) {
-        cmd.args(["-af", &af]);
-    }
-
-    let output = cmd
-        .args(["-ac", "2", "-ar", "48000", "-f", "f32le", "-"])
+        .args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .with_context(|| {
             format!(
-                "Failed to spawn ffmpeg audio decoder for '{}'",
+                "Failed to spawn ffmpeg fallback audio decoder for '{}'",
                 path.display()
             )
         })?;
@@ -541,18 +1201,14 @@ fn decode_audio_ffmpeg(
             return Ok(Vec::new());
         }
         bail!(
-            "ffmpeg audio decode failed for '{}': {}",
+            "ffmpeg fallback audio decode failed for '{}': {}",
             path.display(),
             stderr.trim()
         );
     }
 
-    let target_frames = (clip_duration.max(0.0) * MIX_SAMPLE_RATE as f64).round() as usize;
-    let mut frames = Vec::with_capacity((output.stdout.len() / 8).min(target_frames));
+    let mut frames = Vec::with_capacity(output.stdout.len() / 8);
     for chunk in output.stdout.as_chunks::<8>().0 {
-        if frames.len() >= target_frames {
-            break;
-        }
         let l = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let r = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         frames.push([l, r]);

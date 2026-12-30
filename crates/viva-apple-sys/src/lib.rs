@@ -1520,35 +1520,28 @@ pub fn encode_video_avassetwriter(
     };
 
     let expected_frame_bytes = width as usize * height as usize * 4;
-    let total_audio_frames = stereo_48k_interleaved.len() / 2;
-    let mut audio_cursor: usize = 0;
-    const AUDIO_CHUNK_FRAMES: usize = 4096;
 
-    let append_audio_range = |start_frame: usize, end_frame: usize| -> Result<()> {
-        let mut cur = start_frame;
-        while cur < end_frame {
-            let chunk_end = (cur + AUDIO_CHUNK_FRAMES).min(end_frame);
-            let slice = &stereo_48k_interleaved[cur * 2..chunk_end * 2];
-            let (a_err, a_code) = call_ffi(|p, l| unsafe {
-                viva_apple_asset_writer_append_audio_f32(
-                    session_id,
-                    slice.as_ptr(),
-                    slice.len(),
-                    cur as i64,
-                    p,
-                    l,
-                )
-            });
-            if a_code != 0 {
-                bail!(
-                    "AVAssetWriter append audio failed at sample frame {cur} (code {a_code}): {}",
-                    String::from_utf8_lossy(&a_err)
-                );
-            }
-            cur = chunk_end;
+    // Start the dedicated asynchronous `AVAssetWriter` audio pump BEFORE appending video frames
+    // so `audioInput` can feed samples on demand whenever Apple's `AVAssetWriter` interleaver
+    // pauses `videoInput` past ~1.2s (eliminating 2-track interleaving deadlocks).
+    if has_audio {
+        let (a_err, a_code) = call_ffi(|p, l| unsafe {
+            viva_apple_asset_writer_append_audio_f32(
+                session_id,
+                stereo_48k_interleaved.as_ptr(),
+                stereo_48k_interleaved.len(),
+                0,
+                p,
+                l,
+            )
+        });
+        if a_code != 0 {
+            bail!(
+                "AVAssetWriter start audio pump failed (code {a_code}): {}",
+                String::from_utf8_lossy(&a_err)
+            );
         }
-        Ok(())
-    };
+    }
 
     for frame_idx in 0..total_frames {
         let rgba = render_frame_rgba(frame_idx);
@@ -1574,23 +1567,6 @@ pub fn encode_video_avassetwriter(
                 String::from_utf8_lossy(&f_err)
             );
         }
-
-        if has_audio && audio_cursor < total_audio_frames {
-            let target_audio_end = if frame_idx + 1 == total_frames {
-                total_audio_frames
-            } else {
-                (((frame_idx + 1) as u64 * 48_000) / u64::from(fps)).min(total_audio_frames as u64)
-                    as usize
-            };
-            if target_audio_end > audio_cursor {
-                append_audio_range(audio_cursor, target_audio_end)?;
-                audio_cursor = target_audio_end;
-            }
-        }
-    }
-
-    if has_audio && audio_cursor < total_audio_frames {
-        append_audio_range(audio_cursor, total_audio_frames)?;
     }
 
     guard.finished = true;
@@ -2802,6 +2778,56 @@ mod tests {
                     "expected requested_locale_not_installed reason, got: {res:#?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_avassetwriter_multi_second_interleaving_h264_and_prores() {
+        // Guard against Apple `AVAssetWriter` two-track interleaving deadlocks past ~1.2s
+        // across both H.264+AAC (.mp4) and ProRes422+PCM (.mov) at 15fps and 30fps (3.0s).
+        let sr = 48_000usize;
+        let dur_sec = 3usize;
+        let mut stereo_3s = Vec::with_capacity(sr * dur_sec * 2);
+        for i in 0..(sr * dur_sec) {
+            let t = i as f64 / sr as f64;
+            let s = (0.25 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+            stereo_3s.push(s);
+            stereo_3s.push(s);
+        }
+
+        for (tag, ext, codec, fps) in [
+            ("3s_15fps_h264", "mp4", NativeVideoCodec::H264, 15u32),
+            ("3s_30fps_h264", "mp4", NativeVideoCodec::H264, 30u32),
+            ("3s_15fps_prores", "mov", NativeVideoCodec::ProRes422, 15u32),
+        ] {
+            let out = TempFileGuard::new(tag, ext);
+            let total_frames = dur_sec * fps as usize;
+            encode_video_avassetwriter(
+                &out.path,
+                codec,
+                320,
+                180,
+                fps,
+                total_frames,
+                &stereo_3s,
+                &mut |idx| {
+                    let mut buf = vec![0u8; 320 * 180 * 4];
+                    let v = ((idx * 7) % 255) as u8;
+                    for px in buf.as_chunks_mut::<4>().0 {
+                        *px = [v, 120, 200u8.saturating_sub(v), 255];
+                    }
+                    buf
+                },
+            )
+            .unwrap_or_else(|e| panic!("multi-second AVAssetWriter {tag} failed: {e}"));
+
+            let info = probe_media_file(&out.path).expect("probe multi-second output");
+            assert!(info.has_video && info.has_audio, "{tag}: {info:#?}");
+            assert!(
+                (info.duration_sec - 3.0).abs() < 0.3,
+                "{tag}: expected ~3.0s duration, got {}",
+                info.duration_sec
+            );
         }
     }
 }

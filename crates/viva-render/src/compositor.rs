@@ -1,11 +1,14 @@
 //! Route-C Hybrid Frame Compositor:
-//! - Track 1 (Native Metal / SIMD Vector Compositor): Multi-track video/image layers, 328 GPU pixel
-//!   effects, 16 two-clip transitions, anti-aliased glass title cards, karaoke captions & safe zones.
+//! - Track 1 (Native Metal / CoreText / SIMD Vector Compositor): Multi-track video/image layers,
+//!   328 GPU pixel effects in exact stack order, 16 two-clip transitions, CoreText Hero Titles /
+//!   Lower-Thirds / Karaoke Captions, full 2D affine ADR-042 canvas overrides, and safe zones.
 //! - Track 2 (macOS System `WKWebView` Deterministic Offscreen Backend): Renders `data-fc-backend="web"`
-//!   HTML/CSS/Canvas components via `viva_apple_sys::webkit_render_html_component_rgba` with `frameKey` caching.
+//!   HTML/CSS/Canvas components via `viva_apple_sys::webkit_render_html_component_rgba_with_base_dir`
+//!   with a content-hashed 128-entry LRU cache at 1 ms temporal precision.
 
 use crate::captions::{
-    blend_straight_pixel, is_caption_clip, is_caption_track, render_adr095_caption,
+    blend_straight_pixel, is_caption_clip, is_caption_track, parse_css_color,
+    render_adr095_caption_with_duration,
 };
 use crate::video_decoder::{
     VideoCacheStats, VideoFrameDecoder, compute_video_source_time, is_video_file,
@@ -13,11 +16,24 @@ use crate::video_decoder::{
 };
 use anyhow::Result;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use viva_apple_sys::webkit_render_html_component_rgba;
-use viva_effects::{RgbaFrame, apply_effect_chain, apply_transition};
-use viva_timeline::{Clip, ClipKind, ComponentBackend, EffectInstance, TimelineDocument};
+use viva_apple_sys::{
+    coretext_render_caption_ex_rgba, webkit_render_html_component_rgba_with_base_dir,
+};
+use viva_effects::{
+    RgbaFrame, apply_effect_chain, apply_effect_chain_with_temporal, apply_transition,
+    is_temporal_effect,
+};
+use viva_timeline::{Clip, ClipKind, ComponentBackend, TimelineDocument};
+
+/// Bounded LRU capacity for Track-2 `WKWebView` offscreen rendered frames.
+const WEBKIT_LRU_CAPACITY: usize = 128;
+
+/// Bounded LRU capacity for decoded local still images.
+const IMAGE_LRU_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct CompositorOptions {
@@ -38,9 +54,74 @@ impl Default for CompositorOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WebKitCacheKey {
+    html_sha256: [u8; 32],
+    props_sha256: [u8; 32],
+    width: u32,
+    height: u32,
+    time_ms: i64,
+}
+
+struct LruFrameEntry {
+    frame: RgbaFrame,
+    last_used: u64,
+}
+
+struct BoundedFrameLru<K> {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<K, LruFrameEntry>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedFrameLru<K> {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            clock: 0,
+            entries: HashMap::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<RgbaFrame> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock = self.clock.wrapping_add(1);
+            entry.last_used = self.clock;
+            return Some(entry.frame.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: K, frame: RgbaFrame) {
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.capacity
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            key,
+            LruFrameEntry {
+                frame,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub struct RouteCCompositor {
-    webkit_cache: Mutex<HashMap<String, RgbaFrame>>,
-    image_cache: Mutex<HashMap<String, RgbaFrame>>,
+    webkit_cache: Mutex<BoundedFrameLru<WebKitCacheKey>>,
+    image_cache: Mutex<BoundedFrameLru<String>>,
     video_decoder: VideoFrameDecoder,
 }
 
@@ -53,8 +134,8 @@ impl Default for RouteCCompositor {
 impl RouteCCompositor {
     pub fn new() -> Self {
         Self {
-            webkit_cache: Mutex::new(HashMap::new()),
-            image_cache: Mutex::new(HashMap::new()),
+            webkit_cache: Mutex::new(BoundedFrameLru::new(WEBKIT_LRU_CAPACITY)),
+            image_cache: Mutex::new(BoundedFrameLru::new(IMAGE_LRU_CAPACITY)),
             video_decoder: VideoFrameDecoder::new(),
         }
     }
@@ -133,7 +214,6 @@ impl RouteCCompositor {
                 let mut fa = self.render_clip_with_effects(
                     from_clip,
                     time_sec,
-                    doc.fps,
                     w,
                     h,
                     opts,
@@ -143,7 +223,6 @@ impl RouteCCompositor {
                 let mut fb = self.render_clip_with_effects(
                     to_clip,
                     time_sec,
-                    doc.fps,
                     w,
                     h,
                     opts,
@@ -151,8 +230,8 @@ impl RouteCCompositor {
                     doc.height,
                 );
                 let prog = ((time_sec - tr.start) / tr.duration.max(1e-4)).clamp(0.0, 1.0);
-                apply_canvas_overrides_to_layer(from_clip, &mut fa);
-                apply_canvas_overrides_to_layer(to_clip, &mut fb);
+                apply_canvas_overrides_to_layer(from_clip, &mut fa, doc.width, doc.height);
+                apply_canvas_overrides_to_layer(to_clip, &mut fb, doc.width, doc.height);
                 let blended = apply_transition(&fa, &fb, tr, prog);
                 alpha_over(&mut canvas, &blended);
                 continue;
@@ -171,14 +250,13 @@ impl RouteCCompositor {
                 let mut layer = self.render_clip_with_effects(
                     clip,
                     time_sec,
-                    doc.fps,
                     w,
                     h,
                     opts,
                     on_caption_track,
                     doc.height,
                 );
-                apply_canvas_overrides_to_layer(clip, &mut layer);
+                apply_canvas_overrides_to_layer(clip, &mut layer, doc.width, doc.height);
                 alpha_over(&mut canvas, &layer);
             }
         }
@@ -194,7 +272,6 @@ impl RouteCCompositor {
         &self,
         clip: &Clip,
         timeline_t: f64,
-        doc_fps: u32,
         w: u32,
         h: u32,
         opts: &CompositorOptions,
@@ -202,318 +279,57 @@ impl RouteCCompositor {
         doc_height: u32,
     ) -> RgbaFrame {
         let local_t = (timeline_t - clip.start).max(0.0);
+        let mut layer =
+            self.render_clip_layer_ctx(clip, timeline_t, w, h, opts, on_caption_track, doc_height);
 
-        let mut temporal_effects: Vec<&EffectInstance> = Vec::new();
-        let mut non_temporal_effects: Vec<EffectInstance> = Vec::new();
-        for fx in &clip.effects {
-            if !fx.enabled {
-                continue;
-            }
-            if temporal_effect_slug(&fx.effect_type).is_some() {
-                temporal_effects.push(fx);
-            } else {
-                non_temporal_effects.push(fx.clone());
-            }
+        let has_enabled = clip.effects.iter().any(|fx| fx.enabled);
+        if !has_enabled {
+            return layer;
         }
 
-        let mut layer = if temporal_effects.is_empty() {
-            self.render_clip_layer_ctx(clip, timeline_t, w, h, opts, on_caption_track, doc_height)
-        } else {
-            let mut sample_cache: HashMap<i64, RgbaFrame> = HashMap::new();
-            self.eval_temporal_chain(
-                clip,
-                &temporal_effects,
-                local_t,
-                doc_fps,
-                w,
-                h,
-                opts,
-                on_caption_track,
-                doc_height,
-                &mut sample_cache,
-            )
-        };
+        let has_temporal = clip
+            .effects
+            .iter()
+            .any(|fx| fx.enabled && is_temporal_effect(&fx.effect_type));
 
-        if !non_temporal_effects.is_empty() {
-            let needs_temporal_sampler = non_temporal_effects
-                .iter()
-                .any(|fx| viva_effects::is_temporal_effect(&fx.effect_type));
-            if needs_temporal_sampler {
-                viva_effects::apply_effect_chain_with_temporal(
-                    &mut layer,
-                    &non_temporal_effects,
-                    local_t,
-                    clip.duration,
-                    |tau| {
-                        self.render_clip_layer_ctx(
-                            clip,
-                            clip.start + tau.clamp(0.0, clip.duration),
-                            w,
-                            h,
-                            opts,
-                            on_caption_track,
-                            doc_height,
-                        )
-                    },
-                );
-            } else {
-                apply_effect_chain(&mut layer, &non_temporal_effects, local_t, clip.duration);
-            }
+        if has_temporal {
+            let dur = clip.duration.max(0.0);
+            let sample_cache: Mutex<HashMap<i64, RgbaFrame>> = Mutex::new(HashMap::new());
+            let base_key = (local_t.clamp(0.0, dur) * 1_000_000.0).round() as i64;
+            sample_cache.lock().insert(base_key, layer.clone());
+
+            apply_effect_chain_with_temporal(
+                &mut layer,
+                &clip.effects,
+                local_t,
+                clip.duration,
+                |tau| {
+                    let clamped_tau = if tau.is_finite() {
+                        tau.clamp(0.0, dur)
+                    } else {
+                        0.0
+                    };
+                    let key = (clamped_tau * 1_000_000.0).round() as i64;
+                    if let Some(hit) = sample_cache.lock().get(&key).cloned() {
+                        return hit;
+                    }
+                    let sampled = self.render_clip_layer_ctx(
+                        clip,
+                        clip.start + clamped_tau,
+                        w,
+                        h,
+                        opts,
+                        on_caption_track,
+                        doc_height,
+                    );
+                    sample_cache.lock().insert(key, sampled.clone());
+                    sampled
+                },
+            );
+        } else {
+            apply_effect_chain(&mut layer, &clip.effects, local_t, clip.duration);
         }
         layer
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_temporal_chain(
-        &self,
-        clip: &Clip,
-        effects: &[&EffectInstance],
-        local_t: f64,
-        doc_fps: u32,
-        w: u32,
-        h: u32,
-        opts: &CompositorOptions,
-        on_caption_track: bool,
-        doc_height: u32,
-        base_cache: &mut HashMap<i64, RgbaFrame>,
-    ) -> RgbaFrame {
-        let dur = clip.duration.max(0.0);
-        let clamped_t = local_t.clamp(0.0, dur);
-        let Some((&fx, rest)) = effects.split_last() else {
-            let key = (clamped_t * 1_000_000.0).round() as i64;
-            if let Some(hit) = base_cache.get(&key) {
-                return hit.clone();
-            }
-            let frame = self.render_clip_layer_ctx(
-                clip,
-                clip.start + clamped_t,
-                w,
-                h,
-                opts,
-                on_caption_track,
-                doc_height,
-            );
-            base_cache.insert(key, frame.clone());
-            return frame;
-        };
-
-        let frame_dt = 1.0 / doc_fps.max(1) as f64;
-        let slug = temporal_effect_slug(&fx.effect_type).unwrap_or("");
-
-        match slug {
-            "posterize-time" => {
-                let target_fps =
-                    effect_param_f64(fx, &["fps", "frame_rate", "rate"], 12.0).clamp(0.5, 60.0);
-                let quantized_tau = ((clamped_t * target_fps).floor() / target_fps).clamp(0.0, dur);
-                self.eval_temporal_chain(
-                    clip,
-                    rest,
-                    quantized_tau,
-                    doc_fps,
-                    w,
-                    h,
-                    opts,
-                    on_caption_track,
-                    doc_height,
-                    base_cache,
-                )
-            }
-            "echo" => {
-                let samples = effect_param_f64(fx, &["samples", "number_of_echoes", "echoes"], 5.0)
-                    .round()
-                    .clamp(2.0, 12.0) as usize;
-                let echo_time = effect_param_f64_opt(fx, &["echo_time", "delay", "interval"])
-                    .map(|v| v.abs().clamp(0.005, 1.0))
-                    .unwrap_or_else(|| {
-                        (effect_param_f64(fx, &["smoothness"], 50.0) * 0.001).clamp(frame_dt, 0.25)
-                    });
-                let decay =
-                    effect_param_f64(fx, &["decay", "falloff"], 0.65).clamp(0.1, 0.95) as f32;
-                let operator = fx
-                    .params
-                    .get("operator")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("average")
-                    .to_ascii_lowercase();
-
-                let mut frames = Vec::with_capacity(samples);
-                let mut weights = Vec::with_capacity(samples);
-                let mut weight = 1.0_f32;
-                for i in 0..samples {
-                    let sample_tau = (clamped_t - i as f64 * echo_time).clamp(0.0, dur);
-                    frames.push(self.eval_temporal_chain(
-                        clip,
-                        rest,
-                        sample_tau,
-                        doc_fps,
-                        w,
-                        h,
-                        opts,
-                        on_caption_track,
-                        doc_height,
-                        base_cache,
-                    ));
-                    weights.push(weight);
-                    weight *= decay;
-                }
-                blend_temporal_frames(&frames, &weights, &operator)
-            }
-            "wide-time" => {
-                let samples = effect_param_f64(fx, &["samples"], 5.0)
-                    .round()
-                    .clamp(3.0, 11.0) as usize;
-                let half_span = effect_param_f64_opt(fx, &["window", "span"])
-                    .map(|v| v.abs().clamp(frame_dt, 0.5))
-                    .unwrap_or_else(|| {
-                        (effect_param_f64(fx, &["smoothness"], 50.0) * 0.0012).clamp(frame_dt, 0.30)
-                    });
-
-                let mut frames = Vec::with_capacity(samples);
-                let mut weights = Vec::with_capacity(samples);
-                for i in 0..samples {
-                    let frac = (i as f64 / (samples - 1).max(1) as f64) * 2.0 - 1.0;
-                    let sample_tau = (clamped_t + frac * half_span).clamp(0.0, dur);
-                    frames.push(self.eval_temporal_chain(
-                        clip,
-                        rest,
-                        sample_tau,
-                        doc_fps,
-                        w,
-                        h,
-                        opts,
-                        on_caption_track,
-                        doc_height,
-                        base_cache,
-                    ));
-                    weights.push((1.0 - 0.5 * frac.abs()) as f32);
-                }
-                blend_temporal_frames(&frames, &weights, "average")
-            }
-            "timewarp" => {
-                let speed_factor = if let Some(pct) = effect_param_f64_opt(fx, &["speed_percent"]) {
-                    (pct / 100.0).clamp(0.05, 8.0)
-                } else if let Some(spd) = effect_param_f64_opt(fx, &["speed", "rate"]) {
-                    if spd > 5.0 {
-                        (spd / 100.0).clamp(0.05, 8.0)
-                    } else {
-                        spd.clamp(0.05, 8.0)
-                    }
-                } else {
-                    1.0
-                };
-                let samples = effect_param_f64(fx, &["samples"], 5.0)
-                    .round()
-                    .clamp(1.0, 9.0) as usize;
-                let shutter_span = (effect_param_f64(fx, &["smoothness", "shutter"], 50.0)
-                    * 0.0008)
-                    .clamp(0.0, 0.15);
-                let warped_tau = (clamped_t * speed_factor).clamp(0.0, dur);
-
-                if samples <= 1 || shutter_span < 1e-4 {
-                    return self.eval_temporal_chain(
-                        clip,
-                        rest,
-                        warped_tau,
-                        doc_fps,
-                        w,
-                        h,
-                        opts,
-                        on_caption_track,
-                        doc_height,
-                        base_cache,
-                    );
-                }
-
-                let mut frames = Vec::with_capacity(samples);
-                let mut weights = Vec::with_capacity(samples);
-                for i in 0..samples {
-                    let frac = (i as f64 / (samples - 1).max(1) as f64) * 2.0 - 1.0;
-                    let sample_tau = (warped_tau + frac * shutter_span).clamp(0.0, dur);
-                    frames.push(self.eval_temporal_chain(
-                        clip,
-                        rest,
-                        sample_tau,
-                        doc_fps,
-                        w,
-                        h,
-                        opts,
-                        on_caption_track,
-                        doc_height,
-                        base_cache,
-                    ));
-                    weights.push((-2.0 * (frac as f32) * (frac as f32)).exp());
-                }
-                blend_temporal_frames(&frames, &weights, "average")
-            }
-            "time-difference" => {
-                let delta = effect_param_f64_opt(fx, &["delta", "time_offset", "offset", "delay"])
-                    .map(|v| v.abs().clamp(0.005, 2.0))
-                    .unwrap_or_else(|| {
-                        (effect_param_f64(fx, &["smoothness"], 50.0) * 0.002).clamp(frame_dt, 0.50)
-                    });
-                let gain = effect_param_f64_opt(fx, &["gain", "contrast", "intensity"])
-                    .unwrap_or_else(|| {
-                        (effect_param_f64(fx, &["smoothness"], 50.0) / 25.0).clamp(1.0, 6.0)
-                    })
-                    .clamp(0.25, 12.0) as f32;
-                let absolute = fx
-                    .params
-                    .get("absolute")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-
-                let curr = self.eval_temporal_chain(
-                    clip,
-                    rest,
-                    clamped_t,
-                    doc_fps,
-                    w,
-                    h,
-                    opts,
-                    on_caption_track,
-                    doc_height,
-                    base_cache,
-                );
-                let prev_tau = (clamped_t - delta).clamp(0.0, dur);
-                let prev = self.eval_temporal_chain(
-                    clip,
-                    rest,
-                    prev_tau,
-                    doc_fps,
-                    w,
-                    h,
-                    opts,
-                    on_caption_track,
-                    doc_height,
-                    base_cache,
-                );
-                compute_time_difference(&curr, &prev, gain, absolute)
-            }
-            _ => self.eval_temporal_chain(
-                clip,
-                rest,
-                clamped_t,
-                doc_fps,
-                w,
-                h,
-                opts,
-                on_caption_track,
-                doc_height,
-                base_cache,
-            ),
-        }
-    }
-
-    #[allow(dead_code)]
-    fn render_clip_layer(
-        &self,
-        clip: &Clip,
-        timeline_t: f64,
-        w: u32,
-        h: u32,
-        opts: &CompositorOptions,
-    ) -> RgbaFrame {
-        self.render_clip_layer_ctx(clip, timeline_t, w, h, opts, false, h)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -568,21 +384,35 @@ impl RouteCCompositor {
                     | ComponentBackend::Hyperframes
                     | ComponentBackend::Remotion => {
                         if let Some(ref root) = opts.project_root {
-                            let comp_path = root.join("source").join(composition_src);
+                            let primary = root.join("source").join(composition_src);
+                            let comp_path = if primary.exists() {
+                                primary
+                            } else {
+                                root.join(composition_src)
+                            };
                             if comp_path.exists()
                                 && let Ok(html) = std::fs::read_to_string(&comp_path)
                             {
                                 let props = serde_json::to_string(variables)
                                     .unwrap_or_else(|_| "{}".into());
-                                let cache_key =
-                                    format!("{}:{}:{w}x{h}:{:.2}", composition_src, props, comp_t);
-                                if let Some(hit) = self.webkit_cache.lock().get(&cache_key).cloned()
-                                {
+                                let cache_key = WebKitCacheKey {
+                                    html_sha256: Sha256::digest(html.as_bytes()).into(),
+                                    props_sha256: Sha256::digest(props.as_bytes()).into(),
+                                    width: w,
+                                    height: h,
+                                    time_ms: (comp_t * 1000.0).round() as i64,
+                                };
+                                if let Some(hit) = self.webkit_cache.lock().get(&cache_key) {
                                     return hit;
                                 }
-                                if let Ok(rgba) =
-                                    webkit_render_html_component_rgba(&html, &props, comp_t, w, h)
-                                {
+                                if let Ok(rgba) = webkit_render_html_component_rgba_with_base_dir(
+                                    &html,
+                                    &props,
+                                    comp_t,
+                                    w,
+                                    h,
+                                    comp_path.parent(),
+                                ) {
                                     let frame = RgbaFrame {
                                         width: w,
                                         height: h,
@@ -594,7 +424,15 @@ impl RouteCCompositor {
                             }
                         }
                         if caption_clip {
-                            render_adr095_caption(variables, None, comp_t, w, h, doc_height)
+                            render_adr095_caption_with_duration(
+                                variables,
+                                None,
+                                comp_t,
+                                clip.duration,
+                                w,
+                                h,
+                                doc_height,
+                            )
                         } else {
                             render_native_vector_component(
                                 composition_src,
@@ -609,7 +447,15 @@ impl RouteCCompositor {
                     }
                     ComponentBackend::Native | ComponentBackend::Timeline => {
                         if caption_clip {
-                            render_adr095_caption(variables, None, comp_t, w, h, doc_height)
+                            render_adr095_caption_with_duration(
+                                variables,
+                                None,
+                                comp_t,
+                                clip.duration,
+                                w,
+                                h,
+                                doc_height,
+                            )
                         } else {
                             render_native_vector_component(
                                 composition_src,
@@ -639,7 +485,7 @@ impl RouteCCompositor {
             return None;
         }
         let key = format!("{}:{w}x{h}", resolved.display());
-        if let Some(cached) = self.image_cache.lock().get(&key).cloned() {
+        if let Some(cached) = self.image_cache.lock().get(&key) {
             return Some(cached);
         }
         let img = image::open(&resolved).ok()?;
@@ -710,70 +556,205 @@ fn render_procedural_shot(clip: &Clip, src: &str, media_t: f64, w: u32, h: u32) 
     frame
 }
 
-/// Route-C Track 1: Pure native GPU/vector renderer for Title Cards, Lower-Thirds & Captions.
+fn non_empty_var<'a>(variables: &'a BTreeMap<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = variables
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Route-C Track 1: Native CoreText + vector renderer for Hero Title Cards, Lower-Thirds,
+/// Chapter Cards & Captions.
 fn render_native_vector_component(
     composition_src: &str,
-    variables: &std::collections::BTreeMap<String, serde_json::Value>,
+    variables: &BTreeMap<String, Value>,
     local_t: f64,
     duration: f64,
     w: u32,
     h: u32,
     doc_height: u32,
 ) -> RgbaFrame {
-    let is_caption =
-        composition_src.to_ascii_lowercase().contains("caption") || variables.contains_key("text");
+    let src_lower = composition_src.to_ascii_lowercase();
+    let has_title_vars =
+        non_empty_var(variables, &["title", "headline", "heading", "subtitle"]).is_some();
+    let is_caption = src_lower.contains("caption")
+        || (!has_title_vars && non_empty_var(variables, &["text"]).is_some());
     if is_caption {
-        return render_adr095_caption(variables, None, local_t, w, h, doc_height);
+        return render_adr095_caption_with_duration(
+            variables, None, local_t, duration, w, h, doc_height,
+        );
     }
 
     let mut layer = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
-    let enter = (local_t / 0.35).clamp(0.0, 1.0) as f32;
-    let exit = ((duration - local_t) / 0.30).clamp(0.0, 1.0) as f32;
+    let enter_u = (local_t.max(0.0) / 0.35).clamp(0.0, 1.0) as f32;
+    let enter = 1.0 - (1.0 - enter_u).powi(3);
+    let exit = if duration.is_finite() && duration > 0.05 {
+        ((duration - local_t) / 0.30).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
     let alpha = (enter * exit).clamp(0.0, 1.0);
     if alpha <= 0.01 {
         return layer;
     }
 
-    // Hero Title / Lower-Third motion card with animated slide-in
-    let slide = ((1.0 - enter) * 24.0) as u32;
-    let card_w = (w * 56) / 100;
-    let card_h = (h * 20) / 100;
-    let cx = (w * 8) / 100 + slide;
-    let cy = (h * 14) / 100;
+    let primary_text = non_empty_var(variables, &["title", "headline", "heading", "text"]);
+    let secondary_text = non_empty_var(variables, &["subtitle", "subheadline", "kicker", "label"]);
+
+    let accent = non_empty_var(variables, &["accent", "accentColor", "accent_color"])
+        .and_then(parse_css_color)
+        .filter(|c| c[3] > 0)
+        .unwrap_or([56, 189, 248, 255]);
+    let title_color = non_empty_var(variables, &["color", "textColor", "text_color"])
+        .and_then(parse_css_color)
+        .filter(|c| c[3] > 0)
+        .unwrap_or([248, 250, 252, 255]);
+    let card_bg = non_empty_var(variables, &["background", "backgroundColor", "bg"])
+        .and_then(parse_css_color)
+        .unwrap_or([12, 17, 29, 215]);
+
+    let is_lower_third = src_lower.contains("lower-third")
+        || src_lower.contains("lower_third")
+        || src_lower.contains("lowerthird")
+        || non_empty_var(variables, &["position"])
+            .is_some_and(|p| p.eq_ignore_ascii_case("bottom") || p.eq_ignore_ascii_case("lower"));
+    let is_chapter = src_lower.contains("chapter") || src_lower.contains("card");
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let slide_px = (1.0 - enter) * (wf * 0.035);
+
+    let (card_w, card_h, card_x, card_y) = if is_lower_third {
+        let cw = (wf * 0.68).round() as u32;
+        let ch = (hf * 0.22).round().max(28.0) as u32;
+        let cx = ((wf * 0.06) + slide_px).round() as u32;
+        let cy = (hf * 0.72).round() as u32;
+        (cw, ch, cx, cy)
+    } else if is_chapter {
+        let cw = (wf * 0.76).round() as u32;
+        let ch = (hf * 0.30).round().max(34.0) as u32;
+        let cx = ((wf - cw as f32) * 0.5 + slide_px).round().max(0.0) as u32;
+        let cy = ((hf - ch as f32) * 0.5).round().max(0.0) as u32;
+        (cw, ch, cx, cy)
+    } else {
+        // Hero Title card
+        let cw = (wf * 0.76).round() as u32;
+        let ch = (hf * 0.28).round().max(32.0) as u32;
+        let cx = ((wf - cw as f32) * 0.5 + slide_px).round().max(0.0) as u32;
+        let cy = (hf * 0.14).round() as u32;
+        (cw, ch, cx, cy)
+    };
+
+    // Translucent glass card backdrop + accent vertical stripe
+    if card_bg[3] > 0 {
+        let bg_a = ((card_bg[3] as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+        fill_rect_alpha(
+            &mut layer,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            [card_bg[0], card_bg[1], card_bg[2], bg_a],
+        );
+    }
+    let accent_a = ((accent[3] as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+    let stripe_w = ((w as f32 * 0.008).round() as u32).clamp(3, 8);
     fill_rect_alpha(
         &mut layer,
-        cx,
-        cy,
-        card_w,
+        card_x,
+        card_y,
+        stripe_w,
         card_h,
-        [12, 17, 29, (215.0 * alpha) as u8],
+        [accent[0], accent[1], accent[2], accent_a],
     );
-    // Accent vertical stripe
-    fill_rect_alpha(
-        &mut layer,
-        cx,
-        cy,
-        5,
-        card_h,
-        [56, 189, 248, (255.0 * alpha) as u8],
-    );
-    // Title & subtitle typographic bars
-    fill_rect_alpha(
-        &mut layer,
-        cx + 18,
-        cy + card_h / 4,
-        (card_w * 68) / 100,
-        (card_h / 4).max(8),
-        [248, 250, 252, (240.0 * alpha) as u8],
-    );
-    fill_rect_alpha(
-        &mut layer,
-        cx + 18,
-        cy + (card_h * 62) / 100,
-        (card_w * 48) / 100,
-        (card_h / 6).max(5),
-        [56, 189, 248, (200.0 * alpha) as u8],
-    );
+
+    if primary_text.is_some() || secondary_text.is_some() {
+        let text_cx = card_x as f32 + card_w as f32 * 0.5 + stripe_w as f32 * 0.5;
+        let title_font_px = (hf * 0.082).clamp(11.0, (card_h as f32 * 0.42).max(12.0));
+        let sub_font_px = (hf * 0.048).clamp(8.5, (card_h as f32 * 0.26).max(9.0));
+
+        let (title_cy, sub_cy) = if primary_text.is_some() && secondary_text.is_some() {
+            (
+                card_y as f32 + card_h as f32 * 0.36,
+                card_y as f32 + card_h as f32 * 0.72,
+            )
+        } else {
+            (
+                card_y as f32 + card_h as f32 * 0.50,
+                card_y as f32 + card_h as f32 * 0.50,
+            )
+        };
+
+        if let Some(title) = primary_text {
+            let fg_a = ((title_color[3] as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+            let fg = [title_color[0], title_color[1], title_color[2], fg_a];
+            if let Ok(ct_rgba) = coretext_render_caption_ex_rgba(
+                title,
+                w,
+                h,
+                text_cx,
+                title_cy,
+                title_font_px,
+                1.0,
+                fg,
+                None,
+                0.0,
+                None,
+            ) {
+                let text_layer = RgbaFrame {
+                    width: w,
+                    height: h,
+                    data: ct_rgba,
+                };
+                alpha_over(&mut layer, &text_layer);
+            }
+        }
+
+        if let Some(subtitle) = secondary_text {
+            let sub_a = ((accent[3] as f32) * 0.92 * alpha)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let sub_fg = [accent[0], accent[1], accent[2], sub_a];
+            if let Ok(ct_rgba) = coretext_render_caption_ex_rgba(
+                subtitle,
+                w,
+                h,
+                text_cx,
+                sub_cy,
+                sub_font_px,
+                1.0,
+                sub_fg,
+                None,
+                0.0,
+                None,
+            ) {
+                let sub_layer = RgbaFrame {
+                    width: w,
+                    height: h,
+                    data: ct_rgba,
+                };
+                alpha_over(&mut layer, &sub_layer);
+            }
+        }
+    } else {
+        // Purely graphical accent bar fallback when component supplies no text variables
+        fill_rect_alpha(
+            &mut layer,
+            card_x + stripe_w + 12,
+            card_y + card_h / 3,
+            (card_w * 55) / 100,
+            (card_h / 5).max(6),
+            [248, 250, 252, (220.0 * alpha) as u8],
+        );
+    }
+
     layer
 }
 
@@ -804,141 +785,6 @@ fn alpha_over(dst: &mut RgbaFrame, top: &RgbaFrame) {
     }
 }
 
-fn temporal_effect_slug(effect_type: &str) -> Option<&'static str> {
-    let stripped = effect_type
-        .trim()
-        .strip_prefix("builtin.")
-        .unwrap_or(effect_type.trim());
-    let slug = stripped.split('@').next().unwrap_or(stripped);
-    match slug {
-        "echo" => Some("echo"),
-        "wide-time" => Some("wide-time"),
-        "timewarp" => Some("timewarp"),
-        "posterize-time" => Some("posterize-time"),
-        "time-difference" => Some("time-difference"),
-        _ => None,
-    }
-}
-
-fn effect_param_f64_opt(fx: &EffectInstance, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(v) = fx.params.get(*key).and_then(|v| v.as_f64())
-            && v.is_finite()
-        {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn effect_param_f64(fx: &EffectInstance, keys: &[&str], default: f64) -> f64 {
-    effect_param_f64_opt(fx, keys).unwrap_or(default)
-}
-
-fn blend_temporal_frames(frames: &[RgbaFrame], weights: &[f32], operator: &str) -> RgbaFrame {
-    debug_assert!(!frames.is_empty() && frames.len() == weights.len());
-    let w = frames[0].width;
-    let h = frames[0].height;
-    let byte_len = (w as usize) * (h as usize) * 4;
-    let mut out = vec![0u8; byte_len];
-
-    match operator {
-        "maximum" | "max" => {
-            for idx in (0..byte_len).step_by(4) {
-                let mut best = [0.0_f32; 4];
-                for (frame, &wt) in frames.iter().zip(weights.iter()) {
-                    for ch in 0..4 {
-                        let v = frame.data[idx + ch] as f32 * wt;
-                        if v > best[ch] {
-                            best[ch] = v;
-                        }
-                    }
-                }
-                for ch in 0..4 {
-                    out[idx + ch] = best[ch].round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        "add" => {
-            for idx in (0..byte_len).step_by(4) {
-                let mut acc = [0.0_f32; 4];
-                for (frame, &wt) in frames.iter().zip(weights.iter()) {
-                    for ch in 0..4 {
-                        acc[ch] += frame.data[idx + ch] as f32 * wt;
-                    }
-                }
-                for ch in 0..4 {
-                    out[idx + ch] = acc[ch].round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        "screen" => {
-            for idx in (0..byte_len).step_by(4) {
-                let mut inv_prod = [1.0_f32; 4];
-                for (frame, &wt) in frames.iter().zip(weights.iter()) {
-                    for ch in 0..4 {
-                        let v = (frame.data[idx + ch] as f32 / 255.0 * wt).clamp(0.0, 1.0);
-                        inv_prod[ch] *= 1.0 - v;
-                    }
-                }
-                for ch in 0..4 {
-                    out[idx + ch] = ((1.0 - inv_prod[ch]) * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        _ => {
-            let weight_sum: f32 = weights.iter().copied().sum::<f32>().max(1e-6);
-            let inv = 1.0 / weight_sum;
-            for idx in (0..byte_len).step_by(4) {
-                let mut acc = [0.0_f32; 4];
-                for (frame, &wt) in frames.iter().zip(weights.iter()) {
-                    for ch in 0..4 {
-                        acc[ch] += frame.data[idx + ch] as f32 * wt;
-                    }
-                }
-                for ch in 0..4 {
-                    out[idx + ch] = (acc[ch] * inv).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-    }
-
-    RgbaFrame {
-        width: w,
-        height: h,
-        data: out,
-    }
-}
-
-fn compute_time_difference(
-    curr: &RgbaFrame,
-    prev: &RgbaFrame,
-    gain: f32,
-    absolute: bool,
-) -> RgbaFrame {
-    let w = curr.width.min(prev.width);
-    let h = curr.height.min(prev.height);
-    let byte_len = (w as usize) * (h as usize) * 4;
-    let mut out = vec![0u8; byte_len];
-    for idx in (0..byte_len).step_by(4) {
-        for ch in 0..3 {
-            let diff = curr.data[idx + ch] as f32 - prev.data[idx + ch] as f32;
-            let val = if absolute {
-                diff.abs() * gain
-            } else {
-                127.5 + diff * 0.5 * gain
-            };
-            out[idx + ch] = val.round().clamp(0.0, 255.0) as u8;
-        }
-        out[idx + 3] = curr.data[idx + 3].max(prev.data[idx + 3]);
-    }
-    RgbaFrame {
-        width: w,
-        height: h,
-        data: out,
-    }
-}
-
 fn draw_safe_zone_guides(frame: &mut RgbaFrame) {
     let mx = (frame.width * 5) / 100;
     let my = (frame.height * 5) / 100;
@@ -963,55 +809,216 @@ pub fn save_frame_png(frame: &RgbaFrame, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Applies ADR-042 `data-fc-overrides` (whole-clip horizontal/vertical mirror, inset crop, opacity).
-fn apply_canvas_overrides_to_layer(clip: &Clip, layer: &mut RgbaFrame) {
+/// Bilinear RGBA8 sampling with clamped source boundary and straight-alpha preservation.
+#[inline]
+fn sample_bilinear_rgba(
+    src: &RgbaFrame,
+    x: f64,
+    y: f64,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> [u8; 4] {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = (x - x0 as f64) as f32;
+    let fy = (y - y0 as f64) as f32;
+
+    let sx0 = x0.clamp(min_x, max_x) as u32;
+    let sx1 = (x0 + 1).clamp(min_x, max_x) as u32;
+    let sy0 = y0.clamp(min_y, max_y) as u32;
+    let sy1 = (y0 + 1).clamp(min_y, max_y) as u32;
+
+    let c00 = src.get_pixel(sx0, sy0);
+    let c10 = src.get_pixel(sx1, sy0);
+    let c01 = src.get_pixel(sx0, sy1);
+    let c11 = src.get_pixel(sx1, sy1);
+
+    let mut out = [0u8; 4];
+    for ch in 0..4 {
+        let top = c00[ch] as f32 + (c10[ch] as f32 - c00[ch] as f32) * fx;
+        let bot = c01[ch] as f32 + (c11[ch] as f32 - c01[ch] as f32) * fx;
+        out[ch] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// Applies ALL ADR-042 `data-fc-overrides` properties onto `layer`:
+/// - percentage `crop` insets (`top`, `right`, `bottom`, `left`);
+/// - `fitMode` (`"contain"` | `"cover"` | `"fill"` | `"none"` | `"scale-down"`) when target
+///   `width`/`height` box differs from canvas;
+/// - 2D inverse affine bilinear resampling for `x`/`y` translation, arbitrary positive or negative
+///   `scaleX`/`scaleY` (zoom + mirror), `width`/`height` box sizing, `rotation` (degrees around box
+///   center), and whole-clip `opacity`.
+fn apply_canvas_overrides_to_layer(clip: &Clip, layer: &mut RgbaFrame, doc_w: u32, doc_h: u32) {
     let Ok(Some(ov)) = viva_timeline::parse_clip_overrides(clip) else {
         return;
     };
     let w = layer.width;
     let h = layer.height;
+    if w == 0 || h == 0 {
+        return;
+    }
 
-    if ov.scale_x.is_some_and(|sx| sx < 0.0) {
-        for y in 0..h {
-            for x in 0..(w / 2) {
-                let left = layer.get_pixel(x, y);
-                let right = layer.get_pixel(w - 1 - x, y);
-                layer.set_pixel(x, y, right);
-                layer.set_pixel(w - 1 - x, y, left);
-            }
+    let wf = w as f64;
+    let hf = h as f64;
+    let sx_doc = wf / doc_w.max(1) as f64;
+    let sy_doc = hf / doc_h.max(1) as f64;
+
+    // 1. Crop insets in pixel coordinates of the source layer
+    let (crop_l, crop_r, crop_t, crop_b) = if let Some(crop) = ov.crop {
+        let l = (crop.left.clamp(0.0, 99.0) / 100.0) * wf;
+        let r = wf - (crop.right.clamp(0.0, 99.0) / 100.0) * wf;
+        let t = (crop.top.clamp(0.0, 99.0) / 100.0) * hf;
+        let b = hf - (crop.bottom.clamp(0.0, 99.0) / 100.0) * hf;
+        (l, r.max(l), t, b.max(t))
+    } else {
+        (0.0, wf, 0.0, hf)
+    };
+
+    // 2. Target box geometry & fitMode scaling
+    let box_w = ov
+        .width
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|bw| (bw * sx_doc).max(1.0))
+        .unwrap_or(wf);
+    let box_h = ov
+        .height
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|bh| (bh * sy_doc).max(1.0))
+        .unwrap_or(hf);
+    let box_left = match ov.x.filter(|v| v.is_finite()) {
+        Some(xv) => xv * sx_doc,
+        None => (wf - box_w) * 0.5,
+    };
+    let box_top = match ov.y.filter(|v| v.is_finite()) {
+        Some(yv) => yv * sy_doc,
+        None => (hf - box_h) * 0.5,
+    };
+    let box_cx = box_left + box_w * 0.5;
+    let box_cy = box_top + box_h * 0.5;
+
+    let fit_mode = ov.fit_mode.as_deref().unwrap_or("fill");
+    let (fit_sx, fit_sy) = match fit_mode {
+        "contain" => {
+            let s = (box_w / wf).min(box_h / hf);
+            (s, s)
         }
-    }
-    if ov.scale_y.is_some_and(|sy| sy < 0.0) {
-        for y in 0..(h / 2) {
-            for x in 0..w {
-                let top = layer.get_pixel(x, y);
-                let bot = layer.get_pixel(x, h - 1 - y);
-                layer.set_pixel(x, y, bot);
-                layer.set_pixel(x, h - 1 - y, top);
-            }
+        "cover" => {
+            let s = (box_w / wf).max(box_h / hf);
+            (s, s)
         }
-    }
-    if let Some(crop) = ov.crop {
-        let x_min = ((crop.left.clamp(0.0, 99.0) / 100.0) * w as f64).round() as u32;
-        let x_max =
-            w.saturating_sub(((crop.right.clamp(0.0, 99.0) / 100.0) * w as f64).round() as u32);
-        let y_min = ((crop.top.clamp(0.0, 99.0) / 100.0) * h as f64).round() as u32;
-        let y_max =
-            h.saturating_sub(((crop.bottom.clamp(0.0, 99.0) / 100.0) * h as f64).round() as u32);
-        for y in 0..h {
-            for x in 0..w {
-                if x < x_min || x >= x_max || y < y_min || y >= y_max {
-                    layer.set_pixel(x, y, [0, 0, 0, 0]);
+        "none" => (1.0, 1.0),
+        "scale-down" => {
+            let s = (box_w / wf).min(box_h / hf).min(1.0);
+            (s, s)
+        }
+        // "fill" (default)
+        _ => (box_w / wf, box_h / hf),
+    };
+
+    let scale_x = ov
+        .scale_x
+        .filter(|v| v.is_finite() && v.abs() >= 1e-4)
+        .unwrap_or(1.0);
+    let scale_y = ov
+        .scale_y
+        .filter(|v| v.is_finite() && v.abs() >= 1e-4)
+        .unwrap_or(1.0);
+    let rot_deg = ov.rotation.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let opacity = ov
+        .opacity
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0) as f32;
+
+    let is_geom_identity = (box_w - wf).abs() < 1e-3
+        && (box_h - hf).abs() < 1e-3
+        && box_left.abs() < 1e-3
+        && box_top.abs() < 1e-3
+        && (fit_sx - 1.0).abs() < 1e-6
+        && (fit_sy - 1.0).abs() < 1e-6
+        && (scale_x - 1.0).abs() < 1e-6
+        && (scale_y - 1.0).abs() < 1e-6
+        && rot_deg.abs() < 1e-6;
+
+    if is_geom_identity {
+        if ov.crop.is_some() {
+            let x_min = crop_l.round() as u32;
+            let x_max = crop_r.round() as u32;
+            let y_min = crop_t.round() as u32;
+            let y_max = crop_b.round() as u32;
+            for y in 0..h {
+                for x in 0..w {
+                    if x < x_min || x >= x_max || y < y_min || y >= y_max {
+                        layer.set_pixel(x, y, [0, 0, 0, 0]);
+                    }
                 }
             }
         }
-    }
-    if let Some(op) = ov.opacity {
-        let factor = op.clamp(0.0, 1.0) as f32;
-        if factor < 0.999 {
+        if opacity < 0.999 {
             for px in layer.data.as_chunks_mut::<4>().0 {
-                px[3] = (px[3] as f32 * factor).round() as u8;
+                px[3] = (px[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
             }
         }
+        return;
     }
+
+    // 3. Full 2D inverse affine resampling (bilinear) into a fresh transparent canvas
+    let src = layer.clone();
+    let mut dst = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+
+    let rot_rad = rot_deg.to_radians();
+    let cos_r = rot_rad.cos();
+    let sin_r = rot_rad.sin();
+    let inv_sx = 1.0 / scale_x;
+    let inv_sy = 1.0 / scale_y;
+    let inv_fit_sx = 1.0 / fit_sx.max(1e-6);
+    let inv_fit_sy = 1.0 / fit_sy.max(1e-6);
+    let half_box_w = box_w * 0.5;
+    let half_box_h = box_h * 0.5;
+    let half_w = wf * 0.5;
+    let half_h = hf * 0.5;
+
+    let min_x = (crop_l.floor() as i32).clamp(0, w as i32 - 1);
+    let max_x = ((crop_r.ceil() as i32) - 1).clamp(min_x, w as i32 - 1);
+    let min_y = (crop_t.floor() as i32).clamp(0, h as i32 - 1);
+    let max_y = ((crop_b.ceil() as i32) - 1).clamp(min_y, h as i32 - 1);
+
+    if crop_r <= crop_l || crop_b <= crop_t || opacity <= 0.001 {
+        *layer = dst;
+        return;
+    }
+
+    for py in 0..h {
+        let dy = py as f64 + 0.5 - box_cy;
+        for px in 0..w {
+            let dx = px as f64 + 0.5 - box_cx;
+            // Inverse rotate around box center
+            let rx = dx * cos_r + dy * sin_r;
+            let ry = -dx * sin_r + dy * cos_r;
+            // Inverse scale
+            let lx = rx * inv_sx;
+            let ly = ry * inv_sy;
+            // Clip to target box
+            if lx.abs() > half_box_w || ly.abs() > half_box_h {
+                continue;
+            }
+            // Inverse fitMode into source pixel coordinates
+            let src_x = half_w + lx * inv_fit_sx;
+            let src_y = half_h + ly * inv_fit_sy;
+            if src_x < crop_l || src_x >= crop_r || src_y < crop_t || src_y >= crop_b {
+                continue;
+            }
+            let mut rgba =
+                sample_bilinear_rgba(&src, src_x - 0.5, src_y - 0.5, min_x, max_x, min_y, max_y);
+            if opacity < 0.999 {
+                rgba[3] = (rgba[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
+            }
+            dst.set_pixel(px, py, rgba);
+        }
+    }
+
+    *layer = dst;
 }
