@@ -5,9 +5,10 @@
 
 use crate::catalog::{EffectStage, global_catalog};
 use crate::luts::srgb_to_linear;
+use crate::metal_kernels::try_apply_metal_gpu_effect;
 use crate::shaders_color::apply_color_effect;
 use crate::shaders_key_channel::apply_key_channel_effect;
-use crate::shaders_sim_vr_time::apply_sim_vr_time_effect;
+use crate::shaders_sim_vr_time::apply_sim_vr_time_effect_with_temporal;
 use crate::shaders_spatial::apply_spatial_effect;
 use crate::shaders_stylize_gen::apply_stylize_gen_effect;
 use crate::transitions::apply_single_clip_wipe;
@@ -568,6 +569,26 @@ where
 // Public Effect Chain Entry Point & Modular Sub-Engine Dispatcher
 // =============================================================================
 
+/// Returns `true` if `effect_id` (either full `builtin.<slug>@1` or bare `<slug>`) consumes
+/// multi-frame temporal neighbors when rendered via `apply_effect_chain_with_temporal`.
+pub fn is_temporal_effect(effect_id: &str) -> bool {
+    let slug = effect_id
+        .strip_prefix("builtin.")
+        .and_then(|s| s.strip_suffix("@1"))
+        .unwrap_or(effect_id);
+    matches!(
+        slug,
+        "echo"
+            | "wide-time"
+            | "timewarp"
+            | "posterize-time"
+            | "time-difference"
+            | "time-displacement"
+            | "warp-stabilizer"
+            | "cc-wire-frame-offset"
+    )
+}
+
 /// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec`.
 pub fn apply_effect_chain(
     frame: &mut RgbaFrame,
@@ -590,13 +611,57 @@ pub fn apply_effect_chain(
     }
 }
 
-/// Dispatches a single pixel-pass `EffectInstance` across all modular shader sub-engines.
-/// Returns `true` if handled by an explicit domain-accurate shader (no generic fallback).
+/// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec`, providing a
+/// multi-frame temporal source sampler `sample_frame_at(tau_sec) -> RgbaFrame` so temporal effects
+/// (`echo`, `wide-time`, `timewarp`, `posterize-time`, `time-difference`, `time-displacement`,
+/// `warp-stabilizer`, `cc-wire-frame-offset`) sample genuine historical/neighbor frames.
+pub fn apply_effect_chain_with_temporal<F>(
+    frame: &mut RgbaFrame,
+    effects: &[EffectInstance],
+    local_time_sec: f64,
+    clip_duration_sec: f64,
+    sample_frame_at: F,
+) where
+    F: Fn(f64) -> RgbaFrame,
+{
+    let catalog = global_catalog();
+    for fx in effects {
+        if !fx.enabled {
+            continue;
+        }
+        let Some(manifest) = catalog.get(&fx.effect_type) else {
+            continue;
+        };
+        if manifest.stage != EffectStage::MetalPixelPass {
+            continue;
+        }
+        let _ = dispatch_pixel_effect_with_temporal(
+            frame,
+            fx,
+            local_time_sec,
+            clip_duration_sec,
+            Some(&sample_frame_at),
+        );
+    }
+}
+
+/// Dispatches a single pixel-pass `EffectInstance` across Apple Metal GPU kernels and modular
+/// `rayon` shader sub-engines. Returns `true` if handled (no generic fallback).
 pub(crate) fn dispatch_pixel_effect(
     frame: &mut RgbaFrame,
     fx: &EffectInstance,
     t: f64,
     dur: f64,
+) -> bool {
+    dispatch_pixel_effect_with_temporal(frame, fx, t, dur, None)
+}
+
+pub(crate) fn dispatch_pixel_effect_with_temporal(
+    frame: &mut RgbaFrame,
+    fx: &EffectInstance,
+    t: f64,
+    dur: f64,
+    sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
 ) -> bool {
     if frame.width == 0 || frame.height == 0 {
         return true;
@@ -613,11 +678,12 @@ pub(crate) fn dispatch_pixel_effect(
         0.0
     };
 
-    apply_color_effect(frame, slug, p, t)
+    try_apply_metal_gpu_effect(frame, slug, p, t, progress)
+        || apply_color_effect(frame, slug, p, t)
         || apply_spatial_effect(frame, slug, p, t, progress)
         || apply_key_channel_effect(frame, slug, p)
         || apply_stylize_gen_effect(frame, slug, p, t, progress)
-        || apply_sim_vr_time_effect(frame, slug, p, t, progress)
+        || apply_sim_vr_time_effect_with_temporal(frame, slug, p, t, dur, progress, sample_frame_at)
         || apply_single_clip_wipe(frame, slug, p, progress)
 }
 
@@ -1098,5 +1164,601 @@ LUT_3D_SIZE 2
         assert_ne!(out_card.data, out_diss.data);
         assert_ne!(out_glass.data, out_diss.data);
         assert_ne!(out_card.data, out_glass.data);
+    }
+
+    #[test]
+    fn test_all_7_metal_gpu_kernels_live_and_gpu_routing() {
+        use crate::metal_kernels::{
+            ColorGradeUniforms, DistortWarpUniforms, KeyingChannelUniforms, SpatialBlurUniforms,
+            Stylize3DGenUniforms, TransitionUniforms, Vr360SimUniforms,
+            dispatch_all_7_metal_kernels_self_test, try_apply_metal_gpu_effect,
+            try_apply_metal_gpu_transition,
+        };
+        use std::mem::{align_of, offset_of, size_of};
+
+        // 1. Verify exact MSL 3.x ABI sizes, alignments, and byte offsets
+        assert_eq!(size_of::<ColorGradeUniforms>(), 36);
+        assert_eq!(offset_of!(ColorGradeUniforms, color_space_mode), 32);
+
+        assert_eq!(size_of::<SpatialBlurUniforms>(), 24);
+        assert_eq!(align_of::<SpatialBlurUniforms>(), 8);
+        assert_eq!(offset_of!(SpatialBlurUniforms, radius), 8);
+        assert_eq!(offset_of!(SpatialBlurUniforms, mode), 20);
+
+        assert_eq!(size_of::<DistortWarpUniforms>(), 80);
+        assert_eq!(align_of::<DistortWarpUniforms>(), 16);
+        assert_eq!(offset_of!(DistortWarpUniforms, center), 48);
+        assert_eq!(offset_of!(DistortWarpUniforms, mode), 72);
+
+        assert_eq!(size_of::<KeyingChannelUniforms>(), 32);
+        assert_eq!(align_of::<KeyingChannelUniforms>(), 16);
+        assert_eq!(offset_of!(KeyingChannelUniforms, tolerance), 16);
+        assert_eq!(offset_of!(KeyingChannelUniforms, mode), 28);
+
+        assert_eq!(size_of::<Stylize3DGenUniforms>(), 64);
+        assert_eq!(align_of::<Stylize3DGenUniforms>(), 16);
+        assert_eq!(offset_of!(Stylize3DGenUniforms, secondary_color), 16);
+        assert_eq!(offset_of!(Stylize3DGenUniforms, intensity), 32);
+        assert_eq!(offset_of!(Stylize3DGenUniforms, mode), 52);
+
+        assert_eq!(size_of::<Vr360SimUniforms>(), 64);
+        assert_eq!(align_of::<Vr360SimUniforms>(), 16);
+        assert_eq!(offset_of!(Vr360SimUniforms, amount), 48);
+        assert_eq!(offset_of!(Vr360SimUniforms, mode), 56);
+
+        assert_eq!(size_of::<TransitionUniforms>(), 20);
+        assert_eq!(offset_of!(TransitionUniforms, mode), 16);
+
+        // 2. Execute ALL 7 MSL compute shaders live on the Apple Silicon Metal GPU
+        let ran = dispatch_all_7_metal_kernels_self_test()
+            .expect("All 7 Metal GPU compute kernels must execute cleanly on Apple Silicon");
+        assert_eq!(
+            ran,
+            vec![
+                "viva_color_grade_aces",
+                "viva_spatial_blur",
+                "viva_distort_warp",
+                "viva_keying_channel",
+                "viva_stylize_3d_gen",
+                "viva_vr360_equirect",
+                "viva_transition_blend",
+            ]
+        );
+
+        // 3. Verify combined library source also compiles and runs on Metal GPU
+        let combined = combined_metal_library_source();
+        let gray = RgbaFrame::new_solid(32, 32, [100, 100, 100, 255]);
+        let cg = ColorGradeUniforms {
+            exposure_mul: 2.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            vibrance: 0.0,
+            gamma_inv: 1.0,
+            vignette: 0.0,
+            aces_rgc_mix: 1.0,
+            amount: 1.0,
+            color_space_mode: 4,
+        };
+        let combined_out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            &combined,
+            "viva_color_grade_aces",
+            &gray.data,
+            32,
+            32,
+            &cg.to_bytes(),
+        )
+        .expect("Combined 7-kernel MSL library must compile and run cleanly");
+        assert_eq!(combined_out.len(), 32 * 32 * 4);
+
+        // 4. Verify GPU-native effect routing for all core slugs & <16 fallback
+        let mut small = RgbaFrame::new_solid(8, 8, [120, 120, 120, 255]);
+        assert!(!try_apply_metal_gpu_effect(
+            &mut small,
+            "lumetri-basic",
+            &BTreeMap::new(),
+            0.0,
+            0.0
+        ));
+
+        for (slug, params) in [
+            (
+                "lumetri-basic",
+                BTreeMap::from([("exposure".to_string(), json!(1.0))]),
+            ),
+            (
+                "ocio-color-space",
+                BTreeMap::from([("target_space".to_string(), json!("p3-d65"))]),
+            ),
+            (
+                "ocio-display",
+                BTreeMap::from([("display".to_string(), json!("srgb"))]),
+            ),
+            (
+                "ocio-aces-tonemap",
+                BTreeMap::from([("exposure".to_string(), json!(0.5))]),
+            ),
+            (
+                "gaussian-blur",
+                BTreeMap::from([("radius".to_string(), json!(4.0))]),
+            ),
+            (
+                "box-blur",
+                BTreeMap::from([
+                    ("radius".to_string(), json!(3.0)),
+                    ("iterations".to_string(), json!(2.0)),
+                ]),
+            ),
+            (
+                "vr-rotate-sphere",
+                BTreeMap::from([("yaw".to_string(), json!(90.0))]),
+            ),
+        ] {
+            let mut f = make_test_frame(32, 32);
+            let before = f.data.clone();
+            assert!(
+                try_apply_metal_gpu_effect(&mut f, slug, &params, 0.25, 0.5),
+                "Expected Metal GPU dispatch to succeed for slug '{slug}'"
+            );
+            assert_ne!(
+                f.data, before,
+                "GPU kernel for '{slug}' should transform non-trivial pixels"
+            );
+        }
+
+        // 5. Verify GPU-native two-clip transition routing & distinct blend math
+        let fa = RgbaFrame::new_solid(32, 32, [240, 20, 20, 255]);
+        let fb = RgbaFrame::new_solid(32, 32, [20, 20, 240, 255]);
+        let pa = make_test_frame(32, 32);
+        let mut pb = RgbaFrame::new_solid(32, 32, [30, 200, 230, 255]);
+        for y in 0..32 {
+            for x in 0..32 {
+                pb.set_pixel(x, y, [30, ((x * 7) % 255) as u8, 220, 255]);
+            }
+        }
+
+        let small_a = RgbaFrame::new_solid(8, 8, [255, 0, 0, 255]);
+        let small_b = RgbaFrame::new_solid(8, 8, [0, 0, 255, 255]);
+        assert!(
+            try_apply_metal_gpu_transition(
+                &small_a,
+                &small_b,
+                "cross-dissolve",
+                &BTreeMap::new(),
+                0.5
+            )
+            .is_none()
+        );
+
+        let gpu_diss =
+            try_apply_metal_gpu_transition(&fa, &fb, "cross-dissolve", &BTreeMap::new(), 0.5)
+                .expect("cross-dissolve GPU transition");
+        let mid_d = gpu_diss.get_pixel(16, 16);
+        assert!(
+            (mid_d[0] as i32 - 130).abs() <= 4 && (mid_d[2] as i32 - 130).abs() <= 4,
+            "cross-dissolve expected ~[130, 20, 130], got {mid_d:?}"
+        );
+
+        // Linear dissolve of pure black & pure white at t=0.5 is ~187 in sRGB (brighter than 128!)
+        let black = RgbaFrame::new_solid(32, 32, [0, 0, 0, 255]);
+        let white = RgbaFrame::new_solid(32, 32, [255, 255, 255, 255]);
+        let gpu_lin = try_apply_metal_gpu_transition(
+            &black,
+            &white,
+            "linear-dissolve",
+            &BTreeMap::new(),
+            0.5,
+        )
+        .expect("linear-dissolve GPU transition");
+        assert!(
+            gpu_lin.get_pixel(16, 16)[0] > 175,
+            "scene-linear 50% mix of black+white should be ~187 sRGB, got {:?}",
+            gpu_lin.get_pixel(16, 16)
+        );
+
+        let gpu_wipe = try_apply_metal_gpu_transition(
+            &fa,
+            &fb,
+            "directional-wipe-transition",
+            &BTreeMap::from([("softness".to_string(), json!(5.0))]),
+            0.5,
+        )
+        .expect("directional-wipe-transition GPU");
+        assert!(gpu_wipe.get_pixel(2, 16)[2] > 200);
+        assert!(gpu_wipe.get_pixel(30, 16)[0] > 200);
+
+        let gpu_iris = try_apply_metal_gpu_transition(
+            &fa,
+            &fb,
+            "iris-wipe-transition",
+            &BTreeMap::from([("softness".to_string(), json!(5.0))]),
+            0.5,
+        )
+        .expect("iris-wipe-transition GPU");
+        assert!(gpu_iris.get_pixel(16, 16)[2] > 200);
+        assert!(gpu_iris.get_pixel(1, 1)[0] > 200);
+
+        let gpu_warp = try_apply_metal_gpu_transition(
+            &pa,
+            &pb,
+            "warpomatic-transition",
+            &BTreeMap::from([("displacement".to_string(), json!(50.0))]),
+            0.5,
+        )
+        .expect("warpomatic-transition GPU");
+        let gpu_plain =
+            try_apply_metal_gpu_transition(&pa, &pb, "cross-dissolve", &BTreeMap::new(), 0.5)
+                .expect("cross-dissolve GPU");
+        assert_ne!(
+            gpu_warp.data, gpu_plain.data,
+            "warpomatic-transition must warp geometry rather than plain dissolve"
+        );
+    }
+
+    #[test]
+    fn test_multi_frame_temporal_effects_sample_historical_frames() {
+        assert!(is_temporal_effect("builtin.echo@1"));
+        assert!(is_temporal_effect("posterize-time"));
+        assert!(is_temporal_effect("builtin.wide-time@1"));
+        assert!(is_temporal_effect("builtin.timewarp@1"));
+        assert!(is_temporal_effect("builtin.time-difference@1"));
+        assert!(is_temporal_effect("builtin.time-displacement@1"));
+        assert!(is_temporal_effect("builtin.warp-stabilizer@1"));
+        assert!(!is_temporal_effect("builtin.lumetri-basic@1"));
+        assert!(!is_temporal_effect("gaussian-blur"));
+
+        // Moving 6x6 white block traveling left-to-right at 40 px/s on a 64x32 black canvas
+        let moving_dot = |tau: f64| -> RgbaFrame {
+            let mut f = RgbaFrame::new_solid(64, 32, [0, 0, 0, 255]);
+            let cx = (8.0 + tau * 40.0).round() as i32;
+            for dy in -3..=3 {
+                for dx in -3..=3 {
+                    let x = cx + dx;
+                    let y = 16 + dy;
+                    if (0..64).contains(&x) && (0..32).contains(&y) {
+                        f.set_pixel(x as u32, y as u32, [255, 255, 255, 255]);
+                    }
+                }
+            }
+            f
+        };
+
+        // 1. Posterize-Time freezes frames onto quantized 1/fps cadence
+        let post_fx = vec![EffectInstance {
+            id: "pt".to_string(),
+            effect_type: "builtin.posterize-time@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([("fps".to_string(), json!(4.0))]),
+        }];
+        let mut pf1 = moving_dot(0.30);
+        let mut pf2 = moving_dot(0.45);
+        apply_effect_chain_with_temporal(&mut pf1, &post_fx, 0.30, 1.0, moving_dot);
+        apply_effect_chain_with_temporal(&mut pf2, &post_fx, 0.45, 1.0, moving_dot);
+        let expected_q = moving_dot(0.25);
+        assert_eq!(pf1.data, expected_q.data);
+        assert_eq!(pf2.data, expected_q.data);
+        assert_ne!(pf2.data, moving_dot(0.45).data);
+
+        // 2. Echo composites genuinely distinct historical frames with decaying brightness
+        for op in ["screen", "add", "average", "maximum"] {
+            let echo_fx = vec![EffectInstance {
+                id: "ec".to_string(),
+                effect_type: "builtin.echo@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("samples".to_string(), json!(4.0)),
+                    ("echo_time".to_string(), json!(0.1)),
+                    ("decay".to_string(), json!(0.7)),
+                    ("operator".to_string(), json!(op)),
+                ]),
+            }];
+            let mut ef = moving_dot(0.5);
+            apply_effect_chain_with_temporal(&mut ef, &echo_fx, 0.5, 1.0, moving_dot);
+            // At t=0.5, centers are x = 28 (t=0.5), 24 (t=0.4), 20 (t=0.3), 16 (t=0.2)
+            let p_cur = ef.get_pixel(28, 16)[0];
+            let p_h1 = ef.get_pixel(24, 16)[0];
+            let p_h2 = ef.get_pixel(20, 16)[0];
+            let p_h3 = ef.get_pixel(16, 16)[0];
+            let p_empty = ef.get_pixel(55, 16)[0];
+            assert!(
+                p_cur > p_h1 && p_h1 > p_h2 && p_h2 > p_h3 && p_h3 > 15 && p_empty == 0,
+                "Echo ({op}) expected decaying trails at x=28,24,20,16: got [{p_cur}, {p_h1}, {p_h2}, {p_h3}], empty={p_empty}"
+            );
+        }
+
+        // 3. Time-Difference highlights moving object at both t and t-dt while keeping static bg black
+        let diff_fx = vec![EffectInstance {
+            id: "td".to_string(),
+            effect_type: "builtin.time-difference@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("time_offset".to_string(), json!(0.2)),
+                ("gain".to_string(), json!(2.0)),
+            ]),
+        }];
+        let mut df = moving_dot(0.5);
+        apply_effect_chain_with_temporal(&mut df, &diff_fx, 0.5, 1.0, moving_dot);
+        assert_eq!(df.get_pixel(5, 5)[0], 0, "Static background must be black");
+        assert!(
+            df.get_pixel(28, 16)[0] > 200,
+            "Current object position must highlight"
+        );
+        assert!(
+            df.get_pixel(20, 16)[0] > 200,
+            "Vacated previous object position must highlight"
+        );
+
+        // 4. Time-Displacement looks up distinct timestamps according to pixel luminance l in [-0.5, 0.5]
+        let time_color = |tau: f64| -> RgbaFrame {
+            let r = (tau * 200.0).round().clamp(0.0, 255.0) as u8;
+            RgbaFrame::new_solid(32, 32, [r, 40, 255 - r, 255])
+        };
+        let mut guide = RgbaFrame::new_solid(32, 32, [0, 0, 0, 255]);
+        for y in 16..32 {
+            for x in 0..32 {
+                guide.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let disp_fx = vec![EffectInstance {
+            id: "tdisp".to_string(),
+            effect_type: "builtin.time-displacement@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("max_displacement".to_string(), json!(0.6)),
+                ("samples".to_string(), json!(17.0)),
+            ]),
+        }];
+        apply_effect_chain_with_temporal(&mut guide, &disp_fx, 0.5, 1.0, time_color);
+        // Top half (l=-0.5) samples tau=0.2 -> R=40; bottom half (l=+0.5) samples tau=0.8 -> R=160
+        let top_r = guide.get_pixel(16, 4)[0];
+        let bot_r = guide.get_pixel(16, 24)[0];
+        assert!(
+            (top_r as i32 - 40).abs() <= 2 && (bot_r as i32 - 160).abs() <= 2,
+            "Time-displacement expected top R~40 (t-0.3) and bottom R~160 (t+0.3), got top={top_r}, bot={bot_r}"
+        );
+
+        // 5. Wide-Time & Timewarp accumulate genuine past + future neighbor frames
+        for slug in ["wide-time", "timewarp"] {
+            let wt_fx = vec![EffectInstance {
+                id: slug.to_string(),
+                effect_type: format!("builtin.{slug}@1"),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("samples".to_string(), json!(5.0)),
+                    ("frame_step".to_string(), json!(0.1)),
+                ]),
+            }];
+            let mut wf = moving_dot(0.5);
+            apply_effect_chain_with_temporal(&mut wf, &wt_fx, 0.5, 1.0, moving_dot);
+            // Neighbors span t=0.3 (x=20) to t=0.7 (x=36)
+            assert!(
+                wf.get_pixel(20, 16)[0] > 10 && wf.get_pixel(36, 16)[0] > 10,
+                "{slug} must blend both past (x=20) and future (x=36) temporal frames"
+            );
+        }
+    }
+
+    #[test]
+    fn test_warp_stabilizer_reduces_camera_jitter_centroid_variance() {
+        // Synthetic 12-frame 30fps sequence of a bright textured rectangle under severe camera shake
+        let fps = 30.0_f64;
+        let jitter: [(i32, i32); 12] = [
+            (0, 0),
+            (5, -4),
+            (-6, 5),
+            (6, -3),
+            (-5, 4),
+            (4, -5),
+            (-6, 4),
+            (5, -4),
+            (-4, 5),
+            (6, -3),
+            (-3, 3),
+            (0, 0),
+        ];
+
+        let render_shaky = |tau: f64| -> RgbaFrame {
+            let idx = (tau * fps).round().clamp(0.0, (jitter.len() - 1) as f64) as usize;
+            let (jx, jy) = jitter[idx];
+            let mut f = RgbaFrame::new_solid(96, 96, [10, 12, 16, 255]);
+            let cx = 48 + jx;
+            let cy = 48 + jy;
+            for dy in -10..=10 {
+                for dx in -10..=10 {
+                    let x = cx + dx;
+                    let y = cy + dy;
+                    if (0..96).contains(&x) && (0..96).contains(&y) {
+                        let px = if dx.abs() <= 2 || dy.abs() <= 2 {
+                            [255, 255, 255, 255]
+                        } else {
+                            [215, 225, 235, 255]
+                        };
+                        f.set_pixel(x as u32, y as u32, px);
+                    }
+                }
+            }
+            f
+        };
+
+        let bright_centroid = |f: &RgbaFrame| -> (f64, f64) {
+            let mut sx = 0.0_f64;
+            let mut sy = 0.0_f64;
+            let mut sw = 0.0_f64;
+            for y in 0..f.height {
+                for x in 0..f.width {
+                    let px = f.get_pixel(x, y);
+                    if px[0] > 120 {
+                        let w = px[0] as f64;
+                        sx += x as f64 * w;
+                        sy += y as f64 * w;
+                        sw += w;
+                    }
+                }
+            }
+            (sx / sw.max(1.0), sy / sw.max(1.0))
+        };
+
+        let rms_jitter = |pts: &[(f64, f64)]| -> f64 {
+            let n = pts.len().max(1) as f64;
+            let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+            let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+            let var = pts
+                .iter()
+                .map(|p| (p.0 - mx).powi(2) + (p.1 - my).powi(2))
+                .sum::<f64>()
+                / n;
+            var.sqrt()
+        };
+
+        let stab_fx = vec![EffectInstance {
+            id: "ws".to_string(),
+            effect_type: "builtin.warp-stabilizer@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("smoothness".to_string(), json!(100.0)),
+                ("fps".to_string(), json!(30.0)),
+            ]),
+        }];
+
+        let dur = (jitter.len() - 1) as f64 / fps;
+        let mut raw_centroids = Vec::new();
+        let mut stab_centroids = Vec::new();
+
+        for i in 2..10 {
+            let t = i as f64 / fps;
+            let raw = render_shaky(t);
+            raw_centroids.push(bright_centroid(&raw));
+
+            let mut stabilized = raw;
+            apply_effect_chain_with_temporal(&mut stabilized, &stab_fx, t, dur, render_shaky);
+            stab_centroids.push(bright_centroid(&stabilized));
+        }
+
+        let raw_rms = rms_jitter(&raw_centroids);
+        let stab_rms = rms_jitter(&stab_centroids);
+        assert!(
+            raw_rms > 5.0 && stab_rms < raw_rms * 0.35,
+            "warp-stabilizer must measurably cancel camera jitter: raw_rms={raw_rms:.2}px, stab_rms={stab_rms:.2}px"
+        );
+    }
+
+    #[test]
+    fn test_parameterized_wire_removal_vertical_arbitrary_and_clean_plate() {
+        // 1. Vertical red wire at x=32 specified via [0..100]% params
+        let mut vert = RgbaFrame::new_solid(64, 64, [40, 140, 210, 255]);
+        for y in 0..64 {
+            for x in 31..=33 {
+                vert.set_pixel(x, y, [250, 15, 15, 255]);
+            }
+        }
+        let fx_vert = EffectInstance {
+            id: "wr-v".to_string(),
+            effect_type: "builtin.cc-wire-removal@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("from_x".to_string(), json!(50.0)),
+                ("from_y".to_string(), json!(0.0)),
+                ("to_x".to_string(), json!(50.0)),
+                ("to_y".to_string(), json!(100.0)),
+                ("thickness".to_string(), json!(6.0)),
+            ]),
+        };
+        apply_effect_chain(&mut vert, &[fx_vert], 0.0, 1.0);
+        let healed_v = vert.get_pixel(32, 32);
+        assert!(
+            healed_v[0] < 60 && healed_v[1] > 125 && healed_v[2] > 195,
+            "Vertical red wire should be cleanly erased: got {healed_v:?}"
+        );
+        assert_eq!(vert.get_pixel(8, 8), [40, 140, 210, 255]);
+
+        // 2. Arbitrary-angle diagonal red wire using [0..1] normalized coordinates
+        let mut diag = RgbaFrame::new_solid(64, 64, [60, 120, 185, 255]);
+        // Draw red wire from (0.15, 0.80) -> (0.85, 0.20)
+        for s in 0..=200 {
+            let k = s as f32 / 200.0;
+            let wx = (0.15 + 0.70 * k) * 64.0;
+            let wy = (0.80 - 0.60 * k) * 64.0;
+            for oy in -1i32..=1 {
+                for ox in -1i32..=1 {
+                    let px = (wx.round() as i32 + ox).clamp(0, 63) as u32;
+                    let py = (wy.round() as i32 + oy).clamp(0, 63) as u32;
+                    diag.set_pixel(px, py, [245, 20, 20, 255]);
+                }
+            }
+        }
+        // Unrelated red marker far from wire must remain untouched
+        diag.set_pixel(8, 8, [245, 20, 20, 255]);
+
+        let fx_diag = EffectInstance {
+            id: "wr-d".to_string(),
+            effect_type: "builtin.cc-wire-removal@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("from_x".to_string(), json!(0.15)),
+                ("from_y".to_string(), json!(0.80)),
+                ("to_x".to_string(), json!(0.85)),
+                ("to_y".to_string(), json!(0.20)),
+                ("thickness".to_string(), json!(8.0)),
+            ]),
+        };
+        apply_effect_chain(&mut diag, &[fx_diag], 0.0, 1.0);
+        let healed_d = diag.get_pixel(32, 32);
+        assert!(
+            healed_d[0] < 80 && healed_d[1] > 105 && healed_d[2] > 170,
+            "Diagonal red wire at midpoint (32,32) should be erased: got {healed_d:?}"
+        );
+        assert_eq!(
+            diag.get_pixel(8, 8),
+            [245, 20, 20, 255],
+            "Pixels outside the finite wire capsule must remain untouched"
+        );
+
+        // 3. cc-wire-frame-offset fills wire capsule from temporal clean plate when sampler is given
+        let make_checker_plate = |with_wire: bool| -> RgbaFrame {
+            let mut f = RgbaFrame::new_solid(64, 64, [0, 0, 0, 255]);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let bright = ((x / 4) + (y / 4)) % 2 == 0;
+                    let c = if bright {
+                        [50, 200, 120, 255]
+                    } else {
+                        [30, 80, 190, 255]
+                    };
+                    f.set_pixel(x, y, c);
+                }
+            }
+            if with_wire {
+                for y in 0..64 {
+                    for x in 31..=33 {
+                        f.set_pixel(x, y, [255, 10, 10, 255]);
+                    }
+                }
+            }
+            f
+        };
+
+        let clean_ref = make_checker_plate(false);
+        let mut dirty = make_checker_plate(true);
+        let fx_offset = vec![EffectInstance {
+            id: "wfo".to_string(),
+            effect_type: "builtin.cc-wire-frame-offset@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("from_x".to_string(), json!(50.0)),
+                ("from_y".to_string(), json!(0.0)),
+                ("to_x".to_string(), json!(50.0)),
+                ("to_y".to_string(), json!(100.0)),
+                ("thickness".to_string(), json!(6.0)),
+                ("time_offset".to_string(), json!(0.1)),
+            ]),
+        }];
+        apply_effect_chain_with_temporal(&mut dirty, &fx_offset, 0.0, 1.0, |tau| {
+            make_checker_plate(tau < 0.05)
+        });
+        assert_eq!(
+            dirty.get_pixel(32, 10),
+            clean_ref.get_pixel(32, 10),
+            "cc-wire-frame-offset must fill from time-shifted clean plate"
+        );
+        assert_eq!(dirty.get_pixel(32, 14), clean_ref.get_pixel(32, 14));
     }
 }

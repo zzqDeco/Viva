@@ -1,8 +1,15 @@
-//! Embedded Apple Silicon Metal Shading Language (MSL 3.x) Compute Kernel Library.
+//! Embedded Apple Silicon Metal Shading Language (MSL 3.x) Compute Kernel Library & Live GPU Dispatcher.
 //!
 //! Provides compile-ready `.metal` shader source modules for every major GPU effect family
-//! in Viva's 328-node effect graph so `viva-render` / `viva-apple-sys` can compile a unified
-//! `MTLLibrary` at startup with zero runtime shader generation overhead.
+//! in Viva's 328-node effect graph plus live Apple Silicon `MTLCommandQueue` execution via
+//! `viva_apple_sys::metal_dispatch_rgba_kernel` / `metal_dispatch_rgba_transition_kernel`.
+
+use crate::processor::{RgbaFrame, bool_param_val, num, str_param};
+use crate::shaders_sim_vr_time::euler_inv_rotation_matrix;
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Metadata and MSL source for one embedded Metal compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +99,14 @@ inline float3 aces13_reference_gamut_compress(float3 ap1) {
     return ach - cd * ach;
 }
 
+// Fitted ACES RRT+ODT filmic curve (Stephen Hill / Krzysztof Narkowicz) in ACEScg -> linear display
+inline float3 aces_filmic_tonemap_ap1(float3 ap1) {
+    float3 v = max(ap1, 0.0f);
+    float3 a = v * (v + 0.0245786f) - 0.000090537f;
+    float3 b = v * (0.983729f * v + 0.432951f) + 0.238081f;
+    return clamp(a / max(b, 1e-6f), 0.0f, 1.0f);
+}
+
 inline float hash21(float2 p) {
     p = fract(p * float2(123.34f, 456.21f));
     p += dot(p, p + 45.32f);
@@ -120,7 +135,7 @@ struct ColorGradeUniforms {
     float vignette;
     float aces_rgc_mix;
     float amount;
-    int color_space_mode; // 0=Rec709, 1=ACES-AP0, 2=P3-D65, 3=Rec2020
+    int color_space_mode; // 0=Rec709, 1=ACES-AP0, 2=P3-D65, 3=Rec2020, 4=ACES-Filmic->Rec709, 5=ACES-Filmic->P3, 6=ACES-Filmic->Rec2020, 7=ACEScg
 };
 
 kernel void viva_color_grade_aces(
@@ -139,10 +154,13 @@ kernel void viva_color_grade_aces(
     if (u.aces_rgc_mix > 0.001f) {
         ap1 = mix(ap1, aces13_reference_gamut_compress(ap1), u.aces_rgc_mix);
     }
-    float3 graded = ACESCG_TO_REC709 * ap1;
-    if (u.color_space_mode == 2) {
+    if (u.color_space_mode == 4 || u.color_space_mode == 5 || u.color_space_mode == 6) {
+        ap1 = aces_filmic_tonemap_ap1(ap1);
+    }
+    float3 graded = (u.color_space_mode == 7) ? ap1 : (ACESCG_TO_REC709 * ap1);
+    if (u.color_space_mode == 2 || u.color_space_mode == 5) {
         graded = REC709_TO_P3D65 * graded;
-    } else if (u.color_space_mode == 3) {
+    } else if (u.color_space_mode == 3 || u.color_space_mode == 6) {
         graded = REC709_TO_REC2020 * graded;
     }
     graded = pow(max(graded, 0.0f), float3(u.gamma_inv));
@@ -167,7 +185,7 @@ struct BlurUniforms {
     float radius;
     float range_sigma;
     float amount;
-    int mode; // 0=gaussian, 1=bilateral, 2=radial_spin, 3=radial_zoom, 4=hex_bokeh
+    int mode; // 0=gaussian, 1=bilateral, 2=radial_spin, 3=radial_zoom, 4=hex_bokeh, 5=box
 };
 
 kernel void viva_spatial_blur(
@@ -191,7 +209,7 @@ kernel void viva_spatial_blur(
         int2 p = int2(gid) + int2(round(u.direction * float(i)));
         p = clamp(p, int2(0), int2(w - 1, h - 1));
         float4 c = in_tex.read(uint2(p));
-        float wt = exp(-float(i * i) * inv2s2);
+        float wt = (u.mode == 5) ? 1.0f : exp(-float(i * i) * inv2s2);
         if (u.mode == 1) {
             float3 diff = c.rgb - center.rgb;
             wt *= exp(-dot(diff, diff) / max(1e-4f, 2.0f * u.range_sigma * u.range_sigma));
@@ -392,7 +410,7 @@ kernel void viva_vr360_equirect(
     uint h = out_tex.get_height();
     if (gid.x >= w || gid.y >= h) return;
 
-    constexpr sampler wrap_samp(coord::normalized, address::repeat, filter::linear);
+    constexpr sampler wrap_samp(coord::normalized, s_address::repeat, t_address::clamp_to_edge, filter::linear);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     float lon = (uv.x - 0.5f) * 2.0f * M_PI_F;
     float lat = (0.5f - uv.y) * M_PI_F;
@@ -420,7 +438,7 @@ struct TransitionUniforms {
     float softness;
     float displacement;
     int direction; // 0=left, 1=right, 2=up, 3=down
-    int mode;      // 0=dissolve, 1=linear_dissolve, 2=wipe, 3=iris, 4=card_wipe, 5=glass_wipe
+    int mode;      // 0=dissolve, 1=linear_dissolve, 2=wipe, 3=iris, 4=warpomatic, 5=glass_wipe
 };
 
 kernel void viva_transition_blend(
@@ -439,8 +457,26 @@ kernel void viva_transition_blend(
     float t = clamp(u.progress, 0.0f, 1.0f);
     float soft = max(0.01f, u.softness * 0.01f);
 
+    if (u.mode == 4) {
+        float env = sin(t * M_PI_F);
+        float2 d = uv - 0.5f;
+        float r2 = dot(d, d);
+        float disp = clamp(u.displacement * 0.01f, 0.0f, 2.0f);
+        float k = (0.65f + disp * 1.6f) * env;
+        float swirl = env * 1.8f * max(0.0f, 1.0f - sqrt(r2));
+        float cs = cos(swirl);
+        float sn = sin(swirl);
+        float2 rd = float2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+        float bulge_a = 1.0f / (1.0f + k * (1.0f + 2.0f * r2));
+        float bulge_b = 1.0f + k * max(0.0f, 1.0f - r2);
+        float4 a = tex_a.sample(lin_samp, float2(0.5f) + rd * bulge_a);
+        float4 b = tex_b.sample(lin_samp, float2(0.5f) + rd * bulge_b);
+        out_tex.write(mix(a, b, t), gid);
+        return;
+    }
+
     if (u.mode == 5) {
-        float axis = uv.x;
+        float axis = (u.direction == 1) ? (1.0f - uv.x) : (u.direction == 2) ? uv.y : (u.direction == 3) ? (1.0f - uv.y) : uv.x;
         float band = exp(-pow((axis - t) / max(0.04f, soft), 2.0f));
         float wave = sin(uv.y * 28.0f + t * 12.0f) * band * u.displacement * 0.002f;
         float4 a = tex_a.sample(lin_samp, uv + float2(wave, wave * 0.5f));
@@ -549,4 +585,964 @@ pub fn metal_kernel_for_effect(effect_id: &str) -> Option<&'static MetalKernelEn
         EffectCategory::AudioDsp | EffectCategory::UtilityAndControls => return None,
     };
     METAL_EFFECT_SHADERS.get(idx)
+}
+
+// =============================================================================
+// Exact MSL 3.x ABI-Matched Uniform Structs (Zero Implicit Padding)
+// =============================================================================
+
+/// Converts a row-major `[[f32; 3]; 3]` matrix into MSL's column-major `float3x3`
+/// memory layout (3 columns, each a 16-byte aligned `float3` padded with a 4th lane `0.0`).
+#[inline]
+pub fn mat3_rows_to_msl_cols(m: [[f32; 3]; 3]) -> [[f32; 4]; 3] {
+    [
+        [m[0][0], m[1][0], m[2][0], 0.0],
+        [m[0][1], m[1][1], m[2][1], 0.0],
+        [m[0][2], m[1][2], m[2][2], 0.0],
+    ]
+}
+
+/// Uniform buffer layout matching MSL `ColorGradeUniforms` (`viva_color_grade_aces`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorGradeUniforms {
+    pub exposure_mul: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub gamma_inv: f32,
+    pub vignette: f32,
+    pub aces_rgc_mix: f32,
+    pub amount: f32,
+    pub color_space_mode: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<ColorGradeUniforms>() == 36);
+
+impl ColorGradeUniforms {
+    pub fn to_bytes(&self) -> [u8; 36] {
+        let mut buf = [0u8; 36];
+        buf[0..4].copy_from_slice(&self.exposure_mul.to_ne_bytes());
+        buf[4..8].copy_from_slice(&self.contrast.to_ne_bytes());
+        buf[8..12].copy_from_slice(&self.saturation.to_ne_bytes());
+        buf[12..16].copy_from_slice(&self.vibrance.to_ne_bytes());
+        buf[16..20].copy_from_slice(&self.gamma_inv.to_ne_bytes());
+        buf[20..24].copy_from_slice(&self.vignette.to_ne_bytes());
+        buf[24..28].copy_from_slice(&self.aces_rgc_mix.to_ne_bytes());
+        buf[28..32].copy_from_slice(&self.amount.to_ne_bytes());
+        buf[32..36].copy_from_slice(&self.color_space_mode.to_ne_bytes());
+        buf
+    }
+}
+
+/// Uniform buffer layout matching MSL `BlurUniforms` (`viva_spatial_blur`).
+/// MSL `float2` has 8-byte alignment, giving total size 24 bytes.
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpatialBlurUniforms {
+    pub direction: [f32; 2],
+    pub radius: f32,
+    pub range_sigma: f32,
+    pub amount: f32,
+    pub mode: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<SpatialBlurUniforms>() == 24);
+const _: () = assert!(std::mem::align_of::<SpatialBlurUniforms>() == 8);
+
+impl SpatialBlurUniforms {
+    pub fn to_bytes(&self) -> [u8; 24] {
+        let mut buf = [0u8; 24];
+        buf[0..4].copy_from_slice(&self.direction[0].to_ne_bytes());
+        buf[4..8].copy_from_slice(&self.direction[1].to_ne_bytes());
+        buf[8..12].copy_from_slice(&self.radius.to_ne_bytes());
+        buf[12..16].copy_from_slice(&self.range_sigma.to_ne_bytes());
+        buf[16..20].copy_from_slice(&self.amount.to_ne_bytes());
+        buf[20..24].copy_from_slice(&self.mode.to_ne_bytes());
+        buf
+    }
+}
+
+/// Uniform buffer layout matching MSL `DistortUniforms` (`viva_distort_warp`).
+/// MSL `float3x3` occupies 48 bytes (3 x 16-byte `float3` columns) with 16-byte struct alignment.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DistortWarpUniforms {
+    pub homography: [[f32; 4]; 3],
+    pub center: [f32; 2],
+    pub amount: f32,
+    pub angle: f32,
+    pub scale: f32,
+    pub time_sec: f32,
+    pub mode: i32,
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DistortWarpUniforms>() == 80);
+const _: () = assert!(std::mem::align_of::<DistortWarpUniforms>() == 16);
+
+impl DistortWarpUniforms {
+    pub fn to_bytes(&self) -> [u8; 80] {
+        let mut buf = [0u8; 80];
+        for (c, col) in self.homography.iter().enumerate() {
+            for (r, &v) in col.iter().enumerate() {
+                let off = c * 16 + r * 4;
+                buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        buf[48..52].copy_from_slice(&self.center[0].to_ne_bytes());
+        buf[52..56].copy_from_slice(&self.center[1].to_ne_bytes());
+        buf[56..60].copy_from_slice(&self.amount.to_ne_bytes());
+        buf[60..64].copy_from_slice(&self.angle.to_ne_bytes());
+        buf[64..68].copy_from_slice(&self.scale.to_ne_bytes());
+        buf[68..72].copy_from_slice(&self.time_sec.to_ne_bytes());
+        buf[72..76].copy_from_slice(&self.mode.to_ne_bytes());
+        buf[76..80].copy_from_slice(&self._pad0.to_ne_bytes());
+        buf
+    }
+}
+
+/// Uniform buffer layout matching MSL `KeyChannelUniforms` (`viva_keying_channel`).
+/// MSL `float3` occupies 16 bytes (12 bytes data + 4 bytes padding) with 16-byte alignment.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyingChannelUniforms {
+    pub key_color: [f32; 3],
+    pub _pad0: f32,
+    pub tolerance: f32,
+    pub softness: f32,
+    pub despill: f32,
+    pub mode: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<KeyingChannelUniforms>() == 32);
+const _: () = assert!(std::mem::align_of::<KeyingChannelUniforms>() == 16);
+
+impl KeyingChannelUniforms {
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&self.key_color[0].to_ne_bytes());
+        buf[4..8].copy_from_slice(&self.key_color[1].to_ne_bytes());
+        buf[8..12].copy_from_slice(&self.key_color[2].to_ne_bytes());
+        buf[12..16].copy_from_slice(&self._pad0.to_ne_bytes());
+        buf[16..20].copy_from_slice(&self.tolerance.to_ne_bytes());
+        buf[20..24].copy_from_slice(&self.softness.to_ne_bytes());
+        buf[24..28].copy_from_slice(&self.despill.to_ne_bytes());
+        buf[28..32].copy_from_slice(&self.mode.to_ne_bytes());
+        buf
+    }
+}
+
+/// Uniform buffer layout matching MSL `Stylize3DUniforms` (`viva_stylize_3d_gen`).
+/// Two 16-byte `float3` fields followed by 6 scalar 4-byte fields + 8-byte tail pad = 64 bytes.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stylize3DGenUniforms {
+    pub primary_color: [f32; 3],
+    pub _pad0: f32,
+    pub secondary_color: [f32; 3],
+    pub _pad1: f32,
+    pub intensity: f32,
+    pub radius: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub time_sec: f32,
+    pub mode: i32,
+    pub _pad2: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<Stylize3DGenUniforms>() == 64);
+const _: () = assert!(std::mem::align_of::<Stylize3DGenUniforms>() == 16);
+
+impl Stylize3DGenUniforms {
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(&self.primary_color[0].to_ne_bytes());
+        buf[4..8].copy_from_slice(&self.primary_color[1].to_ne_bytes());
+        buf[8..12].copy_from_slice(&self.primary_color[2].to_ne_bytes());
+        buf[12..16].copy_from_slice(&self._pad0.to_ne_bytes());
+        buf[16..20].copy_from_slice(&self.secondary_color[0].to_ne_bytes());
+        buf[20..24].copy_from_slice(&self.secondary_color[1].to_ne_bytes());
+        buf[24..28].copy_from_slice(&self.secondary_color[2].to_ne_bytes());
+        buf[28..32].copy_from_slice(&self._pad1.to_ne_bytes());
+        buf[32..36].copy_from_slice(&self.intensity.to_ne_bytes());
+        buf[36..40].copy_from_slice(&self.radius.to_ne_bytes());
+        buf[40..44].copy_from_slice(&self.rx.to_ne_bytes());
+        buf[44..48].copy_from_slice(&self.ry.to_ne_bytes());
+        buf[48..52].copy_from_slice(&self.time_sec.to_ne_bytes());
+        buf[52..56].copy_from_slice(&self.mode.to_ne_bytes());
+        buf[56..60].copy_from_slice(&self._pad2[0].to_ne_bytes());
+        buf[60..64].copy_from_slice(&self._pad2[1].to_ne_bytes());
+        buf
+    }
+}
+
+/// Uniform buffer layout matching MSL `Vr360Uniforms` (`viva_vr360_equirect`).
+/// MSL `float3x3` (48 bytes) + 3 scalar 4-byte fields + 4-byte tail pad = 64 bytes.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vr360SimUniforms {
+    pub inv_rot: [[f32; 4]; 3],
+    pub amount: f32,
+    pub time_sec: f32,
+    pub mode: i32,
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Vr360SimUniforms>() == 64);
+const _: () = assert!(std::mem::align_of::<Vr360SimUniforms>() == 16);
+
+impl Vr360SimUniforms {
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        for (c, col) in self.inv_rot.iter().enumerate() {
+            for (r, &v) in col.iter().enumerate() {
+                let off = c * 16 + r * 4;
+                buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        buf[48..52].copy_from_slice(&self.amount.to_ne_bytes());
+        buf[52..56].copy_from_slice(&self.time_sec.to_ne_bytes());
+        buf[56..60].copy_from_slice(&self.mode.to_ne_bytes());
+        buf[60..64].copy_from_slice(&self._pad0.to_ne_bytes());
+        buf
+    }
+}
+
+/// Uniform buffer layout matching MSL `TransitionUniforms` (`viva_transition_blend`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionUniforms {
+    pub progress: f32,
+    pub softness: f32,
+    pub displacement: f32,
+    pub direction: i32,
+    pub mode: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<TransitionUniforms>() == 20);
+
+impl TransitionUniforms {
+    pub fn to_bytes(&self) -> [u8; 20] {
+        let mut buf = [0u8; 20];
+        buf[0..4].copy_from_slice(&self.progress.to_ne_bytes());
+        buf[4..8].copy_from_slice(&self.softness.to_ne_bytes());
+        buf[8..12].copy_from_slice(&self.displacement.to_ne_bytes());
+        buf[12..16].copy_from_slice(&self.direction.to_ne_bytes());
+        buf[16..20].copy_from_slice(&self.mode.to_ne_bytes());
+        buf
+    }
+}
+
+// =============================================================================
+// Cached MSL Module Assembly & Live Apple Silicon Metal GPU Dispatchers
+// =============================================================================
+
+fn cached_kernel_source(index: usize) -> &'static str {
+    static KERNEL_SOURCES: [OnceLock<String>; 7] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    KERNEL_SOURCES[index]
+        .get_or_init(|| {
+            let entry = &METAL_EFFECT_SHADERS[index];
+            let mut src = String::with_capacity(METAL_COMMON_HEADER.len() + entry.source.len() + 2);
+            src.push_str(METAL_COMMON_HEADER);
+            src.push('\n');
+            src.push_str(entry.source);
+            src
+        })
+        .as_str()
+}
+
+/// Attempts to execute a GPU-native pixel effect directly on the Apple Silicon Metal GPU via
+/// `viva_apple_sys::metal_dispatch_rgba_kernel`.
+///
+/// Returns `true` if executed on GPU and written into `frame`; returns `false` (for seamless
+/// fallback to the `rayon` CPU shader) if dimensions are `< 16`, the slug/parameters require a
+/// CPU-only path, or the Metal GPU device is unavailable.
+pub fn try_apply_metal_gpu_effect(
+    frame: &mut RgbaFrame,
+    slug: &str,
+    params: &BTreeMap<String, Value>,
+    local_time_sec: f64,
+    _progress: f64,
+) -> bool {
+    let w = frame.width;
+    let h = frame.height;
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w < 16 || h < 16 || frame.data.len() != expected {
+        return false;
+    }
+
+    match slug {
+        "lumetri-basic" => {
+            // Fall back to CPU only when secondary tonal/WB sliders outside the Metal kernel are active.
+            let highlights = num(params, "highlights", 0.0);
+            let shadows = num(params, "shadows", 0.0);
+            let temp = num(params, "temperature", 0.0);
+            let tint = num(params, "tint", 0.0);
+            if highlights.abs() > 1e-4
+                || shadows.abs() > 1e-4
+                || temp.abs() > 1e-4
+                || tint.abs() > 1e-4
+            {
+                return false;
+            }
+            let uniforms = ColorGradeUniforms {
+                exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
+                contrast: (1.0 + num(params, "contrast", 0.0) / 100.0).max(0.0) as f32,
+                saturation: (num(params, "saturation", 100.0) / 100.0).max(0.0) as f32,
+                vibrance: (num(params, "vibrance", 0.0) / 100.0) as f32,
+                gamma_inv: 1.0,
+                vignette: num(params, "vignette", 0.0) as f32,
+                aces_rgc_mix: 0.0,
+                amount: 1.0,
+                color_space_mode: 0,
+            };
+            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                &frame.data,
+                w,
+                h,
+                &uniforms.to_bytes(),
+            ) {
+                frame.data = out;
+                return true;
+            }
+            false
+        }
+
+        "ocio-color-space" => {
+            if bool_param_val(params, "inverse", false) {
+                return false;
+            }
+            let src_space = str_param(params, "source_space", "rec709");
+            if src_space != "rec709" && src_space != "srgb" {
+                return false;
+            }
+            let dst_space = str_param(params, "target_space", "acescg");
+            let mode = match dst_space {
+                "aces-ap0" | "aces2065-1" => 1,
+                "p3-d65" | "display-p3" => 2,
+                "rec2020" => 3,
+                "acescg" | "ap1" => 7,
+                _ => 0,
+            };
+            let uniforms = ColorGradeUniforms {
+                exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
+                contrast: 1.0,
+                saturation: (num(params, "saturation", 1.0) as f32).max(0.0),
+                vibrance: 0.0,
+                gamma_inv: 1.0,
+                vignette: 0.0,
+                aces_rgc_mix: 1.0,
+                amount: 1.0,
+                color_space_mode: mode,
+            };
+            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                &frame.data,
+                w,
+                h,
+                &uniforms.to_bytes(),
+            ) {
+                frame.data = out;
+                return true;
+            }
+            false
+        }
+
+        "ocio-display" => {
+            if bool_param_val(params, "inverse", false) {
+                return false;
+            }
+            let display = str_param(params, "display", "srgb");
+            let mode = match display {
+                "p3-d65" | "display-p3" => 5,
+                "rec2020" => 6,
+                _ => 4,
+            };
+            let uniforms = ColorGradeUniforms {
+                exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
+                contrast: 1.0,
+                saturation: (num(params, "saturation", 1.0) as f32).max(0.0),
+                vibrance: 0.0,
+                gamma_inv: 1.0,
+                vignette: 0.0,
+                aces_rgc_mix: 1.0,
+                amount: 1.0,
+                color_space_mode: mode,
+            };
+            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                &frame.data,
+                w,
+                h,
+                &uniforms.to_bytes(),
+            ) {
+                frame.data = out;
+                return true;
+            }
+            false
+        }
+
+        "ocio-aces-tonemap" | "hdr-tonemap" => {
+            if slug == "hdr-tonemap" && str_param(params, "operator", "aces") != "aces" {
+                return false;
+            }
+            let uniforms = ColorGradeUniforms {
+                exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
+                contrast: 1.0,
+                saturation: (num(params, "saturation", 1.0) as f32).max(0.0),
+                vibrance: 0.0,
+                gamma_inv: 1.0,
+                vignette: 0.0,
+                aces_rgc_mix: 1.0,
+                amount: 1.0,
+                color_space_mode: 4,
+            };
+            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                &frame.data,
+                w,
+                h,
+                &uniforms.to_bytes(),
+            ) {
+                frame.data = out;
+                return true;
+            }
+            false
+        }
+
+        "gaussian-blur" | "blur" => {
+            let radius = (num(params, "radius", 6.0) as f32).clamp(0.5, 32.0);
+            let amount = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            let msl = cached_kernel_source(1);
+            let u_h = SpatialBlurUniforms {
+                direction: [1.0, 0.0],
+                radius,
+                range_sigma: 0.15,
+                amount: 1.0,
+                mode: 0,
+            };
+            let Ok(pass1) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                msl,
+                "viva_spatial_blur",
+                &frame.data,
+                w,
+                h,
+                &u_h.to_bytes(),
+            ) else {
+                return false;
+            };
+            let u_v = SpatialBlurUniforms {
+                direction: [0.0, 1.0],
+                radius,
+                range_sigma: 0.15,
+                amount: 1.0,
+                mode: 0,
+            };
+            let Ok(pass2) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                msl,
+                "viva_spatial_blur",
+                &pass1,
+                w,
+                h,
+                &u_v.to_bytes(),
+            ) else {
+                return false;
+            };
+            if amount >= 0.999 {
+                frame.data = pass2;
+            } else {
+                for (dst, &blurred) in frame.data.iter_mut().zip(pass2.iter()) {
+                    let a = *dst as f32;
+                    let b = blurred as f32;
+                    *dst = (a + (b - a) * amount).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            true
+        }
+
+        "box-blur" => {
+            let radius = (num(params, "radius", 5.0) as f32).round().clamp(1.0, 24.0);
+            let iterations = (num(params, "iterations", 1.0) as u32).clamp(1, 3);
+            let msl = cached_kernel_source(1);
+            let u_h = SpatialBlurUniforms {
+                direction: [1.0, 0.0],
+                radius,
+                range_sigma: 0.15,
+                amount: 1.0,
+                mode: 5,
+            };
+            let u_v = SpatialBlurUniforms {
+                direction: [0.0, 1.0],
+                radius,
+                range_sigma: 0.15,
+                amount: 1.0,
+                mode: 5,
+            };
+            let mut cur = frame.data.clone();
+            for _ in 0..iterations {
+                let Ok(pass1) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                    msl,
+                    "viva_spatial_blur",
+                    &cur,
+                    w,
+                    h,
+                    &u_h.to_bytes(),
+                ) else {
+                    return false;
+                };
+                let Ok(pass2) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                    msl,
+                    "viva_spatial_blur",
+                    &pass1,
+                    w,
+                    h,
+                    &u_v.to_bytes(),
+                ) else {
+                    return false;
+                };
+                cur = pass2;
+            }
+            frame.data = cur;
+            true
+        }
+
+        "vr-rotate-sphere" => {
+            let yaw = num(params, "yaw", 0.0) as f32;
+            let pitch = num(params, "pitch", 0.0) as f32;
+            let roll = num(params, "roll", 0.0) as f32;
+            let inv_rot = mat3_rows_to_msl_cols(euler_inv_rotation_matrix(yaw, pitch, roll));
+            let uniforms = Vr360SimUniforms {
+                inv_rot,
+                amount: 1.0,
+                time_sec: local_time_sec as f32,
+                mode: 0,
+                _pad0: 0,
+            };
+            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+                cached_kernel_source(5),
+                "viva_vr360_equirect",
+                &frame.data,
+                w,
+                h,
+                &uniforms.to_bytes(),
+            ) {
+                frame.data = out;
+                return true;
+            }
+            false
+        }
+
+        _ => false,
+    }
+}
+
+/// Attempts to execute a GPU-native two-clip transition directly on the Apple Silicon Metal GPU
+/// via `viva_apple_sys::metal_dispatch_rgba_transition_kernel`.
+///
+/// `progress` is the already-eased blend progress in `[0.0, 1.0]`. Returns `None` (for seamless
+/// fallback to the `rayon` CPU path) if dimensions mismatch or are `< 16`, the transition slug
+/// is not GPU-mapped, or the Metal GPU device is unavailable.
+pub fn try_apply_metal_gpu_transition(
+    a: &RgbaFrame,
+    b: &RgbaFrame,
+    slug: &str,
+    params: &BTreeMap<String, Value>,
+    progress: f64,
+) -> Option<RgbaFrame> {
+    if a.width != b.width || a.height != b.height || a.width < 16 || a.height < 16 {
+        return None;
+    }
+    let expected = (a.width as usize)
+        .saturating_mul(a.height as usize)
+        .saturating_mul(4);
+    if a.data.len() != expected || b.data.len() != expected {
+        return None;
+    }
+
+    let mode = match slug {
+        "dissolve" | "cross-dissolve" => 0,
+        "linear-dissolve" => 1,
+        "wipe" | "directional-wipe-transition" => 2,
+        "iris-wipe-transition" => 3,
+        "warpomatic-transition" => 4,
+        "glass-wipe-transition" => 5,
+        _ => return None,
+    };
+
+    let direction = match str_param(params, "direction", "left") {
+        "right" => 1,
+        "up" => 2,
+        "down" => 3,
+        _ => 0,
+    };
+
+    let uniforms = TransitionUniforms {
+        progress: progress.clamp(0.0, 1.0) as f32,
+        softness: (num(params, "softness", 10.0) as f32).clamp(0.0, 100.0),
+        displacement: (num(params, "displacement", 25.0) as f32).clamp(0.0, 200.0),
+        direction,
+        mode,
+    };
+
+    let out = viva_apple_sys::metal_dispatch_rgba_transition_kernel(
+        cached_kernel_source(6),
+        "viva_transition_blend",
+        &a.data,
+        &b.data,
+        a.width,
+        a.height,
+        &uniforms.to_bytes(),
+    )
+    .ok()?;
+
+    Some(RgbaFrame {
+        width: a.width,
+        height: a.height,
+        data: out,
+    })
+}
+
+/// Live end-to-end self-test executing ALL 7 embedded MSL 3.x compute kernels on the Apple Silicon
+/// `MTLCommandQueue` and asserting expected pixel transformations for each kernel.
+pub fn dispatch_all_7_metal_kernels_self_test() -> Result<Vec<&'static str>> {
+    let mut executed = Vec::with_capacity(7);
+
+    // 1. viva_color_grade_aces: +1 stop exposure on mid-gray increases luminance cleanly
+    {
+        let gray = RgbaFrame::new_solid(32, 32, [128, 128, 128, 255]);
+        let u = ColorGradeUniforms {
+            exposure_mul: 2.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            vibrance: 0.0,
+            gamma_inv: 1.0,
+            vignette: 0.0,
+            aces_rgc_mix: 1.0,
+            amount: 1.0,
+            color_space_mode: 0,
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(0),
+            "viva_color_grade_aces",
+            &gray.data,
+            32,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: out,
+        };
+        let p = out_frame.get_pixel(16, 16);
+        if p[0] <= 160 || p[1] <= 160 || p[2] <= 160 {
+            bail!("viva_color_grade_aces failed exposure lift: got {p:?}");
+        }
+        executed.push("viva_color_grade_aces");
+    }
+
+    // 2. viva_spatial_blur: horizontal Gaussian blur softens a sharp vertical step edge
+    {
+        let mut step = RgbaFrame::new_solid(32, 32, [0, 0, 0, 255]);
+        for y in 0..32 {
+            for x in 16..32 {
+                step.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let u = SpatialBlurUniforms {
+            direction: [1.0, 0.0],
+            radius: 4.0,
+            range_sigma: 0.2,
+            amount: 1.0,
+            mode: 0,
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(1),
+            "viva_spatial_blur",
+            &step.data,
+            32,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: out,
+        };
+        let edge_px = out_frame.get_pixel(15, 16);
+        if edge_px[0] < 30 || edge_px[0] > 200 {
+            bail!("viva_spatial_blur failed to blur step edge: got {edge_px:?}");
+        }
+        executed.push("viva_spatial_blur");
+    }
+
+    // 3. viva_distort_warp: horizontal mirror homography (mode=0) swaps left red & right blue halves
+    {
+        let mut split = RgbaFrame::new_solid(32, 32, [0, 0, 0, 255]);
+        for y in 0..32 {
+            for x in 0..32 {
+                if x < 16 {
+                    split.set_pixel(x, y, [240, 20, 20, 255]);
+                } else {
+                    split.set_pixel(x, y, [20, 40, 240, 255]);
+                }
+            }
+        }
+        // Homography u' = 1 - u, v' = v
+        let flip_x = [[-1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let u = DistortWarpUniforms {
+            homography: mat3_rows_to_msl_cols(flip_x),
+            center: [0.5, 0.5],
+            amount: 0.5,
+            angle: 0.0,
+            scale: 1.0,
+            time_sec: 0.0,
+            mode: 0,
+            _pad0: 0,
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(2),
+            "viva_distort_warp",
+            &split.data,
+            32,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: out,
+        };
+        let left = out_frame.get_pixel(4, 16);
+        let right = out_frame.get_pixel(28, 16);
+        if left[2] < 200 || left[0] > 60 || right[0] < 200 || right[2] > 60 {
+            bail!("viva_distort_warp homography mismatch: left={left:?}, right={right:?}");
+        }
+        // Also verify mode=1 (twirl) reads center/angle/scale/mode at exact MSL offsets
+        let u_twirl = DistortWarpUniforms {
+            homography: mat3_rows_to_msl_cols([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            center: [0.5, 0.5],
+            amount: 1.0,
+            angle: 1.8,
+            scale: 1.0,
+            time_sec: 0.25,
+            mode: 1,
+            _pad0: 0,
+        };
+        let twirl_out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(2),
+            "viva_distort_warp",
+            &split.data,
+            32,
+            32,
+            &u_twirl.to_bytes(),
+        )?;
+        if twirl_out == split.data {
+            bail!("viva_distort_warp mode=1 twirl produced identity output");
+        }
+        executed.push("viva_distort_warp");
+    }
+
+    // 4. viva_keying_channel: green-screen chroma key keys out green background and retains red subject
+    {
+        let mut gs = RgbaFrame::new_solid(32, 32, [35, 184, 86, 255]);
+        for y in 12..20 {
+            for x in 12..20 {
+                gs.set_pixel(x, y, [230, 30, 40, 255]);
+            }
+        }
+        let u = KeyingChannelUniforms {
+            key_color: [35.0 / 255.0, 184.0 / 255.0, 86.0 / 255.0],
+            _pad0: 0.0,
+            tolerance: 0.18,
+            softness: 0.10,
+            despill: 0.8,
+            mode: 0,
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(3),
+            "viva_keying_channel",
+            &gs.data,
+            32,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: out,
+        };
+        let bg = out_frame.get_pixel(2, 2);
+        let fg = out_frame.get_pixel(16, 16);
+        if bg[3] > 10 || fg[3] < 240 {
+            bail!("viva_keying_channel chroma key failed: bg={bg:?}, fg={fg:?}");
+        }
+        executed.push("viva_keying_channel");
+    }
+
+    // 5. viva_stylize_3d_gen: Sobel edge detector (mode=0) darkens high-gradient boundary and leaves flat areas white
+    {
+        let mut step = RgbaFrame::new_solid(32, 32, [0, 0, 0, 255]);
+        for y in 0..32 {
+            for x in 16..32 {
+                step.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let u = Stylize3DGenUniforms {
+            primary_color: [1.0, 0.2, 0.1],
+            _pad0: 0.0,
+            secondary_color: [0.1, 0.2, 1.0],
+            _pad1: 0.0,
+            intensity: 2.0,
+            radius: 6.0,
+            rx: 0.0,
+            ry: 0.0,
+            time_sec: 0.0,
+            mode: 0,
+            _pad2: [0, 0],
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(4),
+            "viva_stylize_3d_gen",
+            &step.data,
+            32,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: out,
+        };
+        let flat = out_frame.get_pixel(4, 16);
+        let edge = out_frame.get_pixel(16, 16);
+        if flat[0] < 240 || edge[0] > 40 {
+            bail!("viva_stylize_3d_gen Sobel edge detection failed: flat={flat:?}, edge={edge:?}");
+        }
+        // Also verify mode=4 (fractal noise) reads both float3 colors + intensity/radius/time_sec at exact MSL offsets
+        let u_noise = Stylize3DGenUniforms {
+            primary_color: [1.0, 0.0, 0.0],
+            _pad0: 0.0,
+            secondary_color: [0.0, 0.0, 1.0],
+            _pad1: 0.0,
+            intensity: 1.0,
+            radius: 8.0,
+            rx: 0.0,
+            ry: 0.0,
+            time_sec: 0.5,
+            mode: 4,
+            _pad2: [0, 0],
+        };
+        let noise_out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(4),
+            "viva_stylize_3d_gen",
+            &step.data,
+            32,
+            32,
+            &u_noise.to_bytes(),
+        )?;
+        let noise_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: noise_out,
+        };
+        let np = noise_frame.get_pixel(10, 10);
+        if np[1] > 10 || (np[0] as u32 + np[2] as u32) < 230 {
+            bail!("viva_stylize_3d_gen mode=4 primary/secondary float3 mismatch: got {np:?}");
+        }
+        executed.push("viva_stylize_3d_gen");
+    }
+
+    // 6. viva_vr360_equirect: 180-degree yaw rotation swaps left/right hemispheres cleanly
+    {
+        let mut pano = RgbaFrame::new_solid(64, 32, [0, 0, 0, 255]);
+        for y in 0..32 {
+            for x in 0..64 {
+                if x < 32 {
+                    pano.set_pixel(x, y, [240, 20, 20, 255]);
+                } else {
+                    pano.set_pixel(x, y, [20, 40, 240, 255]);
+                }
+            }
+        }
+        let u = Vr360SimUniforms {
+            inv_rot: mat3_rows_to_msl_cols(euler_inv_rotation_matrix(180.0, 0.0, 0.0)),
+            amount: 1.0,
+            time_sec: 0.0,
+            mode: 0,
+            _pad0: 0,
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_kernel(
+            cached_kernel_source(5),
+            "viva_vr360_equirect",
+            &pano.data,
+            64,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 64,
+            height: 32,
+            data: out,
+        };
+        let left_mid = out_frame.get_pixel(16, 16);
+        let right_mid = out_frame.get_pixel(48, 16);
+        if left_mid[2] < 200 || left_mid[0] > 60 || right_mid[0] < 200 || right_mid[2] > 60 {
+            bail!(
+                "viva_vr360_equirect 180-deg yaw mismatch: left={left_mid:?}, right={right_mid:?}"
+            );
+        }
+        executed.push("viva_vr360_equirect");
+    }
+
+    // 7. viva_transition_blend: 50% cross-dissolve blends solid red and solid blue into purple
+    {
+        let a = RgbaFrame::new_solid(32, 32, [240, 20, 20, 255]);
+        let b = RgbaFrame::new_solid(32, 32, [20, 20, 240, 255]);
+        let u = TransitionUniforms {
+            progress: 0.5,
+            softness: 10.0,
+            displacement: 25.0,
+            direction: 0,
+            mode: 0,
+        };
+        let out = viva_apple_sys::metal_dispatch_rgba_transition_kernel(
+            cached_kernel_source(6),
+            "viva_transition_blend",
+            &a.data,
+            &b.data,
+            32,
+            32,
+            &u.to_bytes(),
+        )?;
+        let out_frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            data: out,
+        };
+        let mid = out_frame.get_pixel(16, 16);
+        if (mid[0] as i32 - 130).abs() > 4
+            || (mid[1] as i32 - 20).abs() > 4
+            || (mid[2] as i32 - 130).abs() > 4
+        {
+            bail!("viva_transition_blend 50% dissolve mismatch: got {mid:?}");
+        }
+        executed.push("viva_transition_blend");
+    }
+
+    Ok(executed)
 }

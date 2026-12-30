@@ -26,7 +26,13 @@ pub use catalog::{
 };
 pub use luts::{CameraLogPreset, CubeLut3D};
 pub use metal_kernels::{
-    METAL_COMMON_HEADER, METAL_EFFECT_SHADERS, MetalKernelEntry, combined_metal_library_source,
-    metal_kernel_for_effect,
+    ColorGradeUniforms, DistortWarpUniforms, KeyingChannelUniforms, METAL_COMMON_HEADER,
+    METAL_EFFECT_SHADERS, MetalKernelEntry, SpatialBlurUniforms, Stylize3DGenUniforms,
+    TransitionUniforms, Vr360SimUniforms, combined_metal_library_source,
+    dispatch_all_7_metal_kernels_self_test, metal_kernel_for_effect, try_apply_metal_gpu_effect,
+    try_apply_metal_gpu_transition,
 };
-pub use processor::{RgbaFrame, apply_audio_effect, apply_effect_chain, apply_transition};
+pub use processor::{
+    RgbaFrame, apply_audio_effect, apply_effect_chain, apply_effect_chain_with_temporal,
+    apply_transition, is_temporal_effect,
+};
