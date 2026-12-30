@@ -20,15 +20,19 @@ pub mod transitions;
 
 pub use rayon;
 
+pub use audio_dsp::{AudioDspState, process_audio_block_no_alloc};
 pub use catalog::{
     ALL_328_EFFECT_IDS, EffectCatalog, EffectCategory, EffectManifest, EffectParamKind,
     EffectParamSpec, EffectStage, global_catalog,
 };
-pub use luts::{CameraLogPreset, CubeLut3D};
+pub use luts::{
+    CameraLogPreset, CubeLut3D, arri_logc3_to_linear, arri_logc4_to_linear,
+    bmd_film_gen5_to_linear, red_log3g10_to_linear,
+};
 pub use metal_kernels::{
     ColorGradeUniforms, DistortWarpUniforms, KeyingChannelUniforms, METAL_COMMON_HEADER,
     METAL_EFFECT_SHADERS, MetalKernelEntry, SpatialBlurUniforms, Stylize3DGenUniforms,
-    TransitionUniforms, Vr360SimUniforms, combined_metal_library_source,
+    TransitionUniforms, Vr360SimUniforms, build_metal_gpu_pass, combined_metal_library_source,
     dispatch_all_7_metal_kernels_self_test, metal_kernel_for_effect, try_apply_metal_gpu_effect,
     try_apply_metal_gpu_transition,
 };

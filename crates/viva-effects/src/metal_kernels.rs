@@ -1,15 +1,38 @@
 //! Embedded Apple Silicon Metal Shading Language (MSL 3.x) Compute Kernel Library & Live GPU Dispatcher.
 //!
 //! Provides compile-ready `.metal` shader source modules for every major GPU effect family
-//! in Viva's 328-node effect graph plus live Apple Silicon `MTLCommandQueue` execution via
-//! `viva_apple_sys::metal_dispatch_rgba_kernel` / `metal_dispatch_rgba_transition_kernel`.
+//! in Viva's 328-node effect graph plus live Apple Silicon `MTLCommandQueue` single- and
+//! multi-pass execution via `viva_apple_sys::metal_dispatch_rgba_chain`,
+//! `metal_dispatch_rgba_kernel`, and `metal_dispatch_rgba_transition_kernel`.
 
-use crate::processor::{RgbaFrame, bool_param_val, num, str_param};
+use crate::processor::{RgbaFrame, bool_param_val, num, parse_hex_rgb, str_param};
 use crate::shaders_sim_vr_time::euler_inv_rotation_matrix;
 use anyhow::{Result, bail};
 use serde_json::Value;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+#[cfg(test)]
+thread_local! {
+    static METAL_CHAIN_DISPATCH_COUNT: Cell<usize> = const { Cell::new(0) };
+    static METAL_LAST_CHAIN_PASS_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_metal_chain_metrics() {
+    METAL_CHAIN_DISPATCH_COUNT.with(|c| c.set(0));
+    METAL_LAST_CHAIN_PASS_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn metal_chain_metrics() -> (usize, usize) {
+    (
+        METAL_CHAIN_DISPATCH_COUNT.with(Cell::get),
+        METAL_LAST_CHAIN_PASS_COUNT.with(Cell::get),
+    )
+}
 
 /// Metadata and MSL source for one embedded Metal compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +44,7 @@ pub struct MetalKernelEntry {
 }
 
 /// Shared MSL header containing color-space matrices (ACES AP0 / ACEScg / Rec.709 / Rec.2020 / P3-D65),
-/// ACES 1.3 Reference Gamut Compression, sRGB transfer functions, bicubic sampling, and 2D/3D procedural noise.
+/// ACES 1.3 Reference Gamut Compression, sRGB & HSL transfer functions, and 2D procedural noise.
 pub const METAL_COMMON_HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
 
@@ -77,6 +100,47 @@ inline float3 linear_to_srgb_rgb(float3 c) {
     float3 lo = clamped * 12.92f;
     float3 hi = 1.055f * pow(max(clamped, 0.0f), float3(1.0f / 2.4f)) - 0.055f;
     return select(hi, lo, clamped <= 0.0031308f);
+}
+
+inline float3 rgb_to_hsl_f3(float3 c) {
+    float mx = max(c.r, max(c.g, c.b));
+    float mn = min(c.r, min(c.g, c.b));
+    float l = 0.5f * (mx + mn);
+    float d = mx - mn;
+    if (d < 1e-6f) {
+        return float3(0.0f, 0.0f, l);
+    }
+    float s = (l > 0.5f) ? (d / max(2.0f - mx - mn, 1e-6f)) : (d / max(mx + mn, 1e-6f));
+    float h = 0.0f;
+    if (abs(mx - c.r) < 1e-6f) {
+        h = ((c.g - c.b) / d + (c.g < c.b ? 6.0f : 0.0f)) / 6.0f;
+    } else if (abs(mx - c.g) < 1e-6f) {
+        h = ((c.b - c.r) / d + 2.0f) / 6.0f;
+    } else {
+        h = ((c.r - c.g) / d + 4.0f) / 6.0f;
+    }
+    return float3(fract(h), clamp(s, 0.0f, 1.0f), clamp(l, 0.0f, 1.0f));
+}
+
+inline float hue2rgb_f(float p, float q, float t) {
+    t = fract(t);
+    if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;
+    if (t < 0.5f) return q;
+    if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
+    return p;
+}
+
+inline float3 hsl_to_rgb_f3(float3 hsl) {
+    if (hsl.y < 1e-6f) {
+        return float3(hsl.z);
+    }
+    float q = (hsl.z < 0.5f) ? (hsl.z * (1.0f + hsl.y)) : (hsl.z + hsl.y - hsl.z * hsl.y);
+    float p = 2.0f * hsl.z - q;
+    return clamp(float3(
+        hue2rgb_f(p, q, hsl.x + 1.0f / 3.0f),
+        hue2rgb_f(p, q, hsl.x),
+        hue2rgb_f(p, q, hsl.x - 1.0f / 3.0f)
+    ), 0.0f, 1.0f);
 }
 
 // ACES 1.3 Reference Gamut Compression (RGC) in ACEScg
@@ -135,7 +199,10 @@ struct ColorGradeUniforms {
     float vignette;
     float aces_rgc_mix;
     float amount;
-    int color_space_mode; // 0=Rec709, 1=ACES-AP0, 2=P3-D65, 3=Rec2020, 4=ACES-Filmic->Rec709, 5=ACES-Filmic->P3, 6=ACES-Filmic->Rec2020, 7=ACEScg
+    // 0=Rec709, 1=ACES-AP0, 2=P3-D65, 3=Rec2020, 4=ACES-Filmic->Rec709, 5=ACES-Filmic->P3,
+    // 6=ACES-Filmic->Rec2020, 7=ACEScg, 8=BrightnessContrast, 9=ExposureOffsetGamma,
+    // 10=HueSaturation, 11=VibranceSkinProtect, 12=TintDuotone
+    int color_space_mode;
 };
 
 kernel void viva_color_grade_aces(
@@ -146,6 +213,46 @@ kernel void viva_color_grade_aces(
 ) {
     if (gid.x >= out_tex.get_width() || gid.y >= out_tex.get_height()) return;
     float4 px = in_tex.read(gid);
+
+    if (u.color_space_mode == 8) {
+        float3 srgb = clamp((px.rgb + u.exposure_mul - 0.5f) * u.contrast + 0.5f, 0.0f, 1.0f);
+        out_tex.write(float4(mix(px.rgb, srgb, u.amount), px.a), gid);
+        return;
+    }
+    if (u.color_space_mode == 9) {
+        float3 lin = pow(max(srgb_to_linear_rgb(px.rgb) * u.exposure_mul + u.vignette, 0.0f), float3(u.gamma_inv));
+        float3 srgb = linear_to_srgb_rgb(clamp(lin, 0.0f, 1.0f));
+        out_tex.write(float4(mix(px.rgb, srgb, u.amount), px.a), gid);
+        return;
+    }
+    if (u.color_space_mode == 10) {
+        float3 hsl = rgb_to_hsl_f3(px.rgb);
+        bool colorize = u.aces_rgc_mix > 0.5f;
+        float nh = colorize ? fract(u.exposure_mul) : fract(hsl.x + u.exposure_mul);
+        float ns = colorize ? clamp(0.5f * u.saturation, 0.0f, 1.0f) : clamp(hsl.y * u.saturation, 0.0f, 1.0f);
+        float nl = clamp(hsl.z + u.contrast, 0.0f, 1.0f);
+        float3 srgb = hsl_to_rgb_f3(float3(nh, ns, nl));
+        out_tex.write(float4(mix(px.rgb, srgb, u.amount), px.a), gid);
+        return;
+    }
+    if (u.color_space_mode == 11) {
+        float l = dot(px.rgb, LUMA_709);
+        float cur_sat = max(px.r, max(px.g, px.b)) - min(px.r, min(px.g, px.b));
+        float skin_protect = (px.r > px.g && px.g > px.b) ? 0.5f : 1.0f;
+        float eff = max(0.0f, u.saturation + u.vibrance * skin_protect * (1.0f - cur_sat));
+        float3 srgb = clamp(mix(float3(l), px.rgb, eff), 0.0f, 1.0f);
+        out_tex.write(float4(mix(px.rgb, srgb, u.amount), px.a), gid);
+        return;
+    }
+    if (u.color_space_mode == 12) {
+        float3 black_c = float3(u.exposure_mul, u.contrast, u.saturation);
+        float3 white_c = float3(u.vibrance, u.gamma_inv, u.vignette);
+        float l = dot(px.rgb, LUMA_709);
+        float3 tinted = mix(black_c, white_c, l);
+        out_tex.write(float4(clamp(mix(px.rgb, tinted, u.amount), 0.0f, 1.0f), px.a), gid);
+        return;
+    }
+
     float3 lin = srgb_to_linear_rgb(px.rgb) * u.exposure_mul;
     float3 ap1 = REC709_TO_ACESCG * lin;
     if (u.color_space_mode == 1) {
@@ -185,8 +292,23 @@ struct BlurUniforms {
     float radius;
     float range_sigma;
     float amount;
-    int mode; // 0=gaussian, 1=bilateral, 2=radial_spin, 3=radial_zoom, 4=hex_bokeh, 5=box
+    // 0=1D gaussian, 1=1D bilateral, 5=1D box, 6=2D gaussian, 7=2D box,
+    // 8=directional blur, 9=laplacian sharpen, 10=unsharp mask
+    int mode;
 };
+
+inline float4 read_bilinear_blur(texture2d<float, access::read> tex, float2 pos, int w, int h) {
+    float2 fl = floor(pos);
+    float2 f = pos - fl;
+    int2 p0 = int2(fl);
+    int2 p00 = clamp(p0, int2(0), int2(w - 1, h - 1));
+    int2 p10 = clamp(p0 + int2(1, 0), int2(0), int2(w - 1, h - 1));
+    int2 p01 = clamp(p0 + int2(0, 1), int2(0), int2(w - 1, h - 1));
+    int2 p11 = clamp(p0 + int2(1, 1), int2(0), int2(w - 1, h - 1));
+    float4 top = mix(tex.read(uint2(p00)), tex.read(uint2(p10)), f.x);
+    float4 bot = mix(tex.read(uint2(p01)), tex.read(uint2(p11)), f.x);
+    return mix(top, bot, f.y);
+}
 
 kernel void viva_spatial_blur(
     texture2d<float, access::read> in_tex [[texture(0)]],
@@ -198,10 +320,68 @@ kernel void viva_spatial_blur(
     int h = int(out_tex.get_height());
     if (int(gid.x) >= w || int(gid.y) >= h) return;
 
+    float4 center = in_tex.read(gid);
+
+    if (u.mode == 9) {
+        int2 b = int2(gid);
+        float4 l = in_tex.read(uint2(clamp(b + int2(-1, 0), int2(0), int2(w - 1, h - 1))));
+        float4 r = in_tex.read(uint2(clamp(b + int2( 1, 0), int2(0), int2(w - 1, h - 1))));
+        float4 up = in_tex.read(uint2(clamp(b + int2(0, -1), int2(0), int2(w - 1, h - 1))));
+        float4 dn = in_tex.read(uint2(clamp(b + int2(0,  1), int2(0), int2(w - 1, h - 1))));
+        float3 lap = 4.0f * center.rgb - l.rgb - r.rgb - up.rgb - dn.rgb;
+        float3 out_rgb = clamp(center.rgb + lap * u.amount * 0.45f, 0.0f, 1.0f);
+        out_tex.write(float4(out_rgb, center.a), gid);
+        return;
+    }
+
+    if (u.mode == 6 || u.mode == 7 || u.mode == 10) {
+        float rad_f = clamp(u.radius, 0.5f, 32.0f);
+        int k = clamp(int(round(rad_f)), 1, 6);
+        float step = max(1.0f, rad_f / float(k));
+        float sigma = max(0.5f, rad_f * 0.5f);
+        float inv2s2 = 1.0f / (2.0f * sigma * sigma);
+        float4 acc = float4(0.0f);
+        float wsum = 0.0f;
+        for (int dy = -k; dy <= k; ++dy) {
+            for (int dx = -k; dx <= k; ++dx) {
+                float fx = float(dx) * step;
+                float fy = float(dy) * step;
+                int2 p = clamp(int2(gid) + int2(int(round(fx)), int(round(fy))), int2(0), int2(w - 1, h - 1));
+                float wt = (u.mode == 7) ? 1.0f : exp(-(fx * fx + fy * fy) * inv2s2);
+                acc += in_tex.read(uint2(p)) * wt;
+                wsum += wt;
+            }
+        }
+        float4 blurred = acc / max(wsum, 1e-5f);
+        if (u.mode == 10) {
+            float3 diff = center.rgb - blurred.rgb;
+            float3 sharp = clamp(center.rgb + diff * u.amount, 0.0f, 1.0f);
+            float3 out_rgb = select(center.rgb, sharp, abs(diff) > float3(u.range_sigma));
+            out_tex.write(float4(out_rgb, center.a), gid);
+        } else {
+            out_tex.write(mix(center, blurred, clamp(u.amount, 0.0f, 1.0f)), gid);
+        }
+        return;
+    }
+
+    if (u.mode == 8) {
+        float len = clamp(u.radius, 1.0f, 64.0f);
+        int taps = clamp(int(ceil(len)), 3, 25);
+        float4 acc = float4(0.0f);
+        float denom = float(2 * taps + 1);
+        float2 base = float2(gid);
+        for (int i = -taps; i <= taps; ++i) {
+            float s = (float(i) / float(taps)) * len;
+            acc += read_bilinear_blur(in_tex, base + u.direction * s, w, h);
+        }
+        float4 out_c = acc / denom;
+        out_tex.write(mix(center, out_c, clamp(u.amount, 0.0f, 1.0f)), gid);
+        return;
+    }
+
     int rad = clamp(int(round(u.radius)), 1, 32);
     float sigma = max(0.5f, u.radius * 0.5f);
     float inv2s2 = 1.0f / (2.0f * sigma * sigma);
-    float4 center = in_tex.read(gid);
     float4 acc = float4(0.0f);
     float wsum = 0.0f;
 
@@ -230,7 +410,10 @@ struct DistortUniforms {
     float angle;
     float scale;
     float time_sec;
-    int mode; // 0=homography, 1=twirl, 2=bulge, 3=turbulent, 4=kaleida, 5=optics
+    // 0=homography, 1=twirl, 2=bulge, 3=turbulent, 5=optics,
+    // 6=transform_alpha_zero, 7=zoom_black, 8=mirror, 9=offset_repeat,
+    // 10=spherize, 11=wave_warp, 12=ripple
+    int mode;
 };
 
 kernel void viva_distort_warp(
@@ -244,6 +427,7 @@ kernel void viva_distort_warp(
     if (gid.x >= w || gid.y >= h) return;
 
     constexpr sampler lin_samp(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler rep_samp(coord::normalized, address::repeat, filter::linear);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     float2 d = uv - u.center;
     float2 src_uv = uv;
@@ -251,6 +435,31 @@ kernel void viva_distort_warp(
     if (u.mode == 0) {
         float3 p = u.homography * float3(uv, 1.0f);
         src_uv = p.xy / max(abs(p.z), 1e-5f);
+    } else if (u.mode == 6) {
+        float3 p = u.homography * float3(uv, 1.0f);
+        src_uv = p.xy / max(abs(p.z), 1e-5f);
+        if (src_uv.x < 0.0f || src_uv.x > 1.0f || src_uv.y < 0.0f || src_uv.y > 1.0f) {
+            out_tex.write(float4(0.0f), gid);
+            return;
+        }
+    } else if (u.mode == 7) {
+        src_uv = (uv - u.center) / max(u.scale, 0.05f) + u.center;
+        if (src_uv.x < 0.0f || src_uv.x > 1.0f || src_uv.y < 0.0f || src_uv.y > 1.0f) {
+            out_tex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+            return;
+        }
+    } else if (u.mode == 8) {
+        float2 px = float2(gid) + 0.5f;
+        float2 cpx = u.center * float2(w, h);
+        float2 n = float2(cos(u.angle), sin(u.angle));
+        float side = dot(px - cpx, n);
+        if (side > 0.0f) {
+            px -= 2.0f * side * n;
+        }
+        src_uv = px / float2(w, h);
+    } else if (u.mode == 9) {
+        out_tex.write(in_tex.sample(rep_samp, uv - u.center), gid);
+        return;
     } else if (u.mode == 1) {
         float r = length(d);
         float max_r = max(0.05f, u.scale * 0.5f);
@@ -275,6 +484,32 @@ kernel void viva_distort_warp(
     } else if (u.mode == 5) {
         float r2 = dot(d, d);
         src_uv = u.center + d * (1.0f + u.amount * r2);
+    } else if (u.mode == 10) {
+        float r = length(d);
+        float max_r = clamp(u.scale, 0.1f, 0.9f);
+        if (r < max_r && r > 1e-5f) {
+            float rn = clamp(r / max_r, 0.0f, 0.9999f);
+            float sph = (asin(rn) / (M_PI_F * 0.5f)) / rn;
+            float k = mix(1.0f, sph, clamp(u.amount, -1.0f, 1.0f));
+            src_uv = u.center + d * k;
+        }
+    } else if (u.mode == 11) {
+        float2 dir = float2(cos(u.angle), sin(u.angle));
+        float arg = dot(uv, dir) * u.scale + u.time_sec;
+        int wtype = int(round(u.homography[0][0]));
+        float wval = sin(arg);
+        if (wtype == 1) {
+            wval = (sin(arg) >= 0.0f) ? 1.0f : -1.0f;
+        } else if (wtype == 2) {
+            wval = 1.0f - 4.0f * abs(fract(arg / (2.0f * M_PI_F)) - 0.5f);
+        } else if (wtype == 3) {
+            wval = 2.0f * fract(arg / (2.0f * M_PI_F)) - 1.0f;
+        }
+        src_uv = uv + float2(-dir.y, dir.x) * wval * u.amount;
+    } else if (u.mode == 12) {
+        float r = max(length(d), 1e-5f);
+        float wave = sin(r * u.scale - u.time_sec) * exp(-r * 2.2f) * u.amount;
+        src_uv = u.center + d + (d / r) * wave;
     }
 
     float4 px = in_tex.sample(lin_samp, src_uv);
@@ -288,7 +523,9 @@ struct KeyChannelUniforms {
     float tolerance;
     float softness;
     float despill;
-    int mode; // 0=screen_key, 1=luma_key, 2=unmult, 3=spill_suppress, 4=leave_color
+    // 0=screen_key, 1=luma_key, 2=unmult, 3=spill_suppress, 4=leave_color,
+    // 5=color_key, 6=invert, 7=grayscale
+    int mode;
 };
 
 kernel void viva_keying_channel(
@@ -308,20 +545,78 @@ kernel void viva_keying_channel(
         a *= m;
     } else if (u.mode == 1) {
         float l = dot(c, LUMA_709);
-        a *= smoothstep(u.tolerance, u.tolerance + max(0.01f, u.softness), l);
+        float s = max(0.005f, u.softness);
+        float m = smoothstep(u.tolerance - s, u.tolerance + s, l);
+        a *= (u.despill > 0.5f) ? (1.0f - m) : m;
     } else if (u.mode == 4) {
         float d = length(c - u.key_color);
         float keep = 1.0f - smoothstep(u.tolerance, u.tolerance + max(0.02f, u.softness), d);
         float l = dot(c, LUMA_709);
         c = mix(float3(l), c, keep);
+    } else if (u.mode == 5) {
+        float d = length(c - u.key_color);
+        a *= smoothstep(u.tolerance, u.tolerance + max(0.005f, u.softness), d);
+    } else if (u.mode == 6) {
+        float amt = clamp(u.tolerance, 0.0f, 1.0f);
+        int ch = int(round(u.softness));
+        float3 inv_c = c;
+        float inv_a = a;
+        if (ch == 1) {
+            inv_c.r = 1.0f - c.r;
+        } else if (ch == 2) {
+            inv_c.g = 1.0f - c.g;
+        } else if (ch == 3) {
+            inv_c.b = 1.0f - c.b;
+        } else if (ch == 4) {
+            inv_a = 1.0f - a;
+        } else if (ch == 5) {
+            float3 hsl = rgb_to_hsl_f3(c);
+            inv_c = hsl_to_rgb_f3(float3(fract(hsl.x + 0.5f), hsl.y, 1.0f - hsl.z));
+        } else {
+            inv_c = float3(1.0f) - c;
+        }
+        c = mix(c, inv_c, amt);
+        a = mix(a, inv_a, amt);
+    } else if (u.mode == 7) {
+        float l = dot(c, LUMA_709);
+        c = mix(c, float3(l), clamp(u.tolerance, 0.0f, 1.0f));
     } else {
         float d = length(c - u.key_color);
         if (u.mode == 0) {
             a *= smoothstep(u.tolerance, u.tolerance + max(0.02f, u.softness), d);
         }
-        float avg_rb = 0.5f * (c.r + c.b);
-        if (c.g > avg_rb) {
-            c.g -= (c.g - avg_rb) * u.despill;
+        bool green_key = u.key_color.g >= u.key_color.b;
+        if (u.mode == 3) {
+            float l0 = dot(c, LUMA_709);
+            if (green_key) {
+                float lim = 0.5f * (c.r + c.b);
+                if (c.g > lim) {
+                    c.g -= (c.g - lim) * u.despill;
+                    float dl = l0 - dot(c, LUMA_709);
+                    c.r = clamp(c.r + dl * 0.65f, 0.0f, 1.0f);
+                    c.b = clamp(c.b + dl * 0.35f, 0.0f, 1.0f);
+                }
+            } else {
+                float lim = 0.5f * (c.r + c.g);
+                if (c.b > lim) {
+                    c.b -= (c.b - lim) * u.despill;
+                    float dl = l0 - dot(c, LUMA_709);
+                    c.r = clamp(c.r + dl * 0.45f, 0.0f, 1.0f);
+                    c.g = clamp(c.g + dl * 0.55f, 0.0f, 1.0f);
+                }
+            }
+        } else {
+            if (green_key) {
+                float avg_rb = 0.5f * (c.r + c.b);
+                if (c.g > avg_rb) {
+                    c.g -= (c.g - avg_rb) * u.despill;
+                }
+            } else {
+                float avg_rg = 0.5f * (c.r + c.g);
+                if (c.b > avg_rg) {
+                    c.b -= (c.b - avg_rg) * u.despill;
+                }
+            }
         }
     }
     out_tex.write(float4(clamp(c, 0.0f, 1.0f), clamp(a, 0.0f, 1.0f)), gid);
@@ -337,7 +632,9 @@ struct Stylize3DUniforms {
     float rx;
     float ry;
     float time_sec;
-    int mode; // 0=sobel_edges, 1=emboss, 2=sphere_raycast, 3=vignette, 4=fractal_noise
+    // 0=sobel_edges, 1=emboss, 2=sphere_raycast, 3=vignette, 4=fractal_noise,
+    // 5=glow, 6=add_grain, 7=noise, 8=posterize, 9=threshold
+    int mode;
 };
 
 inline float read_luma(texture2d<float, access::read> tex, int2 base, int dx, int dy, int w, int h) {
@@ -366,7 +663,22 @@ kernel void viva_stylize_3d_gen(
             - read_luma(in_tex, b, 1, -1, w, h) + read_luma(in_tex, b, -1, 1, w, h)
             + 2.0f * read_luma(in_tex, b, 0, 1, w, h) + read_luma(in_tex, b, 1, 1, w, h);
         float mag = clamp(sqrt(gx * gx + gy * gy) * u.intensity, 0.0f, 1.0f);
-        out_tex.write(float4(float3(1.0f - mag), orig.a), gid);
+        float v = (u.rx > 0.5f) ? mag : (1.0f - mag);
+        out_tex.write(float4(float3(v), orig.a), gid);
+    } else if (u.mode == 1) {
+        int2 b = int2(gid);
+        int dx = int(round(cos(u.rx)));
+        int dy = int(round(sin(u.rx)));
+        if (dx == 0 && dy == 0) dx = 1;
+        float l1 = read_luma(in_tex, b, dx, dy, w, h);
+        float l2 = read_luma(in_tex, b, -dx, -dy, w, h);
+        float diff = (l1 - l2) * u.intensity;
+        if (u.ry > 0.5f) {
+            out_tex.write(float4(clamp(orig.rgb + diff, 0.0f, 1.0f), orig.a), gid);
+        } else {
+            float g = clamp(0.5f + diff, 0.0f, 1.0f);
+            out_tex.write(float4(float3(g), orig.a), gid);
+        }
     } else if (u.mode == 2) {
         float2 p = (uv - 0.5f) * 2.0f;
         float r2 = dot(p, p);
@@ -384,6 +696,67 @@ kernel void viva_stylize_3d_gen(
         uint2 sp = uint2(uint(fract(lon) * float(w - 1)), uint(clamp(lat, 0.0f, 1.0f) * float(h - 1)));
         float4 tex = in_tex.read(sp);
         out_tex.write(float4(clamp(tex.rgb * diff + spec, 0.0f, 1.0f), tex.a), gid);
+    } else if (u.mode == 3) {
+        float du = (uv.x - 0.5f) * 2.0f;
+        float dv = (uv.y - 0.5f) * 2.0f / max(0.1f, u.rx);
+        float r = length(float2(du, dv));
+        float feather = max(0.02f, u.ry);
+        float edge = smoothstep(u.radius - feather * 0.5f, u.radius + feather * 0.5f + 0.01f, r);
+        float falloff = clamp(1.0f - edge * u.intensity, 0.0f, 2.0f);
+        out_tex.write(float4(clamp(orig.rgb * falloff, 0.0f, 1.0f), orig.a), gid);
+    } else if (u.mode == 5) {
+        float rad = clamp(u.radius, 1.0f, 32.0f);
+        int k = clamp(int(round(rad * 0.4f)), 1, 5);
+        float step = max(1.0f, rad / float(k));
+        float sigma = max(0.8f, rad * 0.5f);
+        float inv2s2 = 1.0f / (2.0f * sigma * sigma);
+        float thresh = clamp(u.rx, 0.0f, 0.99f);
+        float3 bloom = float3(0.0f);
+        float wsum = 0.0f;
+        for (int dy = -k; dy <= k; ++dy) {
+            for (int dx = -k; dx <= k; ++dx) {
+                float fx = float(dx) * step;
+                float fy = float(dy) * step;
+                int2 p = clamp(int2(gid) + int2(int(round(fx)), int(round(fy))), int2(0), int2(w - 1, h - 1));
+                float3 s = in_tex.read(uint2(p)).rgb;
+                float l = dot(s, LUMA_709);
+                float mask = smoothstep(thresh, min(1.0f, thresh + 0.25f), l);
+                float wt = exp(-(fx * fx + fy * fy) * inv2s2);
+                bloom += s * mask * wt;
+                wsum += wt;
+            }
+        }
+        bloom /= max(wsum, 1e-5f);
+        out_tex.write(float4(clamp(orig.rgb + bloom * u.intensity * 0.75f, 0.0f, 1.0f), orig.a), gid);
+    } else if (u.mode == 6) {
+        float grain_size = clamp(u.radius, 0.5f, 4.0f);
+        float2 cell = floor(float2(gid) / grain_size);
+        float l = dot(orig.rgb, LUMA_709);
+        float resp = clamp(0.35f + 2.6f * l * (1.0f - l), 0.2f, 1.0f);
+        float t_off = fract(u.time_sec * 0.137f) * 97.0f;
+        float n_luma = (hash21(cell + float2(11.3f, 27.1f) + t_off) + hash21(cell + float2(43.7f, 19.9f) - t_off) - 1.0f) * 0.7f;
+        float3 n_rgb = float3(
+            (hash21(cell + float2(7.1f, 3.3f) + t_off) - 0.5f) * 0.35f + n_luma,
+            (hash21(cell + float2(19.7f, 5.9f) + t_off) - 0.5f) * 0.25f + n_luma,
+            (hash21(cell + float2(31.3f, 13.7f) + t_off) - 0.5f) * 0.45f + n_luma
+        );
+        out_tex.write(float4(clamp(orig.rgb + n_rgb * u.intensity * resp, 0.0f, 1.0f), orig.a), gid);
+    } else if (u.mode == 7) {
+        float2 p = float2(gid) + float2(17.3f, 31.7f) + fract(u.time_sec * 0.173f) * 113.0f;
+        float3 n_rgb = (float3(
+            hash21(p + float2(1.0f, 2.0f)),
+            hash21(p + float2(13.0f, 29.0f)),
+            hash21(p + float2(41.0f, 53.0f))
+        ) - 0.5f) * 2.0f * u.intensity;
+        out_tex.write(float4(clamp(orig.rgb + n_rgb, 0.0f, 1.0f), orig.a), gid);
+    } else if (u.mode == 8) {
+        float lv = clamp(round(u.intensity), 2.0f, 64.0f);
+        float step = max(1.0f, lv - 1.0f);
+        out_tex.write(float4(round(orig.rgb * step) / step, orig.a), gid);
+    } else if (u.mode == 9) {
+        float l = dot(orig.rgb, LUMA_709);
+        float v = (l >= u.intensity) ? 1.0f : 0.0f;
+        out_tex.write(float4(float3(v), orig.a), gid);
     } else {
         float n = value_noise_2d(uv * max(2.0f, u.radius) + u.time_sec);
         float3 c = mix(u.secondary_color, u.primary_color, n);
@@ -397,7 +770,8 @@ struct Vr360Uniforms {
     float3x3 inv_rot;
     float amount;
     float time_sec;
-    int mode; // 0=rotate_sphere, 1=chromatic, 2=glitch, 3=spherical_noise
+    // 0=rotate_sphere, 1=chromatic_aberration, 4=plane_to_sphere, 5=sphere_to_plane, 6=vr_glow
+    int mode;
 };
 
 kernel void viva_vr360_equirect(
@@ -411,7 +785,67 @@ kernel void viva_vr360_equirect(
     if (gid.x >= w || gid.y >= h) return;
 
     constexpr sampler wrap_samp(coord::normalized, s_address::repeat, t_address::clamp_to_edge, filter::linear);
+    constexpr sampler clamp_samp(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+
+    if (u.mode == 4) {
+        // vr-plane-to-sphere: project 2D rectilinear plane onto 360 equirectangular sphere
+        float lon = (uv.x - 0.5f) * 2.0f * M_PI_F;
+        float lat = (0.5f - uv.y) * M_PI_F;
+        float3 dir = float3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+        float3 rdir = u.inv_rot * dir;
+        if (rdir.z <= 0.02f) {
+            out_tex.write(float4(0.0f), gid);
+            return;
+        }
+        float tan_half = max(0.1f, u.amount);
+        float px = (rdir.x / rdir.z) / tan_half * 0.5f + 0.5f;
+        float py = (-rdir.y / rdir.z) / tan_half * 0.5f + 0.5f;
+        if (px < 0.0f || px > 1.0f || py < 0.0f || py > 1.0f) {
+            out_tex.write(float4(0.0f), gid);
+            return;
+        }
+        out_tex.write(in_tex.sample(clamp_samp, float2(px, py)), gid);
+        return;
+    }
+
+    if (u.mode == 5) {
+        // vr-sphere-to-plane: extract rectilinear pinhole view from 360 equirectangular panorama
+        float tan_half = max(0.1f, u.amount);
+        float aspect = float(w) / float(max(1u, h));
+        float nx = (uv.x - 0.5f) * 2.0f * tan_half * aspect;
+        float ny = (0.5f - uv.y) * 2.0f * tan_half;
+        float3 rdir = normalize(u.inv_rot * float3(nx, ny, 1.0f));
+        float rlon = atan2(rdir.x, rdir.z);
+        float rlat = asin(clamp(rdir.y, -1.0f, 1.0f));
+        float2 suv = float2(fract(rlon / (2.0f * M_PI_F) + 0.5f), clamp(0.5f - rlat / M_PI_F, 0.0f, 1.0f));
+        out_tex.write(in_tex.sample(wrap_samp, suv), gid);
+        return;
+    }
+
+    if (u.mode == 6) {
+        // vr-glow: latitude-compensated seam-wrapping 5x5 spherical highlight bloom
+        float lat = (0.5f - uv.y) * M_PI_F;
+        float du = (2.0f / float(max(1u, w))) / max(0.25f, abs(cos(lat)));
+        float dv = 2.0f / float(max(1u, h));
+        float thresh = clamp(u.time_sec, 0.0f, 0.99f);
+        float3 bloom = float3(0.0f);
+        float wsum = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                float wt = exp(-float(dx * dx + dy * dy) * 0.35f);
+                float4 s = in_tex.sample(wrap_samp, float2(fract(uv.x + float(dx) * du), clamp(uv.y + float(dy) * dv, 0.0f, 1.0f)));
+                float l = dot(s.rgb, LUMA_709);
+                float k = smoothstep(thresh, min(1.0f, thresh + 0.25f), l) * wt;
+                bloom += s.rgb * k;
+                wsum += wt;
+            }
+        }
+        float4 c0 = in_tex.sample(wrap_samp, uv);
+        out_tex.write(float4(clamp(c0.rgb + (bloom / max(wsum, 1e-5f)) * u.amount, 0.0f, 1.0f), c0.a), gid);
+        return;
+    }
+
     float lon = (uv.x - 0.5f) * 2.0f * M_PI_F;
     float lat = (0.5f - uv.y) * M_PI_F;
     float3 dir = float3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
@@ -421,10 +855,12 @@ kernel void viva_vr360_equirect(
     float2 suv = float2(fract(rlon / (2.0f * M_PI_F) + 0.5f), clamp(0.5f - rlat / M_PI_F, 0.0f, 1.0f));
 
     if (u.mode == 1) {
-        float shift = u.amount * 0.0005f;
-        float r = in_tex.sample(wrap_samp, float2(fract(suv.x + shift), suv.y)).r;
+        float shift = clamp(u.amount * 0.00055f, 0.0f, 0.08f);
+        float lon_scale = 1.0f / max(0.2f, abs(cos(lat)));
+        float du = shift * lon_scale;
+        float r = in_tex.sample(wrap_samp, float2(fract(suv.x + du), clamp(suv.y + shift * 0.35f, 0.0f, 1.0f))).r;
         float4 g = in_tex.sample(wrap_samp, suv);
-        float b = in_tex.sample(wrap_samp, float2(fract(suv.x - shift), suv.y)).b;
+        float b = in_tex.sample(wrap_samp, float2(fract(suv.x - du), clamp(suv.y - shift * 0.35f, 0.0f, 1.0f))).b;
         out_tex.write(float4(r, g.g, b, g.a), gid);
     } else {
         out_tex.write(in_tex.sample(wrap_samp, suv), gid);
@@ -455,6 +891,14 @@ kernel void viva_transition_blend(
     constexpr sampler lin_samp(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = (float2(gid) + 0.5f) / float2(w, h);
     float t = clamp(u.progress, 0.0f, 1.0f);
+    if (t <= 0.0f) {
+        out_tex.write(tex_a.sample(lin_samp, uv), gid);
+        return;
+    }
+    if (t >= 1.0f) {
+        out_tex.write(tex_b.sample(lin_samp, uv), gid);
+        return;
+    }
     float soft = max(0.01f, u.softness * 0.01f);
 
     if (u.mode == 4) {
@@ -477,7 +921,7 @@ kernel void viva_transition_blend(
 
     if (u.mode == 5) {
         float axis = (u.direction == 1) ? (1.0f - uv.x) : (u.direction == 2) ? uv.y : (u.direction == 3) ? (1.0f - uv.y) : uv.x;
-        float band = exp(-pow((axis - t) / max(0.04f, soft), 2.0f));
+        float band = exp(-pow((axis - t) / max(0.04f, soft), 2.0f)) * sin(t * M_PI_F);
         float wave = sin(uv.y * 28.0f + t * 12.0f) * band * u.displacement * 0.002f;
         float4 a = tex_a.sample(lin_samp, uv + float2(wave, wave * 0.5f));
         float4 b = tex_b.sample(lin_samp, uv - float2(wave, wave * 0.5f));
@@ -557,7 +1001,7 @@ pub const METAL_EFFECT_SHADERS: &[MetalKernelEntry] = &[
 /// Concatenates the common MSL header with all 7 compute shader modules into a single
 /// Metal library source string ready for `MTLDevice::newLibraryWithSource`.
 pub fn combined_metal_library_source() -> String {
-    let mut out = String::with_capacity(METAL_COMMON_HEADER.len() + 16384);
+    let mut out = String::with_capacity(METAL_COMMON_HEADER.len() + 24576);
     out.push_str(METAL_COMMON_HEADER);
     for entry in METAL_EFFECT_SHADERS {
         out.push('\n');
@@ -835,7 +1279,7 @@ impl TransitionUniforms {
 }
 
 // =============================================================================
-// Cached MSL Module Assembly & Live Apple Silicon Metal GPU Dispatchers
+// Cached MSL Module Assembly & Multi-Pass GPU Chain Builder
 // =============================================================================
 
 fn cached_kernel_source(index: usize) -> &'static str {
@@ -860,29 +1304,28 @@ fn cached_kernel_source(index: usize) -> &'static str {
         .as_str()
 }
 
-/// Attempts to execute a GPU-native pixel effect directly on the Apple Silicon Metal GPU via
-/// `viva_apple_sys::metal_dispatch_rgba_kernel`.
+const IDENTITY_MAT3: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// Builds a single GPU compute shader pass `(msl_source, entry_point, uniform_bytes)` for any
+/// GPU-accelerated single-frame pixel effect across all 6 single-input MSL compute kernels.
 ///
-/// Returns `true` if executed on GPU and written into `frame`; returns `false` (for seamless
-/// fallback to the `rayon` CPU shader) if dimensions are `< 16`, the slug/parameters require a
-/// CPU-only path, or the Metal GPU device is unavailable.
-pub fn try_apply_metal_gpu_effect(
-    frame: &mut RgbaFrame,
+/// Returns `None` if `slug` (or its active parameters) requires the CPU `rayon` shader path.
+pub fn build_metal_gpu_pass(
     slug: &str,
     params: &BTreeMap<String, Value>,
+    width: u32,
+    height: u32,
     local_time_sec: f64,
-    _progress: f64,
-) -> bool {
-    let w = frame.width;
-    let h = frame.height;
-    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-    if w < 16 || h < 16 || frame.data.len() != expected {
-        return false;
-    }
+    progress: f64,
+) -> Option<(&'static str, &'static str, Vec<u8>)> {
+    let wf = width.max(1) as f32;
+    let hf = height.max(1) as f32;
 
     match slug {
+        // =====================================================================
+        // Kernel 0: viva_color_grade_aces
+        // =====================================================================
         "lumetri-basic" => {
-            // Fall back to CPU only when secondary tonal/WB sliders outside the Metal kernel are active.
             let highlights = num(params, "highlights", 0.0);
             let shadows = num(params, "shadows", 0.0);
             let temp = num(params, "temperature", 0.0);
@@ -892,9 +1335,9 @@ pub fn try_apply_metal_gpu_effect(
                 || temp.abs() > 1e-4
                 || tint.abs() > 1e-4
             {
-                return false;
+                return None;
             }
-            let uniforms = ColorGradeUniforms {
+            let u = ColorGradeUniforms {
                 exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
                 contrast: (1.0 + num(params, "contrast", 0.0) / 100.0).max(0.0) as f32,
                 saturation: (num(params, "saturation", 100.0) / 100.0).max(0.0) as f32,
@@ -905,27 +1348,146 @@ pub fn try_apply_metal_gpu_effect(
                 amount: 1.0,
                 color_space_mode: 0,
             };
-            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+            Some((
                 cached_kernel_source(0),
                 "viva_color_grade_aces",
-                &frame.data,
-                w,
-                h,
-                &uniforms.to_bytes(),
-            ) {
-                frame.data = out;
-                return true;
-            }
-            false
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "brightness-contrast" => {
+            let bright = (num(
+                params,
+                "brightness",
+                (num(params, "amount", 1.0) - 1.0) * 100.0,
+            ) / 100.0) as f32;
+            let contrast = (1.0 + num(params, "contrast", 0.0) / 100.0).max(0.0) as f32;
+            let u = ColorGradeUniforms {
+                exposure_mul: bright,
+                contrast,
+                saturation: 1.0,
+                vibrance: 0.0,
+                gamma_inv: 1.0,
+                vignette: 0.0,
+                aces_rgc_mix: 0.0,
+                amount: 1.0,
+                color_space_mode: 8,
+            };
+            Some((
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "exposure" => {
+            let stops = num(params, "exposure", num(params, "amount", 0.0)) as f32;
+            let offset = num(params, "offset", 0.0) as f32;
+            let gamma = (num(params, "gamma", 1.0) as f32).clamp(0.1, 6.0);
+            let u = ColorGradeUniforms {
+                exposure_mul: 2.0_f32.powf(stops),
+                contrast: 1.0,
+                saturation: 1.0,
+                vibrance: 0.0,
+                gamma_inv: 1.0 / gamma,
+                vignette: offset,
+                aces_rgc_mix: 0.0,
+                amount: 1.0,
+                color_space_mode: 9,
+            };
+            Some((
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "hue-saturation" => {
+            let hue_shift = (num(
+                params,
+                "hue_deg",
+                num(params, "hue", num(params, "angle", 0.0)),
+            ) as f32)
+                / 360.0;
+            let sat_scale = (num(params, "saturation", 1.0) as f32).max(0.0);
+            let light_shift = (num(params, "lightness", 0.0) as f32).clamp(-1.0, 1.0);
+            let colorize = bool_param_val(params, "colorize", false);
+            let u = ColorGradeUniforms {
+                exposure_mul: hue_shift,
+                contrast: light_shift,
+                saturation: sat_scale,
+                vibrance: 0.0,
+                gamma_inv: 1.0,
+                vignette: 0.0,
+                aces_rgc_mix: if colorize { 1.0 } else { 0.0 },
+                amount: 1.0,
+                color_space_mode: 10,
+            };
+            Some((
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "vibrance" => {
+            let vib = (num(params, "vibrance", num(params, "amount", 0.0)) as f32).clamp(-2.0, 2.0);
+            let sat = (num(params, "saturation", 1.0) as f32).max(0.0);
+            let u = ColorGradeUniforms {
+                exposure_mul: 1.0,
+                contrast: 1.0,
+                saturation: sat,
+                vibrance: vib,
+                gamma_inv: 1.0,
+                vignette: 0.0,
+                aces_rgc_mix: 0.0,
+                amount: 1.0,
+                color_space_mode: 11,
+            };
+            Some((
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "tint" => {
+            let black_c = parse_hex_rgb(str_param(
+                params,
+                "map_black",
+                str_param(params, "black_color", "#0A0F1E"),
+            ));
+            let white_c = parse_hex_rgb(str_param(
+                params,
+                "map_white",
+                str_param(params, "white_color", "#F5E6D3"),
+            ));
+            let amt = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            let u = ColorGradeUniforms {
+                exposure_mul: black_c[0],
+                contrast: black_c[1],
+                saturation: black_c[2],
+                vibrance: white_c[0],
+                gamma_inv: white_c[1],
+                vignette: white_c[2],
+                aces_rgc_mix: 0.0,
+                amount: amt,
+                color_space_mode: 12,
+            };
+            Some((
+                cached_kernel_source(0),
+                "viva_color_grade_aces",
+                u.to_bytes().to_vec(),
+            ))
         }
 
         "ocio-color-space" => {
             if bool_param_val(params, "inverse", false) {
-                return false;
+                return None;
             }
             let src_space = str_param(params, "source_space", "rec709");
             if src_space != "rec709" && src_space != "srgb" {
-                return false;
+                return None;
             }
             let dst_space = str_param(params, "target_space", "acescg");
             let mode = match dst_space {
@@ -935,7 +1497,7 @@ pub fn try_apply_metal_gpu_effect(
                 "acescg" | "ap1" => 7,
                 _ => 0,
             };
-            let uniforms = ColorGradeUniforms {
+            let u = ColorGradeUniforms {
                 exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
                 contrast: 1.0,
                 saturation: (num(params, "saturation", 1.0) as f32).max(0.0),
@@ -946,23 +1508,16 @@ pub fn try_apply_metal_gpu_effect(
                 amount: 1.0,
                 color_space_mode: mode,
             };
-            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+            Some((
                 cached_kernel_source(0),
                 "viva_color_grade_aces",
-                &frame.data,
-                w,
-                h,
-                &uniforms.to_bytes(),
-            ) {
-                frame.data = out;
-                return true;
-            }
-            false
+                u.to_bytes().to_vec(),
+            ))
         }
 
         "ocio-display" => {
             if bool_param_val(params, "inverse", false) {
-                return false;
+                return None;
             }
             let display = str_param(params, "display", "srgb");
             let mode = match display {
@@ -970,7 +1525,7 @@ pub fn try_apply_metal_gpu_effect(
                 "rec2020" => 6,
                 _ => 4,
             };
-            let uniforms = ColorGradeUniforms {
+            let u = ColorGradeUniforms {
                 exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
                 contrast: 1.0,
                 saturation: (num(params, "saturation", 1.0) as f32).max(0.0),
@@ -981,25 +1536,18 @@ pub fn try_apply_metal_gpu_effect(
                 amount: 1.0,
                 color_space_mode: mode,
             };
-            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+            Some((
                 cached_kernel_source(0),
                 "viva_color_grade_aces",
-                &frame.data,
-                w,
-                h,
-                &uniforms.to_bytes(),
-            ) {
-                frame.data = out;
-                return true;
-            }
-            false
+                u.to_bytes().to_vec(),
+            ))
         }
 
         "ocio-aces-tonemap" | "hdr-tonemap" => {
             if slug == "hdr-tonemap" && str_param(params, "operator", "aces") != "aces" {
-                return false;
+                return None;
             }
-            let uniforms = ColorGradeUniforms {
+            let u = ColorGradeUniforms {
                 exposure_mul: 2.0_f32.powf(num(params, "exposure", 0.0) as f32),
                 contrast: 1.0,
                 saturation: (num(params, "saturation", 1.0) as f32).max(0.0),
@@ -1010,144 +1558,893 @@ pub fn try_apply_metal_gpu_effect(
                 amount: 1.0,
                 color_space_mode: 4,
             };
-            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+            Some((
                 cached_kernel_source(0),
                 "viva_color_grade_aces",
-                &frame.data,
-                w,
-                h,
-                &uniforms.to_bytes(),
-            ) {
-                frame.data = out;
-                return true;
-            }
-            false
+                u.to_bytes().to_vec(),
+            ))
         }
 
+        // =====================================================================
+        // Kernel 1: viva_spatial_blur
+        // =====================================================================
         "gaussian-blur" | "blur" => {
             let radius = (num(params, "radius", 6.0) as f32).clamp(0.5, 32.0);
             let amount = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
-            let msl = cached_kernel_source(1);
-            let u_h = SpatialBlurUniforms {
-                direction: [1.0, 0.0],
+            let u = SpatialBlurUniforms {
+                direction: [1.0, 1.0],
                 radius,
                 range_sigma: 0.15,
-                amount: 1.0,
-                mode: 0,
+                amount,
+                mode: 6,
             };
-            let Ok(pass1) = viva_apple_sys::metal_dispatch_rgba_kernel(
-                msl,
+            Some((
+                cached_kernel_source(1),
                 "viva_spatial_blur",
-                &frame.data,
-                w,
-                h,
-                &u_h.to_bytes(),
-            ) else {
-                return false;
-            };
-            let u_v = SpatialBlurUniforms {
-                direction: [0.0, 1.0],
-                radius,
-                range_sigma: 0.15,
-                amount: 1.0,
-                mode: 0,
-            };
-            let Ok(pass2) = viva_apple_sys::metal_dispatch_rgba_kernel(
-                msl,
-                "viva_spatial_blur",
-                &pass1,
-                w,
-                h,
-                &u_v.to_bytes(),
-            ) else {
-                return false;
-            };
-            if amount >= 0.999 {
-                frame.data = pass2;
-            } else {
-                for (dst, &blurred) in frame.data.iter_mut().zip(pass2.iter()) {
-                    let a = *dst as f32;
-                    let b = blurred as f32;
-                    *dst = (a + (b - a) * amount).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            true
+                u.to_bytes().to_vec(),
+            ))
         }
 
-        "box-blur" => {
+        "box-blur" | "fast-box-blur" => {
             let radius = (num(params, "radius", 5.0) as f32).round().clamp(1.0, 24.0);
-            let iterations = (num(params, "iterations", 1.0) as u32).clamp(1, 3);
-            let msl = cached_kernel_source(1);
-            let u_h = SpatialBlurUniforms {
-                direction: [1.0, 0.0],
+            let u = SpatialBlurUniforms {
+                direction: [1.0, 1.0],
                 radius,
                 range_sigma: 0.15,
                 amount: 1.0,
-                mode: 5,
+                mode: 7,
             };
-            let u_v = SpatialBlurUniforms {
-                direction: [0.0, 1.0],
-                radius,
-                range_sigma: 0.15,
-                amount: 1.0,
-                mode: 5,
-            };
-            let mut cur = frame.data.clone();
-            for _ in 0..iterations {
-                let Ok(pass1) = viva_apple_sys::metal_dispatch_rgba_kernel(
-                    msl,
-                    "viva_spatial_blur",
-                    &cur,
-                    w,
-                    h,
-                    &u_h.to_bytes(),
-                ) else {
-                    return false;
-                };
-                let Ok(pass2) = viva_apple_sys::metal_dispatch_rgba_kernel(
-                    msl,
-                    "viva_spatial_blur",
-                    &pass1,
-                    w,
-                    h,
-                    &u_v.to_bytes(),
-                ) else {
-                    return false;
-                };
-                cur = pass2;
-            }
-            frame.data = cur;
-            true
+            Some((
+                cached_kernel_source(1),
+                "viva_spatial_blur",
+                u.to_bytes().to_vec(),
+            ))
         }
 
+        "directional-blur" => {
+            let radius = (num(params, "radius", 12.0) as f32).clamp(1.0, 64.0);
+            let ang = (num(params, "angle", 0.0) as f32).to_radians();
+            let amount = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            let u = SpatialBlurUniforms {
+                direction: [ang.cos(), ang.sin()],
+                radius,
+                range_sigma: 0.15,
+                amount,
+                mode: 8,
+            };
+            Some((
+                cached_kernel_source(1),
+                "viva_spatial_blur",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "sharpen" => {
+            let amount = (num(params, "amount", 1.0) as f32).clamp(0.0, 5.0);
+            let u = SpatialBlurUniforms {
+                direction: [0.0, 0.0],
+                radius: 1.0,
+                range_sigma: 0.0,
+                amount,
+                mode: 9,
+            };
+            Some((
+                cached_kernel_source(1),
+                "viva_spatial_blur",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "unsharp-mask" => {
+            let radius = (num(params, "radius", 3.0) as f32).clamp(0.5, 24.0);
+            let amount = (num(params, "amount", 1.2) as f32).clamp(0.0, 5.0);
+            let threshold = (num(params, "threshold", 0.02) as f32).clamp(0.0, 0.5);
+            let u = SpatialBlurUniforms {
+                direction: [0.0, 0.0],
+                radius,
+                range_sigma: threshold,
+                amount,
+                mode: 10,
+            };
+            Some((
+                cached_kernel_source(1),
+                "viva_spatial_blur",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        // =====================================================================
+        // Kernel 2: viva_distort_warp
+        // =====================================================================
+        "transform" => {
+            let scale_x = (num(params, "scale_x", num(params, "scale", 1.0)) as f32).max(0.02);
+            let scale_y = (num(params, "scale_y", num(params, "scale", 1.0)) as f32).max(0.02);
+            let rot = (num(params, "angle", 0.0) as f32).to_radians();
+            let skew = (num(params, "skew", 0.0) as f32).to_radians().tan();
+            let cx_uv = num(params, "x", 50.0) as f32 / 100.0;
+            let cy_uv = num(params, "y", 50.0) as f32 / 100.0;
+            let cx = cx_uv * wf;
+            let cy = cy_uv * hf;
+            let tx = num(params, "translate_x", 0.0) as f32;
+            let ty = num(params, "translate_y", 0.0) as f32;
+            let ca = (-rot).cos();
+            let sa = (-rot).sin();
+
+            let m00 = (ca - skew * sa) / scale_x;
+            let m01 = (-sa - skew * ca) * (hf / wf) / scale_x;
+            let m02 = cx_uv
+                + ((-ca + skew * sa) * (cx + tx) + (sa + skew * ca) * (cy + ty)) / (scale_x * wf);
+            let m10 = sa * (wf / hf) / scale_y;
+            let m11 = ca / scale_y;
+            let m12 = cy_uv + (-sa * (cx + tx) - ca * (cy + ty)) / (scale_y * hf);
+            let hom = [[m00, m01, m02], [m10, m11, m12], [0.0, 0.0, 1.0]];
+
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(hom),
+                center: [cx_uv, cy_uv],
+                amount: 1.0,
+                angle: rot,
+                scale: scale_x,
+                time_sec: local_time_sec as f32,
+                mode: 6,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "zoom" => {
+            let from = num(params, "from", 1.0);
+            let to = num(params, "to", 1.15);
+            let scale = (from + (to - from) * progress).max(0.05) as f32;
+            let cx = num(params, "x", 50.0) as f32 / 100.0;
+            let cy = num(params, "y", 50.0) as f32 / 100.0;
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [cx, cy],
+                amount: 1.0,
+                angle: 0.0,
+                scale,
+                time_sec: local_time_sec as f32,
+                mode: 7,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "mirror" => {
+            let ang = (num(params, "angle", 0.0) as f32).to_radians();
+            let cx = num(params, "x", 50.0) as f32 / 100.0;
+            let cy = num(params, "y", 50.0) as f32 / 100.0;
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [cx, cy],
+                amount: 1.0,
+                angle: ang,
+                scale: 1.0,
+                time_sec: local_time_sec as f32,
+                mode: 8,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "offset" => {
+            let ox = (num(params, "shift_x", num(params, "amount", 25.0)) as f32) / wf;
+            let oy = (num(params, "shift_y", 0.0) as f32) / hf;
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [ox, oy],
+                amount: 1.0,
+                angle: 0.0,
+                scale: 1.0,
+                time_sec: local_time_sec as f32,
+                mode: 9,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "twirl" => {
+            let twist = (num(params, "angle", num(params, "amount", 60.0)) as f32).to_radians();
+            let scale = (num(params, "scale", 1.0) as f32).clamp(0.1, 2.0);
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [0.5, 0.5],
+                amount: 1.0,
+                angle: twist,
+                scale,
+                time_sec: local_time_sec as f32,
+                mode: 1,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "bulge" => {
+            let height_amt = (num(params, "amount", 35.0) as f32 / 100.0).clamp(-1.5, 1.5);
+            let scale = (num(params, "scale", 1.0) as f32 * 0.9).clamp(0.2, 1.8);
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [0.5, 0.5],
+                amount: height_amt,
+                angle: 0.0,
+                scale,
+                time_sec: local_time_sec as f32,
+                mode: 2,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "spherize" => {
+            let rad = (num(params, "scale", 1.0) as f32 * 0.45).clamp(0.1, 0.9);
+            let amt = (num(params, "amount", 50.0) as f32 / 100.0).clamp(-1.0, 1.0);
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [0.5, 0.5],
+                amount: amt,
+                angle: 0.0,
+                scale: rad,
+                time_sec: local_time_sec as f32,
+                mode: 10,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "wave-warp" => {
+            let height_amt = (num(params, "amount", 20.0) as f32 / 600.0).clamp(-0.25, 0.25);
+            let freq = (num(params, "scale", 1.0) as f32 * 18.0).clamp(2.0, 90.0);
+            let dir = (num(params, "angle", 0.0) as f32).to_radians();
+            let wtype = match str_param(params, "wave_type", "sine") {
+                "square" => 1.0_f32,
+                "triangle" => 2.0_f32,
+                "sawtooth" => 3.0_f32,
+                _ => 0.0_f32,
+            };
+            let tag_mat = [[wtype, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(tag_mat),
+                center: [0.5, 0.5],
+                amount: height_amt,
+                angle: dir,
+                scale: freq,
+                time_sec: (local_time_sec * 5.0) as f32,
+                mode: 11,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "ripple" => {
+            let amp = (num(params, "amount", 20.0) as f32 / 1000.0).clamp(-0.15, 0.15);
+            let freq = (num(params, "scale", 1.0) as f32 * 28.0).clamp(4.0, 120.0);
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [0.5, 0.5],
+                amount: amp,
+                angle: 0.0,
+                scale: freq,
+                time_sec: (local_time_sec * 6.0) as f32,
+                mode: 12,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "turbulent-displace" => {
+            let amt = (num(params, "amount", 25.0) as f32 / 40.0).clamp(-3.5, 3.5);
+            let scale = (num(params, "scale", 1.0) as f32 * 0.7).clamp(0.15, 4.0);
+            let u = DistortWarpUniforms {
+                homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                center: [0.5, 0.5],
+                amount: amt,
+                angle: 0.0,
+                scale,
+                time_sec: (local_time_sec * 0.45) as f32,
+                mode: 3,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(2),
+                "viva_distort_warp",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        // =====================================================================
+        // Kernel 3: viva_keying_channel
+        // =====================================================================
+        "screen-key" => {
+            // Fall back to CPU morphological disk choke when choke is non-zero.
+            if num(params, "choke", 0.0).abs() >= 0.5 {
+                return None;
+            }
+            let key = parse_hex_rgb(str_param(params, "screen", "#23B856"));
+            let tol = (num(params, "tolerance", 0.22) as f32).clamp(0.01, 1.0);
+            let soft = (num(params, "softness", 2.5) as f32 / 30.0).clamp(0.02, 0.8);
+            let despill = (num(params, "suppression", 45.0) as f32 / 100.0).clamp(0.0, 1.0);
+            let u = KeyingChannelUniforms {
+                key_color: key,
+                _pad0: 0.0,
+                tolerance: tol,
+                softness: soft,
+                despill,
+                mode: 0,
+            };
+            Some((
+                cached_kernel_source(3),
+                "viva_keying_channel",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "color-key" => {
+            let key = parse_hex_rgb(str_param(params, "screen", "#23B856"));
+            let tol = (num(params, "tolerance", 0.22) as f32).clamp(0.01, 1.5);
+            let soft = (num(params, "softness", 2.5) as f32 / 40.0).clamp(0.005, 0.5);
+            let u = KeyingChannelUniforms {
+                key_color: key,
+                _pad0: 0.0,
+                tolerance: tol,
+                softness: soft,
+                despill: 0.0,
+                mode: 5,
+            };
+            Some((
+                cached_kernel_source(3),
+                "viva_keying_channel",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "luma-key" => {
+            let tol = (num(params, "tolerance", 0.22) as f32).clamp(0.0, 1.0);
+            let feather = (num(params, "softness", 2.5) as f32 / 50.0).clamp(0.005, 0.5);
+            let key_brighter = str_param(params, "mode", "darker") == "brighter";
+            let u = KeyingChannelUniforms {
+                key_color: [0.0; 3],
+                _pad0: 0.0,
+                tolerance: tol,
+                softness: feather,
+                despill: if key_brighter { 1.0 } else { 0.0 },
+                mode: 1,
+            };
+            Some((
+                cached_kernel_source(3),
+                "viva_keying_channel",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "spill-suppressor" => {
+            let key = parse_hex_rgb(str_param(params, "screen", "#23B856"));
+            let despill = (num(params, "suppression", 65.0) as f32 / 100.0).clamp(0.0, 1.0);
+            let u = KeyingChannelUniforms {
+                key_color: key,
+                _pad0: 0.0,
+                tolerance: 0.0,
+                softness: 0.0,
+                despill,
+                mode: 3,
+            };
+            Some((
+                cached_kernel_source(3),
+                "viva_keying_channel",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "invert" => {
+            let amt = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            let ch = match str_param(params, "channel", "rgb") {
+                "r" => 1.0_f32,
+                "g" => 2.0_f32,
+                "b" => 3.0_f32,
+                "alpha" => 4.0_f32,
+                "hls" => 5.0_f32,
+                _ => 0.0_f32,
+            };
+            let u = KeyingChannelUniforms {
+                key_color: [0.0; 3],
+                _pad0: 0.0,
+                tolerance: amt,
+                softness: ch,
+                despill: 0.0,
+                mode: 6,
+            };
+            Some((
+                cached_kernel_source(3),
+                "viva_keying_channel",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "grayscale" => {
+            let amt = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            let u = KeyingChannelUniforms {
+                key_color: [0.0; 3],
+                _pad0: 0.0,
+                tolerance: amt,
+                softness: 0.0,
+                despill: 0.0,
+                mode: 7,
+            };
+            Some((
+                cached_kernel_source(3),
+                "viva_keying_channel",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        // =====================================================================
+        // Kernel 4: viva_stylize_3d_gen
+        // =====================================================================
+        "glow" => {
+            let rad = (num(params, "radius", 10.0) as f32).clamp(1.0, 32.0);
+            let intensity = (num(params, "intensity", 1.0) as f32).clamp(0.0, 4.0);
+            let thresh = (num(params, "threshold", 0.55) as f32).clamp(0.0, 0.99);
+            let u = Stylize3DGenUniforms {
+                primary_color: [1.0, 1.0, 1.0],
+                _pad0: 0.0,
+                secondary_color: [0.0, 0.0, 0.0],
+                _pad1: 0.0,
+                intensity,
+                radius: rad,
+                rx: thresh,
+                ry: 0.0,
+                time_sec: local_time_sec as f32,
+                mode: 5,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "vignette" | "cc-vignette" => {
+            let amt = num(params, "amount", num(params, "intensity", 1.0) * 0.65) as f32;
+            let midpoint = (num(params, "midpoint", num(params, "radius", 12.0) / 24.0) as f32)
+                .clamp(0.05, 2.0);
+            let roundness = (num(params, "roundness", 1.0) as f32).clamp(0.1, 2.0);
+            let feather = (num(params, "feather", 0.5) as f32).clamp(0.02, 1.5);
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity: amt,
+                radius: midpoint,
+                rx: roundness,
+                ry: feather,
+                time_sec: local_time_sec as f32,
+                mode: 3,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "add-grain" => {
+            let intensity = (num(params, "intensity", 0.65) as f32 * 0.14).clamp(0.0, 0.45);
+            let grain_size = (num(params, "radius", 12.0) as f32 * 0.12).clamp(0.5, 4.0);
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity,
+                radius: grain_size,
+                rx: 0.0,
+                ry: 0.0,
+                time_sec: (local_time_sec * 24.0).floor() as f32,
+                mode: 6,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "noise" => {
+            let amt = (num(params, "intensity", 0.35) as f32 * 0.35).clamp(0.0, 1.0);
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity: amt,
+                radius: 1.0,
+                rx: 0.0,
+                ry: 0.0,
+                time_sec: (local_time_sec * 30.0).floor() as f32,
+                mode: 7,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "posterize" => {
+            let levels = (num(params, "levels", 6.0) as f32).clamp(2.0, 64.0).round();
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity: levels,
+                radius: 1.0,
+                rx: 0.0,
+                ry: 0.0,
+                time_sec: 0.0,
+                mode: 8,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "threshold" => {
+            let thr = (num(params, "threshold", num(params, "level", 0.5)) as f32).clamp(0.0, 1.0);
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity: thr,
+                radius: 1.0,
+                rx: 0.0,
+                ry: 0.0,
+                time_sec: 0.0,
+                mode: 9,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "find-edges" => {
+            let intensity = (num(params, "intensity", 1.4) as f32).clamp(0.1, 5.0);
+            let invert = bool_param_val(params, "invert", false);
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity,
+                radius: 1.0,
+                rx: if invert { 1.0 } else { 0.0 },
+                ry: 0.0,
+                time_sec: 0.0,
+                mode: 0,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "emboss" => {
+            let ang = (num(params, "angle", 135.0) as f32).to_radians();
+            let relief = (num(params, "intensity", 1.5) as f32).clamp(0.1, 6.0);
+            let u = Stylize3DGenUniforms {
+                primary_color: [0.0; 3],
+                _pad0: 0.0,
+                secondary_color: [0.0; 3],
+                _pad1: 0.0,
+                intensity: relief,
+                radius: 1.0,
+                rx: ang,
+                ry: 0.0,
+                time_sec: 0.0,
+                mode: 1,
+                _pad2: [0, 0],
+            };
+            Some((
+                cached_kernel_source(4),
+                "viva_stylize_3d_gen",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        // =====================================================================
+        // Kernel 5: viva_vr360_equirect
+        // =====================================================================
         "vr-rotate-sphere" => {
             let yaw = num(params, "yaw", 0.0) as f32;
             let pitch = num(params, "pitch", 0.0) as f32;
             let roll = num(params, "roll", 0.0) as f32;
-            let inv_rot = mat3_rows_to_msl_cols(euler_inv_rotation_matrix(yaw, pitch, roll));
-            let uniforms = Vr360SimUniforms {
-                inv_rot,
+            let u = Vr360SimUniforms {
+                inv_rot: mat3_rows_to_msl_cols(euler_inv_rotation_matrix(yaw, pitch, roll)),
                 amount: 1.0,
                 time_sec: local_time_sec as f32,
                 mode: 0,
                 _pad0: 0,
             };
-            if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_kernel(
+            Some((
                 cached_kernel_source(5),
                 "viva_vr360_equirect",
-                &frame.data,
-                w,
-                h,
-                &uniforms.to_bytes(),
-            ) {
-                frame.data = out;
-                return true;
-            }
-            false
+                u.to_bytes().to_vec(),
+            ))
         }
 
-        _ => false,
+        "vr-plane-to-sphere" => {
+            let yaw = num(params, "yaw", 0.0) as f32;
+            let pitch = num(params, "pitch", 0.0) as f32;
+            let roll = num(params, "roll", 0.0) as f32;
+            let tan_half = ((num(params, "amount", 90.0) as f32)
+                .clamp(25.0, 150.0)
+                .to_radians()
+                * 0.5)
+                .tan()
+                .max(0.1);
+            let u = Vr360SimUniforms {
+                inv_rot: mat3_rows_to_msl_cols(euler_inv_rotation_matrix(yaw, pitch, roll)),
+                amount: tan_half,
+                time_sec: local_time_sec as f32,
+                mode: 4,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(5),
+                "viva_vr360_equirect",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "vr-sphere-to-plane" => {
+            let yaw = num(params, "yaw", 0.0) as f32;
+            let pitch = num(params, "pitch", 0.0) as f32;
+            let roll = num(params, "roll", 0.0) as f32;
+            let tan_half = ((num(params, "amount", 90.0) as f32)
+                .clamp(30.0, 145.0)
+                .to_radians()
+                * 0.5)
+                .tan()
+                .max(0.1);
+            let u = Vr360SimUniforms {
+                inv_rot: mat3_rows_to_msl_cols(euler_inv_rotation_matrix(yaw, pitch, roll)),
+                amount: tan_half,
+                time_sec: local_time_sec as f32,
+                mode: 5,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(5),
+                "viva_vr360_equirect",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "vr-chromatic-aberration" | "vr-chromatic-aberrations" => {
+            let amt = (num(params, "amount", 25.0) as f32).clamp(0.0, 150.0);
+            let u = Vr360SimUniforms {
+                inv_rot: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                amount: amt,
+                time_sec: local_time_sec as f32,
+                mode: 1,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(5),
+                "viva_vr360_equirect",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "vr-glow" => {
+            let intensity = (num(params, "amount", 35.0) as f32 / 40.0).clamp(0.0, 3.0);
+            let thresh = (num(params, "threshold", 0.55) as f32).clamp(0.0, 0.99);
+            let u = Vr360SimUniforms {
+                inv_rot: mat3_rows_to_msl_cols(IDENTITY_MAT3),
+                amount: intensity,
+                time_sec: thresh,
+                mode: 6,
+                _pad0: 0,
+            };
+            Some((
+                cached_kernel_source(5),
+                "viva_vr360_equirect",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        _ => None,
     }
+}
+
+/// Expands a GPU-mapped pixel effect into 1 or more Metal passes suitable for execution inside
+/// a single `MTLCommandBuffer` via [`viva_apple_sys::metal_dispatch_rgba_chain`].
+///
+/// Separable Gaussian and box blurs expand into exact horizontal + vertical ping-pong passes in
+/// the same command buffer (zero intermediate CPU readbacks).
+pub(crate) fn build_metal_gpu_passes_for_effect(
+    slug: &str,
+    params: &BTreeMap<String, Value>,
+    width: u32,
+    height: u32,
+    local_time_sec: f64,
+    progress: f64,
+) -> Option<Vec<(&'static str, &'static str, Vec<u8>)>> {
+    match slug {
+        "gaussian-blur" | "blur" => {
+            let radius = (num(params, "radius", 6.0) as f32).clamp(0.5, 32.0);
+            let amount = (num(params, "amount", 1.0) as f32).clamp(0.0, 1.0);
+            if amount >= 0.999 {
+                let msl = cached_kernel_source(1);
+                let u_h = SpatialBlurUniforms {
+                    direction: [1.0, 0.0],
+                    radius,
+                    range_sigma: 0.15,
+                    amount: 1.0,
+                    mode: 0,
+                };
+                let u_v = SpatialBlurUniforms {
+                    direction: [0.0, 1.0],
+                    radius,
+                    range_sigma: 0.15,
+                    amount: 1.0,
+                    mode: 0,
+                };
+                Some(vec![
+                    (msl, "viva_spatial_blur", u_h.to_bytes().to_vec()),
+                    (msl, "viva_spatial_blur", u_v.to_bytes().to_vec()),
+                ])
+            } else {
+                build_metal_gpu_pass(slug, params, width, height, local_time_sec, progress)
+                    .map(|p| vec![p])
+            }
+        }
+        "box-blur" | "fast-box-blur" => {
+            let radius = (num(params, "radius", 5.0) as f32).round().clamp(1.0, 24.0);
+            let iterations = (num(params, "iterations", 1.0) as usize).clamp(1, 3);
+            let msl = cached_kernel_source(1);
+            let u_h = SpatialBlurUniforms {
+                direction: [1.0, 0.0],
+                radius,
+                range_sigma: 0.15,
+                amount: 1.0,
+                mode: 5,
+            }
+            .to_bytes()
+            .to_vec();
+            let u_v = SpatialBlurUniforms {
+                direction: [0.0, 1.0],
+                radius,
+                range_sigma: 0.15,
+                amount: 1.0,
+                mode: 5,
+            }
+            .to_bytes()
+            .to_vec();
+            let mut passes = Vec::with_capacity(iterations * 2);
+            for _ in 0..iterations {
+                passes.push((msl, "viva_spatial_blur", u_h.clone()));
+                passes.push((msl, "viva_spatial_blur", u_v.clone()));
+            }
+            Some(passes)
+        }
+        _ => build_metal_gpu_pass(slug, params, width, height, local_time_sec, progress)
+            .map(|p| vec![p]),
+    }
+}
+
+/// Dispatches an entire sequence of GPU compute passes inside **ONE** `MTLCommandBuffer` via
+/// `viva_apple_sys::metal_dispatch_rgba_chain` (1 upload, ping-pong GPU textures, 1 readback).
+pub(crate) fn dispatch_metal_gpu_pass_chain(
+    frame: &mut RgbaFrame,
+    passes: &[(&'static str, &'static str, Vec<u8>)],
+) -> bool {
+    let w = frame.width;
+    let h = frame.height;
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if passes.is_empty() || w < 16 || h < 16 || frame.data.len() != expected {
+        return false;
+    }
+
+    let specs: Vec<viva_apple_sys::MetalPassSpec<'_>> = passes
+        .iter()
+        .map(
+            |(msl_source, entry_point, uniform_bytes)| viva_apple_sys::MetalPassSpec {
+                msl_source,
+                entry_point,
+                uniform_bytes: uniform_bytes.as_slice(),
+            },
+        )
+        .collect();
+
+    if let Ok(out) = viva_apple_sys::metal_dispatch_rgba_chain(&frame.data, w, h, &specs) {
+        #[cfg(test)]
+        {
+            METAL_CHAIN_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+            METAL_LAST_CHAIN_PASS_COUNT.with(|c| c.set(specs.len()));
+        }
+        frame.data = out;
+        true
+    } else {
+        false
+    }
+}
+
+/// Attempts to execute a GPU-native pixel effect directly on the Apple Silicon Metal GPU via
+/// `viva_apple_sys::metal_dispatch_rgba_chain`.
+///
+/// Returns `true` if executed on GPU and written into `frame`; returns `false` (for seamless
+/// fallback to the `rayon` CPU shader) if dimensions are `< 16`, the slug/parameters require a
+/// CPU-only path, or the Metal GPU device is unavailable.
+pub fn try_apply_metal_gpu_effect(
+    frame: &mut RgbaFrame,
+    slug: &str,
+    params: &BTreeMap<String, Value>,
+    local_time_sec: f64,
+    progress: f64,
+) -> bool {
+    let w = frame.width;
+    let h = frame.height;
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w < 16 || h < 16 || frame.data.len() != expected {
+        return false;
+    }
+    let Some(passes) =
+        build_metal_gpu_passes_for_effect(slug, params, w, h, local_time_sec, progress)
+    else {
+        return false;
+    };
+    dispatch_metal_gpu_pass_chain(frame, &passes)
 }
 
 /// Attempts to execute a GPU-native two-clip transition directly on the Apple Silicon Metal GPU
@@ -1182,6 +2479,13 @@ pub fn try_apply_metal_gpu_transition(
         "glass-wipe-transition" => 5,
         _ => return None,
     };
+
+    if progress <= 0.0 {
+        return Some(a.clone());
+    }
+    if progress >= 1.0 {
+        return Some(b.clone());
+    }
 
     let direction = match str_param(params, "direction", "left") {
         "right" => 1,
@@ -1334,7 +2638,7 @@ pub fn dispatch_all_7_metal_kernels_self_test() -> Result<Vec<&'static str>> {
         }
         // Also verify mode=1 (twirl) reads center/angle/scale/mode at exact MSL offsets
         let u_twirl = DistortWarpUniforms {
-            homography: mat3_rows_to_msl_cols([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            homography: mat3_rows_to_msl_cols(IDENTITY_MAT3),
             center: [0.5, 0.5],
             amount: 1.0,
             angle: 1.8,

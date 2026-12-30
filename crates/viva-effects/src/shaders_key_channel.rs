@@ -571,9 +571,10 @@ pub(crate) fn apply_key_channel_effect(
 
         "unmult" => {
             // Knoll Unmult: alpha = max(R, G, B), un-premultiply RGB by alpha
+            let amt = (num(p, "amount", 1.0) as f32).clamp(0.0, 1.0);
             map_pixels_par(frame, |px| {
                 let max_c = px[0].max(px[1]).max(px[2]);
-                if max_c <= 1e-4 {
+                let unm = if max_c <= 1e-4 {
                     [0.0, 0.0, 0.0, 0.0]
                 } else {
                     [
@@ -582,7 +583,13 @@ pub(crate) fn apply_key_channel_effect(
                         (px[2] / max_c).clamp(0.0, 1.0),
                         px[3] * max_c,
                     ]
-                }
+                };
+                [
+                    lerp(px[0], unm[0], amt),
+                    lerp(px[1], unm[1], amt),
+                    lerp(px[2], unm[2], amt),
+                    lerp(px[3], unm[3], amt),
+                ]
             });
         }
 
