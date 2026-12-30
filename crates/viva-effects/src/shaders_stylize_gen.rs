@@ -199,6 +199,95 @@ fn median_of_slice(vals: &mut [u8]) -> u8 {
     vals[vals.len() / 2]
 }
 
+/// Computes 24 log-spaced frequency band bar heights in `[0.0, 0.46]` via a real
+/// Hann-windowed in-place radix-2 Cooley-Tukey FFT on a stereo PCM slice (`len >= 64`).
+fn compute_log_spectrum_bands(pcm: &[[f32; 2]], num_bands: usize) -> Vec<f32> {
+    let mut n_fft = 1024usize;
+    while n_fft > pcm.len() && n_fft > 64 {
+        n_fft >>= 1;
+    }
+    let start = (pcm.len() - n_fft) / 2;
+    let denom = (n_fft.saturating_sub(1)).max(1) as f32;
+    let mut re = vec![0.0_f32; n_fft];
+    let mut im = vec![0.0_f32; n_fft];
+    for k in 0..n_fft {
+        let hann = 0.5 * (1.0 - (TAU * k as f32 / denom).cos());
+        let mono = 0.5 * (pcm[start + k][0] + pcm[start + k][1]);
+        re[k] = mono * hann;
+    }
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n_fft {
+        let mut bit = n_fft >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    // Iterative radix-2 butterflies
+    let mut len = 2usize;
+    while len <= n_fft {
+        let half = len >> 1;
+        let ang = -TAU / len as f32;
+        let wlen_r = ang.cos();
+        let wlen_i = ang.sin();
+        let mut i = 0usize;
+        while i < n_fft {
+            let mut wr = 1.0_f32;
+            let mut wi = 0.0_f32;
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let next_wr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = next_wr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+
+    // Single-sided Hann-coherent-gain-normalized magnitudes for bins 0..=n_fft/2
+    let nyquist_bin = n_fft / 2;
+    let scale = 4.0 / n_fft as f32;
+    let mut mag = vec![0.0_f32; nyquist_bin + 1];
+    for (k, m) in mag.iter_mut().enumerate() {
+        *m = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale;
+    }
+
+    let mut bands = vec![0.0_f32; num_bands];
+    let nb = num_bands.max(1) as f32;
+    for (b, amp_slot) in bands.iter_mut().enumerate() {
+        let f_lo = (nyquist_bin as f32).powf(b as f32 / nb);
+        let f_hi = (nyquist_bin as f32).powf((b + 1) as f32 / nb);
+        let k0 = (f_lo.floor() as usize).clamp(1, nyquist_bin);
+        let k1 = (f_hi.ceil() as usize).clamp(k0, nyquist_bin);
+        let mut peak = 0.0_f32;
+        for &v in &mag[k0..=k1] {
+            if v > peak {
+                peak = v;
+            }
+        }
+        let db = 20.0 * peak.max(1e-6).log10();
+        let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        *amp_slot = norm * 0.46;
+    }
+    bands
+}
+
 /// Dispatches all 15 Perspective/3D + 33 Stylize/Grain + 32 Generate/Text effects. Returns `true` if handled.
 pub(crate) fn apply_stylize_gen_effect(
     frame: &mut RgbaFrame,
@@ -206,6 +295,7 @@ pub(crate) fn apply_stylize_gen_effect(
     p: &BTreeMap<String, Value>,
     t: f64,
     progress: f64,
+    audio_pcm_window: Option<&[[f32; 2]]>,
 ) -> bool {
     let w = frame.width.max(1);
     let h = frame.height.max(1);
@@ -1996,25 +2086,38 @@ pub(crate) fn apply_stylize_gen_effect(
         }
 
         "audio-spectrum" => {
-            // Multi-band glowing frequency equalizer bar spectrum
+            // Multi-band glowing frequency equalizer bar spectrum.
+            // When real PCM audio (`len >= 64`) is provided via `EffectChainContext`,
+            // runs a Hann-windowed radix-2 FFT and draws log-frequency magnitude bars.
             let c1 = parse_hex_rgb(str_param(p, "primary_color", "#38BDF8"));
             let c2 = parse_hex_rgb(str_param(p, "secondary_color", "#A855F7"));
             let intensity = (num(p, "intensity", 1.0) as f32).clamp(0.0, 2.0);
-            let bands = 24.0_f32;
+            const BAND_COUNT: usize = 24;
+            let bands = BAND_COUNT as f32;
             let tf = t as f32;
+            let fft_amps = audio_pcm_window
+                .filter(|pcm| pcm.len() >= 64)
+                .map(|pcm| compute_log_spectrum_bands(pcm, BAND_COUNT));
             let src = frame.clone();
             render_xy_par(frame, |x, y| {
                 let u = x as f32 / wf;
                 let v = y as f32 / hf;
-                let band_idx = (u * bands).floor();
-                let in_bar = (u * bands - band_idx) > 0.16 && (u * bands - band_idx) < 0.84;
-                let amp = (0.12
-                    + 0.28 * (band_idx * 0.55 + tf * 5.0).sin().abs()
-                    + 0.16 * (band_idx * 1.1 - tf * 3.2).cos().abs())
-                    * (1.0 - (band_idx / bands - 0.35).abs() * 0.8);
+                let band_pos = u * bands;
+                let band_idx_f = band_pos.floor();
+                let band_idx = (band_idx_f as usize).min(BAND_COUNT - 1);
+                let frac_in_band = band_pos - band_idx_f;
+                let in_bar = frac_in_band > 0.16 && frac_in_band < 0.84;
+                let amp = if let Some(ref amps) = fft_amps {
+                    amps[band_idx]
+                } else {
+                    (0.12
+                        + 0.28 * (band_idx_f * 0.55 + tf * 5.0).sin().abs()
+                        + 0.16 * (band_idx_f * 1.1 - tf * 3.2).cos().abs())
+                        * (1.0 - (band_idx_f / bands - 0.35).abs() * 0.8)
+                };
                 let dist_mid = (v - 0.5).abs();
                 let bg = rgba_u8_to_f(src.get_pixel(x, y));
-                if in_bar && dist_mid <= amp {
+                if in_bar && amp > 1e-4 && dist_mid <= amp {
                     let frac = (dist_mid / amp.max(0.01)).clamp(0.0, 1.0);
                     let bar_c = [
                         lerp(c1[0], c2[0], frac),
@@ -2034,21 +2137,67 @@ pub(crate) fn apply_stylize_gen_effect(
         }
 
         "audio-waveform" => {
-            // Smooth glowing oscilloscope audio waveform trace
+            // Smooth glowing oscilloscope audio waveform trace.
+            // When real PCM audio (`len >= 64`) is provided via `EffectChainContext`,
+            // renders the actual time-domain mono mix `(L + R) * 0.5` across `0..width`.
             let col = parse_hex_rgb(str_param(p, "primary_color", "#22D3EE"));
             let intensity = (num(p, "intensity", 1.1) as f32).clamp(0.0, 3.0);
             let tf = t as f32;
+            let pcm_wave_cols: Option<Vec<(f32, f32)>> =
+                audio_pcm_window.filter(|pcm| pcm.len() >= 64).map(|pcm| {
+                    let max_idx = (pcm.len() - 1) as f32;
+                    let w_denom = (w.saturating_sub(1)).max(1) as f32;
+                    let centers: Vec<f32> = (0..w)
+                        .map(|x| {
+                            let pos = (x as f32 / w_denom) * max_idx;
+                            let i0 = (pos.floor() as usize).min(pcm.len() - 1);
+                            let i1 = (i0 + 1).min(pcm.len() - 1);
+                            let f = pos - i0 as f32;
+                            let s0 = 0.5 * (pcm[i0][0] + pcm[i0][1]);
+                            let s1 = 0.5 * (pcm[i1][0] + pcm[i1][1]);
+                            let sample = (s0 + (s1 - s0) * f).clamp(-1.0, 1.0);
+                            (0.5 - sample * 0.42).clamp(0.04, 0.96)
+                        })
+                        .collect();
+                    (0..w as usize)
+                        .map(|xi| {
+                            let c = centers[xi];
+                            let prev = if xi > 0 {
+                                0.5 * (c + centers[xi - 1])
+                            } else {
+                                c
+                            };
+                            let next = if xi + 1 < centers.len() {
+                                0.5 * (c + centers[xi + 1])
+                            } else {
+                                c
+                            };
+                            (c.min(prev).min(next), c.max(prev).max(next))
+                        })
+                        .collect()
+                });
             let src = frame.clone();
             render_xy_par(frame, |x, y| {
                 let u = x as f32 / wf;
                 let v = y as f32 / hf;
-                let env = (u * PI).sin();
-                let wave = 0.5
-                    + env
-                        * (0.16 * (u * 24.0 + tf * 8.0).sin()
-                            + 0.08 * (u * 58.0 - tf * 13.0).sin()
-                            + 0.05 * (u * 105.0 + tf * 19.0).cos());
-                let d = (v - wave).abs();
+                let d = if let Some(ref cols) = pcm_wave_cols {
+                    let (y_lo, y_hi) = cols[x as usize];
+                    if v < y_lo {
+                        y_lo - v
+                    } else if v > y_hi {
+                        v - y_hi
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let env = (u * PI).sin();
+                    let wave = 0.5
+                        + env
+                            * (0.16 * (u * 24.0 + tf * 8.0).sin()
+                                + 0.08 * (u * 58.0 - tf * 13.0).sin()
+                                + 0.05 * (u * 105.0 + tf * 19.0).cos());
+                    (v - wave).abs()
+                };
                 let glow = (-d * 110.0).exp() + (-d * 24.0).exp() * 0.45;
                 let bg = rgba_u8_to_f(src.get_pixel(x, y));
                 rgba_f_to_u8([

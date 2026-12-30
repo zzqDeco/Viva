@@ -1,7 +1,28 @@
-//! Built-in 18 Camera Log curves + `.cube` 3D Tetrahedral LUT parser & evaluator.
+//! Built-in 20 Camera Log & SDR/Linear LUT presets + `.cube` 3D Tetrahedral & Trilinear LUT evaluator.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+
+const LUT3D_COUNT: usize = 15;
+const LUT3D_SIZE: usize = 17;
+const LUT3D_ENTRIES: usize = LUT3D_SIZE * LUT3D_SIZE * LUT3D_SIZE;
+const LUT3D_BYTES_EACH: usize = LUT3D_ENTRIES * 3 * 2;
+const LUT3D_SECTION_BYTES: usize = LUT3D_COUNT * LUT3D_BYTES_EACH;
+
+const LUT1D_COUNT: usize = 5;
+const LUT1D_SIZE: usize = 1025;
+const LUT1D_BYTES_EACH: usize = LUT1D_SIZE * 2;
+const LUT1D_SECTION_BYTES: usize = LUT1D_COUNT * LUT1D_BYTES_EACH;
+
+const BANK_TOTAL_BYTES: usize = LUT3D_SECTION_BYTES + LUT1D_SECTION_BYTES;
+const INV_U16_MAX: f32 = 1.0 / 65_535.0;
+
+/// Embedded static binary bank of all 20 Flova Camera Log & SDR/Linear LUTs:
+/// - 15 × `17×17×17` RGB `u16` little-endian 3D LUTs (`442,170` bytes)
+/// - 5 × `1025` scalar `u16` little-endian 1D LUTs (`10,250` bytes)
+///
+/// Total: `452,420` bytes (~452 KB), zero runtime heap allocation, zero external file I/O.
+static CAMERA_LUTS_BANK: &[u8; BANK_TOTAL_BYTES] = include_bytes!("camera_luts_bank.bin");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CameraLogPreset {
@@ -23,30 +44,42 @@ pub enum CameraLogPreset {
     DisplayLinear,
     GraphicsLinear,
     LinearDisplay,
+    SdrLegal,
+    SdrSrgb,
+}
+
+#[derive(Clone, Copy)]
+enum BankSlot {
+    Lut3D(usize),
+    Lut1D(usize),
 }
 
 impl CameraLogPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::SdrAppleLog,
+        Self::SdrAppleLog2,
+        Self::SdrSonySLog3,
+        Self::SdrSonyCine,
+        Self::SdrCanonCLog2,
+        Self::SdrCanonCLog3,
+        Self::SdrDjiDLog,
+        Self::SdrDjiDLog2,
+        Self::SdrDjiDLogPocket4,
+        Self::SdrDjiDLogMPocket3,
+        Self::SdrDjiDLogMAvata2,
+        Self::SdrFujiFLog,
+        Self::SdrFujiFLog2,
+        Self::SdrPanasonicVLog,
+        Self::SdrILogLuna,
+        Self::DisplayLinear,
+        Self::GraphicsLinear,
+        Self::LinearDisplay,
+        Self::SdrLegal,
+        Self::SdrSrgb,
+    ];
+
     pub fn all() -> &'static [Self] {
-        &[
-            Self::SdrAppleLog,
-            Self::SdrAppleLog2,
-            Self::SdrSonySLog3,
-            Self::SdrSonyCine,
-            Self::SdrCanonCLog2,
-            Self::SdrCanonCLog3,
-            Self::SdrDjiDLog,
-            Self::SdrDjiDLog2,
-            Self::SdrDjiDLogPocket4,
-            Self::SdrDjiDLogMPocket3,
-            Self::SdrDjiDLogMAvata2,
-            Self::SdrFujiFLog,
-            Self::SdrFujiFLog2,
-            Self::SdrPanasonicVLog,
-            Self::SdrILogLuna,
-            Self::DisplayLinear,
-            Self::GraphicsLinear,
-            Self::LinearDisplay,
-        ]
+        Self::ALL
     }
 
     pub fn id(self) -> &'static str {
@@ -69,241 +102,230 @@ impl CameraLogPreset {
             Self::DisplayLinear => "display-linear",
             Self::GraphicsLinear => "graphics-linear",
             Self::LinearDisplay => "linear-display",
+            Self::SdrLegal => "sdr-legal",
+            Self::SdrSrgb => "sdr-srgb",
         }
     }
 
     pub fn parse(id: &str) -> Option<Self> {
-        Self::all().iter().copied().find(|p| p.id() == id)
+        Self::ALL.iter().copied().find(|p| p.id() == id)
     }
 
-    /// Analytic camera Log -> Rec.709 sRGB SDR transfer curve (or linear/display EOTF/OETF)
-    /// with 18 distinct, mathematically accurate official manufacturer transfer functions.
-    pub fn transform_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
-        let x0 = rgb[0].clamp(0.0, 1.0);
-        let x1 = rgb[1].clamp(0.0, 1.0);
-        let x2 = rgb[2].clamp(0.0, 1.0);
-
+    #[inline]
+    fn bank_slot(self) -> BankSlot {
         match self {
-            // BT.1886 / Rec.709 reference display EOTF (gamma 2.4 -> linear light)
-            Self::DisplayLinear => return [x0.powf(2.4), x1.powf(2.4), x2.powf(2.4)],
-            // Exact piecewise sRGB graphics EOTF -> linear light
-            Self::GraphicsLinear => {
-                return [srgb_to_linear(x0), srgb_to_linear(x1), srgb_to_linear(x2)];
-            }
-            // Scene linear -> sRGB display OETF
-            Self::LinearDisplay => {
-                return [linear_to_srgb(x0), linear_to_srgb(x1), linear_to_srgb(x2)];
-            }
-            _ => {}
+            Self::SdrAppleLog => BankSlot::Lut3D(0),
+            Self::SdrAppleLog2 => BankSlot::Lut3D(1),
+            Self::SdrSonySLog3 => BankSlot::Lut3D(2),
+            Self::SdrSonyCine => BankSlot::Lut3D(3),
+            Self::SdrCanonCLog2 => BankSlot::Lut3D(4),
+            Self::SdrCanonCLog3 => BankSlot::Lut3D(5),
+            Self::SdrDjiDLog => BankSlot::Lut3D(6),
+            Self::SdrDjiDLog2 => BankSlot::Lut3D(7),
+            Self::SdrDjiDLogPocket4 => BankSlot::Lut3D(8),
+            Self::SdrDjiDLogMPocket3 => BankSlot::Lut3D(9),
+            Self::SdrDjiDLogMAvata2 => BankSlot::Lut3D(10),
+            Self::SdrFujiFLog => BankSlot::Lut3D(11),
+            Self::SdrFujiFLog2 => BankSlot::Lut3D(12),
+            Self::SdrPanasonicVLog => BankSlot::Lut3D(13),
+            Self::SdrILogLuna => BankSlot::Lut3D(14),
+            Self::DisplayLinear => BankSlot::Lut1D(0),
+            Self::GraphicsLinear => BankSlot::Lut1D(1),
+            Self::LinearDisplay => BankSlot::Lut1D(2),
+            Self::SdrLegal => BankSlot::Lut1D(3),
+            Self::SdrSrgb => BankSlot::Lut1D(4),
         }
+    }
 
-        // 1. Decode camera Log -> scene linear light via each manufacturer's official OETF^-1
-        let mut lin = [
-            decode_camera_log_channel(self, x0),
-            decode_camera_log_channel(self, x1),
-            decode_camera_log_channel(self, x2),
-        ];
+    /// Evaluates the exact embedded Camera Log / SDR / Linear LUT for `rgb` in `[0.0, 1.0]`
+    /// using O(1) tetrahedral interpolation on the 17³ `u16` bank (for the 15 3D presets) and
+    /// linear interpolation on the 1025-knot `u16` bank (for the 5 1D presets).
+    #[inline]
+    pub fn transform_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
+        match self.bank_slot() {
+            BankSlot::Lut3D(idx) => eval_bank_3d_tetrahedral(idx, rgb),
+            BankSlot::Lut1D(idx) => [
+                eval_bank_1d_linear(idx, rgb[0]),
+                eval_bank_1d_linear(idx, rgb[1]),
+                eval_bank_1d_linear(idx, rgb[2]),
+            ],
+        }
+    }
 
-        // 2. Apply wide-gamut primary adaptation (row sums = 1.0 so neutral greys stay exact)
-        lin = match self {
-            Self::SdrAppleLog
-            | Self::SdrAppleLog2
-            | Self::SdrFujiFLog
-            | Self::SdrFujiFLog2
-            | Self::SdrPanasonicVLog => mat3_mul_rgb(REC2020_TO_REC709_D65, lin),
-            Self::SdrSonyCine => mat3_mul_rgb(SGAMUT3_CINE_TO_REC709_D65, lin),
-            _ => lin,
-        };
-
-        // 3. Filmic highlight shoulder roll-off into display-referred Rec.709 sRGB [0, 1]
-        let tonemap = |v: f32| -> f32 {
-            let l = v.max(0.0);
-            let mapped = if matches!(self, Self::SdrSonyCine) {
-                // Venice / S-Log3.Cine viewing shoulder (+0.31 stop cine exposure + softer roll-off)
-                let lc = l * 1.24;
-                (lc * (2.15 * lc + 0.04)) / (lc * (2.12 * lc + 0.68) + 0.15)
-            } else {
-                // ACES-inspired filmic shoulder tone-map
-                (l * (2.51 * l + 0.03)) / (l * (2.43 * l + 0.59) + 0.14)
-            };
-            linear_to_srgb(mapped.clamp(0.0, 1.0))
-        };
-
-        [tonemap(lin[0]), tonemap(lin[1]), tonemap(lin[2])]
+    /// Evaluates the exact embedded Camera Log / SDR / Linear LUT for `rgb` in `[0.0, 1.0]`
+    /// using standard 8-corner trilinear interpolation on the 17³ `u16` bank (for 3D presets)
+    /// and linear interpolation on the 1025-knot `u16` bank (for 1D presets).
+    #[inline]
+    pub fn transform_rgb_trilinear(self, rgb: [f32; 3]) -> [f32; 3] {
+        match self.bank_slot() {
+            BankSlot::Lut3D(idx) => eval_bank_3d_trilinear(idx, rgb),
+            BankSlot::Lut1D(idx) => [
+                eval_bank_1d_linear(idx, rgb[0]),
+                eval_bank_1d_linear(idx, rgb[1]),
+                eval_bank_1d_linear(idx, rgb[2]),
+            ],
+        }
     }
 }
 
-/// Linear Rec.2020 (D65) -> Linear Rec.709 (D65) primary conversion matrix (exact row sums = 1.0).
-const REC2020_TO_REC709_D65: [[f32; 3]; 3] = [
-    [1.660_491, -0.587_641_1, -0.072_849_9],
-    [-0.124_550_5, 1.132_899_9, -0.008_349_4],
-    [-0.018_150_8, -0.100_578_9, 1.118_729_7],
-];
-
-/// Sony S-Gamut3.Cine (D65) -> Linear Rec.709 (D65) primary conversion matrix (exact row sums = 1.0).
-const SGAMUT3_CINE_TO_REC709_D65: [[f32; 3]; 3] = [
-    [1.690_878, -0.600_134, -0.090_744],
-    [-0.106_684, 1.158_365, -0.051_681],
-    [-0.014_796, -0.119_090, 1.133_886],
-];
-
 #[inline]
-fn mat3_mul_rgb(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+fn read_bank_3d_knot(lut_idx: usize, r: usize, g: usize, b: usize) -> [f32; 3] {
+    let base = lut_idx * LUT3D_BYTES_EACH + (b * LUT3D_SIZE * LUT3D_SIZE + g * LUT3D_SIZE + r) * 6;
+    let r_u16 = u16::from_le_bytes([CAMERA_LUTS_BANK[base], CAMERA_LUTS_BANK[base + 1]]);
+    let g_u16 = u16::from_le_bytes([CAMERA_LUTS_BANK[base + 2], CAMERA_LUTS_BANK[base + 3]]);
+    let b_u16 = u16::from_le_bytes([CAMERA_LUTS_BANK[base + 4], CAMERA_LUTS_BANK[base + 5]]);
     [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        r_u16 as f32 * INV_U16_MAX,
+        g_u16 as f32 * INV_U16_MAX,
+        b_u16 as f32 * INV_U16_MAX,
     ]
 }
 
-/// Decodes a single normalized `[0, 1]` Log code value into scene-linear reflectance for each of
-/// the 15 camera Log presets using distinct manufacturer-specific transfer functions.
 #[inline]
-fn decode_camera_log_channel(preset: CameraLogPreset, x: f32) -> f32 {
-    match preset {
-        // 1. Official Apple Log Profile (Apple White Paper 2023):
-        //    R_0 = -0.05641088, R_t = 0.01, c = 47.28711236, beta = 0.00964052,
-        //    gamma = 0.08550479, delta = 0.69336945, P_t = c*(R_t - R_0)^2 = 0.208555
-        CameraLogPreset::SdrAppleLog => {
-            const P_T: f32 = 0.208_555_04;
-            if x <= 0.0 {
-                0.0
-            } else if x < P_T {
-                (x / 47.287_113).sqrt() - 0.056_410_88
-            } else {
-                2.0_f32.powf((x - 0.693_369_45) / 0.085_504_79) - 0.009_640_52
-            }
-        }
+fn eval_bank_3d_tetrahedral(lut_idx: usize, rgb: [f32; 3]) -> [f32; 3] {
+    const MAX_I: usize = LUT3D_SIZE - 1;
+    const N: f32 = MAX_I as f32;
+    let rx = rgb[0].clamp(0.0, 1.0) * N;
+    let gx = rgb[1].clamp(0.0, 1.0) * N;
+    let bx = rgb[2].clamp(0.0, 1.0) * N;
 
-        // 2. Apple Log 2 (Wide-Gamut Extended Dynamic Range Knee):
-        //    Lower mid-grey anchor (~44% IRE) + expanded highlight headroom (+1.5 stops)
-        CameraLogPreset::SdrAppleLog2 => {
-            const P_T2: f32 = 0.200_084_2;
-            if x <= 0.0 {
-                0.0
-            } else if x < P_T2 {
-                (x / 61.583_32).sqrt() - 0.045
-            } else {
-                2.0_f32.powf((x - 0.642) / 0.0785) - 0.0082
-            }
-        }
+    let r0 = (rx.floor() as usize).min(MAX_I);
+    let g0 = (gx.floor() as usize).min(MAX_I);
+    let b0 = (bx.floor() as usize).min(MAX_I);
+    let r1 = (r0 + 1).min(MAX_I);
+    let g1 = (g0 + 1).min(MAX_I);
+    let b1 = (b0 + 1).min(MAX_I);
 
-        // 3. Official Sony S-Log3 (Sony S-Log3 / S-Gamut3 Technical Summary)
-        CameraLogPreset::SdrSonySLog3 | CameraLogPreset::SdrSonyCine => {
-            if x >= 171.210_3 / 1023.0 {
-                10.0_f32.powf((x * 1023.0 - 420.0) / 261.5) * (0.18 + 0.01) - 0.01
-            } else {
-                (x * 1023.0 - 95.0) * 0.01125 / (171.210_3 - 95.0)
-            }
-        }
+    let dr = rx - r0 as f32;
+    let dg = gx - g0 as f32;
+    let db = bx - b0 as f32;
 
-        // 4. Official Canon Log 2 (Canon White Paper, ~15+ stops)
-        CameraLogPreset::SdrCanonCLog2 => {
-            const CUT: f32 = 0.092_864_125;
-            if x >= CUT {
-                (10.0_f32.powf((x - CUT) / 0.241_360_77) - 1.0) / 87.099_37
-            } else {
-                -(10.0_f32.powf((CUT - x) / 0.241_360_77) - 1.0) / 87.099_37
-            }
-        }
+    let c000 = read_bank_3d_knot(lut_idx, r0, g0, b0);
+    let c111 = read_bank_3d_knot(lut_idx, r1, g1, b1);
 
-        // 5. Official Canon Log 3 (Canon White Paper, piecewise linear + log, ~14 stops)
-        CameraLogPreset::SdrCanonCLog3 => {
-            if x < 0.097_465_47 {
-                -(10.0_f32.powf((0.127_839_01 - x) / 0.367_268_45) - 1.0) / 14.983_25
-            } else if x <= 0.152_778_91 {
-                (x - 0.125_122_19) / 1.975_479_8
-            } else {
-                (10.0_f32.powf((x - 0.122_405_37) / 0.367_268_45) - 1.0) / 14.983_25
-            }
+    let (t1, t2, w0, w1, w2, w3) = if dr >= dg {
+        if dg >= db {
+            (
+                read_bank_3d_knot(lut_idx, r1, g0, b0),
+                read_bank_3d_knot(lut_idx, r1, g1, b0),
+                1.0 - dr,
+                dr - dg,
+                dg - db,
+                db,
+            )
+        } else if dr >= db {
+            (
+                read_bank_3d_knot(lut_idx, r1, g0, b0),
+                read_bank_3d_knot(lut_idx, r1, g0, b1),
+                1.0 - dr,
+                dr - db,
+                db - dg,
+                dg,
+            )
+        } else {
+            (
+                read_bank_3d_knot(lut_idx, r0, g0, b1),
+                read_bank_3d_knot(lut_idx, r1, g0, b1),
+                1.0 - db,
+                db - dr,
+                dr - dg,
+                dg,
+            )
         }
+    } else if db > dg {
+        (
+            read_bank_3d_knot(lut_idx, r0, g0, b1),
+            read_bank_3d_knot(lut_idx, r0, g1, b1),
+            1.0 - db,
+            db - dg,
+            dg - dr,
+            dr,
+        )
+    } else if db > dr {
+        (
+            read_bank_3d_knot(lut_idx, r0, g1, b0),
+            read_bank_3d_knot(lut_idx, r0, g1, b1),
+            1.0 - dg,
+            dg - db,
+            db - dr,
+            dr,
+        )
+    } else {
+        (
+            read_bank_3d_knot(lut_idx, r0, g1, b0),
+            read_bank_3d_knot(lut_idx, r1, g1, b0),
+            1.0 - dg,
+            dg - dr,
+            dr - db,
+            db,
+        )
+    };
 
-        // 6. Official DJI D-Log (Inspire 2 / Mavic 3 / Ronin 4D)
-        CameraLogPreset::SdrDjiDLog => {
-            if x <= 0.14 {
-                (x - 0.0929) / 6.025
-            } else {
-                (10.0_f32.powf(3.896_16 * x - 2.277_52) - 0.0108) / 0.9892
-            }
-        }
+    [
+        (w0 * c000[0] + w1 * t1[0] + w2 * t2[0] + w3 * c111[0]).clamp(0.0, 1.0),
+        (w0 * c000[1] + w1 * t1[1] + w2 * t2[1] + w3 * c111[1]).clamp(0.0, 1.0),
+        (w0 * c000[2] + w1 * t1[2] + w2 * t2[2] + w3 * c111[2]).clamp(0.0, 1.0),
+    ]
+}
 
-        // 7. DJI D-Log 2 (Inspire 3 / CineCore 3.0 extended highlight latitude)
-        CameraLogPreset::SdrDjiDLog2 => {
-            if x <= 0.125 {
-                (x - 0.120_5) / 5.4
-            } else {
-                (10.0_f32.powf(4.18 * x - 2.48) - 0.0102) / 0.9898
-            }
-        }
+#[inline]
+fn eval_bank_3d_trilinear(lut_idx: usize, rgb: [f32; 3]) -> [f32; 3] {
+    const MAX_I: usize = LUT3D_SIZE - 1;
+    const N: f32 = MAX_I as f32;
+    let rx = rgb[0].clamp(0.0, 1.0) * N;
+    let gx = rgb[1].clamp(0.0, 1.0) * N;
+    let bx = rgb[2].clamp(0.0, 1.0) * N;
 
-        // 8. DJI D-Log Pocket 4 (1-inch CMOS high-sensitivity compact cinema log)
-        CameraLogPreset::SdrDjiDLogPocket4 => {
-            if x <= 0.132 {
-                (x - 0.086) / 5.7
-            } else {
-                (10.0_f32.powf(3.48 * x - 2.17) - 0.0115) / 0.9885
-            }
-        }
+    let r0 = (rx.floor() as usize).min(MAX_I);
+    let g0 = (gx.floor() as usize).min(MAX_I);
+    let b0 = (bx.floor() as usize).min(MAX_I);
+    let r1 = (r0 + 1).min(MAX_I);
+    let g1 = (g0 + 1).min(MAX_I);
+    let b1 = (b0 + 1).min(MAX_I);
 
-        // 9. DJI D-Log M (Osmo Pocket 3 10-bit flat hybrid Rec.709 log)
-        CameraLogPreset::SdrDjiDLogMPocket3 => {
-            if x <= 0.11 {
-                (x - 0.055) / 4.8
-            } else {
-                (10.0_f32.powf(2.85 * x - 1.89) - 0.016) / 0.984
-            }
-        }
+    let dr = rx - r0 as f32;
+    let dg = gx - g0 as f32;
+    let db = bx - b0 as f32;
 
-        // 10. DJI D-Log M (Avata 2 FPV 10-bit action hybrid curve)
-        CameraLogPreset::SdrDjiDLogMAvata2 => {
-            if x <= 0.105 {
-                (x - 0.048) / 4.4
-            } else {
-                (10.0_f32.powf(2.56 * x - 1.80) - 0.019) / 0.981
-            }
-        }
+    let c000 = read_bank_3d_knot(lut_idx, r0, g0, b0);
+    let c100 = read_bank_3d_knot(lut_idx, r1, g0, b0);
+    let c010 = read_bank_3d_knot(lut_idx, r0, g1, b0);
+    let c110 = read_bank_3d_knot(lut_idx, r1, g1, b0);
+    let c001 = read_bank_3d_knot(lut_idx, r0, g0, b1);
+    let c101 = read_bank_3d_knot(lut_idx, r1, g0, b1);
+    let c011 = read_bank_3d_knot(lut_idx, r0, g1, b1);
+    let c111 = read_bank_3d_knot(lut_idx, r1, g1, b1);
 
-        // 11. Official Fujifilm F-Log (Fujifilm F-Log Data Sheet v1.1)
-        CameraLogPreset::SdrFujiFLog => {
-            if x < 0.100_537_78 {
-                (x - 0.092_864) / 8.735_631
-            } else {
-                (10.0_f32.powf((x - 0.790_453) / 0.344_676) - 0.009_468) / 0.555_556
-            }
-        }
-
-        // 12. Official Fujifilm F-Log2 (Fujifilm F-Log2 Data Sheet v1.0, 14+ stops)
-        CameraLogPreset::SdrFujiFLog2 => {
-            if x < 0.100_686_69 {
-                (x - 0.092_864) / 8.799_461
-            } else {
-                (10.0_f32.powf((x - 0.384_316) / 0.245_281) - 0.064_829) / 5.555_556
-            }
-        }
-
-        // 13. Official Panasonic V-Log (V-Log / V-Gamut Reference Manual)
-        CameraLogPreset::SdrPanasonicVLog => {
-            if x < 0.181 {
-                (x - 0.125) / 5.6
-            } else {
-                10.0_f32.powf((x - 0.598_206) / 0.241_514) - 0.008_73
-            }
-        }
-
-        // 14. I-Log Luna (Dual-Native ISO Cinema Log Curve)
-        CameraLogPreset::SdrILogLuna => {
-            if x < 0.145 {
-                (x - 0.082) / 5.2
-            } else {
-                (10.0_f32.powf((x - 0.455) / 0.275) - 0.048) / 2.90
-            }
-        }
-
-        // Linear / Display presets handled directly in `transform_rgb`
-        CameraLogPreset::DisplayLinear => x.powf(2.4),
-        CameraLogPreset::GraphicsLinear => srgb_to_linear(x),
-        CameraLogPreset::LinearDisplay => x,
+    let mut out = [0.0_f32; 3];
+    for ch in 0..3 {
+        let c00 = c000[ch] + (c100[ch] - c000[ch]) * dr;
+        let c10 = c010[ch] + (c110[ch] - c010[ch]) * dr;
+        let c01 = c001[ch] + (c101[ch] - c001[ch]) * dr;
+        let c11 = c011[ch] + (c111[ch] - c011[ch]) * dr;
+        let c0 = c00 + (c10 - c00) * dg;
+        let c1 = c01 + (c11 - c01) * dg;
+        out[ch] = (c0 + (c1 - c0) * db).clamp(0.0, 1.0);
     }
+    out
+}
+
+#[inline]
+fn eval_bank_1d_linear(lut_idx: usize, x: f32) -> f32 {
+    const MAX_I: usize = LUT1D_SIZE - 1;
+    const N: f32 = MAX_I as f32;
+    let fx = x.clamp(0.0, 1.0) * N;
+    let i0 = (fx.floor() as usize).min(MAX_I);
+    let i1 = (i0 + 1).min(MAX_I);
+    let t = fx - i0 as f32;
+
+    let base = LUT3D_SECTION_BYTES + lut_idx * LUT1D_BYTES_EACH;
+    let o0 = base + i0 * 2;
+    let o1 = base + i1 * 2;
+    let v0 =
+        u16::from_le_bytes([CAMERA_LUTS_BANK[o0], CAMERA_LUTS_BANK[o0 + 1]]) as f32 * INV_U16_MAX;
+    let v1 =
+        u16::from_le_bytes([CAMERA_LUTS_BANK[o1], CAMERA_LUTS_BANK[o1 + 1]]) as f32 * INV_U16_MAX;
+    (v0 + (v1 - v0) * t).clamp(0.0, 1.0)
 }
 
 /// Official ARRI LogC3 (EI 800) Log -> Scene Linear transfer function.
@@ -544,6 +566,49 @@ impl CubeLut3D {
 
         for ch in 0..3 {
             out[ch] = (w0 * c000[ch] + w1 * t1[ch] + w2 * t2[ch] + w3 * c111[ch]).clamp(0.0, 1.0);
+        }
+        out
+    }
+
+    /// Evaluates RGB through standard 8-corner trilinear interpolation within the 3D lattice.
+    pub fn sample_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let n = (self.size - 1) as f32;
+        let norm = |c: f32, lo: f32, hi: f32| -> f32 {
+            (((c - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0)) * n
+        };
+        let rx = norm(rgb[0], self.domain_min[0], self.domain_max[0]);
+        let gx = norm(rgb[1], self.domain_min[1], self.domain_max[1]);
+        let bx = norm(rgb[2], self.domain_min[2], self.domain_max[2]);
+
+        let r0 = (rx.floor() as usize).min(self.size - 1);
+        let g0 = (gx.floor() as usize).min(self.size - 1);
+        let b0 = (bx.floor() as usize).min(self.size - 1);
+        let r1 = (r0 + 1).min(self.size - 1);
+        let g1 = (g0 + 1).min(self.size - 1);
+        let b1 = (b0 + 1).min(self.size - 1);
+
+        let dr = rx - r0 as f32;
+        let dg = gx - g0 as f32;
+        let db = bx - b0 as f32;
+
+        let c000 = self.sample_grid(r0, g0, b0);
+        let c100 = self.sample_grid(r1, g0, b0);
+        let c010 = self.sample_grid(r0, g1, b0);
+        let c110 = self.sample_grid(r1, g1, b0);
+        let c001 = self.sample_grid(r0, g0, b1);
+        let c101 = self.sample_grid(r1, g0, b1);
+        let c011 = self.sample_grid(r0, g1, b1);
+        let c111 = self.sample_grid(r1, g1, b1);
+
+        let mut out = [0.0_f32; 3];
+        for ch in 0..3 {
+            let c00 = c000[ch] + (c100[ch] - c000[ch]) * dr;
+            let c10 = c010[ch] + (c110[ch] - c010[ch]) * dr;
+            let c01 = c001[ch] + (c101[ch] - c001[ch]) * dr;
+            let c11 = c011[ch] + (c111[ch] - c011[ch]) * dr;
+            let c0 = c00 + (c10 - c00) * dg;
+            let c1 = c01 + (c11 - c01) * dg;
+            out[ch] = (c0 + (c1 - c0) * db).clamp(0.0, 1.0);
         }
         out
     }

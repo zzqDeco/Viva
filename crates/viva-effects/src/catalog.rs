@@ -509,6 +509,14 @@ fn float_param(name: &str, label: &str, min: f64, max: f64, default: f64) -> Eff
     }
 }
 
+fn int_param(name: &str, label: &str, min: i64, max: i64, default: i64) -> EffectParamSpec {
+    EffectParamSpec {
+        name: name.to_string(),
+        label: label.to_string(),
+        kind: EffectParamKind::Int { min, max, default },
+    }
+}
+
 fn bool_param(name: &str, label: &str, default: bool) -> EffectParamSpec {
     EffectParamSpec {
         name: name.to_string(),
@@ -771,6 +779,30 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
 
     // 3. Expression Controls & Bounds Utilities
     if slug.starts_with("control-") || matches!(slug, "adjustment" | "grow-bounds") {
+        let params = match slug {
+            "control-checkbox" => vec![bool_param("checked", "Checkbox", false)],
+            "control-color" => vec![color_param("color", "Color", "#38BDF8")],
+            "control-angle" => vec![float_param("angle", "Angle (deg)", -3600.0, 3600.0, 0.0)],
+            "control-point" => vec![
+                float_param("x", "Point X", -10000.0, 10000.0, 0.0),
+                float_param("y", "Point Y", -10000.0, 10000.0, 0.0),
+            ],
+            "control-point-3d" | "control-3d-point" => vec![
+                float_param("x", "Point X", -10000.0, 10000.0, 0.0),
+                float_param("y", "Point Y", -10000.0, 10000.0, 0.0),
+                float_param("z", "Point Z", -10000.0, 10000.0, 0.0),
+            ],
+            "control-dropdown" => vec![int_param("index", "Menu Index", 1, 64, 1)],
+            "control-layer" => vec![int_param("layer_index", "Layer Index", 1, 64, 1)],
+            "control-slider" => vec![float_param("value", "Slider", -10000.0, 10000.0, 0.0)],
+            _ => vec![float_param(
+                "value",
+                "Control Value",
+                -10000.0,
+                10000.0,
+                0.0,
+            )],
+        };
         return EffectManifest {
             id: id.to_string(),
             name,
@@ -780,13 +812,7 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
             summary: format!(
                 "AE-compatible expression control / working-space bounds node ({slug})"
             ),
-            params: vec![float_param(
-                "value",
-                "Control Value",
-                -10000.0,
-                10000.0,
-                0.0,
-            )],
+            params,
         };
     }
 
@@ -821,6 +847,8 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
             "display-linear",
             "graphics-linear",
             "linear-display",
+            "sdr-legal",
+            "sdr-srgb",
         ];
         let params = match slug {
             "apply-color-lut" => vec![
@@ -1758,6 +1786,7 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
             "cc-composite" => vec![
                 float_param("blend", "Opacity", 0.0, 1.0, 0.5),
                 enum_param("mode", "Composite Original", blend_ops, "screen"),
+                bool_param("rgb_only", "RGB Only", true),
             ],
             "leave-color" => vec![
                 color_param("color", "Color To Leave", "#38BDF8"),
@@ -2168,9 +2197,14 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
                 float_param("frame_step", "Temporal Step (s)", 0.008, 0.5, 0.033),
             ],
             "equalize" => vec![float_param("amount", "Amount", 0.0, 1.0, 1.0)],
-            "shadow-highlight" | "shadow-highlight-temporal" => vec![
+            "shadow-highlight" => vec![
                 float_param("shadow_amount", "Shadow Amount (%)", 0.0, 100.0, 35.0),
                 float_param("highlight_amount", "Highlight Amount (%)", 0.0, 100.0, 25.0),
+            ],
+            "shadow-highlight-temporal" => vec![
+                float_param("shadow_amount", "Shadow Amount (%)", 0.0, 100.0, 35.0),
+                float_param("highlight_amount", "Highlight Amount (%)", 0.0, 100.0, 25.0),
+                float_param("frame_step", "Temporal Step (s)", 0.008, 0.5, 0.033),
             ],
             "color-link" => vec![float_param("opacity", "Blend Opacity", 0.0, 1.0, 0.5)],
             "color-stabilizer" => vec![

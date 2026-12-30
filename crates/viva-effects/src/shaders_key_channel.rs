@@ -102,6 +102,7 @@ pub(crate) fn apply_key_channel_effect(
     frame: &mut RgbaFrame,
     slug: &str,
     p: &BTreeMap<String, Value>,
+    orig_frame: Option<&RgbaFrame>,
 ) -> bool {
     let w = frame.width.max(1);
     let h = frame.height.max(1);
@@ -772,14 +773,36 @@ pub(crate) fn apply_key_channel_effect(
 
         "cc-composite" => {
             let mode = str_param(p, "mode", "screen");
-            let amt = (num(p, "blend", 0.5) as f32).clamp(0.0, 1.0);
-            map_pixels_par(frame, |px| {
-                [
-                    lerp(px[0], blend_channel(px[0], px[0], mode), amt).clamp(0.0, 1.0),
-                    lerp(px[1], blend_channel(px[1], px[1], mode), amt).clamp(0.0, 1.0),
-                    lerp(px[2], blend_channel(px[2], px[2], mode), amt).clamp(0.0, 1.0),
-                    px[3],
-                ]
+            let opacity = (num(p, "opacity", num(p, "blend", 0.5)) as f32).clamp(0.0, 1.0);
+            let rgb_only = bool_param_val(p, "rgb_only", true);
+            let cur = frame.clone();
+            let orig = orig_frame.unwrap_or(&cur);
+            let same_dims = orig.width == cur.width && orig.height == cur.height;
+            let wf = cur.width.max(1) as f32;
+            let hf = cur.height.max(1) as f32;
+            render_xy_par(frame, |x, y| {
+                let cur_px = rgba_u8_to_f(cur.get_pixel(x, y));
+                let orig_px = if same_dims {
+                    rgba_u8_to_f(orig.get_pixel(x, y))
+                } else {
+                    orig.sample_bilinear_uv((x as f32 + 0.5) / wf, (y as f32 + 0.5) / hf)
+                };
+                let blend_ch = |o: f32, c: f32| match mode {
+                    "normal" | "in-front" | "copy" => o,
+                    _ => blend_channel(o, c, mode),
+                };
+                let out_r =
+                    lerp(cur_px[0], blend_ch(orig_px[0], cur_px[0]), opacity).clamp(0.0, 1.0);
+                let out_g =
+                    lerp(cur_px[1], blend_ch(orig_px[1], cur_px[1]), opacity).clamp(0.0, 1.0);
+                let out_b =
+                    lerp(cur_px[2], blend_ch(orig_px[2], cur_px[2]), opacity).clamp(0.0, 1.0);
+                let out_a = if rgb_only {
+                    cur_px[3]
+                } else {
+                    lerp(cur_px[3], blend_ch(orig_px[3], cur_px[3]), opacity).clamp(0.0, 1.0)
+                };
+                rgba_f_to_u8([out_r, out_g, out_b, out_a])
             });
         }
 

@@ -293,11 +293,12 @@ struct BlurUniforms {
     float range_sigma;
     float amount;
     // 0=1D gaussian, 1=1D bilateral, 5=1D box, 6=2D gaussian, 7=2D box,
-    // 8=directional blur, 9=laplacian sharpen, 10=unsharp mask
+    // 8=directional blur, 9=laplacian sharpen, 10=unsharp mask,
+    // 11=hexagonal/polygonal 37-tap bokeh lens blur
     int mode;
 };
 
-inline float4 read_bilinear_blur(texture2d<float, access::read> tex, float2 pos, int w, int h) {
+inline float4 read_bilinear_blur(texture2d<float, access::sample> tex, float2 pos, int w, int h) {
     float2 fl = floor(pos);
     float2 f = pos - fl;
     int2 p0 = int2(fl);
@@ -310,8 +311,47 @@ inline float4 read_bilinear_blur(texture2d<float, access::read> tex, float2 pos,
     return mix(top, bot, f.y);
 }
 
+constant float2 BOKEH_HEX_36[36] = {
+    float2(-0.166667f, -0.288675f),
+    float2( 0.166667f, -0.288675f),
+    float2( 0.333333f,  0.000000f),
+    float2( 0.166667f,  0.288675f),
+    float2(-0.166667f,  0.288675f),
+    float2(-0.333333f,  0.000000f),
+    float2(-0.500000f, -0.288675f),
+    float2( 0.000000f, -0.577350f),
+    float2( 0.500000f, -0.288675f),
+    float2( 0.500000f,  0.288675f),
+    float2( 0.000000f,  0.577350f),
+    float2(-0.500000f,  0.288675f),
+    float2(-0.333333f, -0.577350f),
+    float2( 0.333333f, -0.577350f),
+    float2( 0.666667f,  0.000000f),
+    float2( 0.333333f,  0.577350f),
+    float2(-0.333333f,  0.577350f),
+    float2(-0.666667f,  0.000000f),
+    float2(-0.833333f, -0.288675f),
+    float2(-0.666667f, -0.577350f),
+    float2(-0.166667f, -0.866025f),
+    float2( 0.166667f, -0.866025f),
+    float2( 0.666667f, -0.577350f),
+    float2( 0.833333f, -0.288675f),
+    float2( 0.833333f,  0.288675f),
+    float2( 0.666667f,  0.577350f),
+    float2( 0.166667f,  0.866025f),
+    float2(-0.166667f,  0.866025f),
+    float2(-0.666667f,  0.577350f),
+    float2(-0.833333f,  0.288675f),
+    float2(-0.500000f, -0.866025f),
+    float2( 0.500000f, -0.866025f),
+    float2( 1.000000f,  0.000000f),
+    float2( 0.500000f,  0.866025f),
+    float2(-0.500000f,  0.866025f),
+    float2(-1.000000f,  0.000000f),
+};
+
 kernel void viva_spatial_blur(
-    texture2d<float, access::read> in_tex [[texture(0)]],
+    texture2d<float, access::sample> in_tex [[texture(0)]],
     texture2d<float, access::write> out_tex [[texture(1)]],
     constant BlurUniforms& u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
@@ -321,6 +361,53 @@ kernel void viva_spatial_blur(
     if (int(gid.x) >= w || int(gid.y) >= h) return;
 
     float4 center = in_tex.read(gid);
+
+    if (u.mode == 11) {
+        // Multi-ring hexagonal / Golden-angle 37-tap hardware-sampled bokeh disc
+        // with specular highlight bloom (`camera-lens-blur`).
+        constexpr sampler lin_samp(coord::normalized, address::clamp_to_edge, filter::linear);
+        float rad = clamp(u.radius, 0.5f, 24.0f);
+        float gain = clamp(u.amount, 0.2f, 4.0f);
+        float blades = clamp(round(u.range_sigma), 5.0f, 9.0f);
+        float2 inv_dim = float2(1.0f / float(w), 1.0f / float(h));
+        float2 base_uv = (float2(gid) + 0.5f) * inv_dim;
+        float2 rad_uv = float2(rad) * inv_dim;
+
+        float l0 = dot(center.rgb, LUMA_709);
+        float hi0 = max(l0 - 0.72f, 0.0f);
+        float wt0 = 1.0f + hi0 * hi0 * 6.0f * gain;
+        float4 acc = center * wt0;
+        float wsum = wt0;
+
+        if (abs(blades - 6.0f) < 0.5f) {
+            for (int i = 0; i < 36; ++i) {
+                float4 c = in_tex.sample(lin_samp, base_uv + BOKEH_HEX_36[i] * rad_uv);
+                float l = dot(c.rgb, LUMA_709);
+                float hi = max(l - 0.72f, 0.0f);
+                float wt = 1.0f + hi * hi * 6.0f * gain;
+                acc += c * wt;
+                wsum += wt;
+            }
+        } else {
+            float sector = (2.0f * M_PI_F) / blades;
+            float cos_half = cos(0.5f * sector);
+            for (int i = 1; i <= 36; ++i) {
+                float r_norm = sqrt(float(i) / 36.0f);
+                float theta = float(i) * 2.39996323f;
+                float rel = fmod(theta, sector) - 0.5f * sector;
+                float poly_scale = cos_half / max(cos(rel), 0.35f);
+                float2 off = float2(cos(theta), sin(theta)) * (r_norm * poly_scale);
+                float4 c = in_tex.sample(lin_samp, base_uv + off * rad_uv);
+                float l = dot(c.rgb, LUMA_709);
+                float hi = max(l - 0.72f, 0.0f);
+                float wt = 1.0f + hi * hi * 6.0f * gain;
+                acc += c * wt;
+                wsum += wt;
+            }
+        }
+        out_tex.write(clamp(acc / max(wsum, 1e-5f), 0.0f, 1.0f), gid);
+        return;
+    }
 
     if (u.mode == 9) {
         int2 b = int2(gid);
@@ -1645,6 +1732,24 @@ pub fn build_metal_gpu_pass(
                 range_sigma: threshold,
                 amount,
                 mode: 10,
+            };
+            Some((
+                cached_kernel_source(1),
+                "viva_spatial_blur",
+                u.to_bytes().to_vec(),
+            ))
+        }
+
+        "camera-lens-blur" => {
+            let radius = (num(params, "radius", 6.0) as f32).clamp(0.5, 24.0);
+            let gain = (num(params, "amount", 1.2) as f32).clamp(0.2, 4.0);
+            let blades = (num(params, "blades", 6.0) as f32).clamp(5.0, 9.0).round();
+            let u = SpatialBlurUniforms {
+                direction: [0.0, 0.0],
+                radius,
+                range_sigma: blades,
+                amount: gain,
+                mode: 11,
             };
             Some((
                 cached_kernel_source(1),

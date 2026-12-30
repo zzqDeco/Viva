@@ -572,7 +572,8 @@ where
 // =============================================================================
 
 /// Returns `true` if `effect_id` (either full `builtin.<slug>@1` or bare `<slug>`) consumes
-/// multi-frame temporal neighbors when rendered via `apply_effect_chain_with_temporal`.
+/// multi-frame temporal neighbors when rendered via `apply_effect_chain_with_temporal` or
+/// `apply_effect_chain_with_context`.
 pub fn is_temporal_effect(effect_id: &str) -> bool {
     let slug = effect_id
         .strip_prefix("builtin.")
@@ -591,7 +592,24 @@ pub fn is_temporal_effect(effect_id: &str) -> bool {
             | "auto-contrast-temporal"
             | "auto-color-temporal"
             | "auto-levels-temporal"
+            | "shadow-highlight-temporal"
     )
+}
+
+/// Optional execution context passed into [`apply_effect_chain_with_context`].
+///
+/// Supplies:
+/// - `original_frame`: pre-chain source frame for `builtin.cc-composite@1` (auto-snapshotted
+///   before the chain if `None` and an enabled `cc-composite` is present).
+/// - `audio_pcm_window`: real stereo PCM audio samples (`len >= 64`) for `builtin.audio-spectrum@1`
+///   and `builtin.audio-waveform@1`.
+/// - `sample_frame_at`: multi-frame temporal source sampler `f(tau_sec) -> RgbaFrame` for all
+///   temporal effects (`is_temporal_effect`).
+#[derive(Default)]
+pub struct EffectChainContext<'a> {
+    pub original_frame: Option<&'a RgbaFrame>,
+    pub audio_pcm_window: Option<&'a [[f32; 2]]>,
+    pub sample_frame_at: Option<&'a dyn Fn(f64) -> RgbaFrame>,
 }
 
 /// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec`.
@@ -606,15 +624,22 @@ pub fn apply_effect_chain(
     local_time_sec: f64,
     clip_duration_sec: f64,
 ) {
-    apply_effect_chain_inner(frame, effects, local_time_sec, clip_duration_sec, None);
+    apply_effect_chain_with_context(
+        frame,
+        effects,
+        local_time_sec,
+        clip_duration_sec,
+        &EffectChainContext::default(),
+    );
 }
 
 /// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec`, providing a
 /// multi-frame temporal source sampler `sample_frame_at(tau_sec) -> RgbaFrame` so temporal effects
 /// (`echo`, `wide-time`, `timewarp`, `posterize-time`, `time-difference`, `time-displacement`,
 /// `warp-stabilizer`, `cc-wire-frame-offset`, `auto-contrast-temporal`, `auto-color-temporal`,
-/// `auto-levels-temporal`) sample genuine historical/neighbor frames, while batching consecutive
-/// GPU-accelerated effects inside **one** `MTLCommandBuffer` per contiguous GPU run.
+/// `auto-levels-temporal`, `shadow-highlight-temporal`) sample genuine historical/neighbor frames,
+/// while batching consecutive GPU-accelerated effects inside **one** `MTLCommandBuffer` per
+/// contiguous GPU run.
 pub fn apply_effect_chain_with_temporal<F>(
     frame: &mut RgbaFrame,
     effects: &[EffectInstance],
@@ -624,13 +649,25 @@ pub fn apply_effect_chain_with_temporal<F>(
 ) where
     F: Fn(f64) -> RgbaFrame,
 {
-    apply_effect_chain_inner(
-        frame,
-        effects,
-        local_time_sec,
-        clip_duration_sec,
-        Some(&sample_frame_at),
-    );
+    let ctx = EffectChainContext {
+        sample_frame_at: Some(&sample_frame_at),
+        ..Default::default()
+    };
+    apply_effect_chain_with_context(frame, effects, local_time_sec, clip_duration_sec, &ctx);
+}
+
+/// Applies an entire `EffectInstance` chain on `frame` at clip-local `local_time_sec` with full
+/// [`EffectChainContext`] (pre-chain original frame for `cc-composite`, real stereo audio PCM
+/// window for `audio-spectrum`/`audio-waveform`, and multi-frame temporal source sampling with
+/// automatic upstream prefix chain execution on historical neighbor frames).
+pub fn apply_effect_chain_with_context(
+    frame: &mut RgbaFrame,
+    effects: &[EffectInstance],
+    local_time_sec: f64,
+    clip_duration_sec: f64,
+    ctx: &EffectChainContext<'_>,
+) {
+    apply_effect_chain_inner(frame, effects, local_time_sec, clip_duration_sec, ctx);
 }
 
 fn apply_effect_chain_inner(
@@ -638,7 +675,7 @@ fn apply_effect_chain_inner(
     effects: &[EffectInstance],
     local_time_sec: f64,
     clip_duration_sec: f64,
-    sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
+    ctx: &EffectChainContext<'_>,
 ) {
     if frame.width == 0 || frame.height == 0 {
         return;
@@ -654,6 +691,22 @@ fn apply_effect_chain_inner(
         .saturating_mul(4);
     let gpu_eligible = frame.width >= 16 && frame.height >= 16 && frame.data.len() == expected;
 
+    let has_cc_composite = effects.iter().any(|fx| {
+        fx.enabled
+            && fx
+                .effect_type
+                .strip_prefix("builtin.")
+                .and_then(|s| s.strip_suffix("@1"))
+                .unwrap_or(&fx.effect_type)
+                == "cc-composite"
+    });
+    let auto_orig = if ctx.original_frame.is_none() && has_cc_composite {
+        Some(frame.clone())
+    } else {
+        None
+    };
+    let effective_orig: Option<&RgbaFrame> = ctx.original_frame.or(auto_orig.as_ref());
+
     let mut pending_passes: Vec<(&'static str, &'static str, Vec<u8>)> = Vec::new();
     let mut pending_effects: Vec<&EffectInstance> = Vec::new();
 
@@ -665,12 +718,14 @@ fn apply_effect_chain_inner(
         }
         if !dispatch_metal_gpu_pass_chain(frame, passes) {
             for fx in fx_run.iter() {
-                let _ = dispatch_pixel_effect_cpu_with_temporal(
+                let _ = dispatch_pixel_effect_cpu_with_context(
                     frame,
                     fx,
                     local_time_sec,
                     clip_duration_sec,
-                    sample_frame_at,
+                    effective_orig,
+                    ctx.audio_pcm_window,
+                    ctx.sample_frame_at,
                 );
             }
         }
@@ -678,7 +733,7 @@ fn apply_effect_chain_inner(
         fx_run.clear();
     };
 
-    for fx in effects {
+    for (fx_idx, fx) in effects.iter().enumerate() {
         if !fx.enabled {
             continue;
         }
@@ -708,13 +763,63 @@ fn apply_effect_chain_inner(
             pending_effects.push(fx);
         } else {
             flush_gpu_run(frame, &mut pending_passes, &mut pending_effects);
-            let _ = dispatch_pixel_effect_cpu_with_temporal(
-                frame,
-                fx,
-                local_time_sec,
-                clip_duration_sec,
-                sample_frame_at,
-            );
+            if is_temporal_effect(&fx.effect_type)
+                && let Some(base_sampler) = ctx.sample_frame_at
+                && fx_idx > 0
+                && effects[..fx_idx].iter().any(|prev| {
+                    prev.enabled
+                        && catalog
+                            .get(&prev.effect_type)
+                            .is_some_and(|m| m.stage == EffectStage::MetalPixelPass)
+                })
+            {
+                let prefix_slice = &effects[..fx_idx];
+                let cache: std::cell::RefCell<Vec<(f64, RgbaFrame)>> =
+                    std::cell::RefCell::new(Vec::new());
+                let prefix_sampler = |tau: f64| -> RgbaFrame {
+                    if let Some((_, cached)) = cache
+                        .borrow()
+                        .iter()
+                        .find(|(ct, _)| (*ct - tau).abs() <= 1e-6)
+                    {
+                        return cached.clone();
+                    }
+                    let mut nbr = base_sampler(tau);
+                    let prefix_ctx = EffectChainContext {
+                        original_frame: None,
+                        audio_pcm_window: ctx.audio_pcm_window,
+                        sample_frame_at: Some(base_sampler),
+                    };
+                    apply_effect_chain_inner(
+                        &mut nbr,
+                        prefix_slice,
+                        tau,
+                        clip_duration_sec,
+                        &prefix_ctx,
+                    );
+                    cache.borrow_mut().push((tau, nbr.clone()));
+                    nbr
+                };
+                let _ = dispatch_pixel_effect_cpu_with_context(
+                    frame,
+                    fx,
+                    local_time_sec,
+                    clip_duration_sec,
+                    effective_orig,
+                    ctx.audio_pcm_window,
+                    Some(&prefix_sampler),
+                );
+            } else {
+                let _ = dispatch_pixel_effect_cpu_with_context(
+                    frame,
+                    fx,
+                    local_time_sec,
+                    clip_duration_sec,
+                    effective_orig,
+                    ctx.audio_pcm_window,
+                    ctx.sample_frame_at,
+                );
+            }
         }
     }
 
@@ -757,14 +862,16 @@ pub(crate) fn dispatch_pixel_effect_with_temporal(
     };
 
     try_apply_metal_gpu_effect(frame, slug, p, t, progress)
-        || dispatch_pixel_effect_cpu_with_temporal(frame, fx, t, dur, sample_frame_at)
+        || dispatch_pixel_effect_cpu_with_context(frame, fx, t, dur, None, None, sample_frame_at)
 }
 
-fn dispatch_pixel_effect_cpu_with_temporal(
+fn dispatch_pixel_effect_cpu_with_context(
     frame: &mut RgbaFrame,
     fx: &EffectInstance,
     t: f64,
     dur: f64,
+    orig_frame: Option<&RgbaFrame>,
+    audio_pcm_window: Option<&[[f32; 2]]>,
     sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
 ) -> bool {
     if frame.width == 0 || frame.height == 0 {
@@ -784,8 +891,8 @@ fn dispatch_pixel_effect_cpu_with_temporal(
 
     apply_color_effect_with_temporal(frame, slug, p, t, dur, sample_frame_at)
         || apply_spatial_effect(frame, slug, p, t, progress)
-        || apply_key_channel_effect(frame, slug, p)
-        || apply_stylize_gen_effect(frame, slug, p, t, progress)
+        || apply_key_channel_effect(frame, slug, p, orig_frame)
+        || apply_stylize_gen_effect(frame, slug, p, t, progress, audio_pcm_window)
         || apply_sim_vr_time_effect_with_temporal(frame, slug, p, t, dur, progress, sample_frame_at)
         || apply_single_clip_wipe(frame, slug, p, progress)
 }
@@ -855,7 +962,8 @@ mod tests {
 
     #[test]
     fn test_camera_log_luts_and_3d_cube_tetrahedral() {
-        assert_eq!(CameraLogPreset::all().len(), 18);
+        assert_eq!(CameraLogPreset::all().len(), 20);
+        assert_eq!(CameraLogPreset::ALL.len(), 20);
         let cube = "\
 TITLE \"Test2\"
 LUT_3D_SIZE 2
@@ -873,6 +981,10 @@ LUT_3D_SIZE 2
         assert!((out[0] - 0.25).abs() < 1e-4);
         assert!((out[1] - 0.50).abs() < 1e-4);
         assert!((out[2] - 0.75).abs() < 1e-4);
+        let out_tri = lut.sample_trilinear([0.25, 0.5, 0.75]);
+        assert!((out_tri[0] - 0.25).abs() < 1e-4);
+        assert!((out_tri[1] - 0.50).abs() < 1e-4);
+        assert!((out_tri[2] - 0.75).abs() < 1e-4);
     }
 
     #[test]
@@ -1893,6 +2005,7 @@ LUT_3D_SIZE 2
             ("directional-blur", "viva_spatial_blur"),
             ("sharpen", "viva_spatial_blur"),
             ("unsharp-mask", "viva_spatial_blur"),
+            ("camera-lens-blur", "viva_spatial_blur"),
             // Kernel 2: viva_distort_warp
             ("transform", "viva_distort_warp"),
             ("zoom", "viva_distort_warp"),
@@ -1993,7 +2106,52 @@ LUT_3D_SIZE 2
             "Batched single-MTLCommandBuffer chain must match sequential per-effect output bit-for-bit"
         );
 
-        // 3. Interleaved stack order: [GPU_1, GPU_2, CPU_temporal, GPU_3, GPU_4] -> exactly 2 GPU chain calls
+        // 3. Interleaved stack order:
+        //    (a) [GPU_1, GPU_2, CPU_non_temporal, GPU_3, GPU_4] -> exactly 2 batched GPU chain calls
+        let interleaved_cpu = vec![
+            EffectInstance {
+                id: "c1".to_string(),
+                effect_type: "builtin.brightness-contrast@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("brightness".to_string(), json!(15.0))]),
+            },
+            EffectInstance {
+                id: "c2".to_string(),
+                effect_type: "builtin.sharpen@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(1.2))]),
+            },
+            EffectInstance {
+                id: "c3".to_string(),
+                effect_type: "builtin.curves@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("gamma".to_string(), json!(1.15))]),
+            },
+            EffectInstance {
+                id: "c4".to_string(),
+                effect_type: "builtin.twirl@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("angle".to_string(), json!(45.0))]),
+            },
+            EffectInstance {
+                id: "c5".to_string(),
+                effect_type: "builtin.invert@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(0.5))]),
+            },
+        ];
+        let mut inter_cpu_frame = make_test_frame(32, 32);
+        reset_metal_chain_metrics();
+        apply_effect_chain(&mut inter_cpu_frame, &interleaved_cpu, 0.5, 2.0);
+        let (inter_cpu_calls, last_cpu_passes) = metal_chain_metrics();
+        assert_eq!(
+            inter_cpu_calls, 2,
+            "Interleaved [GPU, GPU, CPU, GPU, GPU] should issue exactly 2 batched GPU chain calls"
+        );
+        assert_eq!(last_cpu_passes, 2);
+
+        //    (b) [GPU_1, GPU_2, CPU_temporal, GPU_3, GPU_4] -> 1 main prefix + 4 batched neighbor
+        //        prefixes (for t ± dt, t ± 2*dt) + 1 main suffix = 6 batched GPU chain calls
         let interleaved = vec![
             EffectInstance {
                 id: "i1".to_string(),
@@ -2029,6 +2187,7 @@ LUT_3D_SIZE 2
         assert!(is_temporal_effect("builtin.auto-contrast-temporal@1"));
         assert!(is_temporal_effect("builtin.auto-color-temporal@1"));
         assert!(is_temporal_effect("builtin.auto-levels-temporal@1"));
+        assert!(is_temporal_effect("builtin.shadow-highlight-temporal@1"));
 
         let mut inter_frame = make_test_frame(32, 32);
         reset_metal_chain_metrics();
@@ -2037,13 +2196,14 @@ LUT_3D_SIZE 2
         });
         let (inter_calls, last_passes) = metal_chain_metrics();
         assert_eq!(
-            inter_calls, 2,
-            "Interleaved [GPU, GPU, CPU, GPU, GPU] should issue exactly 2 batched GPU chain calls"
+            inter_calls, 6,
+            "Interleaved [GPU, GPU, temporal, GPU, GPU] should issue 6 batched GPU calls (1 main prefix + 4 neighbor prefixes + 1 suffix)"
         );
         assert_eq!(last_passes, 2);
 
-        // 4. Temporal auto-exposure flicker smoothing: a bright spike frame at t=0.5 surrounded by
-        //    dark steady neighbor frames produces a distinctly smoothed histogram vs single-frame mode.
+        // 4. Temporal auto-exposure & shadow-highlight flicker smoothing: a bright spike frame at
+        //    t=0.5 surrounded by dark steady neighbor frames produces a distinctly smoothed result
+        //    vs single-frame mode.
         let steady_dark = RgbaFrame::new_solid(32, 32, [45, 55, 65, 255]);
         let mut spike = RgbaFrame::new_solid(32, 32, [190, 195, 200, 255]);
         for y in 0..16 {
@@ -2055,6 +2215,7 @@ LUT_3D_SIZE 2
             "auto-contrast-temporal",
             "auto-levels-temporal",
             "auto-color-temporal",
+            "shadow-highlight-temporal",
         ] {
             let fx = vec![EffectInstance {
                 id: format!("t-{slug}"),
@@ -2068,7 +2229,7 @@ LUT_3D_SIZE 2
             apply_effect_chain_with_temporal(&mut temporal, &fx, 0.5, 1.0, |_| steady_dark.clone());
             assert_ne!(
                 single.data, temporal.data,
-                "{slug} must incorporate temporal neighbor histograms when sampler is provided"
+                "{slug} must incorporate temporal neighbor frames when sampler is provided"
             );
         }
     }
@@ -2476,12 +2637,24 @@ LUT_3D_SIZE 2
             red_log3g10_to_linear,
         };
 
-        let all = CameraLogPreset::all();
-        assert_eq!(all.len(), 18);
+        let all = CameraLogPreset::ALL;
+        assert_eq!(all.len(), 20);
+        assert_eq!(CameraLogPreset::all().len(), 20);
 
-        let mut signatures: Vec<(CameraLogPreset, f32, f32)> = Vec::with_capacity(18);
+        // 5x5x5 RGB probe cube covering neutral ramps + saturated gamut primaries
+        let mut probes = Vec::with_capacity(125);
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    probes.push([r as f32 / 4.0, g as f32 / 4.0, b as f32 / 4.0]);
+                }
+            }
+        }
+
+        let mut signatures: Vec<(CameraLogPreset, Vec<[f32; 3]>)> = Vec::with_capacity(20);
         for &preset in all {
-            // Verify monotonicity across [0.0, 1.0]
+            assert_eq!(CameraLogPreset::parse(preset.id()), Some(preset));
+            // Verify neutral ramp monotonicity across [0.0, 1.0]
             let mut prev = -1.0_f32;
             for step in 0..=20 {
                 let v = step as f32 / 20.0;
@@ -2501,20 +2674,26 @@ LUT_3D_SIZE 2
                 prev = out[0];
             }
 
-            let mid = preset.transform_rgb([0.50, 0.50, 0.50])[0];
-            let hi = preset.transform_rgb([0.85, 0.85, 0.85])[0];
-            signatures.push((preset, mid, hi));
+            let sig: Vec<[f32; 3]> = probes
+                .iter()
+                .map(|&rgb| preset.transform_rgb(rgb))
+                .collect();
+            signatures.push((preset, sig));
         }
 
-        // Every single pair among the 18 CameraLogPreset curves must produce distinct mid-grey / highlight mappings
+        // Every pair among all 20 CameraLogPreset LUTs must be measurably distinct across the RGB cube
         for i in 0..signatures.len() {
             for j in (i + 1)..signatures.len() {
-                let (pi, mid_i, hi_i) = signatures[i];
-                let (pj, mid_j, hi_j) = signatures[j];
-                let diff = (mid_i - mid_j).abs() + (hi_i - hi_j).abs();
+                let (pi, ref si) = signatures[i];
+                let (pj, ref sj) = signatures[j];
+                let max_diff = si
+                    .iter()
+                    .zip(sj.iter())
+                    .flat_map(|(a, b)| [0, 1, 2].map(|c| (a[c] - b[c]).abs()))
+                    .fold(0.0_f32, f32::max);
                 assert!(
-                    diff > 0.005,
-                    "CameraLogPreset {:?} (mid={mid_i:.4}, hi={hi_i:.4}) and {:?} (mid={mid_j:.4}, hi={hi_j:.4}) are too close (diff={diff:.5})",
+                    max_diff > 0.015,
+                    "CameraLogPreset {:?} and {:?} are too close (max_diff={max_diff:.5})",
                     pi,
                     pj
                 );
@@ -2672,5 +2851,648 @@ LUT_3D_SIZE 2
             eq_streamed, eq_single,
             "Streaming AudioDspState biquad EQ must match single-shot bit-for-bit across 128-sample blocks"
         );
+    }
+
+    #[test]
+    fn test_issue47_shadow_highlight_temporal_5tap_smoothing() {
+        assert!(is_temporal_effect("builtin.shadow-highlight-temporal@1"));
+        assert!(is_temporal_effect("shadow-highlight-temporal"));
+
+        // Bright transient flash at t=0.5 surrounded by dark neighbor frames
+        let flash = RgbaFrame::new_solid(32, 32, [200, 195, 190, 255]);
+        let dark_nbr = RgbaFrame::new_solid(32, 32, [28, 30, 32, 255]);
+        let fx = vec![EffectInstance {
+            id: "sh-t".to_string(),
+            effect_type: "builtin.shadow-highlight-temporal@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("shadow_amount".to_string(), json!(80.0)),
+                ("highlight_amount".to_string(), json!(70.0)),
+                ("frame_step".to_string(), json!(1.0 / 30.0)),
+            ]),
+        }];
+
+        // Single-frame mode (no temporal neighbors): local mask is bright (~0.77), so highlights get pulled down
+        let mut single = flash.clone();
+        apply_effect_chain(&mut single, &fx, 0.5, 1.0);
+
+        // 5-tap Gaussian temporal mode: 60% weight comes from dark neighbors, pulling the local
+        // tonal adaptation mask way down so shadow lift dominates over highlight recovery!
+        let mut temporal = flash.clone();
+        apply_effect_chain_with_temporal(&mut temporal, &fx, 0.5, 1.0, |_| dark_nbr.clone());
+
+        let px_single = single.get_pixel(16, 16);
+        let px_temp = temporal.get_pixel(16, 16);
+        assert!(
+            px_temp[0] > px_single[0] + 15,
+            "Temporal 5-tap shadow-highlight must lift bright flash relative to dark-neighbor mask: single={px_single:?}, temporal={px_temp:?}"
+        );
+    }
+
+    #[test]
+    fn test_issue47_effect_chain_context_cc_composite_original_frame() {
+        // 1. Auto-snapshotted pre-chain original frame:
+        //    [invert, cc-composite(mode="difference", opacity=1.0)]
+        //    If cc-composite wrongly blended the inverted frame with itself, difference(inv, inv) == 0.
+        //    With pre-chain original snapshot, difference(orig, inv) == |orig - (1 - orig)| > 0!
+        let orig = RgbaFrame::new_solid(32, 32, [220, 40, 200, 200]);
+        let chain = vec![
+            EffectInstance {
+                id: "inv".to_string(),
+                effect_type: "builtin.invert@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(1.0))]),
+            },
+            EffectInstance {
+                id: "cc".to_string(),
+                effect_type: "builtin.cc-composite@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("mode".to_string(), json!("difference")),
+                    ("blend".to_string(), json!(1.0)),
+                    ("rgb_only".to_string(), json!(true)),
+                ]),
+            },
+        ];
+        let mut auto_frame = orig.clone();
+        apply_effect_chain(&mut auto_frame, &chain, 0.0, 1.0);
+        let px = auto_frame.get_pixel(16, 16);
+        // orig=[220, 40, 200], inv=[35, 215, 55] -> |orig - inv| = [185, 175, 145], alpha kept 200
+        assert!(
+            (px[0] as i32 - 185).abs() <= 2
+                && (px[1] as i32 - 175).abs() <= 2
+                && (px[2] as i32 - 145).abs() <= 2
+                && px[3] == 200,
+            "Auto-snapshotted cc-composite difference mismatch: got {px:?}"
+        );
+
+        // 2. Explicit EffectChainContext::original_frame with rgb_only=false & opacity=1.0
+        let custom_orig = RgbaFrame::new_solid(32, 32, [200, 100, 50, 100]);
+        let mut cur = RgbaFrame::new_solid(32, 32, [50, 150, 200, 240]);
+        let cc_only = vec![EffectInstance {
+            id: "cc2".to_string(),
+            effect_type: "builtin.cc-composite@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("mode".to_string(), json!("difference")),
+                ("opacity".to_string(), json!(1.0)),
+                ("rgb_only".to_string(), json!(false)),
+            ]),
+        }];
+        let ctx = EffectChainContext {
+            original_frame: Some(&custom_orig),
+            ..Default::default()
+        };
+        apply_effect_chain_with_context(&mut cur, &cc_only, 0.0, 1.0, &ctx);
+        let p2 = cur.get_pixel(16, 16);
+        // |200-50|=150, |100-150|=50, |50-200|=150, |100-240|=140
+        assert!(
+            (p2[0] as i32 - 150).abs() <= 2
+                && (p2[1] as i32 - 50).abs() <= 2
+                && (p2[2] as i32 - 150).abs() <= 2
+                && (p2[3] as i32 - 140).abs() <= 2,
+            "Explicit original_frame cc-composite mismatch: got {p2:?}"
+        );
+    }
+
+    #[test]
+    fn test_issue47_real_audio_pcm_spectrum_fft_and_waveform() {
+        let sr = 48_000.0_f32;
+        let low_sine: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                let s = 0.9 * (TAU * 250.0 * (i as f32 / sr)).sin();
+                [s, s]
+            })
+            .collect();
+        let high_sine: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                let s = 0.9 * (TAU * 8000.0 * (i as f32 / sr)).sin();
+                [s, s]
+            })
+            .collect();
+        let silence = vec![[0.0_f32; 2]; 1024];
+
+        // 1. audio-spectrum: Hann-windowed radix-2 FFT separates 250 Hz (left bars) from 8000 Hz (right bars)
+        let fx_spec = vec![EffectInstance {
+            id: "spec".to_string(),
+            effect_type: "builtin.audio-spectrum@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("primary_color".to_string(), json!("#38BDF8")),
+                ("secondary_color".to_string(), json!("#A855F7")),
+                ("intensity".to_string(), json!(1.0)),
+            ]),
+        }];
+        let mut f_low = RgbaFrame::new_solid(96, 48, [0, 0, 0, 255]);
+        let mut f_high = RgbaFrame::new_solid(96, 48, [0, 0, 0, 255]);
+        let mut f_sil = RgbaFrame::new_solid(96, 48, [0, 0, 0, 255]);
+
+        apply_effect_chain_with_context(
+            &mut f_low,
+            &fx_spec,
+            0.0,
+            1.0,
+            &EffectChainContext {
+                audio_pcm_window: Some(&low_sine),
+                ..Default::default()
+            },
+        );
+        apply_effect_chain_with_context(
+            &mut f_high,
+            &fx_spec,
+            0.0,
+            1.0,
+            &EffectChainContext {
+                audio_pcm_window: Some(&high_sine),
+                ..Default::default()
+            },
+        );
+        apply_effect_chain_with_context(
+            &mut f_sil,
+            &fx_spec,
+            0.0,
+            1.0,
+            &EffectChainContext {
+                audio_pcm_window: Some(&silence),
+                ..Default::default()
+            },
+        );
+
+        let half_energy = |f: &RgbaFrame, x0: u32, x1: u32| -> u64 {
+            let mut sum = 0u64;
+            for y in 0..f.height {
+                for x in x0..x1 {
+                    let p = f.get_pixel(x, y);
+                    sum += p[0] as u64 + p[1] as u64 + p[2] as u64;
+                }
+            }
+            sum
+        };
+        let low_left = half_energy(&f_low, 0, 48);
+        let low_right = half_energy(&f_low, 48, 96);
+        let high_left = half_energy(&f_high, 0, 48);
+        let high_right = half_energy(&f_high, 48, 96);
+        let sil_total = half_energy(&f_sil, 0, 96);
+
+        assert!(
+            low_left > low_right * 4 && low_left > 10_000,
+            "250 Hz FFT spectrum must concentrate energy in low-frequency left bars: left={low_left}, right={low_right}"
+        );
+        assert!(
+            high_right > high_left * 4 && high_right > 10_000,
+            "8000 Hz FFT spectrum must concentrate energy in high-frequency right bars: left={high_left}, right={high_right}"
+        );
+        assert_eq!(
+            sil_total, 0,
+            "Silent PCM window must render zero spectrum bar energy, got {sil_total}"
+        );
+
+        // 2. audio-waveform: +0.8 DC PCM traces above center, -0.8 DC traces below center, silence at center
+        let fx_wave = vec![EffectInstance {
+            id: "wave".to_string(),
+            effect_type: "builtin.audio-waveform@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("primary_color".to_string(), json!("#22D3EE")),
+                ("intensity".to_string(), json!(1.2)),
+            ]),
+        }];
+        let dc_pos = vec![[0.8_f32, 0.8_f32]; 128];
+        let dc_neg = vec![[-0.8_f32, -0.8_f32]; 128];
+        let mut w_pos = RgbaFrame::new_solid(64, 64, [0, 0, 0, 255]);
+        let mut w_neg = RgbaFrame::new_solid(64, 64, [0, 0, 0, 255]);
+        let mut w_sil = RgbaFrame::new_solid(64, 64, [0, 0, 0, 255]);
+
+        apply_effect_chain_with_context(
+            &mut w_pos,
+            &fx_wave,
+            0.0,
+            1.0,
+            &EffectChainContext {
+                audio_pcm_window: Some(&dc_pos),
+                ..Default::default()
+            },
+        );
+        apply_effect_chain_with_context(
+            &mut w_neg,
+            &fx_wave,
+            0.0,
+            1.0,
+            &EffectChainContext {
+                audio_pcm_window: Some(&dc_neg),
+                ..Default::default()
+            },
+        );
+        apply_effect_chain_with_context(
+            &mut w_sil,
+            &fx_wave,
+            0.0,
+            1.0,
+            &EffectChainContext {
+                audio_pcm_window: Some(&silence),
+                ..Default::default()
+            },
+        );
+
+        let peak_row = |f: &RgbaFrame| -> u32 {
+            (0..f.height)
+                .max_by_key(|&y| {
+                    let p = f.get_pixel(32, y);
+                    p[0] as u32 + p[1] as u32 + p[2] as u32
+                })
+                .unwrap()
+        };
+        let row_pos = peak_row(&w_pos);
+        let row_sil = peak_row(&w_sil);
+        let row_neg = peak_row(&w_neg);
+        assert!(
+            row_pos < 20 && (30..=34).contains(&row_sil) && row_neg > 44,
+            "Waveform peak rows must reflect real PCM sign & amplitude: pos={row_pos}, sil={row_sil}, neg={row_neg}"
+        );
+    }
+
+    #[test]
+    fn test_issue47_upstream_prefix_chain_on_historical_temporal_frames() {
+        // Clip color varies cleanly over time: raw(tau) = [20 + 200*tau, 40, 220 - 180*tau, 255]
+        let raw_clip = |tau: f64| -> RgbaFrame {
+            let u = tau.clamp(0.0, 1.0) as f32;
+            RgbaFrame::new_solid(
+                32,
+                32,
+                [
+                    (20.0 + 200.0 * u).round() as u8,
+                    40,
+                    (220.0 - 180.0 * u).round() as u8,
+                    255,
+                ],
+            )
+        };
+
+        // Chain: [invert, posterize-time(fps=2.0)] evaluated at t=0.40 (quantizes to tau=0.0 != 0.40!)
+        let chain = vec![
+            EffectInstance {
+                id: "inv".to_string(),
+                effect_type: "builtin.invert@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("amount".to_string(), json!(1.0))]),
+            },
+            EffectInstance {
+                id: "pt".to_string(),
+                effect_type: "builtin.posterize-time@1".to_string(),
+                enabled: true,
+                params: BTreeMap::from([("fps".to_string(), json!(2.0))]),
+            },
+        ];
+
+        let mut frame = raw_clip(0.40);
+        apply_effect_chain_with_temporal(&mut frame, &chain, 0.40, 1.0, raw_clip);
+
+        // Expected: raw(0.0) = [20, 40, 220, 255] -> inverted = [235, 215, 35, 255]!
+        // Without upstream prefix execution on historical frames, posterize-time would have
+        // returned un-inverted [20, 40, 220, 255].
+        let px = frame.get_pixel(16, 16);
+        assert!(
+            (px[0] as i32 - 235).abs() <= 2
+                && (px[1] as i32 - 215).abs() <= 2
+                && (px[2] as i32 - 35).abs() <= 2,
+            "Historical posterize-time frame must run upstream prefix `invert`: got {px:?}"
+        );
+    }
+
+    #[test]
+    fn test_issue47_cube_lut_trilinear_vs_tetrahedral_and_control_schemas() {
+        // Non-linear 2x2x2 cube where tetrahedral & trilinear differ strictly at interior points
+        let cube = "\
+TITLE \"NonlinearTest\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+1.0 0.0 0.0
+1.0 1.0 0.0
+0.0 0.2 0.0
+0.0 0.0 1.0
+0.8 0.0 0.9
+0.8 0.7 0.8
+1.0 1.0 1.0
+";
+        let lut = CubeLut3D::parse_cube(cube).expect("parse nonlinear cube");
+        let pt = [0.5_f32, 0.5_f32, 0.0_f32];
+        let tri = lut.sample_trilinear(pt);
+        let tet = lut.sample_tetrahedral(pt);
+        // Closed-form 8-corner trilinear for red channel at (0.5, 0.5, 0.0):
+        // z=0: c00 = 0.5*(0+1)=0.5, c10 = 0.5*(1+0)=0.5 -> out_r = 0.5
+        // Tetrahedral (dr==dg>=db) uses c000(0.0) & c110(0.0) -> out_r = 0.0!
+        assert!(
+            (tri[0] - 0.5).abs() < 1e-4,
+            "Expected exact trilinear R=0.5, got {}",
+            tri[0]
+        );
+        assert!(
+            (tri[0] - tet[0]).abs() > 0.45,
+            "Trilinear ({tri:?}) and tetrahedral ({tet:?}) must diverge on non-linear cube"
+        );
+
+        // Verify apply-color-lut honors `"interpolation": "trilinear" | "tetrahedral"`
+        let base = RgbaFrame::new_solid(16, 16, [128, 128, 0, 255]); // ~(0.5, 0.5, 0.0)
+        let mut f_tri = base.clone();
+        let mut f_tet = base.clone();
+        let fx_tri = EffectInstance {
+            id: "lut-tri".to_string(),
+            effect_type: "builtin.apply-color-lut@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("cube".to_string(), json!(cube)),
+                ("interpolation".to_string(), json!("trilinear")),
+                ("intensity".to_string(), json!(1.0)),
+            ]),
+        };
+        let fx_tet = EffectInstance {
+            id: "lut-tet".to_string(),
+            effect_type: "builtin.apply-color-lut@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("cube".to_string(), json!(cube)),
+                ("interpolation".to_string(), json!("tetrahedral")),
+                ("intensity".to_string(), json!(1.0)),
+            ]),
+        };
+        apply_effect_chain(&mut f_tri, &[fx_tri], 0.0, 1.0);
+        apply_effect_chain(&mut f_tet, &[fx_tet], 0.0, 1.0);
+        assert_ne!(
+            f_tri.get_pixel(8, 8),
+            f_tet.get_pixel(8, 8),
+            "apply-color-lut must honor trilinear vs tetrahedral interpolation"
+        );
+
+        // Verify typed schemas on all `control-*` manifests in catalog
+        let cat = global_catalog();
+        assert!(matches!(
+            cat.get("builtin.control-checkbox@1").unwrap().params[0].kind,
+            EffectParamKind::Bool { .. }
+        ));
+        assert!(matches!(
+            cat.get("builtin.control-color@1").unwrap().params[0].kind,
+            EffectParamKind::ColorHex { .. }
+        ));
+        assert!(matches!(
+            cat.get("builtin.control-angle@1").unwrap().params[0].kind,
+            EffectParamKind::Float { min, max, .. } if (min - (-3600.0)).abs() < 1e-6 && (max - 3600.0).abs() < 1e-6
+        ));
+        let pt_params = &cat.get("builtin.control-point@1").unwrap().params;
+        assert_eq!(pt_params.len(), 2);
+        assert_eq!(pt_params[0].name, "x");
+        assert_eq!(pt_params[1].name, "y");
+        assert!(matches!(pt_params[0].kind, EffectParamKind::Float { .. }));
+        assert!(matches!(pt_params[1].kind, EffectParamKind::Float { .. }));
+
+        let pt3_params = &cat.get("builtin.control-point-3d@1").unwrap().params;
+        assert_eq!(pt3_params.len(), 3);
+        assert_eq!(pt3_params[0].name, "x");
+        assert_eq!(pt3_params[1].name, "y");
+        assert_eq!(pt3_params[2].name, "z");
+        assert!(
+            pt3_params
+                .iter()
+                .all(|s| matches!(s.kind, EffectParamKind::Float { .. }))
+        );
+
+        for id in ["builtin.control-dropdown@1", "builtin.control-layer@1"] {
+            assert!(matches!(
+                cat.get(id).unwrap().params[0].kind,
+                EffectParamKind::Int {
+                    min: 1,
+                    max: 64,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn test_metal_gpu_camera_lens_blur_bokeh_and_1080p_realtime_perf() {
+        use crate::metal_kernels::{
+            build_metal_gpu_passes_for_effect, metal_chain_metrics, reset_metal_chain_metrics,
+        };
+        use std::time::Instant;
+
+        // 1. Verify camera-lens-blur builds a Metal GPU pass on `viva_spatial_blur`
+        let params = BTreeMap::from([
+            ("radius".to_string(), json!(8.0)),
+            ("amount".to_string(), json!(2.0)),
+            ("blades".to_string(), json!(6.0)),
+        ]);
+        let passes =
+            build_metal_gpu_passes_for_effect("camera-lens-blur", &params, 64, 64, 0.0, 0.0)
+                .expect("camera-lens-blur must route through Metal GPU");
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].1, "viva_spatial_blur");
+
+        // 2. Verify specular point-light bokeh disc bloom on GPU
+        let mut dot = RgbaFrame::new_solid(64, 64, [15, 15, 20, 255]);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                dot.set_pixel((32 + dx) as u32, (32 + dy) as u32, [255, 250, 240, 255]);
+            }
+        }
+        let fx = vec![EffectInstance {
+            id: "bokeh".to_string(),
+            effect_type: "builtin.camera-lens-blur@1".to_string(),
+            enabled: true,
+            params: params.clone(),
+        }];
+        reset_metal_chain_metrics();
+        apply_effect_chain(&mut dot, &fx, 0.0, 1.0);
+        let (dispatches, pass_cnt) = metal_chain_metrics();
+        assert_eq!(dispatches, 1);
+        assert_eq!(pass_cnt, 1);
+        // Pixels at radius 5 from center should receive bokeh highlight energy; corners remain dark
+        assert!(
+            dot.get_pixel(37, 32)[0] > 40,
+            "Bokeh disc must bloom bright specular highlight outward, got {:?}",
+            dot.get_pixel(37, 32)
+        );
+        assert!(
+            dot.get_pixel(2, 2)[0] < 25,
+            "Far corner must remain dark, got {:?}",
+            dot.get_pixel(2, 2)
+        );
+
+        // Also verify polygonal blade count (5 vs 6 vs 8) changes aperture shape cleanly
+        let mut dot_5 = RgbaFrame::new_solid(64, 64, [15, 15, 20, 255]);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                dot_5.set_pixel((32 + dx) as u32, (32 + dy) as u32, [255, 250, 240, 255]);
+            }
+        }
+        let fx_5 = vec![EffectInstance {
+            id: "bokeh-5".to_string(),
+            effect_type: "builtin.camera-lens-blur@1".to_string(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("radius".to_string(), json!(8.0)),
+                ("amount".to_string(), json!(2.0)),
+                ("blades".to_string(), json!(5.0)),
+            ]),
+        }];
+        apply_effect_chain(&mut dot_5, &fx_5, 0.0, 1.0);
+        assert_ne!(
+            dot.data, dot_5.data,
+            "5-blade and 6-blade GPU bokeh apertures must produce distinct bokeh shapes"
+        );
+
+        // 3. Benchmark 1080p (1920x1080) end-to-end GPU execution time (1 warmup + 5 timed runs)
+        let mut hd = RgbaFrame::new_solid(1920, 1080, [48, 64, 96, 255]);
+        for y in 400..440 {
+            for x in 900..940 {
+                hd.set_pixel(x, y, [255, 245, 220, 255]);
+            }
+        }
+        // Warmup pipeline compilation & texture allocator
+        let mut warm = hd.clone();
+        apply_effect_chain(&mut warm, &fx, 0.0, 1.0);
+
+        let iters = 5usize;
+        let mut min_ms = f64::INFINITY;
+        let mut sum_ms = 0.0_f64;
+        for _ in 0..iters {
+            let t1 = Instant::now();
+            apply_effect_chain(&mut hd, &fx, 0.0, 1.0);
+            let ms = t1.elapsed().as_secs_f64() * 1000.0;
+            min_ms = min_ms.min(ms);
+            sum_ms += ms;
+        }
+        let avg_ms = sum_ms / iters as f64;
+        eprintln!(
+            "[bench] Metal GPU 1080p camera-lens-blur: best={min_ms:.2} ms/frame ({:.1} fps), avg={avg_ms:.2} ms/frame ({:.1} fps)",
+            1000.0 / min_ms.max(1e-3),
+            1000.0 / avg_ms.max(1e-3)
+        );
+        assert!(
+            min_ms < 14.0,
+            "1080p Metal GPU camera-lens-blur must run in < 14 ms/frame (> 70 fps), got best={min_ms:.2} ms (avg={avg_ms:.2} ms)"
+        );
+    }
+
+    #[test]
+    fn test_all_20_camera_log_presets_exact_flova_cube_parity() {
+        use std::path::Path;
+        use std::process::Command;
+
+        // 1. Verify all 20 variants exist, round-trip, and are exposed in `apply-color-lut` catalog
+        assert_eq!(CameraLogPreset::ALL.len(), 20);
+        let lut_manifest = global_catalog()
+            .get("builtin.apply-color-lut@1")
+            .expect("apply-color-lut manifest");
+        let preset_spec = lut_manifest
+            .params
+            .iter()
+            .find(|p| p.name == "preset")
+            .expect("preset param");
+        if let EffectParamKind::Enum { options, .. } = &preset_spec.kind {
+            assert_eq!(options.len(), 20);
+            assert!(options.iter().any(|s| s == "sdr-legal"));
+            assert!(options.iter().any(|s| s == "sdr-srgb"));
+            for &preset in CameraLogPreset::ALL {
+                assert!(
+                    options.iter().any(|s| s == preset.id()),
+                    "Catalog missing CameraLogPreset '{}'",
+                    preset.id()
+                );
+            }
+        } else {
+            panic!("preset param must be Enum");
+        }
+
+        // 2. When Flova `.cube(.gz)` directory is installed locally, verify Mean |ΔRGB| < 1.0 / 255
+        //    for ALL 20 presets against the exact Flova reference `.cube` files!
+        let flova_dir =
+            Path::new("/Applications/Flova.app/Contents/Resources/resources/camera-log");
+        if !flova_dir.is_dir() {
+            return;
+        }
+
+        // 11x11x11 = 1331 probe RGB triples (non-aligned with 17^3 knots, testing true interpolation accuracy)
+        let mut grid11 = Vec::with_capacity(11 * 11 * 11);
+        for r in 0..11 {
+            for g in 0..11 {
+                for b in 0..11 {
+                    grid11.push([r as f32 / 10.0, g as f32 / 10.0, b as f32 / 10.0]);
+                }
+            }
+        }
+
+        for &preset in CameraLogPreset::ALL {
+            let id = preset.id();
+            let gz_path = flova_dir.join(format!("{id}.cube.gz"));
+            let plain_path = flova_dir.join(format!("{id}.cube"));
+
+            let cube_text = if gz_path.is_file() {
+                let out = Command::new("gzip")
+                    .arg("-dc")
+                    .arg(&gz_path)
+                    .output()
+                    .unwrap_or_else(|e| panic!("gzip -dc failed for {id}: {e}"));
+                assert!(out.status.success(), "gzip -dc failed for {id}");
+                String::from_utf8(out.stdout).expect("valid utf8 cube")
+            } else {
+                std::fs::read_to_string(&plain_path)
+                    .unwrap_or_else(|e| panic!("failed reading {}: {e}", plain_path.display()))
+            };
+
+            let mean_err_255 = if cube_text.contains("LUT_3D_SIZE") {
+                let ref_lut = CubeLut3D::parse_cube(&cube_text)
+                    .unwrap_or_else(|e| panic!("parse_cube failed for {id}: {e}"));
+                let mut sum_err = 0.0_f64;
+                let mut count = 0usize;
+                for &rgb in &grid11 {
+                    let expected = ref_lut.sample_tetrahedral(rgb);
+                    let actual = preset.transform_rgb(rgb);
+                    for c in 0..3 {
+                        sum_err += ((expected[c] - actual[c]).abs() * 255.0) as f64;
+                        count += 1;
+                    }
+                }
+                sum_err / count as f64
+            } else {
+                // Parse 1D LUT (16384 entries)
+                let mut table_1d: Vec<f32> = Vec::with_capacity(16_384);
+                for raw in cube_text.lines() {
+                    let line = raw.trim();
+                    if line.is_empty()
+                        || line.starts_with('#')
+                        || line.starts_with("TITLE")
+                        || line.starts_with("LUT_")
+                        || line.starts_with("DOMAIN_")
+                    {
+                        continue;
+                    }
+                    if let Some(first) = line.split_whitespace().next()
+                        && let Ok(v) = first.parse::<f32>()
+                    {
+                        table_1d.push(v);
+                    }
+                }
+                assert_eq!(table_1d.len(), 16_384, "Expected 16384 1D entries for {id}");
+                let max_i = table_1d.len() - 1;
+                let mut sum_err = 0.0_f64;
+                let samples = 2001usize;
+                for i in 0..samples {
+                    let x = i as f32 / (samples - 1) as f32;
+                    let fx = x * max_i as f32;
+                    let i0 = (fx.floor() as usize).min(max_i);
+                    let i1 = (i0 + 1).min(max_i);
+                    let frac = fx - i0 as f32;
+                    let expected = table_1d[i0] + (table_1d[i1] - table_1d[i0]) * frac;
+                    let actual = preset.transform_rgb([x, x, x])[0];
+                    sum_err += ((expected - actual).abs() * 255.0) as f64;
+                }
+                sum_err / samples as f64
+            };
+
+            eprintln!("[LUT parity] {id:20}: Mean |ΔRGB| = {mean_err_255:.4} / 255");
+            assert!(
+                mean_err_255 < 1.0,
+                "CameraLogPreset '{id}' exceeded 1.0/255 parity budget: Mean |ΔRGB| = {mean_err_255:.4} / 255"
+            );
+        }
     }
 }
