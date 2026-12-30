@@ -1,6 +1,65 @@
 _version: 2
 
 components:
-  placeholder:
-    en: "Components"
-    zh-CN: "组件"
+  button:
+    loading:
+      en: "Loading…"
+      zh-CN: "加载中…"
+  icon_button:
+    remove:
+      en: "Remove"
+      zh-CN: "移除"
+    close:
+      en: "Close"
+      zh-CN: "关闭"
+    expand:
+      en: "Expand"
+      zh-CN: "展开"
+    collapse:
+      en: "Collapse"
+      zh-CN: "折叠"
+  empty:
+    default_title:
+      en: "Nothing here yet"
+      zh-CN: "暂无内容"
+    default_description:
+      en: "Items will appear here once available."
+      zh-CN: "有可用内容时会显示在这里。"
+  error:
+    default_title:
+      en: "Something went wrong"
+      zh-CN: "出错了"
+    retry:
+      en: "Retry"
+      zh-CN: "重试"
+  progress:
+    cancel:
+      en: "Cancel"
+      zh-CN: "取消"
+    working:
+      en: "Working…"
+      zh-CN: "处理中…"
+    percent:
+      en: "%{value}%"
+      zh-CN: "%{value}%"
+  toast:
+    info_title:
+      en: "Info"
+      zh-CN: "提示"
+    success_title:
+      en: "Done"
+      zh-CN: "已完成"
+    warning_title:
+      en: "Warning"
+      zh-CN: "注意"
+    error_title:
+      en: "Error"
+      zh-CN: "错误"
+  context_chip:
+    remove_label:
+      en: "Remove %{label}"
+      zh-CN: "移除 %{label}"
+  segmented:
+    group_label:
+      en: "View mode"
+      zh-CN: "视图切换"
