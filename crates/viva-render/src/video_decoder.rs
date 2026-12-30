@@ -295,10 +295,48 @@ impl VideoFrameDecoder {
             return Ok(hit);
         }
 
-        let frame = decode_frame_ffmpeg_with_eof_retry(path, clamped_t, width, height)?;
+        let frame = decode_frame_avfoundation_or_ffmpeg(path, clamped_t, width, height)?;
         self.cache.lock().insert(key, frame.clone());
         Ok(frame)
     }
+}
+
+fn decode_frame_avfoundation_or_ffmpeg(
+    path: &Path,
+    source_time_sec: f64,
+    width: u32,
+    height: u32,
+) -> Result<RgbaFrame> {
+    let is_native_qt = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v"))
+        .unwrap_or(false);
+
+    if is_native_qt
+        && let Ok(decoded) =
+            viva_apple_sys::decode_video_frame_rgba(path, source_time_sec, width, height)
+    {
+        if decoded.width == width && decoded.height == height {
+            return Ok(RgbaFrame {
+                width,
+                height,
+                data: decoded.rgba,
+            });
+        }
+        if let Some(buf) = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba) {
+            let resized = image::DynamicImage::ImageRgba8(buf)
+                .resize_exact(width, height, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            return Ok(RgbaFrame {
+                width,
+                height,
+                data: resized.into_raw(),
+            });
+        }
+    }
+
+    decode_frame_ffmpeg_with_eof_retry(path, source_time_sec, width, height)
 }
 
 fn decode_frame_ffmpeg_with_eof_retry(

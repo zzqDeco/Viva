@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use viva_apple_sys::{
-    FoundationModelReply, VisionFaceObservation, foundation_model_respond, vision_detect_faces,
-    vision_image_feature_print, vision_recognize_text,
+    FoundationModelReply, VisionFaceObservation, foundation_model_respond, metalfx_upscale_rgba,
+    vision_detect_faces, vision_image_feature_print, vision_recognize_text,
 };
 
 static TEMP_CROP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -97,51 +97,65 @@ pub fn upscale_image_x4(src: &RgbaImage, model_id: &str) -> Result<RgbaImage> {
     let out_w_u = out_w as usize;
     let out_h_u = out_h as usize;
 
-    let h_table = build_catmull_rom_table(in_w_u, out_w_u);
-    let v_table = build_catmull_rom_table(in_h_u, out_h_u);
-
-    // Pass 1: Horizontal Catmull-Rom resampling (in_w × in_h -> out_w × in_h)
-    let raw = src.as_raw();
-    let mut horiz = vec![[0.0_f32; 4]; out_w_u * in_h_u];
-    for y in 0..in_h_u {
-        let row_src = y * in_w_u * 4;
-        let row_dst = y * out_w_u;
-        for (x, tap) in h_table.iter().enumerate() {
-            let mut acc = [0.0_f32; 4];
-            for k in 0..4 {
-                let p_off = row_src + tap.indices[k] * 4;
-                let w = tap.weights[k];
-                acc[0] += f32::from(raw[p_off]) * w;
-                acc[1] += f32::from(raw[p_off + 1]) * w;
-                acc[2] += f32::from(raw[p_off + 2]) * w;
-                acc[3] += f32::from(raw[p_off + 3]) * w;
-            }
-            horiz[row_dst + x] = acc;
-        }
-    }
-
-    // Pass 2: Vertical Catmull-Rom resampling (out_w × in_h -> out_w × out_h)
     let mut bicubic = vec![[0.0_f32; 4]; out_w_u * out_h_u];
     let mut luma = vec![0.0_f32; out_w_u * out_h_u];
-    for (y, tap) in v_table.iter().enumerate() {
-        let dst_row = y * out_w_u;
-        let r0 = tap.indices[0] * out_w_u;
-        let r1 = tap.indices[1] * out_w_u;
-        let r2 = tap.indices[2] * out_w_u;
-        let r3 = tap.indices[3] * out_w_u;
-        let [w0, w1, w2, w3] = tap.weights;
-        for x in 0..out_w_u {
-            let p0 = horiz[r0 + x];
-            let p1 = horiz[r1 + x];
-            let p2 = horiz[r2 + x];
-            let p3 = horiz[r3 + x];
-            let r = (p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3).clamp(0.0, 255.0);
-            let g = (p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3).clamp(0.0, 255.0);
-            let b = (p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3).clamp(0.0, 255.0);
-            let a = (p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3).clamp(0.0, 255.0);
-            let idx = dst_row + x;
+
+    // Prefer Apple Silicon GPU MetalFX Spatial Scaler (`MTLFXSpatialScaler` / `CILanczosScaleTransform`),
+    // falling back to separable CPU Catmull-Rom only if GPU context is unavailable.
+    if let Ok(gpu_rgba) = metalfx_upscale_rgba(src.as_raw(), in_w, in_h, out_w, out_h)
+        && gpu_rgba.len() == out_w_u * out_h_u * 4
+    {
+        for (idx, px) in gpu_rgba.as_chunks::<4>().0.iter().enumerate() {
+            let r = f32::from(px[0]);
+            let g = f32::from(px[1]);
+            let b = f32::from(px[2]);
+            let a = f32::from(px[3]);
             bicubic[idx] = [r, g, b, a];
             luma[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+    } else {
+        let h_table = build_catmull_rom_table(in_w_u, out_w_u);
+        let v_table = build_catmull_rom_table(in_h_u, out_h_u);
+
+        let raw = src.as_raw();
+        let mut horiz = vec![[0.0_f32; 4]; out_w_u * in_h_u];
+        for y in 0..in_h_u {
+            let row_src = y * in_w_u * 4;
+            let row_dst = y * out_w_u;
+            for (x, tap) in h_table.iter().enumerate() {
+                let mut acc = [0.0_f32; 4];
+                for k in 0..4 {
+                    let p_off = row_src + tap.indices[k] * 4;
+                    let w = tap.weights[k];
+                    acc[0] += f32::from(raw[p_off]) * w;
+                    acc[1] += f32::from(raw[p_off + 1]) * w;
+                    acc[2] += f32::from(raw[p_off + 2]) * w;
+                    acc[3] += f32::from(raw[p_off + 3]) * w;
+                }
+                horiz[row_dst + x] = acc;
+            }
+        }
+
+        for (y, tap) in v_table.iter().enumerate() {
+            let dst_row = y * out_w_u;
+            let r0 = tap.indices[0] * out_w_u;
+            let r1 = tap.indices[1] * out_w_u;
+            let r2 = tap.indices[2] * out_w_u;
+            let r3 = tap.indices[3] * out_w_u;
+            let [w0, w1, w2, w3] = tap.weights;
+            for x in 0..out_w_u {
+                let p0 = horiz[r0 + x];
+                let p1 = horiz[r1 + x];
+                let p2 = horiz[r2 + x];
+                let p3 = horiz[r3 + x];
+                let r = (p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3).clamp(0.0, 255.0);
+                let g = (p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3).clamp(0.0, 255.0);
+                let b = (p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3).clamp(0.0, 255.0);
+                let a = (p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3).clamp(0.0, 255.0);
+                let idx = dst_row + x;
+                bicubic[idx] = [r, g, b, a];
+                luma[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
         }
     }
 

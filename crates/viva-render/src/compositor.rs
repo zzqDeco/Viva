@@ -114,6 +114,8 @@ impl RouteCCompositor {
                     to_clip.duration,
                 );
                 let prog = ((time_sec - tr.start) / tr.duration.max(1e-4)).clamp(0.0, 1.0);
+                apply_canvas_overrides_to_layer(from_clip, &mut fa);
+                apply_canvas_overrides_to_layer(to_clip, &mut fb);
                 let blended = apply_transition(&fa, &fb, tr, prog);
                 alpha_over(&mut canvas, &blended);
                 continue;
@@ -131,6 +133,7 @@ impl RouteCCompositor {
                 if !clip.effects.is_empty() {
                     apply_effect_chain(&mut layer, &clip.effects, local_t, clip.duration);
                 }
+                apply_canvas_overrides_to_layer(clip, &mut layer);
                 alpha_over(&mut canvas, &layer);
             }
         }
@@ -495,4 +498,57 @@ pub fn save_frame_png(frame: &RgbaFrame, output_path: &Path) -> Result<()> {
         image::ColorType::Rgba8,
     )?;
     Ok(())
+}
+
+/// Applies ADR-042 `data-fc-overrides` (whole-clip horizontal/vertical mirror, inset crop, opacity).
+fn apply_canvas_overrides_to_layer(clip: &Clip, layer: &mut RgbaFrame) {
+    let Ok(Some(ov)) = viva_timeline::parse_clip_overrides(clip) else {
+        return;
+    };
+    let w = layer.width;
+    let h = layer.height;
+
+    if ov.scale_x.is_some_and(|sx| sx < 0.0) {
+        for y in 0..h {
+            for x in 0..(w / 2) {
+                let left = layer.get_pixel(x, y);
+                let right = layer.get_pixel(w - 1 - x, y);
+                layer.set_pixel(x, y, right);
+                layer.set_pixel(w - 1 - x, y, left);
+            }
+        }
+    }
+    if ov.scale_y.is_some_and(|sy| sy < 0.0) {
+        for y in 0..(h / 2) {
+            for x in 0..w {
+                let top = layer.get_pixel(x, y);
+                let bot = layer.get_pixel(x, h - 1 - y);
+                layer.set_pixel(x, y, bot);
+                layer.set_pixel(x, h - 1 - y, top);
+            }
+        }
+    }
+    if let Some(crop) = ov.crop {
+        let x_min = ((crop.left.clamp(0.0, 99.0) / 100.0) * w as f64).round() as u32;
+        let x_max =
+            w.saturating_sub(((crop.right.clamp(0.0, 99.0) / 100.0) * w as f64).round() as u32);
+        let y_min = ((crop.top.clamp(0.0, 99.0) / 100.0) * h as f64).round() as u32;
+        let y_max =
+            h.saturating_sub(((crop.bottom.clamp(0.0, 99.0) / 100.0) * h as f64).round() as u32);
+        for y in 0..h {
+            for x in 0..w {
+                if x < x_min || x >= x_max || y < y_min || y >= y_max {
+                    layer.set_pixel(x, y, [0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+    if let Some(op) = ov.opacity {
+        let factor = op.clamp(0.0, 1.0) as f32;
+        if factor < 0.999 {
+            for px in layer.data.as_chunks_mut::<4>().0 {
+                px[3] = (px[3] as f32 * factor).round() as u8;
+            }
+        }
+    }
 }
