@@ -15,6 +15,7 @@ use viva_apple_sys::{CoreAiAssetInspection, inspect_and_specialize_coreai_asset}
 
 const CACHE_FILENAME: &str = "specialization_cache.json";
 const DIGEST_FILENAME: &str = "sha256.txt";
+const EXTERNAL_CACHE_DIR: &str = "_external";
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 const MAX_BUNDLE_DIR_DEPTH: usize = 64;
 
@@ -68,6 +69,7 @@ fn unix_now_sec() -> u64 {
 
 fn validate_model_id(model_id: &str) -> Result<()> {
     if model_id.is_empty()
+        || model_id == EXTERNAL_CACHE_DIR
         || model_id.contains("..")
         || model_id.contains('/')
         || model_id.contains('\\')
@@ -348,6 +350,39 @@ impl CoreAiAssetRegistry {
         Ok(self.root_dir.join(model_id))
     }
 
+    /// Returns `<root_dir>/_external/<sha256>` for isolated external bundle specialization caches.
+    pub fn external_cache_dir(&self, sha256: &str) -> Result<PathBuf> {
+        let normalized = sha256.trim().to_ascii_lowercase();
+        if normalized.len() != 64 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("Expected a 64-character SHA-256 hex digest, got '{sha256}'");
+        }
+        Ok(self.root_dir.join(EXTERNAL_CACHE_DIR).join(normalized))
+    }
+
+    /// Returns `true` only when `bundle_path` resides inside `<root_dir>/<model_id>/`.
+    fn is_bundle_inside_model_dir(&self, model_id: &str, bundle_path: &Path) -> bool {
+        let Ok(model_dir) = self.model_dir(model_id) else {
+            return false;
+        };
+        let Ok(canon_model_dir) = fs::canonicalize(&model_dir) else {
+            return false;
+        };
+        // Check the bundle's containing directory when `bundle_path` names a leaf entry so
+        // symlinks placed inside `<root_dir>/<model_id>/` stay treated as local bundles while
+        // `..` traversal paths pointing outside `<root_dir>/<model_id>/` resolve externally.
+        if bundle_path.file_name().is_some()
+            && let Some(parent) = bundle_path.parent()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+            && canon_parent.starts_with(&canon_model_dir)
+        {
+            return true;
+        }
+        if let Ok(canon_bundle) = fs::canonicalize(bundle_path) {
+            return canon_bundle.starts_with(&canon_model_dir);
+        }
+        false
+    }
+
     /// Searches `<root_dir>/<model_id>/` for a `.mlmodelc`, `.mlpackage`, `.coreai`, or model file.
     pub fn locate_bundle(&self, model_id: &str) -> Result<Option<PathBuf>> {
         let dir = self.model_dir(model_id)?;
@@ -405,13 +440,8 @@ impl CoreAiAssetRegistry {
         }
     }
 
-    /// Loads cached specialization metadata from `<root_dir>/<model_id>/specialization_cache.json`.
-    ///
-    /// Stale entries with `inspection.specialized == false` are ignored and best-effort evicted
-    /// from disk so failed specialization attempts never pollute the cache.
-    pub fn load_cached_specialization(&self, model_id: &str) -> Option<CachedSpecializationRecord> {
-        let dir = self.model_dir(model_id).ok()?;
-        let cache_path = dir.join(CACHE_FILENAME);
+    fn load_cached_specialization_from_dir(cache_dir: &Path) -> Option<CachedSpecializationRecord> {
+        let cache_path = cache_dir.join(CACHE_FILENAME);
         let raw = fs::read_to_string(&cache_path).ok()?;
         let mut record: CachedSpecializationRecord = serde_json::from_str(&raw).ok()?;
         if !record.inspection.specialized {
@@ -424,17 +454,19 @@ impl CoreAiAssetRegistry {
         Some(record)
     }
 
-    fn save_cached_specialization(&self, record: &CachedSpecializationRecord) -> Result<()> {
+    fn save_cached_specialization_to_dir(
+        cache_dir: &Path,
+        record: &CachedSpecializationRecord,
+    ) -> Result<()> {
         if !record.inspection.specialized {
             return Ok(());
         }
-        let dir = self.model_dir(&record.model_id)?;
-        fs::create_dir_all(&dir)?;
-        let cache_path = dir.join(CACHE_FILENAME);
+        fs::create_dir_all(cache_dir)?;
+        let cache_path = cache_dir.join(CACHE_FILENAME);
         let json = serde_json::to_string_pretty(record)?;
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(
+        let tmp_path = cache_dir.join(format!(
             ".{CACHE_FILENAME}.{}.{seq}.tmp",
             std::process::id()
         ));
@@ -447,6 +479,25 @@ impl CoreAiAssetRegistry {
             return Err(err.into());
         }
         Ok(())
+    }
+
+    /// Loads cached specialization metadata from `<root_dir>/<model_id>/specialization_cache.json`.
+    ///
+    /// Stale entries with `inspection.specialized == false` are ignored and best-effort evicted
+    /// from disk so failed specialization attempts never pollute the cache.
+    pub fn load_cached_specialization(&self, model_id: &str) -> Option<CachedSpecializationRecord> {
+        let dir = self.model_dir(model_id).ok()?;
+        Self::load_cached_specialization_from_dir(&dir)
+    }
+
+    /// Loads cached specialization metadata for an external bundle from
+    /// `<root_dir>/_external/<sha256>/specialization_cache.json`.
+    pub fn load_external_cached_specialization(
+        &self,
+        sha256: &str,
+    ) -> Option<CachedSpecializationRecord> {
+        let dir = self.external_cache_dir(sha256).ok()?;
+        Self::load_cached_specialization_from_dir(&dir)
     }
 
     /// Inspects the local asset directory for `model_id` without invoking specialization.
@@ -505,19 +556,31 @@ impl CoreAiAssetRegistry {
         F: FnOnce(&Path) -> Result<CoreAiAssetInspection>,
     {
         validate_model_id(model_id)?;
-        let bundle_path = match explicit_bundle {
-            Some(p) => p.to_path_buf(),
-            None => self.locate_bundle(model_id)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No local CoreAI bundle found under {}/{model_id}/",
-                    self.root_dir.display()
-                )
-            })?,
+        let (bundle_path, is_external) = match explicit_bundle {
+            Some(p) => (
+                p.to_path_buf(),
+                !self.is_bundle_inside_model_dir(model_id, p),
+            ),
+            None => {
+                let p = self.locate_bundle(model_id)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No local CoreAI bundle found under {}/{model_id}/",
+                        self.root_dir.display()
+                    )
+                })?;
+                (p, false)
+            }
         };
 
         let expected = expected_sha256
             .map(|s| s.trim().to_ascii_lowercase())
-            .or_else(|| self.read_expected_digest(model_id));
+            .or_else(|| {
+                if is_external {
+                    None
+                } else {
+                    self.read_expected_digest(model_id)
+                }
+            });
 
         if !bundle_path.exists() {
             let inspection = inspect_fn(&bundle_path)?;
@@ -547,6 +610,12 @@ impl CoreAiAssetRegistry {
             None => false,
         };
 
+        let cache_dir = if is_external {
+            self.external_cache_dir(&actual_sha256)?
+        } else {
+            self.model_dir(model_id)?
+        };
+
         let mem_key = format!(
             "{}::{}::{}::{}",
             self.root_dir.display(),
@@ -566,11 +635,12 @@ impl CoreAiAssetRegistry {
             guard.remove(&mem_key);
         }
 
-        if let Some(mut disk_hit) = self.load_cached_specialization(model_id)
+        if let Some(mut disk_hit) = Self::load_cached_specialization_from_dir(&cache_dir)
             && disk_hit.inspection.specialized
             && disk_hit.sha256 == actual_sha256
             && disk_hit.bundle_path == bundle_path
         {
+            disk_hit.model_id = model_id.to_string();
             disk_hit.expected_sha256 = expected;
             disk_hit.digest_verified = digest_verified;
             if let Ok(mut guard) = memory_cache().lock() {
@@ -593,7 +663,7 @@ impl CoreAiAssetRegistry {
 
         if record.inspection.specialized {
             // Best-effort disk cache write (never fail inference if ~/.viva is read-only).
-            let _ = self.save_cached_specialization(&record);
+            let _ = Self::save_cached_specialization_to_dir(&cache_dir, &record);
             if let Ok(mut guard) = memory_cache().lock() {
                 guard.insert(mem_key, record.clone());
             }
@@ -611,6 +681,8 @@ impl CoreAiAssetRegistry {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && let Some(name) = entry.file_name().to_str()
+                && name != EXTERNAL_CACHE_DIR
+                && !name.starts_with('.')
                 && validate_model_id(name).is_ok()
             {
                 model_ids.push(name.to_string());
@@ -1044,6 +1116,173 @@ mod tests {
         assert!(
             compute_asset_sha256(&direct_loop_bundle).is_err(),
             "direct symlink-to-symlink loop must fail cleanly"
+        );
+    }
+
+    #[test]
+    fn test_external_bundle_specialization_cache_isolated_from_model_dir() {
+        let root_dir = TempAssetDir::new("external_cache_root");
+        let outside_dir = TempAssetDir::new("external_cache_outside");
+        let reg = CoreAiAssetRegistry::new(root_dir.path());
+
+        // Create an external custom bundle completely outside `<root_dir>`.
+        let ext_bundle = outside_dir.path().join("custom_model.mlmodelc");
+        fs::create_dir_all(&ext_bundle).expect("create external bundle");
+        fs::write(ext_bundle.join("metadata.json"), b"{\"name\":\"ext-v1\"}").expect("write meta");
+        fs::write(ext_bundle.join("weights.bin"), b"\xAA\xBB\xCC\xDDext")
+            .expect("write external weights");
+        let ext_sha = compute_asset_sha256(&ext_bundle).expect("compute external sha256");
+
+        let model_id = "external-only-model";
+        let model_dir = root_dir.path().join(model_id);
+        let expected_ext_cache = root_dir
+            .path()
+            .join(EXTERNAL_CACHE_DIR)
+            .join(&ext_sha)
+            .join(CACHE_FILENAME);
+
+        // 1. Failed specialization (`specialized == false`) must NOT write under `_external/` or `<model_id>/`.
+        let failed = reg
+            .inspect_and_specialize_cached_with(model_id, Some(&ext_bundle), Some(&ext_sha), |p| {
+                Ok(fake_inspection(p, false))
+            })
+            .expect("failed external inspect");
+        assert!(!failed.inspection.specialized);
+        assert!(failed.digest_verified);
+        assert!(
+            !expected_ext_cache.exists(),
+            "failed external specialization must not create cache file"
+        );
+        assert!(
+            !model_dir.exists(),
+            "<root_dir>/<model_id>/ must remain untouched for external bundle"
+        );
+
+        // 2. Successful specialization persists strictly under `<root_dir>/_external/<sha256>/specialization_cache.json`.
+        let calls = AtomicUsize::new(0);
+        let ok_rec = reg
+            .inspect_and_specialize_cached_with(model_id, Some(&ext_bundle), Some(&ext_sha), |p| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(fake_inspection(p, true))
+            })
+            .expect("successful external inspect");
+        assert!(ok_rec.inspection.specialized);
+        assert!(ok_rec.digest_verified);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            expected_ext_cache.exists(),
+            "external specialization must persist to <root_dir>/_external/<sha256>/specialization_cache.json"
+        );
+        assert!(
+            !model_dir.exists(),
+            "<root_dir>/<model_id>/ must remain completely untouched"
+        );
+        assert!(reg.load_cached_specialization(model_id).is_none());
+        assert!(reg.load_external_cached_specialization(&ext_sha).is_some());
+
+        // `_external` must never be reported as an installed model by `list_installed_assets`.
+        let installed = reg.list_installed_assets().expect("list installed assets");
+        assert!(
+            installed.iter().all(|d| d.model_id != EXTERNAL_CACHE_DIR),
+            "_external cache directory must not appear in list_installed_assets"
+        );
+
+        // 3. Clearing in-memory cache still hits `<root_dir>/_external/<sha256>/specialization_cache.json`.
+        let mem_key = format!(
+            "{}::{}::{}::{}",
+            root_dir.path().display(),
+            model_id,
+            ext_bundle.display(),
+            ext_sha
+        );
+        if let Ok(mut guard) = memory_cache().lock() {
+            guard.remove(&mem_key);
+        }
+        let disk_hit = reg
+            .inspect_and_specialize_cached_with(model_id, Some(&ext_bundle), None, |_| {
+                panic!("external disk cache should satisfy repeat lookup")
+            })
+            .expect("external disk cache hit");
+        assert!(disk_hit.inspection.specialized);
+        assert!(!disk_hit.digest_verified);
+        assert_eq!(disk_hit.cached_at_unix_sec, ok_rec.cached_at_unix_sec);
+        assert!(!model_dir.exists());
+
+        // 4. Existing `<root_dir>/<model_id>/` bundle, `sha256.txt`, and local cache remain untouched
+        // when specializing a different external bundle for the same `model_id`.
+        let managed_id = "managed-with-external-override";
+        let local_bundle = create_fake_bundle(root_dir.path(), managed_id);
+        let local_sha = compute_asset_sha256(&local_bundle).expect("local sha");
+        reg.write_expected_digest(managed_id, &local_sha)
+            .expect("write local sha256.txt");
+        let local_rec = reg
+            .inspect_and_specialize_cached_with(managed_id, None, None, |p| {
+                Ok(fake_inspection(p, true))
+            })
+            .expect("specialize local bundle");
+        assert!(local_rec.inspection.specialized);
+        let local_cache_path = root_dir.path().join(managed_id).join(CACHE_FILENAME);
+        let local_cache_before = fs::read_to_string(&local_cache_path).expect("read local cache");
+
+        // Specialize external bundle under the same `managed_id` without explicit expected_sha256:
+        // must NOT fail against local `sha256.txt` and must NOT overwrite `<managed_id>/specialization_cache.json`.
+        let ext_override = reg
+            .inspect_and_specialize_cached_with(managed_id, Some(&ext_bundle), None, |p| {
+                Ok(fake_inspection(p, true))
+            })
+            .expect("external override for managed model_id");
+        assert!(ext_override.inspection.specialized);
+        assert_eq!(ext_override.model_id, managed_id);
+        assert_eq!(ext_override.sha256, ext_sha);
+        let local_cache_after =
+            fs::read_to_string(&local_cache_path).expect("read local cache after external");
+        assert_eq!(
+            local_cache_before, local_cache_after,
+            "<root_dir>/<model_id>/specialization_cache.json must be byte-for-byte untouched"
+        );
+
+        // Passing an explicit path inside `<root_dir>/<managed_id>/` still uses the local model cache.
+        let local_explicit = reg
+            .inspect_and_specialize_cached_with(managed_id, Some(&local_bundle), None, |_| {
+                panic!("explicit path inside model_dir should reuse local specialization cache")
+            })
+            .expect("explicit local bundle hit");
+        assert_eq!(local_explicit.sha256, local_sha);
+        assert!(local_explicit.digest_verified);
+
+        // Passing a `..` escape path out of `<root_dir>/<managed_id>/` is treated as external, not local.
+        let sibling_ext = root_dir
+            .path()
+            .join("sibling_outside")
+            .join("escape.mlmodelc");
+        fs::create_dir_all(&sibling_ext).expect("create sibling bundle");
+        fs::write(sibling_ext.join("weights.bin"), b"escape-test-weights").expect("write escape");
+        let sibling_sha = compute_asset_sha256(&sibling_ext).expect("sibling sha");
+        let escaped_path = root_dir
+            .path()
+            .join(managed_id)
+            .join("..")
+            .join("sibling_outside")
+            .join("escape.mlmodelc");
+        let escaped_rec = reg
+            .inspect_and_specialize_cached_with(managed_id, Some(&escaped_path), None, |p| {
+                Ok(fake_inspection(p, true))
+            })
+            .expect("inspect escaped external bundle");
+        assert!(escaped_rec.inspection.specialized);
+        assert!(
+            root_dir
+                .path()
+                .join(EXTERNAL_CACHE_DIR)
+                .join(&sibling_sha)
+                .join(CACHE_FILENAME)
+                .exists(),
+            "parent-traversal bundle outside <model_id> must cache under _external/<sha256>/"
+        );
+        assert_eq!(
+            fs::read_to_string(&local_cache_path).expect("re-read local cache"),
+            local_cache_before,
+            "local cache must still be untouched after parent-traversal external bundle"
         );
     }
 }
