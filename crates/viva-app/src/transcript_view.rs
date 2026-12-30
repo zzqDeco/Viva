@@ -1,7 +1,9 @@
 //! Transcript Speech Cut Tab & Word-Level Excision Helpers.
 
 use anyhow::{Result, bail};
-use gpui::{Context, MouseButton, MouseDownEvent, SharedString, div, prelude::*, rgb};
+use gpui::{ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, div, prelude::*};
+use gpui_kit_assets::IconName as LucideIcon;
+use rust_i18n::t;
 use std::collections::HashSet;
 use std::path::Path;
 use viva_acp::save_media_map;
@@ -14,6 +16,12 @@ use viva_timeline::{
 };
 
 use crate::browser_view::{allocate_unique_clip_id, sanitize_slug};
+use crate::ui::components::{
+    Button, ButtonSize, ButtonVariant, EmptyState, IconButton, IconName, TaskProgress,
+};
+use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::timeline::find_clip_for_time_span;
+use crate::ui::timeline::style::lucide_icon;
 use crate::workbench::VivaWorkbench;
 
 const MIN_RETAINED_SLICE_SEC: f64 = 0.05;
@@ -271,18 +279,28 @@ pub fn transcribe_asset_audio_to_media_map(
     media_map: &mut MediaMap,
     asset_id: &str,
 ) -> Result<(usize, usize)> {
-    let asset = media_map
-        .assets
-        .get(asset_id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("未在素材图谱中找到素材 '{asset_id}'"))?;
+    let asset = media_map.assets.get(asset_id).cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            t!("timeline.transcript.err_asset_not_found", id = asset_id)
+        )
+    })?;
 
-    let resolved = resolve_media_path(&asset.media_path, Some(workspace_root))
-        .ok_or_else(|| anyhow::anyhow!("无法解析素材路径: {}", asset.media_path))?;
+    let resolved =
+        resolve_media_path(&asset.media_path, Some(workspace_root)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}",
+                t!(
+                    "timeline.transcript.err_path_unresolved",
+                    path = asset.media_path.as_str()
+                )
+            )
+        })?;
     if !resolved.is_file() {
+        let disp = resolved.display().to_string();
         bail!(
-            "本地音视频文件不存在 ({})，请先在素材库导入真实文件后再转写",
-            resolved.display()
+            "{}",
+            t!("timeline.transcript.err_file_missing", path = disp.as_str())
         );
     }
 
@@ -475,21 +493,27 @@ impl VivaWorkbench {
         let Some(outcome) =
             excise_transcript_observation(&mut self.doc, &mut self.media_map, obs_id)
         else {
-            self.status_banner = format!("未找到口播字幕句段 {obs_id}");
+            self.status_banner =
+                t!("timeline.transcript.status_phrase_not_found", id = obs_id).into_owned();
             cx.notify();
             return;
         };
         if !outcome.changed {
-            self.status_banner = "该句段未与主画面轨 V1 重叠（或 V1 已锁定），未执行剔除".into();
+            self.status_banner = t!("timeline.transcript.status_phrase_no_overlap").into_owned();
             cx.notify();
             return;
         }
         let _ = save_media_map(&self.workspace.root, &self.media_map);
         self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-        self.commit_doc(&format!(
-            "口播粗剪剔除 {obs_id} (分割 {} / 裁切 {} / 移除 {} · 主轨磁吸对齐)",
-            outcome.split_clips, outcome.trimmed_clips, outcome.removed_clips
-        ));
+        self.timeline_ui.clear_transcript_selection();
+        let msg = t!(
+            "timeline.transcript.status_phrase_excised",
+            split = outcome.split_clips,
+            trimmed = outcome.trimmed_clips,
+            removed = outcome.removed_clips
+        )
+        .into_owned();
+        self.commit_doc(&msg);
         cx.notify();
     }
 
@@ -499,32 +523,61 @@ impl VivaWorkbench {
         word_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.excise_transcript_words_batch(asset_id, &[word_id.to_string()], cx);
+    }
+
+    pub(crate) fn excise_transcript_words_batch(
+        &mut self,
+        asset_id: &str,
+        word_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if word_ids.is_empty() {
+            return;
+        }
         self.stop_playback();
         self.sync_current_revision_media_map_snapshot();
-        let Some(report) = excise_speech_words(
-            &mut self.doc,
-            &mut self.media_map,
-            asset_id,
-            &[word_id.to_string()],
-            0.04,
-        ) else {
-            self.status_banner = format!("未找到逐词时间戳 {asset_id}#{word_id}");
+        let Some(report) =
+            excise_speech_words(&mut self.doc, &mut self.media_map, asset_id, word_ids, 0.04)
+        else {
+            let label = word_ids.first().map(String::as_str).unwrap_or("");
+            self.status_banner =
+                t!("timeline.transcript.status_word_not_found", word = label).into_owned();
             cx.notify();
             return;
         };
         if report.affected_clip_ids.is_empty() {
-            self.status_banner = format!("词 {word_id} 未命中当前时间线片段（或轨道已锁定）");
+            self.status_banner = t!("timeline.transcript.status_word_no_hit").into_owned();
             cx.notify();
             return;
         }
         let _ = save_media_map(&self.workspace.root, &self.media_map);
         self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-        self.commit_doc(&format!(
-            "逐词口播粗剪剔除 {word_id} (联动音画对 {} · 重对齐锚点 {})",
-            report.new_link_groups.len(),
-            report.updated_anchors_count
-        ));
+        self.timeline_ui.clear_transcript_selection();
+        let key = if word_ids.len() == 1 {
+            "timeline.transcript.status_word_excised_one"
+        } else {
+            "timeline.transcript.status_word_excised_other"
+        };
+        let msg = t!(
+            key,
+            count = word_ids.len(),
+            links = report.new_link_groups.len(),
+            anchors = report.updated_anchors_count
+        )
+        .into_owned();
+        self.commit_doc(&msg);
         cx.notify();
+    }
+
+    pub(crate) fn delete_selected_transcript_words(&mut self, cx: &mut Context<Self>) {
+        let Some(resolved) = self
+            .timeline_ui
+            .resolve_transcript_selection(&self.media_map)
+        else {
+            return;
+        };
+        self.excise_transcript_words_batch(&resolved.asset_id, &resolved.word_ids, cx);
     }
 
     pub(crate) fn transcribe_asset_with_speech_analyzer(
@@ -545,8 +598,7 @@ impl VivaWorkbench {
         };
 
         self.transcribing_asset_id = Some(asset_id.clone());
-        self.status_banner =
-            format!("正在使用 Apple SpeechAnalyzer + SenseVoice 转写 {asset_name} ...");
+        self.status_banner = t!("timeline.transcript.transcribing").into_owned();
         cx.notify();
 
         let workspace_root = self.workspace.root.clone();
@@ -562,11 +614,7 @@ impl VivaWorkbench {
                         &mut working_map,
                         &target_id,
                     )?;
-                    Ok::<(MediaMap, usize, usize), anyhow::Error>((
-                        working_map,
-                        counts.0,
-                        counts.1,
-                    ))
+                    Ok::<(MediaMap, usize, usize), anyhow::Error>((working_map, counts.0, counts.1))
                 })
                 .await;
 
@@ -576,14 +624,12 @@ impl VivaWorkbench {
                     Ok((updated_map, words, segments)) => {
                         view.media_map = updated_map;
                         view.sync_current_revision_media_map_snapshot();
-                        let msg = format!(
-                            "原生语音转写完成 [{asset_name}]：{segments} 句段 · {words} 逐词时间戳已持久化至 .viva/media-map.json"
-                        );
+                        let msg = format!("{asset_name}: {segments} · {words}");
                         view.status_banner = msg.clone();
                         view.chat.push_system(msg);
                     }
                     Err(e) => {
-                        let msg = format!("语音转写失败 [{asset_name}]: {e}");
+                        let msg = format!("{asset_name}: {e}");
                         view.status_banner = msg.clone();
                         view.chat.push_system(msg);
                     }
@@ -594,15 +640,219 @@ impl VivaWorkbench {
         .detach();
     }
 
-    pub(crate) fn render_transcript_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut panel = div().flex().flex_col().gap_2().p_3().child(
-            div()
-                .text_xs()
-                .text_color(rgb(0x7DD3FC))
-                .child("口播文字粗剪 · 一键原生语音转写 / 点击句子跳转 / ✂ 逐句或逐词联动剔除"),
-        );
+    pub(crate) fn select_transcript_word_and_sync(
+        &mut self,
+        asset_id: &str,
+        word_id: &str,
+        start_sec: f64,
+        end_sec: f64,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_playback();
+        self.timeline_ui.select_word(asset_id, word_id, extend);
+        let seek_target = self
+            .timeline_ui
+            .resolve_transcript_selection(&self.media_map)
+            .map(|r| (r.start_sec, r.end_sec))
+            .unwrap_or((start_sec, end_sec));
+        self.playhead_sec = seek_target.0.clamp(0.0, self.doc.duration);
+        if let Some(clip_id) = find_clip_for_time_span(&self.doc, seek_target.0, seek_target.1) {
+            self.selected_clip_id = Some(clip_id);
+        }
+        self.refresh_preview();
+        cx.notify();
+    }
 
-        // Audio/Video assets with one-click SpeechAnalyzer + SenseVoice transcription
+    /// Slim single-line transcript preview shown when the bottom panel is collapsed on the Transcript tab.
+    pub(crate) fn render_transcript_collapsed_strip(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.viva_theme().clone();
+        let active_line = self
+            .media_map
+            .observations
+            .iter()
+            .filter(|o| o.analysis_key == "speech.transcript")
+            .find(|o| self.playhead_sec >= o.start_sec && self.playhead_sec <= o.end_sec)
+            .map(|o| (o.start_sec, o.text.clone()));
+
+        let mut row = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(theme.spacing.sm)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(lucide_icon(
+                LucideIcon::FileText,
+                theme.icons.sm,
+                theme.colors.text.tertiary,
+            ));
+
+        if let Some((start_sec, text)) = active_line {
+            row = row
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.accent_text)
+                        .child(SharedString::from(format!("{start_sec:.1}s"))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.typography.label)
+                        .text_color(theme.colors.text.primary)
+                        .child(SharedString::from(text)),
+                );
+        } else {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.typography.label)
+                    .text_color(theme.colors.text.tertiary)
+                    .child(t!("timeline.transcript.empty_title").into_owned()),
+            );
+        }
+
+        row
+    }
+
+    pub(crate) fn render_transcript_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.viva_theme().clone();
+        let mut panel = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm)
+            .p(theme.spacing.md)
+            .bg(theme.colors.bg.panel)
+            .child(
+                div()
+                    .text_size(theme.typography.caption)
+                    .text_color(theme.colors.text.secondary)
+                    .child(t!("timeline.transcript.subtitle").into_owned()),
+            );
+
+        // Active transcription progress indicator (reuses shared TaskProgress pattern).
+        if let Some(ref busy_id) = self.transcribing_asset_id {
+            let busy_name = self
+                .media_map
+                .assets
+                .get(busy_id)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| busy_id.clone());
+            panel = panel.child(
+                TaskProgress::new(
+                    "transcript-active-progress",
+                    t!("timeline.transcript.transcribing").into_owned(),
+                )
+                .indeterminate()
+                .detail(busy_name)
+                .compact(true),
+            );
+        }
+
+        // Active word selection action bar (bound directly to timeline selection & text-based delete).
+        if let Some(resolved) = self
+            .timeline_ui
+            .resolve_transcript_selection(&self.media_map)
+        {
+            let sel_key = if resolved.word_ids.len() == 1 {
+                "timeline.transcript.selection_one"
+            } else {
+                "timeline.transcript.selection_other"
+            };
+            let start_label = format!("{:.2}s", resolved.start_sec);
+            let end_label = format!("{:.2}s", resolved.end_sec);
+            let sel_summary = t!(
+                sel_key,
+                count = resolved.word_ids.len(),
+                start = start_label.as_str(),
+                end = end_label.as_str()
+            )
+            .into_owned();
+            let jump_start = resolved.start_sec;
+            let jump_end = resolved.end_sec;
+
+            panel = panel.child(
+                div()
+                    .px(theme.spacing.sm)
+                    .py(theme.spacing.xs)
+                    .rounded(theme.radii.md)
+                    .bg(theme.colors.accent_muted)
+                    .border_1()
+                    .border_color(theme.colors.accent)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.spacing.sm)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .text_size(theme.typography.label)
+                            .text_color(theme.colors.text.primary)
+                            .child(lucide_icon(
+                                LucideIcon::Scissors,
+                                theme.icons.sm,
+                                theme.colors.accent_text,
+                            ))
+                            .child(SharedString::from(sel_summary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .child(
+                                Button::new("tr-sel-jump")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label(t!("timeline.transcript.seek_selection").into_owned())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.stop_playback();
+                                        this.playhead_sec =
+                                            jump_start.clamp(0.0, this.doc.duration);
+                                        if let Some(cid) =
+                                            find_clip_for_time_span(&this.doc, jump_start, jump_end)
+                                        {
+                                            this.selected_clip_id = Some(cid);
+                                        }
+                                        this.refresh_preview();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("tr-sel-delete")
+                                    .variant(ButtonVariant::Danger)
+                                    .size(ButtonSize::Sm)
+                                    .label(t!("timeline.transcript.delete_selected").into_owned())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.delete_selected_transcript_words(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("tr-sel-clear")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .label(t!("timeline.transcript.clear_selection").into_owned())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.timeline_ui.clear_transcript_selection();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        // Audio/Video assets with one-click transcription button.
         let av_assets: Vec<_> = self
             .media_map
             .assets
@@ -610,59 +860,27 @@ impl VivaWorkbench {
             .filter(|a| is_audio_or_video_asset(a))
             .collect();
         if !av_assets.is_empty() {
-            let mut asr_box = div().flex().flex_col().gap_1p5();
+            let mut assets_row = div().flex().flex_col().gap(theme.spacing.xs);
             for asset in av_assets {
                 let aid = asset.asset_id.clone();
                 let is_busy = self.transcribing_asset_id.as_deref() == Some(aid.as_str());
-                asr_box = asr_box.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(0x111827))
-                        .border_1()
-                        .border_color(rgb(0x1E293B))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div().flex().items_center().justify_between().gap_1().child(
-                                div().text_xs().text_color(rgb(0xE2E8F0)).child(
-                                    SharedString::from(format!(
-                                        "{} ({:.1}s · {} 词)",
-                                        asset.display_name,
-                                        asset.duration_sec,
-                                        asset.words.len()
-                                    )),
-                                ),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("asr-run-{aid}")))
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(rgb(if is_busy { 0x334155 } else { 0x0369A1 }))
-                                .hover(|s| s.bg(rgb(0x0284C7)))
-                                .text_xs()
-                                .text_color(rgb(0xFFFFFF))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                        this.transcribe_asset_with_speech_analyzer(aid.clone(), cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(if is_busy {
-                                    "⏳ 正在转写 (SpeechAnalyzer)..."
-                                } else {
-                                    "🎙 原生语音转写 (SpeechAnalyzer)"
-                                }),
-                        ),
-                );
+                let meta = t!(
+                    "timeline.transcript.asset_meta",
+                    duration = format!("{:.1}", asset.duration_sec).as_str(),
+                    count = asset.words.len()
+                )
+                .into_owned();
+                assets_row = assets_row.child(render_asset_transcribe_row(
+                    &theme,
+                    &aid,
+                    &asset.display_name,
+                    &meta,
+                    is_busy,
+                    self.transcribing_asset_id.is_some(),
+                    cx,
+                ));
             }
-            panel = panel.child(asr_box);
+            panel = panel.child(assets_row);
         }
 
         let transcript_obs: Vec<_> = self
@@ -673,42 +891,59 @@ impl VivaWorkbench {
             .collect();
 
         if transcript_obs.is_empty() {
+            let desc = if self.media_map.assets.values().any(is_audio_or_video_asset) {
+                t!("timeline.transcript.empty_description").into_owned()
+            } else {
+                t!("timeline.transcript.no_media_hint").into_owned()
+            };
             panel = panel.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x131926))
-                    .border_1()
-                    .border_color(rgb(0x1E293B))
-                    .text_xs()
-                    .text_color(rgb(0x64748B))
-                    .child("暂无剩余口播句段（可点击上方 🎙 原生语音转写识别导入的音视频素材）"),
+                EmptyState::new(t!("timeline.transcript.empty_title").into_owned())
+                    .icon(IconName::Mic)
+                    .description(desc)
+                    .compact(true),
             );
         } else {
+            let mut obs_list = div().flex().flex_col().gap(theme.spacing.xs);
             for obs in transcript_obs {
                 let jump_t = obs.start_sec;
+                let end_t = obs.end_sec;
                 let oid = obs.id.clone();
                 let active = self.playhead_sec >= obs.start_sec && self.playhead_sec <= obs.end_sec;
-                let speaker = obs.speaker.as_deref().unwrap_or("Speaker");
+                let speaker = obs
+                    .speaker
+                    .clone()
+                    .unwrap_or_else(|| t!("timeline.transcript.speaker_default").into_owned());
 
-                panel = panel.child(
+                obs_list = obs_list.child(
                     div()
                         .id(SharedString::from(format!("tr-obs-{}", obs.id)))
-                        .p_2p5()
-                        .rounded_md()
+                        .p(theme.spacing.sm)
+                        .rounded(theme.radii.md)
                         .cursor_pointer()
-                        .bg(rgb(if active { 0x172554 } else { 0x121826 }))
-                        .hover(|s| s.bg(rgb(0x1B263B)))
+                        .bg(if active {
+                            theme.colors.accent_muted
+                        } else {
+                            theme.colors.bg.elevated
+                        })
+                        .hover(|s| s.bg(theme.colors.bg.hover))
                         .border_1()
-                        .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
+                        .border_color(if active {
+                            theme.colors.accent
+                        } else {
+                            theme.colors.border.subtle
+                        })
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap(theme.spacing.xs)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                 this.stop_playback();
                                 this.playhead_sec = jump_t.clamp(0.0, this.doc.duration);
+                                if let Some(cid) = find_clip_for_time_span(&this.doc, jump_t, end_t)
+                                {
+                                    this.selected_clip_id = Some(cid);
+                                }
                                 this.refresh_preview();
                                 cx.notify();
                             }),
@@ -718,106 +953,130 @@ impl VivaWorkbench {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_1()
-                                .child(div().text_xs().text_color(rgb(0x38BDF8)).child(
-                                    SharedString::from(format!(
-                                        "{speaker} · {:.2}s – {:.2}s",
-                                        obs.start_sec, obs.end_sec
-                                    )),
-                                ))
+                                .gap(theme.spacing.sm)
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("excise-{oid}")))
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .bg(rgb(0x7F1D1D))
-                                        .hover(|s| s.bg(rgb(0x991B1B)))
-                                        .text_xs()
-                                        .text_color(rgb(0xFEE2E2))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        .text_size(theme.typography.caption)
+                                        .text_color(if active {
+                                            theme.colors.accent_text
+                                        } else {
+                                            theme.colors.text.secondary
+                                        })
+                                        .child(SharedString::from(format!(
+                                            "{speaker} · {:.2}s – {:.2}s",
+                                            obs.start_sec, obs.end_sec
+                                        ))),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("excise-{oid}")))
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Sm)
+                                        .label(t!("timeline.transcript.remove_phrase").into_owned())
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
                                                 this.excise_transcript_line(&oid, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("✂ 剔除此句"),
+                                            },
+                                        )),
                                 ),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(0xF1F5F9))
+                                .text_size(theme.typography.body)
+                                .text_color(theme.colors.text.primary)
                                 .child(SharedString::from(obs.text.clone())),
                         ),
                 );
             }
+            panel = panel.child(obs_list);
         }
 
-        // Word-level timestamp anchors from MediaMap assets (click to seek, × to excise via apply_speech_word_deletions)
-        let mut words_section = div().flex().flex_wrap().gap_1();
+        // Word-level interactive transcript editor (click to select + seek, Shift+click range, remove word).
+        let mut words_section = div().flex().flex_wrap().gap(theme.spacing.xs);
         let mut word_total = 0_usize;
         for asset in self.media_map.assets.values() {
+            let selected_set = self
+                .timeline_ui
+                .selected_word_id_set(&self.media_map, &asset.asset_id);
             for w in &asset.words {
                 word_total += 1;
                 let wt = w.start_sec;
-                let asset_id_for_del = asset.asset_id.clone();
-                let word_id_for_del = w.word_id.clone();
+                let wend = w.end_sec;
+                let aid = asset.asset_id.clone();
+                let wid_raw = w.word_id.clone();
+                let aid_del = asset.asset_id.clone();
+                let wid_del = w.word_id.clone();
                 let wid = format!("word-chip-{}-{}", asset.asset_id, w.word_id);
                 let del_id = format!("word-del-{}-{}", asset.asset_id, w.word_id);
-                let is_word_active =
+                let is_playhead_active =
                     self.playhead_sec >= w.start_sec && self.playhead_sec <= w.end_sec;
+                let is_selected = selected_set.contains(&w.word_id);
+
+                let (chip_bg, chip_border, chip_fg) = if is_selected {
+                    (
+                        theme.colors.accent,
+                        theme.colors.accent,
+                        theme.colors.text.on_accent,
+                    )
+                } else if is_playhead_active {
+                    (
+                        theme.colors.accent_muted,
+                        theme.colors.accent_text,
+                        theme.colors.text.primary,
+                    )
+                } else {
+                    (
+                        theme.colors.bg.elevated,
+                        theme.colors.border.subtle,
+                        theme.colors.text.primary,
+                    )
+                };
+
                 words_section = words_section.child(
                     div()
                         .id(SharedString::from(wid))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
+                        .px(theme.spacing.sm)
+                        .py(theme.spacing.xs)
+                        .rounded(theme.radii.sm)
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .bg(rgb(if is_word_active { 0x0284C7 } else { 0x161E2E }))
-                        .hover(|s| s.bg(rgb(0x1E3A5F)))
+                        .gap(theme.spacing.xs)
+                        .bg(chip_bg)
+                        .hover(|s| {
+                            if is_selected {
+                                s.bg(theme.colors.accent_hover)
+                            } else {
+                                s.bg(theme.colors.bg.hover)
+                            }
+                        })
                         .border_1()
-                        .border_color(rgb(0x1E293B))
-                        .text_xs()
-                        .text_color(rgb(if is_word_active { 0xFFFFFF } else { 0xCBD5E1 }))
+                        .border_color(chip_border)
+                        .text_size(theme.typography.label)
+                        .text_color(chip_fg)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                this.stop_playback();
-                                this.playhead_sec = wt.clamp(0.0, this.doc.duration);
-                                this.refresh_preview();
-                                cx.notify();
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.select_transcript_word_and_sync(
+                                    &aid,
+                                    &wid_raw,
+                                    wt,
+                                    wend,
+                                    event.modifiers.shift,
+                                    cx,
+                                );
+                                cx.stop_propagation();
                             }),
                         )
-                        .child(SharedString::from(format!(
-                            "{} ({:.1}s)",
-                            w.text, w.start_sec
-                        )))
+                        .child(SharedString::from(w.text.clone()))
                         .child(
-                            div()
-                                .id(SharedString::from(del_id))
-                                .px_1()
-                                .rounded_sm()
-                                .bg(rgb(0x7F1D1D))
-                                .hover(|s| s.bg(rgb(0xB91C1C)))
-                                .text_color(rgb(0xFEE2E2))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                        this.excise_transcript_word(
-                                            &asset_id_for_del,
-                                            &word_id_for_del,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("×"),
+                            IconButton::new(SharedString::from(del_id), IconName::X)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .tooltip(t!("timeline.transcript.remove_word").into_owned())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.excise_transcript_word(&aid_del, &wid_del, cx);
+                                    cx.stop_propagation();
+                                })),
                         ),
                 );
             }
@@ -827,16 +1086,85 @@ impl VivaWorkbench {
             panel = panel
                 .child(
                     div()
-                        .mt_2()
-                        .text_xs()
-                        .text_color(rgb(0x94A3B8))
-                        .child(format!(
-                            "逐词锚点 WordTimestamp ({word_total} 词 · 点击跳转 / × 逐词剪除)"
-                        )),
+                        .pt(theme.spacing.sm)
+                        .border_t_1()
+                        .border_color(theme.colors.border.subtle)
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.text.secondary)
+                        .child(
+                            t!("timeline.transcript.words_header", count = word_total).into_owned(),
+                        ),
                 )
                 .child(words_section);
         }
 
         panel
     }
+}
+
+fn render_asset_transcribe_row(
+    theme: &VivaTheme,
+    asset_id: &str,
+    display_name: &str,
+    meta: &str,
+    is_busy: bool,
+    any_busy: bool,
+    cx: &mut Context<VivaWorkbench>,
+) -> gpui::Div {
+    let aid = asset_id.to_string();
+    div()
+        .px(theme.spacing.sm)
+        .py(theme.spacing.xs)
+        .rounded(theme.radii.md)
+        .bg(theme.colors.bg.elevated)
+        .border_1()
+        .border_color(theme.colors.border.subtle)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(theme.spacing.sm)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .child(lucide_icon(
+                    LucideIcon::Mic,
+                    theme.icons.sm,
+                    theme.colors.text.secondary,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.typography.label)
+                        .text_color(theme.colors.text.primary)
+                        .child(SharedString::from(display_name.to_string())),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.text.tertiary)
+                        .child(SharedString::from(meta.to_string())),
+                ),
+        )
+        .child(
+            Button::new(SharedString::from(format!("asr-run-{aid}")))
+                .variant(ButtonVariant::Primary)
+                .size(ButtonSize::Sm)
+                .icon(IconName::Mic)
+                .disabled(any_busy && !is_busy)
+                .loading(is_busy)
+                .label(if is_busy {
+                    t!("timeline.transcript.transcribing").into_owned()
+                } else {
+                    t!("timeline.transcript.transcribe_action").into_owned()
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.transcribe_asset_with_speech_analyzer(aid.clone(), cx);
+                })),
+        )
 }
