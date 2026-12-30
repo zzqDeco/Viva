@@ -1918,6 +1918,89 @@ private func speechAuthStatusName(_ status: SFSpeechRecognizerAuthorizationStatu
     }
 }
 
+private func writeMonoOrStereoFloatPCMToWav16(
+    channelSamples: [[Float]],
+    sampleRate: Double,
+    outURL: URL
+) throws {
+    let chCount = max(1, min(2, channelSamples.count))
+    let frameCount = channelSamples.first?.count ?? 0
+    var pcm16 = [Int16](repeating: 0, count: frameCount * chCount)
+    for f in 0..<frameCount {
+        for ch in 0..<chCount {
+            let s = max(-1.0, min(1.0, channelSamples[ch][f]))
+            pcm16[f * chCount + ch] = Int16((s * 32767.0).rounded())
+        }
+    }
+    let dataBytes = UInt32(pcm16.count * 2)
+    let sr = UInt32(max(8000, Int(sampleRate.rounded())))
+    let blockAlign = UInt16(chCount * 2)
+    let byteRate = sr * UInt32(blockAlign)
+
+    var wav = Data(capacity: 44 + Int(dataBytes))
+    wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+    var riffSize = (36 + dataBytes).littleEndian
+    withUnsafeBytes(of: &riffSize) { wav.append(contentsOf: $0) }
+    wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+    wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+    var fmtSize = UInt32(16).littleEndian
+    withUnsafeBytes(of: &fmtSize) { wav.append(contentsOf: $0) }
+    var audioFmt = UInt16(1).littleEndian // PCM
+    withUnsafeBytes(of: &audioFmt) { wav.append(contentsOf: $0) }
+    var chU16 = UInt16(chCount).littleEndian
+    withUnsafeBytes(of: &chU16) { wav.append(contentsOf: $0) }
+    var srLE = sr.littleEndian
+    withUnsafeBytes(of: &srLE) { wav.append(contentsOf: $0) }
+    var brLE = byteRate.littleEndian
+    withUnsafeBytes(of: &brLE) { wav.append(contentsOf: $0) }
+    var baLE = blockAlign.littleEndian
+    withUnsafeBytes(of: &baLE) { wav.append(contentsOf: $0) }
+    var bpsLE = UInt16(16).littleEndian
+    withUnsafeBytes(of: &bpsLE) { wav.append(contentsOf: $0) }
+    wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+    var dbLE = dataBytes.littleEndian
+    withUnsafeBytes(of: &dbLE) { wav.append(contentsOf: $0) }
+    pcm16.withUnsafeBytes { raw in
+        wav.append(contentsOf: raw)
+    }
+    try wav.write(to: outURL, options: .atomic)
+}
+
+@_cdecl("viva_apple_extract_audio_wav_json")
+public func vivaAppleExtractAudioWavJson(
+    _ inPathPtr: UnsafePointer<UInt8>?,
+    _ inPathLen: Int,
+    _ outPathPtr: UnsafePointer<UInt8>?,
+    _ outPathLen: Int,
+    _ targetSampleRate: Double,
+    _ maxChannels: Int32,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let inPath = sliceToString(inPathPtr, inPathLen)
+    let outPath = sliceToString(outPathPtr, outPathLen)
+    guard !inPath.isEmpty, FileManager.default.fileExists(atPath: inPath) else {
+        return writeJsonOut(["ok": false, "error": "file_not_found: \(inPath)"], code: -1, outPtr, outLen)
+    }
+    let sr = targetSampleRate > 1000.0 ? targetSampleRate : 48000.0
+    let maxCh = max(1, min(2, Int(maxChannels)))
+    do {
+        let pcm = try decodeAudioToFloatPCM(url: URL(fileURLWithPath: inPath), targetSampleRate: sr, maxChannels: maxCh)
+        let outURL = URL(fileURLWithPath: outPath)
+        try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writeMonoOrStereoFloatPCMToWav16(channelSamples: pcm.channelSamples, sampleRate: pcm.sampleRate, outURL: outURL)
+        return writeJsonOut([
+            "ok": true,
+            "output_wav": outPath,
+            "sample_rate": pcm.sampleRate,
+            "channels": pcm.channelSamples.count,
+            "duration_sec": safeDouble(pcm.durationSec)
+        ], code: 0, outPtr, outLen)
+    } catch {
+        return writeJsonOut(["ok": false, "error": error.localizedDescription], code: -2, outPtr, outLen)
+    }
+}
+
 @_cdecl("viva_apple_speech_transcribe_json")
 public func vivaAppleSpeechTranscribeJson(
     _ pathPtr: UnsafePointer<UInt8>?,
@@ -1929,7 +2012,7 @@ public func vivaAppleSpeechTranscribeJson(
 ) -> Int32 {
     let path = sliceToString(pathPtr, pathLen)
     let langRaw = sliceToString(langPtr, langLen)
-    let lang = langRaw.isEmpty ? "en-US" : langRaw
+    let lang = langRaw.isEmpty ? "zh-CN" : langRaw
 
     guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
         return writeJsonOut([
@@ -1940,6 +2023,151 @@ public func vivaAppleSpeechTranscribeJson(
         ], code: 0, outPtr, outLen)
     }
 
+    // Primary Path: macOS 27 on-device `SpeechAnalyzer` + `SpeechTranscriber` (ANE, zero TCC Info.plist crash,
+    // works identically in headless CLI, unit tests, and GPUI desktop app, with exact character/word time ranges).
+    if SpeechTranscriber.isAvailable {
+        final class AnalyzerResultBox: @unchecked Sendable {
+            var segments: [[String: Any]] = []
+            var fullText: String = ""
+            var resolvedLocale: String = ""
+            var errorMsg: String? = nil
+            var usedAnalyzer = false
+        }
+        let abox = AnalyzerResultBox()
+        let sem = DispatchSemaphore(value: 0)
+
+        Task.detached {
+            defer { sem.signal() }
+            let installed = await SpeechTranscriber.installedLocales
+            guard !installed.isEmpty else {
+                abox.errorMsg = "speech_transcriber_no_installed_locales"
+                return
+            }
+
+            let requested = Locale(identifier: lang)
+            var chosen: Locale? = await SpeechTranscriber.supportedLocale(equivalentTo: requested)
+            if let c = chosen, !installed.contains(where: { $0.identifier == c.identifier }) {
+                chosen = nil
+            }
+            if chosen == nil {
+                let reqPrefix = lang.lowercased().split(separator: "-").first.map(String.init) ?? ""
+                chosen = installed.first(where: { $0.identifier.lowercased().hasPrefix(reqPrefix) }) ?? installed.first
+            }
+            guard let targetLocale = chosen else {
+                abox.errorMsg = "speech_transcriber_locale_unavailable"
+                return
+            }
+            abox.resolvedLocale = targetLocale.identifier
+
+            // Prepare readable audio file (if input is .mp4 / .mov / container unsupported by AVAudioFile,
+            // decode audio track via AVAssetReader to a temporary 16 kHz mono WAV).
+            let origURL = URL(fileURLWithPath: path)
+            var tempWavURL: URL? = nil
+            defer {
+                if let tmp = tempWavURL {
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+            }
+
+            let audioFile: AVAudioFile
+            if let direct = try? AVAudioFile(forReading: origURL), direct.length > 0 {
+                audioFile = direct
+            } else {
+                do {
+                    let pcm = try decodeAudioToFloatPCM(url: origURL, targetSampleRate: 16000.0, maxChannels: 1)
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("viva_speech27_\(UUID().uuidString).wav")
+                    try writeMonoOrStereoFloatPCMToWav16(
+                        channelSamples: pcm.channelSamples,
+                        sampleRate: pcm.sampleRate,
+                        outURL: tmp
+                    )
+                    tempWavURL = tmp
+                    audioFile = try AVAudioFile(forReading: tmp)
+                } catch {
+                    abox.errorMsg = "audio_decode_failed: \(error.localizedDescription)"
+                    return
+                }
+            }
+
+            do {
+                let transcriber = SpeechTranscriber(
+                    locale: targetLocale,
+                    transcriptionOptions: [],
+                    reportingOptions: [],
+                    attributeOptions: [.audioTimeRange, .transcriptionConfidence]
+                )
+                let analyzer = SpeechAnalyzer(modules: [transcriber])
+                let collectTask = Task { () -> ([[String: Any]], String) in
+                    var segs: [[String: Any]] = []
+                    var textParts: [String] = []
+                    var wordIdx = 1
+                    for try await res in transcriber.results {
+                        guard res.isFinal else { continue }
+                        let plain = String(res.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !plain.isEmpty {
+                            textParts.append(plain)
+                        }
+                        let fallbackStart = safeDouble(res.range.start.seconds)
+                        let fallbackEnd = safeDouble(res.range.end.seconds)
+                        for run in res.text.runs {
+                            let token = String(res.text[run.range].characters)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if token.isEmpty { continue }
+                            let sSec: Double
+                            let eSec: Double
+                            if let tr = run.audioTimeRange {
+                                sSec = safeDouble(tr.start.seconds)
+                                eSec = max(sSec + 0.02, safeDouble(tr.end.seconds))
+                            } else {
+                                sSec = fallbackStart
+                                eSec = max(sSec + 0.02, fallbackEnd)
+                            }
+                            let conf = run.transcriptionConfidence.map { safeDouble(Double($0)) } ?? 0.92
+                            segs.append([
+                                "word_id": "w\(wordIdx)",
+                                "text": token,
+                                "start_sec": sSec,
+                                "end_sec": eSec,
+                                "confidence": conf
+                            ])
+                            wordIdx += 1
+                        }
+                    }
+                    return (segs, textParts.joined(separator: " "))
+                }
+
+                if let lastTime = try await analyzer.analyzeSequence(from: audioFile) {
+                    try await analyzer.finalizeAndFinish(through: lastTime)
+                } else {
+                    try await analyzer.finalizeAndFinishThroughEndOfInput()
+                }
+                let (segs, joinedText) = try await collectTask.value
+                abox.segments = segs
+                abox.fullText = joinedText
+                abox.usedAnalyzer = true
+            } catch {
+                abox.errorMsg = "speech_analyzer_error: \(error.localizedDescription)"
+            }
+        }
+
+        if sem.wait(timeout: .now() + 60.0) != .timedOut && abox.usedAnalyzer {
+            var payload: [String: Any] = [
+                "available": true,
+                "authorized": true,
+                "backend": "SpeechAnalyzer.SpeechTranscriber",
+                "locale": abox.resolvedLocale,
+                "full_text": abox.fullText,
+                "segments": abox.segments
+            ]
+            if let err = abox.errorMsg {
+                payload["reason"] = err
+            }
+            return writeJsonOut(payload, code: 0, outPtr, outLen)
+        }
+    }
+
+    // Fallback Path: Legacy `SFSpeechRecognizer` when `SpeechTranscriber` is unavailable or lacks locale assets.
     let locale = Locale(identifier: lang)
     guard let recognizer = SFSpeechRecognizer(locale: locale) else {
         return writeJsonOut([
@@ -2502,4 +2730,317 @@ public func vivaAppleWriteTestMp4Json(
     } catch {
         return writeJsonOut(["ok": false, "error": error.localizedDescription], code: -6, outPtr, outLen)
     }
+}
+
+// MARK: - 15. Real Apple Silicon Metal GPU Compute Shader Executor & Realtime AVAudioPlayer Transport
+
+private final class VivaMetalPipelineCache: @unchecked Sendable {
+    static let shared = VivaMetalPipelineCache()
+    let lock = NSLock()
+    let device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    lazy var commandQueue: MTLCommandQueue? = device?.makeCommandQueue()
+    var pipelines: [String: MTLComputePipelineState] = [:]
+
+    func pipeline(mslSource: String, entryPoint: String) throws -> (MTLDevice, MTLCommandQueue, MTLComputePipelineState) {
+        guard let dev = device, let queue = commandQueue else {
+            throw NSError(domain: "VivaMetal", code: -1, userInfo: [NSLocalizedDescriptionKey: "metal_device_unavailable"])
+        }
+        let key = "\(entryPoint)#\(mslSource.hashValue)_\(mslSource.utf8.count)"
+        lock.lock()
+        if let cached = pipelines[key] {
+            lock.unlock()
+            return (dev, queue, cached)
+        }
+        lock.unlock()
+
+        let opts = MTLCompileOptions()
+        let lib = try dev.makeLibrary(source: mslSource, options: opts)
+        guard let fn = lib.makeFunction(name: entryPoint) else {
+            throw NSError(domain: "VivaMetal", code: -2, userInfo: [NSLocalizedDescriptionKey: "metal_entry_not_found: \(entryPoint)"])
+        }
+        let pso = try dev.makeComputePipelineState(function: fn)
+        lock.lock()
+        pipelines[key] = pso
+        lock.unlock()
+        return (dev, queue, pso)
+    }
+}
+
+@_cdecl("viva_apple_metal_compute_rgba")
+public func vivaAppleMetalComputeRgba(
+    _ mslPtr: UnsafePointer<UInt8>?,
+    _ mslLen: Int,
+    _ entryPtr: UnsafePointer<UInt8>?,
+    _ entryLen: Int,
+    _ inRgbaPtr: UnsafePointer<UInt8>?,
+    _ inRgbaLen: Int,
+    _ width: Int32,
+    _ height: Int32,
+    _ uniformPtr: UnsafePointer<UInt8>?,
+    _ uniformLen: Int,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let w = Int(width)
+    let h = Int(height)
+    let expected = w * h * 4
+    guard w > 0, h > 0, let srcBase = inRgbaPtr, inRgbaLen == expected else {
+        return writeStringOut("invalid_rgba_input", code: -1, outPtr, outLen)
+    }
+    let msl = sliceToString(mslPtr, mslLen)
+    let entry = sliceToString(entryPtr, entryLen)
+
+    do {
+        let (dev, queue, pso) = try VivaMetalPipelineCache.shared.pipeline(mslSource: msl, entryPoint: entry)
+        let inDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        inDesc.usage = [.shaderRead]
+        inDesc.storageMode = .shared
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        outDesc.usage = [.shaderWrite, .shaderRead]
+        outDesc.storageMode = .shared
+
+        guard let inTex = dev.makeTexture(descriptor: inDesc),
+              let outTex = dev.makeTexture(descriptor: outDesc),
+              let cmdBuf = queue.makeCommandBuffer(),
+              let enc = cmdBuf.makeComputeCommandEncoder() else {
+            return writeStringOut("metal_texture_or_encoder_alloc_failed", code: -2, outPtr, outLen)
+        }
+
+        let region = MTLRegionMake2D(0, 0, w, h)
+        inTex.replace(region: region, mipmapLevel: 0, withBytes: srcBase, bytesPerRow: w * 4)
+
+        enc.setComputePipelineState(pso)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(outTex, index: 1)
+        if let uPtr = uniformPtr, uniformLen > 0 {
+            enc.setBytes(uPtr, length: uniformLen, index: 0)
+        } else {
+            var dummy: Float = 0.0
+            enc.setBytes(&dummy, length: MemoryLayout<Float>.size, index: 0)
+        }
+
+        let tgW = min(16, max(1, pso.threadExecutionWidth))
+        let tgH = max(1, min(16, pso.maxTotalThreadsPerThreadgroup / tgW))
+        let threadsPerGroup = MTLSize(width: tgW, height: tgH, depth: 1)
+        let threadsPerGrid = MTLSize(width: w, height: h, depth: 1)
+        enc.dispatchThreads(threadsPerGrid, threadsPerThreadgroup: threadsPerGroup)
+        enc.endEncoding()
+
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        if let err = cmdBuf.error {
+            return writeStringOut("metal_cmd_error: \(err.localizedDescription)", code: -3, outPtr, outLen)
+        }
+
+        var outData = Data(count: expected)
+        outData.withUnsafeMutableBytes { raw in
+            if let dst = raw.baseAddress {
+                outTex.getBytes(dst, bytesPerRow: w * 4, from: region, mipmapLevel: 0)
+            }
+        }
+        return writeOut(outData, code: 0, outPtr, outLen)
+    } catch {
+        return writeStringOut(error.localizedDescription, code: -4, outPtr, outLen)
+    }
+}
+
+@_cdecl("viva_apple_metal_transition_rgba")
+public func vivaAppleMetalTransitionRgba(
+    _ mslPtr: UnsafePointer<UInt8>?,
+    _ mslLen: Int,
+    _ entryPtr: UnsafePointer<UInt8>?,
+    _ entryLen: Int,
+    _ rgbaAPtr: UnsafePointer<UInt8>?,
+    _ rgbaALen: Int,
+    _ rgbaBPtr: UnsafePointer<UInt8>?,
+    _ rgbaBLen: Int,
+    _ width: Int32,
+    _ height: Int32,
+    _ uniformPtr: UnsafePointer<UInt8>?,
+    _ uniformLen: Int,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let w = Int(width)
+    let h = Int(height)
+    let expected = w * h * 4
+    guard w > 0, h > 0,
+          let aBase = rgbaAPtr, rgbaALen == expected,
+          let bBase = rgbaBPtr, rgbaBLen == expected else {
+        return writeStringOut("invalid_transition_rgba_inputs", code: -1, outPtr, outLen)
+    }
+    let msl = sliceToString(mslPtr, mslLen)
+    let entry = sliceToString(entryPtr, entryLen)
+
+    do {
+        let (dev, queue, pso) = try VivaMetalPipelineCache.shared.pipeline(mslSource: msl, entryPoint: entry)
+        let inDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        inDesc.usage = [.shaderRead]
+        inDesc.storageMode = .shared
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        outDesc.usage = [.shaderWrite, .shaderRead]
+        outDesc.storageMode = .shared
+
+        guard let texA = dev.makeTexture(descriptor: inDesc),
+              let texB = dev.makeTexture(descriptor: inDesc),
+              let outTex = dev.makeTexture(descriptor: outDesc),
+              let cmdBuf = queue.makeCommandBuffer(),
+              let enc = cmdBuf.makeComputeCommandEncoder() else {
+            return writeStringOut("metal_transition_alloc_failed", code: -2, outPtr, outLen)
+        }
+
+        let region = MTLRegionMake2D(0, 0, w, h)
+        texA.replace(region: region, mipmapLevel: 0, withBytes: aBase, bytesPerRow: w * 4)
+        texB.replace(region: region, mipmapLevel: 0, withBytes: bBase, bytesPerRow: w * 4)
+
+        enc.setComputePipelineState(pso)
+        enc.setTexture(texA, index: 0)
+        enc.setTexture(texB, index: 1)
+        enc.setTexture(outTex, index: 2)
+        if let uPtr = uniformPtr, uniformLen > 0 {
+            enc.setBytes(uPtr, length: uniformLen, index: 0)
+        } else {
+            var dummy: Float = 0.0
+            enc.setBytes(&dummy, length: MemoryLayout<Float>.size, index: 0)
+        }
+
+        let tgW = min(16, max(1, pso.threadExecutionWidth))
+        let tgH = max(1, min(16, pso.maxTotalThreadsPerThreadgroup / tgW))
+        enc.dispatchThreads(
+            MTLSize(width: w, height: h, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
+        )
+        enc.endEncoding()
+
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        if let err = cmdBuf.error {
+            return writeStringOut("metal_transition_cmd_error: \(err.localizedDescription)", code: -3, outPtr, outLen)
+        }
+
+        var outData = Data(count: expected)
+        outData.withUnsafeMutableBytes { raw in
+            if let dst = raw.baseAddress {
+                outTex.getBytes(dst, bytesPerRow: w * 4, from: region, mipmapLevel: 0)
+            }
+        }
+        return writeOut(outData, code: 0, outPtr, outLen)
+    } catch {
+        return writeStringOut(error.localizedDescription, code: -4, outPtr, outLen)
+    }
+}
+
+private final class VivaAudioTransport: @unchecked Sendable {
+    static let shared = VivaAudioTransport()
+    let lock = NSLock()
+    var player: AVAudioPlayer? = nil
+
+    func play(wavPath: String, startSec: Double) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        player?.stop()
+        player = nil
+        let url = URL(fileURLWithPath: wavPath)
+        guard FileManager.default.fileExists(atPath: wavPath) else {
+            return ["ok": false, "is_playing": false, "error": "file_not_found: \(wavPath)"]
+        }
+        do {
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.prepareToPlay()
+            let clamped = max(0.0, min(startSec.isFinite ? startSec : 0.0, max(0.0, p.duration - 0.01)))
+            p.currentTime = clamped
+            let started = p.play()
+            player = p
+            return [
+                "ok": started,
+                "is_playing": p.isPlaying,
+                "current_time_sec": safeDouble(p.currentTime),
+                "duration_sec": safeDouble(p.duration)
+            ]
+        } catch {
+            // Degrade gracefully without crashing in headless CI hosts without audio output hardware
+            return [
+                "ok": false,
+                "is_playing": false,
+                "current_time_sec": max(0.0, startSec),
+                "duration_sec": 0.0,
+                "error": error.localizedDescription
+            ]
+        }
+    }
+
+    func stop() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let t = player?.currentTime ?? 0.0
+        player?.stop()
+        player = nil
+        return ["ok": true, "is_playing": false, "stopped_at_sec": safeDouble(t)]
+    }
+
+    func status() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let p = player else {
+            return ["is_playing": false, "current_time_sec": 0.0, "duration_sec": 0.0]
+        }
+        return [
+            "is_playing": p.isPlaying,
+            "current_time_sec": safeDouble(p.currentTime),
+            "duration_sec": safeDouble(p.duration)
+        ]
+    }
+}
+
+@_cdecl("viva_apple_audio_player_play_json")
+public func vivaAppleAudioPlayerPlayJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ startSec: Double,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    let res = VivaAudioTransport.shared.play(wavPath: path, startSec: startSec)
+    return writeJsonOut(res, code: 0, outPtr, outLen)
+}
+
+@_cdecl("viva_apple_audio_player_stop_json")
+public func vivaAppleAudioPlayerStopJson(
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let res = VivaAudioTransport.shared.stop()
+    return writeJsonOut(res, code: 0, outPtr, outLen)
+}
+
+@_cdecl("viva_apple_audio_player_status_json")
+public func vivaAppleAudioPlayerStatusJson(
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let res = VivaAudioTransport.shared.status()
+    return writeJsonOut(res, code: 0, outPtr, outLen)
 }

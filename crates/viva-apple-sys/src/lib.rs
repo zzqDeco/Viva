@@ -140,6 +140,55 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    fn viva_apple_extract_audio_wav_json(
+        in_path_ptr: *const u8,
+        in_path_len: usize,
+        out_path_ptr: *const u8,
+        out_path_len: usize,
+        target_sample_rate: f64,
+        max_channels: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_metal_compute_rgba(
+        msl_ptr: *const u8,
+        msl_len: usize,
+        entry_ptr: *const u8,
+        entry_len: usize,
+        in_rgba_ptr: *const u8,
+        in_rgba_len: usize,
+        width: i32,
+        height: i32,
+        uniform_ptr: *const u8,
+        uniform_len: usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_metal_transition_rgba(
+        msl_ptr: *const u8,
+        msl_len: usize,
+        entry_ptr: *const u8,
+        entry_len: usize,
+        rgba_a_ptr: *const u8,
+        rgba_a_len: usize,
+        rgba_b_ptr: *const u8,
+        rgba_b_len: usize,
+        width: i32,
+        height: i32,
+        uniform_ptr: *const u8,
+        uniform_len: usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_audio_player_play_json(
+        path_ptr: *const u8,
+        path_len: usize,
+        start_sec: f64,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_audio_player_stop_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+    fn viva_apple_audio_player_status_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     #[cfg(test)]
     fn viva_apple_write_test_mp4_json(
         out_path_ptr: *const u8,
@@ -540,9 +589,36 @@ pub struct SpeechTranscriptionResult {
     pub available: bool,
     pub authorized: bool,
     #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub full_text: Option<String>,
+    #[serde(default)]
     pub segments: Vec<SpeechWordSegment>,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedAudioWavInfo {
+    pub output_wav: String,
+    pub sample_rate: f64,
+    pub channels: u32,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioPlayerStatus {
+    #[serde(default)]
+    pub ok: bool,
+    pub is_playing: bool,
+    #[serde(default)]
+    pub current_time_sec: f64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -768,6 +844,175 @@ pub fn detect_voice_activity_spans(
         );
     }
     Ok(w.spans)
+}
+
+/// Extracts and resamples the audio track from any local video or audio container (`.mp4`, `.mov`,
+/// `.m4a`, `.mp3`, `.aiff`, `.wav`) into a standard 16-bit PCM `.wav` file using macOS `AVAssetReader`.
+pub fn extract_audio_to_wav(
+    input_media_path: &Path,
+    output_wav_path: &Path,
+    target_sample_rate: f64,
+    max_channels: u32,
+) -> Result<ExtractedAudioWavInfo> {
+    #[derive(Deserialize)]
+    struct Wrap {
+        ok: bool,
+        #[serde(default)]
+        output_wav: String,
+        #[serde(default)]
+        sample_rate: f64,
+        #[serde(default)]
+        channels: u32,
+        #[serde(default)]
+        duration_sec: f64,
+        error: Option<String>,
+    }
+    let inp = input_media_path.to_string_lossy();
+    let out = output_wav_path.to_string_lossy();
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_extract_audio_wav_json(
+            inp.as_ptr(),
+            inp.len(),
+            out.as_ptr(),
+            out.len(),
+            target_sample_rate,
+            max_channels.clamp(1, 2) as i32,
+            p,
+            l,
+        )
+    });
+    let w: Wrap = serde_json::from_slice(&bytes)?;
+    if code != 0 || !w.ok {
+        bail!(
+            "AVAssetReader audio extraction failed: {}",
+            w.error.unwrap_or_default()
+        );
+    }
+    Ok(ExtractedAudioWavInfo {
+        output_wav: w.output_wav,
+        sample_rate: w.sample_rate,
+        channels: w.channels,
+        duration_sec: w.duration_sec,
+    })
+}
+
+/// Compiles (with cached `MTLComputePipelineState`) and executes a single-input RGBA8 Metal
+/// compute shader (`[[texture(0)]]` in -> `[[texture(1)]]` out, `[[buffer(0)]]` uniform bytes)
+/// directly on the Apple Silicon GPU.
+pub fn metal_dispatch_rgba_kernel(
+    msl_source: &str,
+    entry_point: &str,
+    in_rgba: &[u8],
+    width: u32,
+    height: u32,
+    uniform_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || in_rgba.len() != expected {
+        bail!(
+            "Invalid RGBA buffer for Metal kernel '{entry_point}': {}x{} expected {expected} bytes, got {}",
+            width,
+            height,
+            in_rgba.len()
+        );
+    }
+    let u_ptr = if uniform_bytes.is_empty() {
+        ptr::null()
+    } else {
+        uniform_bytes.as_ptr()
+    };
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_metal_compute_rgba(
+            msl_source.as_ptr(),
+            msl_source.len(),
+            entry_point.as_ptr(),
+            entry_point.len(),
+            in_rgba.as_ptr(),
+            in_rgba.len(),
+            width as i32,
+            height as i32,
+            u_ptr,
+            uniform_bytes.len(),
+            p,
+            l,
+        )
+    });
+    if code != 0 || bytes.len() != expected {
+        bail!(
+            "Metal compute kernel '{entry_point}' failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    Ok(bytes)
+}
+
+/// Compiles (with cached `MTLComputePipelineState`) and executes a two-input RGBA8 Metal transition
+/// compute shader (`[[texture(0)]]` A, `[[texture(1)]]` B -> `[[texture(2)]]` out, `[[buffer(0)]]`).
+pub fn metal_dispatch_rgba_transition_kernel(
+    msl_source: &str,
+    entry_point: &str,
+    rgba_a: &[u8],
+    rgba_b: &[u8],
+    width: u32,
+    height: u32,
+    uniform_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || rgba_a.len() != expected || rgba_b.len() != expected {
+        bail!("Invalid transition RGBA buffers for Metal kernel '{entry_point}'");
+    }
+    let u_ptr = if uniform_bytes.is_empty() {
+        ptr::null()
+    } else {
+        uniform_bytes.as_ptr()
+    };
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_metal_transition_rgba(
+            msl_source.as_ptr(),
+            msl_source.len(),
+            entry_point.as_ptr(),
+            entry_point.len(),
+            rgba_a.as_ptr(),
+            rgba_a.len(),
+            rgba_b.as_ptr(),
+            rgba_b.len(),
+            width as i32,
+            height as i32,
+            u_ptr,
+            uniform_bytes.len(),
+            p,
+            l,
+        )
+    });
+    if code != 0 || bytes.len() != expected {
+        bail!(
+            "Metal transition kernel '{entry_point}' failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    Ok(bytes)
+}
+
+/// Starts non-blocking realtime playback of a mixed `.wav` file from `start_time_sec` using macOS
+/// `AVAudioPlayer`. Degrades gracefully without panicking on headless hosts lacking audio devices.
+pub fn audio_player_play_wav(wav_path: &Path, start_time_sec: f64) -> Result<AudioPlayerStatus> {
+    let s = wav_path.to_string_lossy();
+    let (bytes, _) = call_ffi(|p, l| unsafe {
+        viva_apple_audio_player_play_json(s.as_ptr(), s.len(), start_time_sec, p, l)
+    });
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Stops active `AVAudioPlayer` playback immediately.
+pub fn audio_player_stop() -> Result<()> {
+    let _ = call_ffi(|p, l| unsafe { viva_apple_audio_player_stop_json(p, l) });
+    Ok(())
+}
+
+/// Queries current `AVAudioPlayer` realtime playback state and playhead position.
+pub fn audio_player_status() -> Result<AudioPlayerStatus> {
+    let (bytes, _) = call_ffi(|p, l| unsafe { viva_apple_audio_player_status_json(p, l) });
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(test)]
@@ -1102,5 +1347,86 @@ mod tests {
         let raw = metalfx_upscale_rgba(&src, src_w, src_h, 192, 192)
             .expect("metalfx_upscale_rgba 1.5x failed");
         assert_eq!(raw.len(), 192 * 192 * 4);
+    }
+
+    #[test]
+    fn test_speech27_mandarin_ane_metal_compute_kernel_and_audio_extract() {
+        // 1. Synthesize Mandarin speech & transcribe via macOS 27 SpeechAnalyzer.SpeechTranscriber ANE!
+        let zh_wav = TempFileGuard::new("mandarin_ane", "wav");
+        let frames = tts_synthesize_to_wav("欢迎使用纯原生视频剪辑工作台", "zh-CN", &zh_wav.path)
+            .expect("Mandarin TTS synthesis failed");
+        assert!(frames > 1000);
+
+        let tr = speech_transcribe_audio_file(&zh_wav.path, "zh-CN")
+            .expect("speech_transcribe_audio_file zh-CN failed");
+        if tr.backend.as_deref() == Some("SpeechAnalyzer.SpeechTranscriber") {
+            let text = tr.full_text.unwrap_or_default();
+            assert!(
+                text.contains("欢迎") || text.contains("视频") || text.contains("剪辑"),
+                "expected real Mandarin words from SpeechTranscriber ANE, got '{text}' (segments={:?})",
+                tr.segments
+            );
+            assert!(
+                tr.segments.len() >= 4,
+                "expected character/word timestamps from SpeechTranscriber, got {:?}",
+                tr.segments
+            );
+        }
+
+        // 2. Real Metal GPU compute shader execution on Apple Silicon
+        let msl = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct GainUniform { float gain_r; float gain_b; };
+        kernel void test_invert_rb(
+            texture2d<float, access::read> in_tex [[texture(0)]],
+            texture2d<float, access::write> out_tex [[texture(1)]],
+            constant GainUniform& u [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= out_tex.get_width() || gid.y >= out_tex.get_height()) return;
+            float4 px = in_tex.read(gid);
+            out_tex.write(float4(clamp(px.b * u.gain_r, 0.0f, 1.0f), px.g, clamp(px.r * u.gain_b, 0.0f, 1.0f), px.a), gid);
+        }
+        "#;
+        #[repr(C)]
+        struct GainU {
+            gain_r: f32,
+            gain_b: f32,
+        }
+        let u = GainU {
+            gain_r: 1.0,
+            gain_b: 0.5,
+        };
+        let u_bytes = unsafe {
+            std::slice::from_raw_parts((&raw const u).cast::<u8>(), std::mem::size_of::<GainU>())
+        };
+        let mut img = vec![0u8; 32 * 32 * 4];
+        for px in img.as_chunks_mut::<4>().0 {
+            *px = [200, 100, 240, 255];
+        }
+        let gpu_out = metal_dispatch_rgba_kernel(msl, "test_invert_rb", &img, 32, 32, u_bytes)
+            .expect("Metal GPU compute kernel execution failed");
+        let p0 = pixel_at(&gpu_out, 32, 10, 10);
+        assert!(
+            (p0[0] as i32 - 240).abs() <= 2
+                && (p0[1] as i32 - 100).abs() <= 2
+                && (p0[2] as i32 - 100).abs() <= 2,
+            "expected GPU swapped/scaled RGBA ~[240, 100, 100, 255], got {p0:?}"
+        );
+
+        // 3. Extract audio from MP4 to WAV + verify AVAudioPlayer start/status/stop transport
+        let mp4 = TempFileGuard::new("extract_src", "mp4");
+        let out_wav = TempFileGuard::new("extracted_pcm", "wav");
+        write_test_mp4(&mp4.path, 160, 90, 30, 30).expect("write_test_mp4 failed");
+        let ext = extract_audio_to_wav(&mp4.path, &out_wav.path, 16_000.0, 1)
+            .expect("extract_audio_to_wav failed");
+        assert_eq!(ext.channels, 1);
+        assert!((ext.sample_rate - 16_000.0).abs() < 1.0);
+        assert!(out_wav.path.exists());
+
+        let _ = audio_player_play_wav(&out_wav.path, 0.1).expect("audio_player_play_wav");
+        let _ = audio_player_status().expect("audio_player_status");
+        audio_player_stop().expect("audio_player_stop");
     }
 }
