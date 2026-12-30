@@ -3,14 +3,15 @@
 use anyhow::{Result, bail};
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, RenderImage, SharedString, Window,
-    div, img, prelude::*, px, rgb,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, RenderImage, ShapedLine, SharedString,
+    Window, div, img, prelude::*, px, rgb,
 };
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,16 +34,22 @@ use viva_render::{
 };
 use viva_timeline::{
     ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, RevisionRecord, SequenceAction,
-    SequenceEntry, TimelineDocument, Track, VoiceDuckSpan,
+    SequenceEntry, TimelineDocument, Track, VoiceDuckSpan, slice_clip_curves_for_subspan,
 };
 
 use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
 use crate::inspector_view::{ParamSliderDragState, default_param_value};
-use crate::timeline_view::{TrimDragState, format_smpte};
+use crate::timeline_view::{TimelineDragState, format_smpte};
 use crate::{DeleteClip, ExportMp4, RedoEdit, SplitClip, TogglePlay, ToggleSafeZones, UndoEdit};
 
 /// Debounce/coalescing window for rapid parameter stepper clicks or slider drags (Issue #24).
 pub const PARAM_COALESCE_WINDOW_MS: u64 = 350;
+
+/// High-resolution source waveform buckets stored per audio asset for sub-span slicing (Issue #48).
+pub const WAVEFORM_CACHE_BUCKETS: usize = 128;
+
+/// Display bars rendered across each timeline clip after sub-span waveform resampling (Issue #48).
+pub const WAVEFORM_DISPLAY_BARS: usize = 24;
 
 /// Sliding audio preview mix window size in seconds for low-latency playback startup (Issue #26).
 pub const AUDIO_PREVIEW_WINDOW_SEC: f64 = 15.0;
@@ -378,34 +385,117 @@ pub fn procedural_waveform_peaks(seed_key: &str, bucket_count: usize) -> Vec<f32
     out
 }
 
-/// Extracts `bucket_count` normalized audio peak bars via macOS `AVAssetReader` + `Accelerate`
-/// (`extract_audio_waveform_and_loudness`), gracefully falling back to deterministic procedural
-/// peaks when the media file does not exist on disk yet.
-pub fn extract_or_fallback_waveform_peaks(
+/// Extracts `(total_duration_sec, peak_buckets)` via macOS `AVAssetReader` + `Accelerate`
+/// (`extract_audio_waveform_and_loudness`), gracefully falling back to `(0.0, procedural_peaks)`
+/// when the media file does not exist on disk yet.
+pub fn extract_or_fallback_waveform_with_duration(
     src: &str,
     project_root: Option<&Path>,
     bucket_count: usize,
-) -> Vec<f32> {
+) -> (f64, Vec<f32>) {
     let count = bucket_count.max(1);
     if let Some(resolved) = resolve_media_path(src, project_root)
         && resolved.is_file()
         && let Ok(wf) = extract_audio_waveform_and_loudness(&resolved, count)
         && !wf.buckets.is_empty()
     {
-        return wf
+        let total_dur = if wf.duration_sec.is_finite() && wf.duration_sec > 0.0 {
+            wf.duration_sec
+        } else {
+            wf.buckets.last().map(|b| b.end_sec).unwrap_or(0.0).max(0.0)
+        };
+        let peaks = wf
             .buckets
             .iter()
             .map(|b| b.peak_norm.clamp(0.08, 1.0))
             .collect();
+        return (total_dur, peaks);
     }
-    procedural_waveform_peaks(src, count)
+    (0.0, procedural_waveform_peaks(src, count))
+}
+
+/// Extracts `bucket_count` normalized audio peak bars via macOS `AVAssetReader` + `Accelerate`
+/// (`extract_audio_waveform_and_loudness`), gracefully falling back to deterministic procedural
+/// peaks when the media file does not exist on disk yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn extract_or_fallback_waveform_peaks(
+    src: &str,
+    project_root: Option<&Path>,
+    bucket_count: usize,
+) -> Vec<f32> {
+    extract_or_fallback_waveform_with_duration(src, project_root, bucket_count).1
+}
+
+/// Maps a clip's local source audio span `[media_start, media_start + consumed_duration]` onto
+/// `[0.0, total_duration_sec]` and resamples that exact sub-window of `peaks` into `out_bars`
+/// display bars so trimmed or split clips display their true local audio waveform (Issue #48).
+pub fn slice_waveform_bars_for_clip(
+    total_duration_sec: f64,
+    peaks: &[f32],
+    media_start: f64,
+    consumed_duration: f64,
+    out_bars: usize,
+) -> Vec<f32> {
+    let n_out = out_bars.max(1);
+    if peaks.is_empty() {
+        return vec![0.25; n_out];
+    }
+    let n_in = peaks.len();
+
+    let (u0, u1) = if total_duration_sec.is_finite()
+        && total_duration_sec > 1e-6
+        && consumed_duration.is_finite()
+        && consumed_duration > 1e-6
+    {
+        let ms = if media_start.is_finite() {
+            media_start.max(0.0)
+        } else {
+            0.0
+        };
+        let start_frac = (ms / total_duration_sec).clamp(0.0, 1.0);
+        let end_frac = ((ms + consumed_duration) / total_duration_sec).clamp(start_frac, 1.0);
+        (start_frac, end_frac)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let mut out = Vec::with_capacity(n_out);
+    let span = u1 - u0;
+    for i in 0..n_out {
+        let bar_u0 = u0 + span * (i as f64 / n_out as f64);
+        let bar_u1 = u0 + span * ((i + 1) as f64 / n_out as f64);
+        let f0 = (bar_u0 * n_in as f64).clamp(0.0, n_in as f64);
+        let f1 = (bar_u1 * n_in as f64).clamp(f0, n_in as f64);
+
+        let val = if f1 <= f0 + 1e-9 {
+            let idx = (f0.floor() as usize).min(n_in - 1);
+            peaks[idx]
+        } else {
+            let idx0 = ((f0 + 1e-9).floor() as usize).min(n_in - 1);
+            let idx1_excl = ((f1 - 1e-9).ceil() as usize).clamp(idx0 + 1, n_in);
+            let mut max_peak = 0.0_f32;
+            for &p in &peaks[idx0..idx1_excl] {
+                if p.is_finite() && p > max_peak {
+                    max_peak = p;
+                }
+            }
+            max_peak
+        };
+        let clamped = if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push(clamped);
+    }
+    out
 }
 
 /// Builds a trimmed sub-window [`TimelineDocument`] covering
 /// `[window_start_sec, (window_start_sec + window_duration_sec).min(doc.duration)]`, shifting all
-/// overlapping audible clips, ducking spans, volume envelopes, and audio crossfades by
-/// `-window_start_sec` so long timelines mix only an immediate `<= 15s` chunk in `< 25 ms` before
-/// audio playback begins (Issue #26).
+/// overlapping audible clips, ducking spans, speed curves, volume envelopes, and audio crossfades
+/// by `-window_start_sec` so long timelines mix only an immediate `<= 15s` chunk in `< 25 ms`
+/// before audio playback begins (Issue #26 / #48).
 pub fn build_audio_preview_window_doc(
     doc: &TimelineDocument,
     window_start_sec: f64,
@@ -457,16 +547,13 @@ pub fn build_audio_preview_window_doc(
 
             let trim_head = (ov_start - c_start).max(0.0);
             let trim_tail = (c_end - ov_end).max(0.0);
-            let rate = clip.playback_rate.unwrap_or(1.0).abs().clamp(0.125, 16.0);
+            let new_dur = (ov_end - ov_start).max(0.0);
 
             let mut shifted = clip.clone();
             shifted.start = (ov_start - win_start).max(0.0);
-            shifted.duration = (ov_end - ov_start).max(0.0);
-            match &mut shifted.kind {
-                ClipKind::Audio { media_start, .. } | ClipKind::Video { media_start, .. } => {
-                    *media_start = (*media_start + trim_head * rate).max(0.0);
-                }
-                _ => {}
+            shifted.duration = new_dur;
+            if trim_head > 1e-6 || new_dur + 1e-6 < clip.duration {
+                slice_clip_curves_for_subspan(clip, &mut shifted, trim_head, new_dur);
             }
             if trim_head > 1e-6
                 && let Some(fi) = shifted.fade_in
@@ -479,13 +566,6 @@ pub fn build_audio_preview_window_doc(
             {
                 let rem = fo - trim_tail;
                 shifted.fade_out = if rem > 1e-4 { Some(rem) } else { None };
-            }
-            if trim_head > 1e-6
-                && let Some(ref mut env) = shifted.volume_envelope
-            {
-                for pt in &mut env.points {
-                    pt.t -= trim_head;
-                }
             }
 
             active_clip_ids.insert(shifted.id.clone());
@@ -557,9 +637,162 @@ pub fn build_audio_preview_window_doc(
     }
 }
 
-/// Commits `doc` to `workspace` while maintaining multi-step Undo/Redo history:
+/// Outcome of splitting a clip at a timeline timestamp via [`split_clip_in_doc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitClipOutcome {
+    Split { right_clip_id: String },
+    TrackLocked(String),
+    OutOfRange,
+    NotFound,
+}
+
+/// Splits `target_id` in `doc` at `split_sec`, slicing `speed_curve` (including `reverse`) and
+/// `volume_envelope` and advancing `media_start`/`playback_start` via canonical
+/// [`viva_timeline::slice_clip_curves_for_subspan`] (Issue #48).
+pub fn split_clip_in_doc(
+    doc: &mut TimelineDocument,
+    target_id: &str,
+    split_sec: f64,
+) -> SplitClipOutcome {
+    let mut used_ids: HashSet<String> = doc
+        .tracks
+        .iter()
+        .flat_map(|tr| tr.clips.iter().map(|c| c.id.clone()))
+        .collect();
+
+    for track in &mut doc.tracks {
+        if let Some(pos) = track.clips.iter().position(|c| c.id == target_id) {
+            if track.locked {
+                return SplitClipOutcome::TrackLocked(track.name.clone());
+            }
+            let orig = track.clips[pos].clone();
+            if split_sec > orig.start + 0.12 && split_sec < orig.end() - 0.12 {
+                let left_dur = split_sec - orig.start;
+                let right_dur = orig.end() - split_sec;
+
+                let mut left = orig.clone();
+                left.duration = left_dur;
+                slice_clip_curves_for_subspan(&orig, &mut left, 0.0, left_dur);
+                left.fade_in = left.fade_in.map(|f| f.min(left_dur));
+                left.fade_out = None;
+
+                let mut right = orig.clone();
+                let mut idx = 2_usize;
+                let mut new_id = format!("{}-part{idx}", orig.id);
+                while !used_ids.insert(new_id.clone()) {
+                    idx += 1;
+                    new_id = format!("{}-part{idx}", orig.id);
+                }
+                right.id = new_id.clone();
+                right.start = split_sec;
+                right.duration = right_dur;
+                slice_clip_curves_for_subspan(&orig, &mut right, left_dur, right_dur);
+                right.fade_in = None;
+                right.fade_out = right.fade_out.map(|f| f.min(right_dur));
+
+                track.clips[pos] = left;
+                track.clips.insert(pos + 1, right);
+                return SplitClipOutcome::Split {
+                    right_clip_id: new_id,
+                };
+            }
+            return SplitClipOutcome::OutOfRange;
+        }
+    }
+
+    SplitClipOutcome::NotFound
+}
+
+/// Companion MediaMap snapshot path `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json`.
+pub fn revision_media_map_snapshot_path(workspace_root: &Path, revision_id: &str) -> PathBuf {
+    workspace_root
+        .join(".viva")
+        .join("revisions_mediamap")
+        .join(format!("{revision_id}.json"))
+}
+
+/// Persists `<workspace_root>/.viva/media-map.json` (when present on disk) to
+/// `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json`.
+pub fn snapshot_media_map_from_disk(workspace_root: &Path, revision_id: &str) -> Result<bool> {
+    let live_path = workspace_root.join(".viva").join("media-map.json");
+    if !live_path.is_file() {
+        return Ok(false);
+    }
+    let snap_path = revision_media_map_snapshot_path(workspace_root, revision_id);
+    if let Some(parent) = snap_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = std::fs::read(&live_path)?;
+    std::fs::write(&snap_path, bytes)?;
+    Ok(true)
+}
+
+/// Serializes an in-memory `MediaMap` directly into
+/// `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json`.
+pub fn snapshot_media_map_value(
+    workspace_root: &Path,
+    revision_id: &str,
+    media_map: &MediaMap,
+) -> Result<()> {
+    let snap_path = revision_media_map_snapshot_path(workspace_root, revision_id);
+    if let Some(parent) = snap_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(media_map)?;
+    std::fs::write(&snap_path, json)?;
+    Ok(())
+}
+
+/// Restores `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json` (if present) back onto
+/// `<workspace_root>/.viva/media-map.json` atomically.
+pub fn restore_media_map_snapshot(workspace_root: &Path, revision_id: &str) -> Result<bool> {
+    let snap_path = revision_media_map_snapshot_path(workspace_root, revision_id);
+    if !snap_path.is_file() {
+        return Ok(false);
+    }
+    let live_path = workspace_root.join(".viva").join("media-map.json");
+    if let Some(parent) = live_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = std::fs::read(&snap_path)?;
+    let tmp = live_path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &live_path)?;
+    Ok(true)
+}
+
+/// Ensures the current head/baseline revision in `workspace` has a companion MediaMap snapshot
+/// under `.viva/revisions_mediamap/<revision_id>.json`.
+pub fn ensure_baseline_media_map_snapshot(
+    workspace: &ProjectWorkspace,
+    fallback_map: Option<&MediaMap>,
+) -> Result<Option<String>> {
+    let revs = workspace.list_revisions()?;
+    let Some(head) = revs.last() else {
+        return Ok(None);
+    };
+    let snap_path = revision_media_map_snapshot_path(&workspace.root, &head.revision_id);
+    if !snap_path.is_file() {
+        let copied = snapshot_media_map_from_disk(&workspace.root, &head.revision_id)?;
+        if !copied && let Some(map) = fallback_map {
+            snapshot_media_map_value(&workspace.root, &head.revision_id, map)?;
+        }
+    }
+    Ok(Some(head.revision_id.clone()))
+}
+
+fn remove_media_map_snapshots(workspace_root: &Path, removed_revs: &[RevisionRecord]) {
+    for rev in removed_revs {
+        let snap = revision_media_map_snapshot_path(workspace_root, &rev.revision_id);
+        let _ = std::fs::remove_file(snap);
+    }
+}
+
+/// Commits `doc` to `workspace` while maintaining multi-step Undo/Redo history and companion
+/// `.viva/revisions_mediamap/<revision_id>.json` snapshots (Issue #24 / #48):
 /// 1. If `revision_cursor` points behind HEAD (`cursor < revs.len() - 1`), truncates the abandoned
-///    future redo branch via `workspace.truncate_revisions_after(&revs[cursor].revision_id)`.
+///    future redo branch via `workspace.truncate_revisions_after(&revs[cursor].revision_id)` and
+///    deletes the corresponding companion MediaMap snapshots.
 /// 2. If `coalesce_key == Some((clip_id, param_name))` matches `last_param_edit` within `350 ms`,
 ///    coalesces onto the current head snapshot by truncating after `revs[len - 2]` before saving.
 pub fn commit_workspace_revision(
@@ -579,7 +812,9 @@ pub fn commit_workspace_revision(
     {
         let clamped_cursor = cursor.min(revs.len() - 1);
         if clamped_cursor + 1 < revs.len() {
+            let truncated = revs[clamped_cursor + 1..].to_vec();
             let _ = workspace.truncate_revisions_after(&revs[clamped_cursor].revision_id);
+            remove_media_map_snapshots(&workspace.root, &truncated);
             revs.truncate(clamped_cursor + 1);
             *last_param_edit = None;
         }
@@ -597,7 +832,9 @@ pub fn commit_workspace_revision(
         );
         if should_coalesce && revs.len() >= 2 {
             let keep_prev_id = &revs[revs.len() - 2].revision_id;
+            let truncated = revs[revs.len() - 1..].to_vec();
             let _ = workspace.truncate_revisions_after(keep_prev_id);
+            remove_media_map_snapshots(&workspace.root, &truncated);
             revs.pop();
         }
         *last_param_edit = Some((clip_id.to_string(), param_name.to_string(), now));
@@ -606,13 +843,15 @@ pub fn commit_workspace_revision(
     }
 
     let rec = workspace.write_active_timeline(doc, msg)?;
+    let _ = snapshot_media_map_from_disk(&workspace.root, &rec.revision_id);
     let new_head_idx = revs.len();
     *revision_cursor = Some(new_head_idx);
     Ok(rec)
 }
 
-/// Steps `revision_cursor` backward by 1 revision (all the way to index `0`) and restores that
-/// snapshot onto disk and into memory. Returns `Ok(None)` when already at the initial revision.
+/// Steps `revision_cursor` backward by 1 revision (all the way to index `0`) and restores both the
+/// timeline snapshot and companion `.viva/media-map.json` snapshot (when present) onto disk and
+/// into memory. Returns `Ok(None)` when already at the initial revision.
 pub fn undo_workspace_revision(
     workspace: &ProjectWorkspace,
     revision_cursor: &mut Option<usize>,
@@ -635,13 +874,15 @@ pub fn undo_workspace_revision(
     let target_idx = cur - 1;
     let target = revs[target_idx].clone();
     let restored = workspace.restore_revision(&target.revision_id)?;
+    let _ = restore_media_map_snapshot(&workspace.root, &target.revision_id);
     *revision_cursor = Some(target_idx);
     *last_param_edit = None;
     Ok(Some((restored, target, target_idx, revs.len())))
 }
 
-/// Steps `revision_cursor` forward by 1 revision (up to `revs.len() - 1`) and restores that
-/// snapshot onto disk and into memory. Returns `Ok(None)` when already at the latest revision.
+/// Steps `revision_cursor` forward by 1 revision (up to `revs.len() - 1`) and restores both the
+/// timeline snapshot and companion `.viva/media-map.json` snapshot (when present) onto disk and
+/// into memory. Returns `Ok(None)` when already at the latest revision.
 pub fn redo_workspace_revision(
     workspace: &ProjectWorkspace,
     revision_cursor: &mut Option<usize>,
@@ -664,6 +905,7 @@ pub fn redo_workspace_revision(
     let target_idx = cur + 1;
     let target = revs[target_idx].clone();
     let restored = workspace.restore_revision(&target.revision_id)?;
+    let _ = restore_media_map_snapshot(&workspace.root, &target.revision_id);
     *revision_cursor = Some(target_idx);
     *last_param_edit = None;
     Ok(Some((restored, target, target_idx, revs.len())))
@@ -683,6 +925,16 @@ pub struct VivaWorkbench {
     pub(crate) left_tab: LeftTab,
     pub(crate) effect_filter: EffectFilter,
     pub(crate) effect_search_query: String,
+    /// Caret UTF-8 byte offset inside `effect_search_query` for macOS CJK IME (Issue #48).
+    pub(crate) effect_search_cursor: usize,
+    /// Active IME preedit span in UTF-8 byte coordinates inside `effect_search_query` (Issue #48).
+    pub(crate) effect_search_marked_range: Option<Range<usize>>,
+    /// Painted bounds of the `#fx-search-input` text canvas for IME popup anchoring.
+    pub(crate) effect_search_last_bounds: Option<Bounds<Pixels>>,
+    /// Last shaped text line of `#fx-search-input`.
+    pub(crate) effect_search_last_layout: Option<ShapedLine>,
+    /// Last horizontal scroll offset of `#fx-search-input`.
+    pub(crate) effect_search_last_scroll_x: Pixels,
     pub(crate) coreai_group_filter: CoreAiGroupFilter,
     pub(crate) show_legacy_coreai_aliases: bool,
     pub(crate) playhead_sec: f64,
@@ -699,13 +951,13 @@ pub struct VivaWorkbench {
 
     /// Active project sequences parsed from `source/flova.html` (Issue #25).
     pub(crate) sequences: Vec<SequenceEntry>,
-    /// Cached 24-bucket normalized audio waveform peaks keyed by media `src` path (Issue #25).
-    pub(crate) waveform_cache: HashMap<String, Vec<f32>>,
+    /// Cached `(total_duration_sec, high_res_peaks_128)` keyed by media `src` path (Issue #25 / #48).
+    pub(crate) waveform_cache: HashMap<String, (f64, Vec<f32>)>,
     pub(crate) waveform_pending: HashSet<String>,
 
     pub(crate) ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) is_scrubbing: bool,
-    pub(crate) trim_drag: Option<TrimDragState>,
+    pub(crate) timeline_drag: Option<TimelineDragState>,
     pub(crate) slider_bounds_map: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) active_slider_drag: Option<ParamSliderDragState>,
 
@@ -813,6 +1065,7 @@ impl VivaWorkbench {
         }
 
         let media_map = load_media_map(&workspace.root);
+        let _ = ensure_baseline_media_map_snapshot(&workspace, Some(&media_map));
         let initial_clip = doc
             .tracks
             .iter()
@@ -833,6 +1086,11 @@ impl VivaWorkbench {
             left_tab: LeftTab::Effects328,
             effect_filter: EffectFilter::All,
             effect_search_query: String::new(),
+            effect_search_cursor: 0,
+            effect_search_marked_range: None,
+            effect_search_last_bounds: None,
+            effect_search_last_layout: None,
+            effect_search_last_scroll_x: px(0.0),
             coreai_group_filter: CoreAiGroupFilter::All,
             show_legacy_coreai_aliases: false,
             playhead_sec: 1.2,
@@ -848,7 +1106,7 @@ impl VivaWorkbench {
             waveform_pending: HashSet::new(),
             ruler_bounds: Arc::new(Mutex::new(None)),
             is_scrubbing: false,
-            trim_drag: None,
+            timeline_drag: None,
             slider_bounds_map: Arc::new(Mutex::new(HashMap::new())),
             active_slider_drag: None,
             preview_image,
@@ -890,8 +1148,10 @@ impl VivaWorkbench {
                 let exists_on_disk = resolve_media_path(src, Some(&self.workspace.root))
                     .is_some_and(|p| p.is_file());
                 if !exists_on_disk {
-                    self.waveform_cache
-                        .insert(src.clone(), procedural_waveform_peaks(src, 24));
+                    self.waveform_cache.insert(
+                        src.clone(),
+                        (0.0, procedural_waveform_peaks(src, WAVEFORM_CACHE_BUCKETS)),
+                    );
                 } else {
                     self.waveform_pending.insert(src.clone());
                     to_extract.push(src.clone());
@@ -910,22 +1170,42 @@ impl VivaWorkbench {
                     to_extract
                         .into_iter()
                         .map(|src| {
-                            let peaks = extract_or_fallback_waveform_peaks(&src, Some(&root), 24);
-                            (src, peaks)
+                            let entry = extract_or_fallback_waveform_with_duration(
+                                &src,
+                                Some(&root),
+                                WAVEFORM_CACHE_BUCKETS,
+                            );
+                            (src, entry)
                         })
-                        .collect::<Vec<(String, Vec<f32>)>>()
+                        .collect::<Vec<(String, (f64, Vec<f32>))>>()
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                for (src, peaks) in extracted {
+                for (src, entry) in extracted {
                     view.waveform_pending.remove(&src);
-                    view.waveform_cache.insert(src, peaks);
+                    view.waveform_cache.insert(src, entry);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn sync_current_revision_media_map_snapshot(&self) {
+        if let Ok(revs) = self.workspace.list_revisions()
+            && !revs.is_empty()
+        {
+            let idx = self
+                .revision_cursor
+                .unwrap_or(revs.len() - 1)
+                .min(revs.len() - 1);
+            let _ = snapshot_media_map_value(
+                &self.workspace.root,
+                &revs[idx].revision_id,
+                &self.media_map,
+            );
+        }
     }
 
     pub(crate) fn refresh_preview(&mut self) {
@@ -955,7 +1235,9 @@ impl VivaWorkbench {
 
     fn commit_doc_inner(&mut self, msg: &str, coalesce_key: Option<(&str, &str)>) {
         let cat = global_catalog();
-        let diags = self.doc.validate(|id| cat.contains(id));
+        let diags = self
+            .doc
+            .validate_in_workspace(&self.workspace.root, |id| cat.contains(id));
         let err_count = diags
             .iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -970,6 +1252,11 @@ impl VivaWorkbench {
             Instant::now(),
         ) {
             Ok(rev) => {
+                let _ = snapshot_media_map_value(
+                    &self.workspace.root,
+                    &rev.revision_id,
+                    &self.media_map,
+                );
                 self.status_banner = format!(
                     "{err_count} Errors · 已保存快照 {} · {}",
                     rev.revision_id, msg
@@ -1445,62 +1732,19 @@ impl VivaWorkbench {
             return;
         };
         let t = self.playhead_sec;
-        let mut did_split = false;
-
-        let mut used_ids: std::collections::HashSet<String> = self
-            .doc
-            .tracks
-            .iter()
-            .flat_map(|tr| tr.clips.iter().map(|c| c.id.clone()))
-            .collect();
-
-        for track in &mut self.doc.tracks {
-            if let Some(pos) = track.clips.iter().position(|c| &c.id == target_id) {
-                if track.locked {
-                    self.status_banner = format!("轨道 '{}' 已锁定，无法分割片段", track.name);
-                    cx.notify();
-                    return;
-                }
-                let c = &track.clips[pos];
-                if t > c.start + 0.12 && t < c.end() - 0.12 {
-                    let first_dur = t - c.start;
-                    let second_dur = c.end() - t;
-                    let mut right = c.clone();
-                    let mut idx = 2_usize;
-                    let mut new_id = format!("{}-part{idx}", c.id);
-                    while !used_ids.insert(new_id.clone()) {
-                        idx += 1;
-                        new_id = format!("{}-part{idx}", c.id);
-                    }
-                    right.id = new_id;
-                    right.start = t;
-                    right.duration = second_dur;
-                    match &mut right.kind {
-                        ClipKind::Video { media_start, .. }
-                        | ClipKind::Audio { media_start, .. } => {
-                            let rate = right.playback_rate.unwrap_or(1.0);
-                            *media_start += first_dur * rate;
-                        }
-                        ClipKind::Component { playback_start, .. } => {
-                            *playback_start += first_dur;
-                        }
-                        ClipKind::Image { .. } => {}
-                    }
-                    track.clips[pos].duration = first_dur;
-                    track.clips.insert(pos + 1, right);
-                    did_split = true;
-                }
-                break;
+        match split_clip_in_doc(&mut self.doc, target_id, t) {
+            SplitClipOutcome::Split { .. } => {
+                self.commit_doc(&format!("在 {:.2}s 分割片段 {}", t, target_id));
             }
-        }
-
-        if did_split {
-            self.commit_doc(&format!("在 {:.2}s 分割片段 {}", t, target_id));
-        } else {
-            self.status_banner = format!(
-                "播放头 ({:.2}s) 不在选中片段 '{}' 内部可分割区间",
-                t, target_id
-            );
+            SplitClipOutcome::TrackLocked(track_name) => {
+                self.status_banner = format!("轨道 '{}' 已锁定，无法分割片段", track_name);
+            }
+            SplitClipOutcome::OutOfRange | SplitClipOutcome::NotFound => {
+                self.status_banner = format!(
+                    "播放头 ({:.2}s) 不在选中片段 '{}' 内部可分割区间",
+                    t, target_id
+                );
+            }
         }
         cx.notify();
     }
@@ -1622,6 +1866,11 @@ impl VivaWorkbench {
         ) {
             Ok(Some((restored, rev, idx, total))) => {
                 self.doc = restored;
+                if revision_media_map_snapshot_path(&self.workspace.root, &rev.revision_id)
+                    .is_file()
+                {
+                    self.media_map = load_media_map(&self.workspace.root);
+                }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner = format!(
                     "已撤销至快照 {}/{total} · {} ({})",
@@ -1651,6 +1900,11 @@ impl VivaWorkbench {
         ) {
             Ok(Some((restored, rev, idx, total))) => {
                 self.doc = restored;
+                if revision_media_map_snapshot_path(&self.workspace.root, &rev.revision_id)
+                    .is_file()
+                {
+                    self.media_map = load_media_map(&self.workspace.root);
+                }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner = format!(
                     "已重做至快照 {}/{total} · {} ({})",
@@ -2234,25 +2488,34 @@ where
 mod tests {
     use super::*;
     use crate::chat_composer::{
-        ChatComposerState, ChatMessageRole, PersistentAcpBridge, resolve_viva_cli_binary_with_env,
+        ChatComposerState, ChatMessageRole, PersistentAcpBridge, effect_search_offset_to_utf16,
+        effect_search_range_to_utf16, effect_search_replace_and_mark_text_in_utf16_range,
+        effect_search_replace_text_in_utf16_range, effect_search_text_for_utf16_range,
+        resolve_viva_cli_binary_with_env,
     };
     use crate::inspector_view::{
         clamp_and_step_param, effect_matches_search, excise_speech_words,
         excise_time_span_on_main_track, excise_transcript_observation,
-        group_coreai_models_by_capability, import_local_media_file, parse_hex_color_rgb,
-        slider_x_to_param_value, transcribe_asset_audio_to_media_map,
+        group_coreai_models_by_capability, group_coreai_panel_operators, import_local_media_file,
+        parse_hex_color_rgb, slider_x_to_param_value, transcribe_asset_audio_to_media_map,
     };
     use crate::timeline_view::{
-        MIN_CLIP_DURATION_SEC, MIN_CLIP_WIDTH_PX, TrimEdge, clip_timeline_left_px,
-        clip_timeline_width_px, compute_clamped_trimmed_clip_bounds, compute_neighbor_clamp_bounds,
-        compute_trimmed_clip_bounds, format_smpte, scrub_x_to_time,
+        MIN_CLIP_DURATION_SEC, MIN_CLIP_WIDTH_PX, TimelineDragKind, TrimEdge,
+        clip_timeline_left_px, clip_timeline_width_px, compute_clamped_move_start,
+        compute_clamped_trimmed_clip_bounds, compute_neighbor_clamp_bounds,
+        compute_neighbor_move_clamp_bounds, compute_trimmed_clip_bounds, format_smpte,
+        insert_marker_at_time, marker_kind_color_hex, resolve_marker_jump_time, scrub_x_to_time,
     };
     use crate::{build_macos_keybindings, build_macos_menus};
     use std::collections::HashSet;
     use viva_acp::{AcpPromptResult, AcpStreamEvent, PermissionMode, save_media_map};
-    use viva_coreai::{MediaAssetEntry, MediaObservation, WordTimestamp};
+    use viva_coreai::{
+        MediaAssetEntry, MediaObservation, PRIMARY_NATIVE_OPERATOR_IDS, WordTimestamp,
+    };
     use viva_effects::EffectParamKind;
-    use viva_timeline::{Clip, ComponentBackend, Track};
+    use viva_timeline::{
+        Clip, ComponentBackend, SpeedCurve, SpeedKey, Track, VolumeEnvelope, VolumePoint,
+    };
 
     #[test]
     fn smoke_test_pipeline_passes_and_serializes_json() {
@@ -3660,5 +3923,858 @@ while True:
         // Near end of timeline (592s..600s), window clamps cleanly to remaining 8.0s
         let tail_win = build_audio_preview_window_doc(&long_doc, 592.0, AUDIO_PREVIEW_WINDOW_SEC);
         assert!((tail_win.duration - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn issue48_split_and_audio_preview_window_conserve_speed_curve_and_volume_envelope() {
+        let orig_curve = SpeedCurve {
+            version: 1,
+            reverse: false,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: 0.5,
+                    ease: "ease-in-out".into(),
+                },
+                SpeedKey {
+                    t: 3.0,
+                    rate: 2.0,
+                    ease: "linear".into(),
+                },
+                SpeedKey {
+                    t: 6.0,
+                    rate: 1.0,
+                    ease: "linear".into(),
+                },
+            ],
+        };
+        let orig_env = VolumeEnvelope {
+            version: 1,
+            points: vec![
+                VolumePoint { t: 0.0, gain: 0.2 },
+                VolumePoint { t: 3.0, gain: 1.0 },
+                VolumePoint { t: 6.0, gain: 0.4 },
+            ],
+        };
+        let rev_curve = SpeedCurve {
+            version: 1,
+            reverse: true,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: 1.0,
+                    ease: "linear".into(),
+                },
+                SpeedKey {
+                    t: 6.0,
+                    rate: 2.0,
+                    ease: "linear".into(),
+                },
+            ],
+        };
+
+        let mut doc = TimelineDocument {
+            id: "curve-split-doc".into(),
+            composition_id: "main".into(),
+            title: "Curve Split Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 20.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "v1".into(),
+                    name: "V1".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "curved-fwd".into(),
+                        label: None,
+                        start: 2.0,
+                        duration: 6.0,
+                        playback_rate: None,
+                        volume: Some(1.0),
+                        fade_in: Some(0.5),
+                        fade_out: Some(0.5),
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: Some(orig_curve.clone()),
+                        volume_envelope: Some(orig_env.clone()),
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Video {
+                            src: "@project/media/ramp.mp4".into(),
+                            media_start: 1.5,
+                            muted: false,
+                        },
+                    }],
+                },
+                Track {
+                    id: "a1".into(),
+                    name: "A1".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "curved-rev".into(),
+                        label: None,
+                        start: 2.0,
+                        duration: 6.0,
+                        playback_rate: None,
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: Some(rev_curve.clone()),
+                        volume_envelope: Some(orig_env.clone()),
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/rev.wav".into(),
+                            media_start: 0.5,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        // 1. Test `split_clip_in_doc` (backing `split_selected_at_playhead`) on non-linear forward curve
+        let split_t = 4.0; // local_offset = 2.0s -> left_dur = 2.0s, right_dur = 4.0s
+        let orig_total_consumed = orig_curve.consumed_source_duration(6.0);
+        let expected_left_consumed = orig_curve.consumed_source_duration(2.0);
+        assert!(
+            (expected_left_consumed - 2.0).abs() > 0.05,
+            "test curve should be genuinely non-linear over [0..2s]"
+        );
+
+        let outcome = split_clip_in_doc(&mut doc, "curved-fwd", split_t);
+        assert!(matches!(outcome, SplitClipOutcome::Split { .. }));
+
+        let v1_clips = &doc.tracks[0].clips;
+        assert_eq!(v1_clips.len(), 2);
+        let left = &v1_clips[0];
+        let right = &v1_clips[1];
+        assert!((left.duration - 2.0).abs() < 1e-6);
+        assert!((right.start - 4.0).abs() < 1e-6);
+        assert!((right.duration - 4.0).abs() < 1e-6);
+        match (&left.kind, &right.kind) {
+            (
+                ClipKind::Video {
+                    media_start: lms, ..
+                },
+                ClipKind::Video {
+                    media_start: rms, ..
+                },
+            ) => {
+                assert!((*lms - 1.5).abs() < 1e-6);
+                assert!(
+                    (*rms - (1.5 + expected_left_consumed)).abs() < 1e-6,
+                    "right media_start must advance by speed-curve integral: expected {}, got {}",
+                    1.5 + expected_left_consumed,
+                    rms
+                );
+            }
+            other => panic!("unexpected clip kinds: {other:?}"),
+        }
+
+        let left_curve = left.speed_curve.as_ref().expect("left speed_curve");
+        let right_curve = right.speed_curve.as_ref().expect("right speed_curve");
+        let sum_consumed =
+            left_curve.consumed_source_duration(2.0) + right_curve.consumed_source_duration(4.0);
+        assert!(
+            (sum_consumed - orig_total_consumed).abs() < 1e-5,
+            "split curves must conserve total consumed source duration ({sum_consumed} vs {orig_total_consumed})"
+        );
+
+        let left_env = left.volume_envelope.as_ref().expect("left volume_envelope");
+        let right_env = right
+            .volume_envelope
+            .as_ref()
+            .expect("right volume_envelope");
+        assert!((left_env.gain_at(0.0) - orig_env.gain_at(0.0)).abs() < 1e-5);
+        assert!((left_env.gain_at(2.0) - orig_env.gain_at(2.0)).abs() < 1e-5);
+        assert!((right_env.gain_at(0.0) - orig_env.gain_at(2.0)).abs() < 1e-5);
+        assert!((right_env.gain_at(1.0) - orig_env.gain_at(3.0)).abs() < 1e-5);
+        assert!((right_env.gain_at(4.0) - orig_env.gain_at(6.0)).abs() < 1e-5);
+
+        // 2. Test `split_clip_in_doc` on `reverse: true` speed curve
+        let rev_total = rev_curve.consumed_source_duration(6.0);
+        let rev_left_consumed = rev_curve.consumed_source_duration(2.0);
+        let rev_outcome = split_clip_in_doc(&mut doc, "curved-rev", split_t);
+        assert!(matches!(rev_outcome, SplitClipOutcome::Split { .. }));
+        let rev_left = &doc.tracks[1].clips[0];
+        let rev_right = &doc.tracks[1].clips[1];
+        match (&rev_left.kind, &rev_right.kind) {
+            (
+                ClipKind::Audio {
+                    media_start: lms, ..
+                },
+                ClipKind::Audio {
+                    media_start: rms, ..
+                },
+            ) => {
+                // Reverse plays from source tail -> head, so left half starts at tail offset
+                assert!(
+                    (*lms - (0.5 + (rev_total - rev_left_consumed))).abs() < 1e-5,
+                    "reverse left media_start mismatch: {lms}"
+                );
+                assert!(
+                    (*rms - 0.5).abs() < 1e-5,
+                    "reverse right media_start should start at orig 0.5, got {rms}"
+                );
+            }
+            other => panic!("unexpected reverse clip kinds: {other:?}"),
+        }
+
+        // 3. Test `build_audio_preview_window_doc` with non-linear forward + reverse speed curves & volume envelope
+        let preview_source_doc = TimelineDocument {
+            id: "preview-curve-doc".into(),
+            composition_id: "main".into(),
+            title: "Preview Curve Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 30.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "fwd-track".into(),
+                    name: "Forward".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "win-fwd".into(),
+                        label: None,
+                        start: 10.0,
+                        duration: 6.0,
+                        playback_rate: None,
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: Some(orig_curve.clone()),
+                        volume_envelope: Some(orig_env.clone()),
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/fwd.wav".into(),
+                            media_start: 3.0,
+                        },
+                    }],
+                },
+                Track {
+                    id: "rev-track".into(),
+                    name: "Reverse".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "win-rev".into(),
+                        label: None,
+                        start: 10.0,
+                        duration: 6.0,
+                        playback_rate: None,
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: Some(rev_curve.clone()),
+                        volume_envelope: Some(orig_env.clone()),
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/rev.wav".into(),
+                            media_start: 1.0,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        // Slice window [11.5..14.5] -> head_trim = 1.5s, new_dur = 3.0s (sub-span [1.5..4.5])
+        let win = build_audio_preview_window_doc(&preview_source_doc, 11.5, 3.0);
+        assert!((win.duration - 3.0).abs() < 1e-6);
+
+        let wf_clip = &win.tracks[0].clips[0];
+        let expected_head_adv = orig_curve.consumed_source_duration(1.5);
+        let expected_subspan_consumed =
+            orig_curve.consumed_source_duration(4.5) - expected_head_adv;
+        match &wf_clip.kind {
+            ClipKind::Audio { media_start, .. } => {
+                assert!(
+                    (*media_start - (3.0 + expected_head_adv)).abs() < 1e-5,
+                    "windowed forward media_start mismatch: got {media_start}"
+                );
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+        let wf_curve = wf_clip.speed_curve.as_ref().expect("windowed speed_curve");
+        assert!(
+            (wf_curve.consumed_source_duration(3.0) - expected_subspan_consumed).abs() < 1e-5,
+            "windowed forward curve integral mismatch"
+        );
+        let wf_env = wf_clip
+            .volume_envelope
+            .as_ref()
+            .expect("windowed volume_envelope");
+        assert!((wf_env.gain_at(0.0) - orig_env.gain_at(1.5)).abs() < 1e-5);
+        assert!((wf_env.gain_at(1.5) - orig_env.gain_at(3.0)).abs() < 1e-5);
+        assert!((wf_env.gain_at(3.0) - orig_env.gain_at(4.5)).abs() < 1e-5);
+
+        let wr_clip = &win.tracks[1].clips[0];
+        let expected_rev_adv =
+            rev_curve.consumed_source_duration(6.0) - rev_curve.consumed_source_duration(4.5);
+        match &wr_clip.kind {
+            ClipKind::Audio { media_start, .. } => {
+                assert!(
+                    (*media_start - (1.0 + expected_rev_adv)).abs() < 1e-5,
+                    "windowed reverse media_start mismatch: expected {}, got {}",
+                    1.0 + expected_rev_adv,
+                    media_start
+                );
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue48_undo_redo_restores_media_map_after_transcript_excision_and_cleans_truncated_snaps() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-issue48-mm-undo-{nanos}"));
+        let ws = ProjectWorkspace::init_or_open(&tmp, "MediaMap Undo Test").expect("init ws");
+
+        let mut doc = TimelineDocument {
+            id: "mm-undo-doc".into(),
+            composition_id: "main".into(),
+            title: "MediaMap Undo Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 8.0,
+            main_magnet_track_id: Some("video-1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "video-1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![Clip {
+                    id: "vid-aroll".into(),
+                    label: Some("A-Roll".into()),
+                    start: 0.0,
+                    duration: 8.0,
+                    playback_rate: Some(1.0),
+                    volume: Some(1.0),
+                    fade_in: None,
+                    fade_out: None,
+                    disabled: false,
+                    link_group: None,
+                    anchor_start: None,
+                    anchor_end: None,
+                    speed_curve: None,
+                    volume_envelope: None,
+                    effects: vec![],
+                    style: None,
+                    kind: ClipKind::Video {
+                        src: "@project/media/aroll-undo.mp4".into(),
+                        media_start: 0.0,
+                        muted: false,
+                    },
+                }],
+            }],
+        };
+
+        let mut map = MediaMap::default();
+        map.assets.insert(
+            "aroll-undo".into(),
+            MediaAssetEntry {
+                asset_id: "aroll-undo".into(),
+                display_name: "aroll-undo.mp4".into(),
+                media_path: "@project/media/aroll-undo.mp4".into(),
+                duration_sec: 8.0,
+                width: Some(1920),
+                height: Some(1080),
+                words: vec![
+                    WordTimestamp {
+                        word_id: "w1".into(),
+                        text: "第一句".into(),
+                        start_sec: 0.2,
+                        end_sec: 1.4,
+                        confidence: 0.99,
+                    },
+                    WordTimestamp {
+                        word_id: "w2".into(),
+                        text: "口误段".into(),
+                        start_sec: 1.8,
+                        end_sec: 3.6,
+                        confidence: 0.96,
+                    },
+                    WordTimestamp {
+                        word_id: "w3".into(),
+                        text: "第二句".into(),
+                        start_sec: 4.0,
+                        end_sec: 5.5,
+                        confidence: 0.98,
+                    },
+                    WordTimestamp {
+                        word_id: "w4".into(),
+                        text: "结尾词".into(),
+                        start_sec: 6.0,
+                        end_sec: 7.4,
+                        confidence: 0.99,
+                    },
+                ],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        map.observations.push(MediaObservation {
+            id: "obs-1".into(),
+            asset_id: "aroll-undo".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 1.8,
+            end_sec: 3.6,
+            text: "口误段".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        });
+        map.observations.push(MediaObservation {
+            id: "obs-2".into(),
+            asset_id: "aroll-undo".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 4.0,
+            end_sec: 5.5,
+            text: "第二句".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        });
+
+        // Validate doc in workspace before saving baseline
+        let cat = global_catalog();
+        let ws_errs: Vec<_> = doc
+            .validate_in_workspace(&ws.root, |id| cat.contains(id))
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            ws_errs.is_empty(),
+            "workspace validation errors: {ws_errs:?}"
+        );
+
+        save_media_map(&tmp, &map).expect("save baseline media map");
+        let mut cursor = ws.list_revisions().unwrap().len().checked_sub(1);
+        let mut last_param_edit: Option<(String, String, Instant)> = None;
+        let t0 = Instant::now();
+
+        // Commit baseline state (4 words, 2 observations)
+        let rev_base = commit_workspace_revision(
+            &ws,
+            &doc,
+            "Baseline with transcript",
+            &mut cursor,
+            &mut last_param_edit,
+            None,
+            t0,
+        )
+        .expect("commit baseline");
+        assert!(
+            revision_media_map_snapshot_path(&tmp, &rev_base.revision_id).is_file(),
+            "companion MediaMap snapshot must be written for baseline revision"
+        );
+
+        // Edit 1: Excise sentence obs-1 ("口误段" -> deletes w2 + obs-1)
+        let exc1 = excise_transcript_observation(&mut doc, &mut map, "obs-1")
+            .expect("excise obs-1 succeeds");
+        assert!(exc1.changed);
+        save_media_map(&tmp, &map).expect("save post-excision-1 media map");
+        let rev_exc1 = commit_workspace_revision(
+            &ws,
+            &doc,
+            "Excise obs-1",
+            &mut cursor,
+            &mut last_param_edit,
+            None,
+            t0 + Duration::from_secs(1),
+        )
+        .expect("commit exc1");
+        assert_eq!(load_media_map(&tmp).assets["aroll-undo"].words.len(), 3);
+        assert_eq!(load_media_map(&tmp).observations.len(), 1);
+
+        // Edit 2: Excise word w3 -> leaves 2 words
+        let exc2 = excise_speech_words(&mut doc, &mut map, "aroll-undo", &["w3".into()], 0.04)
+            .expect("excise w3 succeeds");
+        assert!(!exc2.affected_clip_ids.is_empty());
+        save_media_map(&tmp, &map).expect("save post-excision-2 media map");
+        let rev_exc2 = commit_workspace_revision(
+            &ws,
+            &doc,
+            "Excise w3",
+            &mut cursor,
+            &mut last_param_edit,
+            None,
+            t0 + Duration::from_secs(2),
+        )
+        .expect("commit exc2");
+        assert_eq!(load_media_map(&tmp).assets["aroll-undo"].words.len(), 2);
+        let rev_exc2_snap = revision_media_map_snapshot_path(&tmp, &rev_exc2.revision_id);
+        assert!(rev_exc2_snap.is_file());
+
+        // Undo #1 -> restores Edit 1 (3 words, 1 observation)
+        let (_, undone_to_1, _, _) =
+            undo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+                .unwrap()
+                .expect("undo #1");
+        assert_eq!(undone_to_1.revision_id, rev_exc1.revision_id);
+        let after_undo1 = load_media_map(&tmp);
+        assert_eq!(after_undo1.assets["aroll-undo"].words.len(), 3);
+        assert_eq!(after_undo1.observations.len(), 1);
+
+        // Undo #2 -> restores Baseline (4 words, 2 observations, including excised obs-1 & w2!)
+        let (restored_base_doc, undone_to_base, _, _) =
+            undo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+                .unwrap()
+                .expect("undo #2");
+        assert_eq!(undone_to_base.revision_id, rev_base.revision_id);
+        assert_eq!(restored_base_doc.tracks[0].clips.len(), 1);
+        let after_undo2 = load_media_map(&tmp);
+        assert_eq!(after_undo2.assets["aroll-undo"].words.len(), 4);
+        assert!(
+            after_undo2.assets["aroll-undo"]
+                .words
+                .iter()
+                .any(|w| w.word_id == "w2"),
+            "excised word w2 must be restored on Undo"
+        );
+        assert_eq!(after_undo2.observations.len(), 2);
+        assert!(after_undo2.observations.iter().any(|o| o.id == "obs-1"));
+
+        // Redo #1 -> re-applies Edit 1 (3 words, 1 observation)
+        let (mut doc_at_exc1, redone_1, _, _) =
+            redo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+                .unwrap()
+                .expect("redo #1");
+        assert_eq!(redone_1.revision_id, rev_exc1.revision_id);
+        let after_redo1 = load_media_map(&tmp);
+        assert_eq!(after_redo1.assets["aroll-undo"].words.len(), 3);
+        assert_eq!(after_redo1.observations.len(), 1);
+
+        // New edit from Edit 1 truncates abandoned Edit 2 AND deletes rev_exc2's companion MediaMap snapshot!
+        doc_at_exc1.title = "Branched Timeline".into();
+        commit_workspace_revision(
+            &ws,
+            &doc_at_exc1,
+            "Branch from exc1",
+            &mut cursor,
+            &mut last_param_edit,
+            None,
+            t0 + Duration::from_secs(5),
+        )
+        .expect("branch commit");
+        assert!(
+            !rev_exc2_snap.exists(),
+            "abandoned revision's companion MediaMap snapshot must be removed on truncation"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue48_waveform_subspan_move_clip_clamp_markers_search_ime_and_primary_10_coreai() {
+        // 1. Sub-range waveform slicing: [0..1s] loud (0.95) vs [2..3s] quiet (0.10) across 128 buckets / 4.0s
+        let mut peaks_128 = vec![0.50_f32; WAVEFORM_CACHE_BUCKETS];
+        for p in &mut peaks_128[0..32] {
+            *p = 0.95; // [0.0..1.0s] loud
+        }
+        for p in &mut peaks_128[64..96] {
+            *p = 0.10; // [2.0..3.0s] quiet
+        }
+        let loud_bars = slice_waveform_bars_for_clip(4.0, &peaks_128, 0.0, 1.0, 24);
+        let quiet_bars = slice_waveform_bars_for_clip(4.0, &peaks_128, 2.0, 1.0, 24);
+        assert_eq!(loud_bars.len(), 24);
+        assert_eq!(quiet_bars.len(), 24);
+        assert!(
+            loud_bars.iter().all(|&v| v >= 0.90),
+            "loud sub-span [0..1s] must stay high: {loud_bars:?}"
+        );
+        assert!(
+            quiet_bars.iter().all(|&v| v <= 0.15),
+            "quiet sub-span [2..3s] must stay low: {quiet_bars:?}"
+        );
+
+        // 2. Horizontal `TimelineDragKind::MoveClip` neighbor clamping prevents FC1108 overlaps
+        let mut doc = TimelineDocument::default_demo("Move & Marker Test");
+        let titles_idx = doc
+            .tracks
+            .iter()
+            .position(|t| t.id == "titles")
+            .expect("non-magnet titles track");
+        doc.tracks[titles_idx].clips = vec![
+            Clip {
+                id: "m-left".into(),
+                label: Some("Left".into()),
+                start: 0.0,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: "@project/media/a.png".into(),
+                },
+            },
+            Clip {
+                id: "m-mid".into(),
+                label: Some("Mid".into()),
+                start: 3.0,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: "@project/media/b.png".into(),
+                },
+            },
+            Clip {
+                id: "m-right".into(),
+                label: Some("Right".into()),
+                start: 6.0,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: "@project/media/c.png".into(),
+                },
+            },
+        ];
+
+        let drag_kind = TimelineDragKind::MoveClip {
+            track_idx: titles_idx,
+            clip_id: "m-mid".into(),
+            grab_offset_sec: 0.5,
+            orig_start_sec: 3.0,
+        };
+        let TimelineDragKind::MoveClip {
+            track_idx,
+            clip_id,
+            grab_offset_sec,
+            orig_start_sec,
+        } = drag_kind
+        else {
+            unreachable!()
+        };
+        let (min_s, max_s) = compute_neighbor_move_clamp_bounds(
+            &doc.tracks[track_idx].clips,
+            &clip_id,
+            orig_start_sec,
+            2.0,
+        );
+        assert!((min_s - 2.0).abs() < 1e-6);
+        assert_eq!(max_s, Some(4.0));
+
+        // Dragging far left clamps to 2.0; far right clamps to 4.0
+        let left_clamped = compute_clamped_move_start(
+            &doc.tracks[track_idx].clips,
+            &clip_id,
+            orig_start_sec,
+            2.0,
+            (0.5 - grab_offset_sec).max(0.0),
+            false,
+        );
+        assert!((left_clamped - 2.0).abs() < 1e-6);
+
+        let right_clamped = compute_clamped_move_start(
+            &doc.tracks[track_idx].clips,
+            &clip_id,
+            orig_start_sec,
+            2.0,
+            (10.0 - grab_offset_sec).max(0.0),
+            false,
+        );
+        assert!((right_clamped - 4.0).abs() < 1e-6);
+
+        doc.tracks[track_idx].clips[1].start = right_clamped;
+        let cat = global_catalog();
+        let fc1108_count = doc
+            .validate(|id| cat.contains(id))
+            .iter()
+            .filter(|d| d.code == "FC1108")
+            .count();
+        assert_eq!(fc1108_count, 0, "clamped MoveClip must never emit FC1108");
+
+        // 3. Chapter marker insertion, sorting, color mapping, jump resolution, and HTML roundtrip
+        assert_eq!(marker_kind_color_hex("chapter"), 0xF59E0B);
+        let initial_markers = doc.markers.len();
+        let dropped = insert_marker_at_time(&mut doc, 2.75, None, "chapter");
+        assert_eq!(doc.markers.len(), initial_markers + 1);
+        assert_eq!(resolve_marker_jump_time(&doc, &dropped.id), Some(2.75));
+        assert!(
+            doc.markers.windows(2).all(|w| w[0].t <= w[1].t),
+            "doc.markers must stay chronologically sorted"
+        );
+        let roundtripped = TimelineDocument::from_html(&doc.to_html()).expect("HTML roundtrip");
+        assert!(roundtripped.markers.iter().any(|m| m.id == dropped.id));
+        let marker_errs: Vec<_> = roundtripped
+            .validate(|id| cat.contains(id))
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            marker_errs.is_empty(),
+            "marker HTML errors: {marker_errs:?}"
+        );
+
+        // 4. `#fx-search-input` UTF-16 Chinese IME `replace_and_mark_text_in_range` + commit
+        let mut query = String::new();
+        let mut cursor = 0_usize;
+        let mut marked: Option<Range<usize>> = None;
+
+        // Commit ASCII + emoji prefix ("fx🎨" -> UTF-8: 6 bytes, UTF-16: 4 code units)
+        effect_search_replace_text_in_utf16_range(
+            &mut query,
+            &mut cursor,
+            &mut marked,
+            None,
+            "fx🎨",
+        );
+        assert_eq!(query, "fx🎨");
+        assert_eq!(effect_search_offset_to_utf16(&query, cursor), 4);
+        assert_eq!(marked, None);
+
+        // Start Chinese Pinyin IME preedit ("mo'hu")
+        effect_search_replace_and_mark_text_in_utf16_range(
+            &mut query,
+            &mut cursor,
+            &mut marked,
+            None,
+            "mo'hu",
+            Some(5..5),
+        );
+        assert_eq!(query, "fx🎨mo'hu");
+        assert_eq!(marked, Some(6..11));
+        assert_eq!(
+            effect_search_range_to_utf16(&query, marked.as_ref().unwrap()),
+            4..9
+        );
+
+        // Commit Chinese candidate ("模糊") replacing active marked preedit span
+        effect_search_replace_text_in_utf16_range(
+            &mut query,
+            &mut cursor,
+            &mut marked,
+            None,
+            "模糊",
+        );
+        assert_eq!(query, "fx🎨模糊");
+        assert_eq!(marked, None);
+        assert_eq!(effect_search_offset_to_utf16(&query, cursor), 6); // 2 + 2 + 2 UTF-16 units
+        let (adj, slice) = effect_search_text_for_utf16_range(&query, 4..6);
+        assert_eq!(adj, 4..6);
+        assert_eq!(slice, "模糊");
+
+        // Verify Chinese query filters 328-effect catalog cleanly
+        let zh_hits: Vec<_> = cat
+            .all()
+            .iter()
+            .filter(|m| effect_matches_search(m, EffectFilter::All, "模糊"))
+            .collect();
+        assert!(
+            !zh_hits.is_empty(),
+            "Chinese IME search '模糊' must match blur effects in catalog"
+        );
+
+        // 5. CoreAI Left Panel default 10 primary native operators filter
+        let models_cat = global_model_catalog();
+        let default_groups =
+            group_coreai_panel_operators(models_cat, CoreAiGroupFilter::All, false);
+        let default_specs: Vec<_> = default_groups
+            .iter()
+            .flat_map(|g| g.models.iter().map(|(spec, _)| *spec))
+            .collect();
+        assert_eq!(
+            default_specs.len(),
+            10,
+            "default CoreAI panel (show_legacy_coreai_aliases=false) must show exact 10 primary operators"
+        );
+        assert!(
+            default_specs.iter().all(|s| !s.is_legacy_alias),
+            "default CoreAI panel must contain zero legacy aliases"
+        );
+        let default_ids: HashSet<&str> = default_specs.iter().map(|s| s.id.as_str()).collect();
+        for &primary_id in PRIMARY_NATIVE_OPERATOR_IDS {
+            assert!(
+                default_ids.contains(primary_id),
+                "missing primary operator '{primary_id}'"
+            );
+        }
+
+        let expanded_groups =
+            group_coreai_panel_operators(models_cat, CoreAiGroupFilter::All, true);
+        let expanded_legacy_count = expanded_groups
+            .iter()
+            .flat_map(|g| g.models.iter())
+            .filter(|(spec, _)| spec.is_legacy_alias)
+            .count();
+        assert_eq!(
+            expanded_legacy_count, 46,
+            "toggling show_legacy_coreai_aliases=true must expose all 46 legacy compatibility entries"
+        );
     }
 }

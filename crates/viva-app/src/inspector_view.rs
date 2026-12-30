@@ -3,16 +3,17 @@
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{
-    Bounds, Context, CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, SharedString,
-    Window, div, prelude::*, px, rgb,
+    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, SharedString, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use viva_acp::save_media_map;
 use viva_apple_sys::{extract_audio_to_wav, probe_media_file, speech_transcribe_audio_file};
 use viva_coreai::{
-    CoreAiCapability, CoreAiExecutionRequest, CoreAiModelSpec, CoreAiRuntime, MediaAssetEntry,
-    MediaMap, global_model_catalog,
+    CoreAiCapability, CoreAiExecutionRequest, CoreAiModelCatalog, CoreAiModelSpec, CoreAiRuntime,
+    MediaAssetEntry, MediaMap, global_model_catalog,
 };
 use viva_effects::{EffectManifest, EffectParamKind, global_catalog};
 use viva_render::resolve_media_path;
@@ -20,6 +21,11 @@ use viva_timeline::{
     Clip, ClipKind, SpeechEditReport, TimelineDocument, TranscriptWord, apply_speech_word_deletions,
 };
 
+use crate::chat_composer::{
+    effect_search_backspace, effect_search_clamp_char_boundary, effect_search_clear,
+    effect_search_delete_forward, effect_search_index_for_mouse_position, effect_search_move_left,
+    effect_search_move_right,
+};
 use crate::workbench::{
     CoreAiGroupFilter, EffectFilter, LeftTab, VivaWorkbench, action_btn, tab_btn,
 };
@@ -116,6 +122,7 @@ pub struct CoreAiCapabilityGroup<'a> {
 
 /// Groups CoreAI models cleanly by capability, optionally collapsing legacy ONNX/MLX/Python
 /// compatibility aliases that share the same `(capability, display_name)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn group_coreai_models_by_capability(
     all_models: &[CoreAiModelSpec],
     group_filter: CoreAiGroupFilter,
@@ -145,6 +152,72 @@ pub fn group_coreai_models_by_capability(
             continue;
         }
         buckets[grp_idx].push((spec, 0));
+    }
+
+    order
+        .into_iter()
+        .zip(buckets)
+        .map(|(cap, models)| CoreAiCapabilityGroup {
+            label: coreai_capability_label(cap),
+            models,
+        })
+        .collect()
+}
+
+/// Builds the grouped CoreAI operator cards for `LeftTab::CoreAi46` (Issue #48):
+/// - When `show_legacy_aliases == false` (default): filters strictly to `!spec.is_legacy_alias`
+///   (`catalog.primary_operators()`, exactly **10** canonical native macOS operators).
+/// - When `show_legacy_aliases == true`: includes both the 10 primary operators and all legacy
+///   compatibility model aliases from `catalog.all()`.
+pub fn group_coreai_panel_operators<'a>(
+    catalog: &'a CoreAiModelCatalog,
+    group_filter: CoreAiGroupFilter,
+    show_legacy_aliases: bool,
+) -> Vec<CoreAiCapabilityGroup<'a>> {
+    let mut order: Vec<CoreAiCapability> = Vec::new();
+    let mut buckets: Vec<Vec<(&'a CoreAiModelSpec, usize)>> = Vec::new();
+
+    for spec in catalog
+        .primary_operators()
+        .iter()
+        .filter(|spec| !spec.is_legacy_alias)
+    {
+        if !group_filter.matches(spec.capability) {
+            continue;
+        }
+        let grp_idx = if let Some(pos) = order.iter().position(|c| *c == spec.capability) {
+            pos
+        } else {
+            order.push(spec.capability);
+            buckets.push(Vec::new());
+            order.len() - 1
+        };
+        let alias_count = if show_legacy_aliases {
+            0
+        } else {
+            catalog
+                .all()
+                .iter()
+                .filter(|legacy| legacy.canonical_operator_id.as_deref() == Some(spec.id.as_str()))
+                .count()
+        };
+        buckets[grp_idx].push((spec, alias_count));
+    }
+
+    if show_legacy_aliases {
+        for spec in catalog.all() {
+            if !group_filter.matches(spec.capability) {
+                continue;
+            }
+            let grp_idx = if let Some(pos) = order.iter().position(|c| *c == spec.capability) {
+                pos
+            } else {
+                order.push(spec.capability);
+                buckets.push(Vec::new());
+                order.len() - 1
+            };
+            buckets[grp_idx].push((spec, 0));
+        }
     }
 
     order
@@ -1172,41 +1245,145 @@ impl VivaWorkbench {
         let ks = &event.keystroke;
         let mods = ks.modifiers;
         let key = ks.key.as_str();
+        let composing = self.effect_search_marked_range.is_some();
 
-        if key == "escape" {
+        // Escape blurs search back to NLE shortcuts only when not composing CJK IME preedit
+        if key == "escape" && !composing {
             window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             cx.notify();
             return;
         }
+
+        // Cmd+V paste via EntityInputHandler
+        if mods.platform && key == "v" {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                self.replace_text_in_range(None, &text, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+C copy full search query
+        if mods.platform && key == "c" {
+            if !self.effect_search_query.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.effect_search_query.clone()));
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+X cut full search query
+        if mods.platform && key == "x" {
+            if !self.effect_search_query.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.effect_search_query.clone()));
+                effect_search_clear(
+                    &mut self.effect_search_query,
+                    &mut self.effect_search_cursor,
+                    &mut self.effect_search_marked_range,
+                );
+                window.notify_text_input_changed(&self.effect_search_focus_handle);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+Backspace clears the search query
         if mods.platform && key == "backspace" {
-            self.effect_search_query.clear();
+            effect_search_clear(
+                &mut self.effect_search_query,
+                &mut self.effect_search_cursor,
+                &mut self.effect_search_marked_range,
+            );
+            window.notify_text_input_changed(&self.effect_search_focus_handle);
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        if !mods.platform && !mods.control && !mods.alt {
+
+        // Cmd+Left / Cmd+Right jump to start/end when not composing
+        if mods.platform && key == "left" && !composing {
+            self.effect_search_cursor = 0;
+            window.notify_text_selection_changed(&self.effect_search_focus_handle);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if mods.platform && key == "right" && !composing {
+            self.effect_search_cursor = self.effect_search_query.len();
+            window.notify_text_selection_changed(&self.effect_search_focus_handle);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // Navigation & deletion keys ONLY when no IME composition is active
+        if !composing && !mods.platform && !mods.control && !mods.alt {
             match key {
                 "backspace" => {
-                    self.effect_search_query.pop();
+                    effect_search_backspace(
+                        &mut self.effect_search_query,
+                        &mut self.effect_search_cursor,
+                        &mut self.effect_search_marked_range,
+                    );
+                    window.notify_text_input_changed(&self.effect_search_focus_handle);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "delete" => {
+                    effect_search_delete_forward(
+                        &mut self.effect_search_query,
+                        &mut self.effect_search_cursor,
+                        &mut self.effect_search_marked_range,
+                    );
+                    window.notify_text_input_changed(&self.effect_search_focus_handle);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "left" => {
+                    effect_search_move_left(
+                        &self.effect_search_query,
+                        &mut self.effect_search_cursor,
+                    );
+                    window.notify_text_selection_changed(&self.effect_search_focus_handle);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "right" => {
+                    effect_search_move_right(
+                        &self.effect_search_query,
+                        &mut self.effect_search_cursor,
+                    );
+                    window.notify_text_selection_changed(&self.effect_search_focus_handle);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "home" => {
+                    self.effect_search_cursor = 0;
+                    window.notify_text_selection_changed(&self.effect_search_focus_handle);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "end" => {
+                    self.effect_search_cursor = self.effect_search_query.len();
+                    window.notify_text_selection_changed(&self.effect_search_focus_handle);
                     cx.stop_propagation();
                     cx.notify();
                 }
                 "enter" => {
                     cx.stop_propagation();
                 }
-                _ => {
-                    if let Some(ref ch) = ks.key_char {
-                        let clean: String = ch.chars().filter(|c| !c.is_control()).collect();
-                        if !clean.is_empty() {
-                            self.effect_search_query.push_str(&clean);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }
-                }
+                _ => {}
             }
         }
+
+        // Deliberately do NOT insert `ks.key_char` or call `cx.stop_propagation()` for printable
+        // or IME keys: `handle_stage_key_down` ignores keys while `effect_search_focus_handle` is
+        // focused, so GPUI routes keystrokes through macOS `NSTextInputClient` ->
+        // `EntityInputHandler` with native Chinese IME and zero ASCII double-insertion.
     }
 
     pub(crate) fn toggle_effect_enabled(
@@ -1264,6 +1441,7 @@ impl VivaWorkbench {
 
     pub(crate) fn excise_transcript_line(&mut self, obs_id: &str, cx: &mut Context<Self>) {
         self.stop_playback();
+        self.sync_current_revision_media_map_snapshot();
         let Some(outcome) =
             excise_transcript_observation(&mut self.doc, &mut self.media_map, obs_id)
         else {
@@ -1292,6 +1470,7 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.stop_playback();
+        self.sync_current_revision_media_map_snapshot();
         let Some(report) = excise_speech_words(
             &mut self.doc,
             &mut self.media_map,
@@ -1366,6 +1545,7 @@ impl VivaWorkbench {
                 match outcome {
                     Ok((updated_map, words, segments)) => {
                         view.media_map = updated_map;
+                        view.sync_current_revision_media_map_snapshot();
                         let msg = format!(
                             "原生语音转写完成 [{asset_name}]：{segments} 句段 · {words} 逐词时间戳已持久化至 .viva/media-map.json"
                         );
@@ -1830,7 +2010,143 @@ impl VivaWorkbench {
             }
             LeftTab::Effects328 => {
                 let search_focused = self.effect_search_focus_handle.is_focused(window);
+                let search_composing = self.effect_search_marked_range.is_some();
                 let has_query = !self.effect_search_query.trim().is_empty();
+                let search_wb_pre = cx.entity();
+                let search_wb_paint = cx.entity();
+
+                let search_canvas = canvas(
+                    move |bounds, window, cx| {
+                        let view = search_wb_pre.read(cx);
+                        let focused = view.effect_search_focus_handle.is_focused(window);
+                        let content = view.effect_search_query.clone();
+                        let marked_range = view.effect_search_marked_range.clone();
+                        let cursor_idx =
+                            effect_search_clamp_char_boundary(&content, view.effect_search_cursor);
+                        let prev_scroll_x = view.effect_search_last_scroll_x;
+                        let style = window.text_style();
+                        let font_size = style.font_size.to_pixels(window.rem_size());
+
+                        let is_placeholder = content.is_empty();
+                        let (display_text, text_color) = if is_placeholder {
+                            let ph = if focused {
+                                "输入中英文关键词筛选特效 (支持拼音 IME · Esc 退出)..."
+                            } else {
+                                "点击搜索 328 特效 (模糊 / blur / lut / glow / eq)..."
+                            };
+                            (SharedString::from(ph), rgb(0x64748B).into())
+                        } else {
+                            (SharedString::from(content), rgb(0xF8FAFC).into())
+                        };
+
+                        let base_run = TextRun {
+                            len: display_text.len(),
+                            font: style.font(),
+                            color: text_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+
+                        let runs = if !is_placeholder
+                            && let Some(mr) = marked_range
+                            && mr.start < mr.end
+                            && mr.end <= display_text.len()
+                        {
+                            vec![
+                                TextRun {
+                                    len: mr.start,
+                                    ..base_run.clone()
+                                },
+                                TextRun {
+                                    len: mr.end - mr.start,
+                                    background_color: Some(rgba(0x38BDF824).into()),
+                                    underline: Some(UnderlineStyle {
+                                        color: Some(rgb(0x38BDF8).into()),
+                                        thickness: px(1.5),
+                                        wavy: false,
+                                    }),
+                                    ..base_run.clone()
+                                },
+                                TextRun {
+                                    len: display_text.len() - mr.end,
+                                    ..base_run
+                                },
+                            ]
+                            .into_iter()
+                            .filter(|r| r.len > 0)
+                            .collect()
+                        } else {
+                            vec![base_run]
+                        };
+
+                        let line =
+                            window
+                                .text_system()
+                                .shape_line(display_text, font_size, &runs, None);
+                        let cursor_raw_x = if is_placeholder {
+                            px(0.0)
+                        } else {
+                            line.x_for_index(cursor_idx)
+                        };
+                        let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
+                        let mut scroll_x = if is_placeholder {
+                            px(0.0)
+                        } else {
+                            prev_scroll_x.max(px(0.0))
+                        };
+                        if !is_placeholder {
+                            if cursor_raw_x - scroll_x > visible_w {
+                                scroll_x = cursor_raw_x - visible_w;
+                            } else if cursor_raw_x < scroll_x {
+                                scroll_x = cursor_raw_x;
+                            }
+                            let max_scroll = (line.width - visible_w).max(px(0.0));
+                            scroll_x = scroll_x.clamp(px(0.0), max_scroll);
+                        }
+                        let caret_x = (cursor_raw_x - scroll_x).clamp(px(0.0), bounds.size.width);
+                        let cursor_quad = fill(
+                            Bounds::new(
+                                point(bounds.left() + caret_x, bounds.top() + px(2.0)),
+                                size(px(1.5), (bounds.size.height - px(4.0)).max(px(12.0))),
+                            ),
+                            rgb(0x38BDF8),
+                        );
+                        (line, cursor_quad, scroll_x, is_placeholder)
+                    },
+                    move |bounds, (line, cursor_quad, scroll_x, is_placeholder), window, cx| {
+                        let focus_handle =
+                            search_wb_paint.read(cx).effect_search_focus_handle.clone();
+                        window.handle_input(
+                            &focus_handle,
+                            ElementInputHandler::new(bounds, search_wb_paint.clone()),
+                            cx,
+                        );
+                        let text_origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
+                        let line_height = bounds.size.height.max(window.line_height());
+                        let _ = line.paint_background(
+                            text_origin,
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        let _ =
+                            line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
+                        if focus_handle.is_focused(window) {
+                            window.paint_quad(cursor_quad);
+                        }
+                        search_wb_paint.update(cx, |view, _cx| {
+                            view.effect_search_last_bounds = Some(bounds);
+                            view.effect_search_last_scroll_x = scroll_x;
+                            view.effect_search_last_layout =
+                                if is_placeholder { None } else { Some(line) };
+                        });
+                    },
+                )
+                .flex_1()
+                .h(px(18.0));
 
                 let mut search_bar = div().px_3().pt_2().flex().items_center().gap_1().child(
                     div()
@@ -1840,19 +2156,38 @@ impl VivaWorkbench {
                         .flex_1()
                         .h(px(26.0))
                         .px_2()
+                        .overflow_hidden()
                         .rounded_sm()
                         .cursor(CursorStyle::IBeam)
                         .bg(rgb(if search_focused { 0x0B1526 } else { 0x111827 }))
                         .border_1()
-                        .border_color(rgb(if search_focused { 0x38BDF8 } else { 0x1E293B }))
+                        .border_color(rgb(if search_composing {
+                            0xF59E0B
+                        } else if search_focused {
+                            0x38BDF8
+                        } else {
+                            0x1E293B
+                        }))
                         .flex()
                         .items_center()
+                        .gap_1()
                         .text_xs()
-                        .text_color(rgb(if has_query { 0xF8FAFC } else { 0x64748B }))
+                        .line_height(px(18.0))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 window.focus(&this.effect_search_focus_handle, cx);
+                                window.request_virtual_keyboard();
+                                this.effect_search_cursor = effect_search_index_for_mouse_position(
+                                    &this.effect_search_query,
+                                    this.effect_search_last_bounds,
+                                    this.effect_search_last_layout.as_ref(),
+                                    this.effect_search_last_scroll_x,
+                                    event.position,
+                                );
+                                window.notify_text_selection_changed(
+                                    &this.effect_search_focus_handle,
+                                );
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
@@ -1860,21 +2195,21 @@ impl VivaWorkbench {
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.handle_effect_search_key_down(event, window, cx);
                         }))
-                        .child(SharedString::from(if has_query {
-                            format!("🔍 {}", self.effect_search_query)
-                        } else if search_focused {
-                            "输入英文/关键词筛选特效 (Esc 退出)...".to_string()
-                        } else {
-                            "🔍 点击搜索 328 特效 (blur / lut / glow / eq)...".to_string()
-                        })),
+                        .child(div().text_xs().text_color(rgb(0x64748B)).child("🔍"))
+                        .child(search_canvas),
                 );
                 if has_query {
                     search_bar = search_bar.child(mini_btn(
                         "fx-search-clear".to_string(),
                         "✕",
                         0x334155,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.effect_search_query.clear();
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            effect_search_clear(
+                                &mut this.effect_search_query,
+                                &mut this.effect_search_cursor,
+                                &mut this.effect_search_marked_range,
+                            );
+                            window.notify_text_input_changed(&this.effect_search_focus_handle);
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -1909,12 +2244,21 @@ impl VivaWorkbench {
                             .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                     if this.effect_search_query.eq_ignore_ascii_case(&kw_str) {
-                                        this.effect_search_query.clear();
+                                        effect_search_clear(
+                                            &mut this.effect_search_query,
+                                            &mut this.effect_search_cursor,
+                                            &mut this.effect_search_marked_range,
+                                        );
                                     } else {
                                         this.effect_search_query = kw_str.clone();
+                                        this.effect_search_cursor = this.effect_search_query.len();
+                                        this.effect_search_marked_range = None;
                                     }
+                                    window.notify_text_input_changed(
+                                        &this.effect_search_focus_handle,
+                                    );
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
@@ -2055,8 +2399,8 @@ impl VivaWorkbench {
                     );
                 }
 
-                let grouped = group_coreai_models_by_capability(
-                    models_cat.all(),
+                let grouped = group_coreai_panel_operators(
+                    models_cat,
                     self.coreai_group_filter,
                     self.show_legacy_coreai_aliases,
                 );
@@ -2068,16 +2412,22 @@ impl VivaWorkbench {
                         .items_center()
                         .justify_between()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x7DD3FC)).child(format!(
-                            "Apple CoreAI / ANE · {} 项能力 (共 46 ID)",
-                            visible_count
-                        )))
+                        .child(div().text_xs().text_color(rgb(0x7DD3FC)).child(
+                            if self.show_legacy_coreai_aliases {
+                                format!(
+                                    "Apple CoreAI / ANE · {} 项 (含历史兼容别名)",
+                                    visible_count
+                                )
+                            } else {
+                                format!("Apple CoreAI / ANE · {} 大原生算子", visible_count)
+                            },
+                        ))
                         .child(mini_btn(
                             "btn-coreai-aliases".to_string(),
                             if self.show_legacy_coreai_aliases {
-                                "折叠别名"
+                                "仅显示 10 大原生算子"
                             } else {
-                                "展开全部46"
+                                "显示历史兼容别名 (36)"
                             },
                             0x1E293B,
                             cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -2102,7 +2452,17 @@ impl VivaWorkbench {
                                     .text_color(rgb(0xF1F5F9))
                                     .child(SharedString::from(m.display_name.clone())),
                             );
-                        if alias_count > 0 {
+                        if m.is_legacy_alias {
+                            title_row = title_row.child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x334155))
+                                    .text_xs()
+                                    .text_color(rgb(0xCBD5E1))
+                                    .child("历史别名"),
+                            );
+                        } else if alias_count > 0 {
                             title_row = title_row.child(
                                 div()
                                     .px_1()
