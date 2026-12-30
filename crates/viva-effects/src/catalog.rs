@@ -916,6 +916,47 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
                 | "posterize-time"
         )
     {
+        let params = match slug {
+            "cc-wire-removal" => vec![
+                float_param("from_x", "From X (%)", 0.0, 100.0, 15.0),
+                float_param("from_y", "From Y (%)", 0.0, 100.0, 40.0),
+                float_param("to_x", "To X (%)", 0.0, 100.0, 85.0),
+                float_param("to_y", "To Y (%)", 0.0, 100.0, 58.0),
+                float_param("thickness", "Wire Thickness (px)", 1.0, 200.0, 8.0),
+                float_param(
+                    "smoothness",
+                    "Smoothness / Fallback Width",
+                    0.0,
+                    1000.0,
+                    8.0,
+                ),
+            ],
+            "cc-wire-frame-offset" => vec![
+                float_param("from_x", "From X (%)", 0.0, 100.0, 15.0),
+                float_param("from_y", "From Y (%)", 0.0, 100.0, 40.0),
+                float_param("to_x", "To X (%)", 0.0, 100.0, 85.0),
+                float_param("to_y", "To Y (%)", 0.0, 100.0, 58.0),
+                float_param("thickness", "Wire Thickness (px)", 1.0, 200.0, 8.0),
+                float_param(
+                    "time_offset",
+                    "Clean Plate Time Offset (s)",
+                    -5.0,
+                    5.0,
+                    0.066,
+                ),
+                float_param(
+                    "smoothness",
+                    "Smoothness / Fallback Width",
+                    0.0,
+                    1000.0,
+                    8.0,
+                ),
+            ],
+            _ => vec![
+                float_param("smoothness", "Smoothness / Amount", 0.0, 1000.0, 50.0),
+                float_param("samples", "Temporal Samples", 1.0, 64.0, 8.0),
+            ],
+        };
         return EffectManifest {
             id: id.to_string(),
             name,
@@ -925,10 +966,7 @@ fn build_manifest_for_id(id: &str) -> EffectManifest {
             summary: format!(
                 "Temporal frame blending, motion stabilization, or 3D camera solve ({slug})"
             ),
-            params: vec![
-                float_param("smoothness", "Smoothness / Amount", 0.0, 1000.0, 50.0),
-                float_param("samples", "Temporal Samples", 1.0, 64.0, 8.0),
-            ],
+            params,
         };
     }
 

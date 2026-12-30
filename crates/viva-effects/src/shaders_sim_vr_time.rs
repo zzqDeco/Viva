@@ -5,8 +5,8 @@
 //! shaders perform seam-wrapping spherical projection with exact 3D Euler rotation.
 
 use crate::processor::{
-    RgbaFrame, fbm_2d, fbm_3d, hash2f, hsl_to_rgb, lerp, luma_709, mat3_mul, num, perlin_2d,
-    render_xy_par, rgba_f_to_u8, rgba_u8_to_f, smoothstep, str_param, voronoi_2d,
+    RgbaFrame, fbm_2d, fbm_3d, hash2f, hsl_to_rgb, lerp, luma_709, mat3_mul, num, num_opt,
+    perlin_2d, render_xy_par, rgba_f_to_u8, rgba_u8_to_f, smoothstep, str_param, voronoi_2d,
 };
 use crate::shaders_spatial::gaussian_blur_separable;
 use serde_json::Value;
@@ -80,7 +80,140 @@ fn wave_heightfield(u: f32, v: f32, tf: f32, freq: f32) -> f32 {
     sum / sources.len() as f32
 }
 
-/// Dispatches all 18 Simulation/Particle + 16 Time/Tracking + 12 VR 360 effects. Returns `true` if handled.
+/// Builds a compact luminance grid (downsampled by integer stride `ds`) for fast block matching.
+fn extract_luma_grid(frame: &RgbaFrame, ds: u32) -> (Vec<f32>, usize, usize) {
+    let stride = ds.max(1);
+    let cw = (frame.width / stride).max(1) as usize;
+    let ch = (frame.height / stride).max(1) as usize;
+    let mut grid = vec![0.0_f32; cw * ch];
+    let inv_area = 1.0 / (stride * stride) as f32;
+    for y in 0..ch {
+        let base_y = (y as u32) * stride;
+        for x in 0..cw {
+            let base_x = (x as u32) * stride;
+            let mut sum = 0.0_f32;
+            for oy in 0..stride {
+                for ox in 0..stride {
+                    let c = rgba_u8_to_f(frame.get_pixel(base_x + ox, base_y + oy));
+                    sum += luma_709(c[0], c[1], c[2]);
+                }
+            }
+            grid[y * cw + x] = sum * inv_area;
+        }
+    }
+    (grid, cw, ch)
+}
+
+/// Estimates 2D global translation `(dx, dy)` such that `nbr(x + dx, y + dy) ≈ cur(x, y)` using
+/// coarse-to-fine interior luma SAD block matching with 1D parabolic sub-pixel refinement.
+fn estimate_translation_sad(cur: &[f32], nbr: &[f32], cw: usize, ch: usize) -> (f32, f32) {
+    if cw < 12 || ch < 12 || cur.len() != cw * ch || nbr.len() != cw * ch {
+        return (0.0, 0.0);
+    }
+    let max_x = ((cw as i32) / 5).clamp(4, 24).min((cw as i32 - 4) / 2);
+    let max_y = ((ch as i32) / 5).clamp(4, 24).min((ch as i32 - 4) / 2);
+    if max_x < 1 || max_y < 1 {
+        return (0.0, 0.0);
+    }
+
+    let x0 = max_x as usize;
+    let x1 = cw - max_x as usize;
+    let y0 = max_y as usize;
+    let y1 = ch - max_y as usize;
+
+    let eval_sad = |dx: i32, dy: i32, step: usize| -> f32 {
+        let mut acc = 0.0_f32;
+        let mut count = 0u32;
+        let mut y = y0;
+        while y < y1 {
+            let ny = (y as i32 + dy) as usize;
+            let row_cur = y * cw;
+            let row_nbr = ny * cw;
+            let mut x = x0;
+            while x < x1 {
+                let nx = (x as i32 + dx) as usize;
+                acc += (cur[row_cur + x] - nbr[row_nbr + nx]).abs();
+                count += 1;
+                x += step;
+            }
+            y += step;
+        }
+        acc / count.max(1) as f32
+    };
+
+    // Coarse search (step 2 in both shift space and spatial grid)
+    let mut best_dx = 0i32;
+    let mut best_dy = 0i32;
+    let mut best_score = eval_sad(0, 0, 2);
+
+    let mut dy = -max_y;
+    while dy <= max_y {
+        let mut dx = -max_x;
+        while dx <= max_x {
+            let reg = 1e-5 * ((dx * dx + dy * dy) as f32);
+            let score = eval_sad(dx, dy, 2) + reg;
+            if score < best_score {
+                best_score = score;
+                best_dx = dx;
+                best_dy = dy;
+            }
+            dx += 2;
+        }
+        dy += 2;
+    }
+
+    // Fine integer refinement around coarse minimum at full spatial resolution
+    let cx = best_dx;
+    let cy = best_dy;
+    let mut fine_best_dx = cx;
+    let mut fine_best_dy = cy;
+    let mut fine_best = eval_sad(cx, cy, 1) + 1e-5 * ((cx * cx + cy * cy) as f32);
+
+    for fdy in (cy - 2).max(-max_y)..=(cy + 2).min(max_y) {
+        for fdx in (cx - 2).max(-max_x)..=(cx + 2).min(max_x) {
+            let reg = 1e-5 * ((fdx * fdx + fdy * fdy) as f32);
+            let score = eval_sad(fdx, fdy, 1) + reg;
+            if score < fine_best {
+                fine_best = score;
+                fine_best_dx = fdx;
+                fine_best_dy = fdy;
+            }
+        }
+    }
+
+    // 1D parabolic sub-pixel refinement along X and Y
+    let s0 = eval_sad(fine_best_dx, fine_best_dy, 1);
+    let sub_x = if fine_best_dx > -max_x && fine_best_dx < max_x {
+        let sm = eval_sad(fine_best_dx - 1, fine_best_dy, 1);
+        let sp = eval_sad(fine_best_dx + 1, fine_best_dy, 1);
+        let denom = sm - 2.0 * s0 + sp;
+        if denom > 1e-5 {
+            (0.5 * (sm - sp) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let sub_y = if fine_best_dy > -max_y && fine_best_dy < max_y {
+        let sm = eval_sad(fine_best_dx, fine_best_dy - 1, 1);
+        let sp = eval_sad(fine_best_dx, fine_best_dy + 1, 1);
+        let denom = sm - 2.0 * s0 + sp;
+        if denom > 1e-5 {
+            (0.5 * (sm - sp) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    (fine_best_dx as f32 + sub_x, fine_best_dy as f32 + sub_y)
+}
+
+/// Dispatches all 18 Simulation/Particle + 16 Time/Tracking + 12 VR 360 effects (single-frame path).
+/// Returns `true` if handled.
+#[allow(dead_code)]
 pub(crate) fn apply_sim_vr_time_effect(
     frame: &mut RgbaFrame,
     slug: &str,
@@ -88,12 +221,33 @@ pub(crate) fn apply_sim_vr_time_effect(
     t: f64,
     progress: f64,
 ) -> bool {
+    let approx_dur = if progress > 1e-6 {
+        (t / progress).max(t)
+    } else {
+        t.max(1.0)
+    };
+    apply_sim_vr_time_effect_with_temporal(frame, slug, p, t, approx_dur, progress, None)
+}
+
+/// Dispatches all 18 Simulation/Particle + 16 Time/Tracking + 12 VR 360 effects with optional
+/// multi-frame temporal source sampler `sample_frame_at(tau_sec) -> RgbaFrame`.
+/// Returns `true` if handled.
+pub(crate) fn apply_sim_vr_time_effect_with_temporal(
+    frame: &mut RgbaFrame,
+    slug: &str,
+    p: &BTreeMap<String, Value>,
+    t: f64,
+    dur: f64,
+    progress: f64,
+    sample_frame_at: Option<&dyn Fn(f64) -> RgbaFrame>,
+) -> bool {
     let w = frame.width.max(1);
     let h = frame.height.max(1);
     let wf = w as f32;
     let hf = h as f32;
     let wi = w as i32;
     let hi = h as i32;
+    let max_t = dur.max(t).max(0.0);
 
     match slug {
         // =====================================================================
@@ -628,58 +782,173 @@ pub(crate) fn apply_sim_vr_time_effect(
         // Time, Motion & Analysis Tracking (16 nodes)
         // =====================================================================
         "echo" => {
-            // Decaying temporal/spatial ghost echo trails
             let samples = (num(p, "samples", 6.0) as usize).clamp(2, 16);
-            let spread = (num(p, "smoothness", 50.0) as f32 * 0.0012).clamp(0.005, 0.15);
-            let src = frame.clone();
-            render_xy_par(frame, |x, y| {
-                let u = x as f32 / wf;
-                let v = y as f32 / hf;
-                let mut acc = [0.0_f32; 4];
-                let mut wsum = 0.0_f32;
-                let mut decay = 1.0_f32;
-                for i in 0..samples {
-                    let shift = i as f32 * spread;
-                    let c = src.sample_bilinear_uv(u - shift, v - shift * 0.25);
-                    for ch in 0..4 {
-                        acc[ch] += c[ch] * decay;
-                    }
-                    wsum += decay;
-                    decay *= 0.68;
+            if let Some(sampler) = sample_frame_at {
+                let echo_interval_sec = num(p, "echo_time", 0.066).abs().max(1.0 / 60.0);
+                let decay = (num(p, "decay", 0.68) as f32).clamp(0.05, 0.99);
+                let op = str_param(p, "operator", "screen");
+
+                let mut hist: Vec<RgbaFrame> = Vec::with_capacity(samples);
+                hist.push(frame.clone());
+                for i in 1..samples {
+                    let tau = (t - i as f64 * echo_interval_sec).max(0.0);
+                    hist.push(sampler(tau));
                 }
-                let inv = 1.0 / wsum.max(1e-5);
-                rgba_f_to_u8([acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv])
-            });
+
+                render_xy_par(frame, |x, y| match op {
+                    "add" => {
+                        let mut acc = [0.0_f32; 4];
+                        let mut wt = 1.0_f32;
+                        for hf_frame in &hist {
+                            let c = rgba_u8_to_f(hf_frame.get_pixel(x, y));
+                            for ch in 0..3 {
+                                acc[ch] = (acc[ch] + c[ch] * wt).clamp(0.0, 1.0);
+                            }
+                            acc[3] = acc[3].max(c[3] * wt);
+                            wt *= decay;
+                        }
+                        rgba_f_to_u8(acc)
+                    }
+                    "average" | "avg" => {
+                        let mut acc = [0.0_f32; 4];
+                        let mut wsum = 0.0_f32;
+                        let mut wt = 1.0_f32;
+                        for hf_frame in &hist {
+                            let c = rgba_u8_to_f(hf_frame.get_pixel(x, y));
+                            for ch in 0..4 {
+                                acc[ch] += c[ch] * wt;
+                            }
+                            wsum += wt;
+                            wt *= decay;
+                        }
+                        let inv = 1.0 / wsum.max(1e-5);
+                        rgba_f_to_u8([acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv])
+                    }
+                    "maximum" | "max" => {
+                        let mut acc = [0.0_f32; 4];
+                        let mut wt = 1.0_f32;
+                        for hf_frame in &hist {
+                            let c = rgba_u8_to_f(hf_frame.get_pixel(x, y));
+                            for ch in 0..4 {
+                                acc[ch] = acc[ch].max(c[ch] * wt);
+                            }
+                            wt *= decay;
+                        }
+                        rgba_f_to_u8(acc)
+                    }
+                    // Default: "screen" compositing with exponential decay
+                    _ => {
+                        let mut acc = [0.0_f32; 4];
+                        let mut wt = 1.0_f32;
+                        for hf_frame in &hist {
+                            let c = rgba_u8_to_f(hf_frame.get_pixel(x, y));
+                            for ch in 0..3 {
+                                let contrib = (c[ch] * wt).clamp(0.0, 1.0);
+                                acc[ch] = 1.0 - (1.0 - acc[ch]) * (1.0 - contrib);
+                            }
+                            acc[3] = 1.0 - (1.0 - acc[3]) * (1.0 - (c[3] * wt).clamp(0.0, 1.0));
+                            wt *= decay;
+                        }
+                        rgba_f_to_u8(acc)
+                    }
+                });
+            } else {
+                // Single-frame fallback when no temporal source sampler is attached
+                let spread = (num(p, "smoothness", 50.0) as f32 * 0.0012).clamp(0.005, 0.15);
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let u = x as f32 / wf;
+                    let v = y as f32 / hf;
+                    let mut acc = [0.0_f32; 4];
+                    let mut wsum = 0.0_f32;
+                    let mut decay = 1.0_f32;
+                    for i in 0..samples {
+                        let shift = i as f32 * spread;
+                        let c = src.sample_bilinear_uv(u - shift, v - shift * 0.25);
+                        for ch in 0..4 {
+                            acc[ch] += c[ch] * decay;
+                        }
+                        wsum += decay;
+                        decay *= 0.68;
+                    }
+                    let inv = 1.0 / wsum.max(1e-5);
+                    rgba_f_to_u8([acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv])
+                });
+            }
         }
 
         "wide-time" | "timewarp" => {
-            // Shutter-window temporal frame accumulation / speed-ramp motion smoothing
             let samples = (num(p, "samples", 7.0) as i32).clamp(3, 15);
-            let span = (num(p, "smoothness", 50.0) as f32 * 0.0008).clamp(0.004, 0.08);
-            let src = frame.clone();
-            render_xy_par(frame, |x, y| {
-                let u = x as f32 / wf;
-                let v = y as f32 / hf;
-                let mut acc = [0.0_f32; 4];
+            if let Some(sampler) = sample_frame_at {
+                let dt = num(p, "frame_step", num(p, "smoothness", 50.0) * 0.0006)
+                    .abs()
+                    .clamp(1.0 / 120.0, 0.25);
                 let half = samples / 2;
-                let denom = samples as f32;
-                for i in -half..=(-half + samples - 1) {
-                    let f = i as f32 * span;
-                    let c = src.sample_bilinear_uv(
-                        u + f,
-                        v + if slug == "timewarp" { f * 0.3 } else { 0.0 },
-                    );
-                    for ch in 0..4 {
-                        acc[ch] += c[ch];
-                    }
+                let sigma = (samples as f32 * 0.35).max(1.0);
+                let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+                let src = frame.clone();
+
+                let mut neighbors: Vec<(RgbaFrame, f32)> = Vec::with_capacity(samples as usize);
+                let mut wsum = 0.0_f32;
+                for k in -half..=(-half + samples - 1) {
+                    let wt = if slug == "timewarp" {
+                        (-((k * k) as f32) * inv2s2).exp()
+                    } else {
+                        1.0_f32
+                    };
+                    let nf = if k == 0 {
+                        src.clone()
+                    } else {
+                        let tau = (t + k as f64 * dt).clamp(0.0, max_t);
+                        sampler(tau)
+                    };
+                    neighbors.push((nf, wt));
+                    wsum += wt;
                 }
-                rgba_f_to_u8([
-                    acc[0] / denom,
-                    acc[1] / denom,
-                    acc[2] / denom,
-                    acc[3] / denom,
-                ])
-            });
+                let inv_w = 1.0 / wsum.max(1e-5);
+                render_xy_par(frame, |x, y| {
+                    let mut acc = [0.0_f32; 4];
+                    for (nf, wt) in &neighbors {
+                        let c = rgba_u8_to_f(nf.get_pixel(x, y));
+                        for ch in 0..4 {
+                            acc[ch] += c[ch] * *wt;
+                        }
+                    }
+                    rgba_f_to_u8([
+                        acc[0] * inv_w,
+                        acc[1] * inv_w,
+                        acc[2] * inv_w,
+                        acc[3] * inv_w,
+                    ])
+                });
+            } else {
+                // Single-frame shutter-window proxy fallback
+                let span = (num(p, "smoothness", 50.0) as f32 * 0.0008).clamp(0.004, 0.08);
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let u = x as f32 / wf;
+                    let v = y as f32 / hf;
+                    let mut acc = [0.0_f32; 4];
+                    let half = samples / 2;
+                    let denom = samples as f32;
+                    for i in -half..=(-half + samples - 1) {
+                        let f = i as f32 * span;
+                        let c = src.sample_bilinear_uv(
+                            u + f,
+                            v + if slug == "timewarp" { f * 0.3 } else { 0.0 },
+                        );
+                        for ch in 0..4 {
+                            acc[ch] += c[ch];
+                        }
+                    }
+                    rgba_f_to_u8([
+                        acc[0] / denom,
+                        acc[1] / denom,
+                        acc[2] / denom,
+                        acc[3] / denom,
+                    ])
+                });
+            }
         }
 
         "force-motion-blur" => {
@@ -741,20 +1010,35 @@ pub(crate) fn apply_sim_vr_time_effect(
         }
 
         "posterize-time" => {
-            // Quantizes temporal cadence & adds crisp step-cadence micro-quantization
             let fps = num(p, "fps", 12.0).clamp(1.0, 60.0);
-            let q_step = (t * fps).floor() as u32;
-            let cadence_tint = ((q_step & 1) as f32 - 0.5) * 0.015;
-            let src = frame.clone();
-            render_xy_par(frame, |x, y| {
-                let c = rgba_u8_to_f(src.get_pixel(x, y));
-                rgba_f_to_u8([
-                    (c[0] + cadence_tint).clamp(0.0, 1.0),
-                    (c[1] + cadence_tint).clamp(0.0, 1.0),
-                    (c[2] + cadence_tint).clamp(0.0, 1.0),
-                    c[3],
-                ])
-            });
+            if let Some(sampler) = sample_frame_at {
+                let q_t = ((t * fps).floor() / fps).clamp(0.0, max_t);
+                let sampled = sampler(q_t);
+                if sampled.width == w
+                    && sampled.height == h
+                    && sampled.data.len() == frame.data.len()
+                {
+                    frame.data = sampled.data;
+                } else if sampled.width > 0 && sampled.height > 0 {
+                    render_xy_par(frame, |x, y| {
+                        rgba_f_to_u8(sampled.sample_bilinear_uv(x as f32 / wf, y as f32 / hf))
+                    });
+                }
+            } else {
+                // Single-frame cadence proxy fallback
+                let q_step = (t * fps).floor() as u32;
+                let cadence_tint = ((q_step & 1) as f32 - 0.5) * 0.015;
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let c = rgba_u8_to_f(src.get_pixel(x, y));
+                    rgba_f_to_u8([
+                        (c[0] + cadence_tint).clamp(0.0, 1.0),
+                        (c[1] + cadence_tint).clamp(0.0, 1.0),
+                        (c[2] + cadence_tint).clamp(0.0, 1.0),
+                        c[3],
+                    ])
+                });
+            }
         }
 
         "source-offset" => {
@@ -766,31 +1050,101 @@ pub(crate) fn apply_sim_vr_time_effect(
         }
 
         "time-difference" => {
-            // High-frequency spatial-temporal delta highlighting moving edges
-            let ref_blur = gaussian_blur_separable(frame, 2.5);
-            let gain = (num(p, "smoothness", 50.0) as f32 * 0.06).clamp(0.5, 6.0);
-            let src = frame.clone();
-            render_xy_par(frame, |x, y| {
-                let a = rgba_u8_to_f(src.get_pixel(x, y));
-                let b = rgba_u8_to_f(ref_blur.get_pixel(x, y));
-                rgba_f_to_u8([
-                    ((a[0] - b[0]).abs() * gain).clamp(0.0, 1.0),
-                    ((a[1] - b[1]).abs() * gain).clamp(0.0, 1.0),
-                    ((a[2] - b[2]).abs() * gain).clamp(0.0, 1.0),
-                    a[3],
-                ])
-            });
+            let gain = (num(p, "gain", num(p, "smoothness", 50.0) * 0.06) as f32).clamp(0.5, 10.0);
+            if let Some(sampler) = sample_frame_at {
+                let dt = num(p, "time_offset", 1.0 / 30.0)
+                    .abs()
+                    .clamp(1.0 / 120.0, 1.0);
+                let prev = sampler((t - dt).max(0.0));
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let a = rgba_u8_to_f(src.get_pixel(x, y));
+                    let b = rgba_u8_to_f(prev.get_pixel(x, y));
+                    rgba_f_to_u8([
+                        ((a[0] - b[0]).abs() * gain).clamp(0.0, 1.0),
+                        ((a[1] - b[1]).abs() * gain).clamp(0.0, 1.0),
+                        ((a[2] - b[2]).abs() * gain).clamp(0.0, 1.0),
+                        a[3],
+                    ])
+                });
+            } else {
+                // Single-frame high-frequency spatial delta fallback
+                let ref_blur = gaussian_blur_separable(frame, 2.5);
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let a = rgba_u8_to_f(src.get_pixel(x, y));
+                    let b = rgba_u8_to_f(ref_blur.get_pixel(x, y));
+                    rgba_f_to_u8([
+                        ((a[0] - b[0]).abs() * gain).clamp(0.0, 1.0),
+                        ((a[1] - b[1]).abs() * gain).clamp(0.0, 1.0),
+                        ((a[2] - b[2]).abs() * gain).clamp(0.0, 1.0),
+                        a[3],
+                    ])
+                });
+            }
         }
 
         "time-displacement" => {
-            // Luminance-driven horizontal slit-scan time displacement
-            let max_disp = (num(p, "smoothness", 50.0) as f32 * 0.0025).clamp(0.01, 0.35);
-            let src = frame.clone();
-            render_xy_par(frame, |x, y| {
-                let c = rgba_u8_to_f(src.get_pixel(x, y));
-                let l = luma_709(c[0], c[1], c[2]) - 0.5;
-                rgba_f_to_u8(src.sample_bilinear_uv(x as f32 / wf + l * max_disp, y as f32 / hf))
-            });
+            if let Some(sampler) = sample_frame_at {
+                let max_time_shift_sec = num(
+                    p,
+                    "max_displacement",
+                    num(p, "max_time_shift", num(p, "smoothness", 50.0) * 0.01),
+                )
+                .abs()
+                .clamp(0.02, 4.0);
+                // Odd slice count guarantees luma=0.5 (l=0.0) hits the exact center frame at `t`
+                let raw_n = (num(p, "samples", 17.0) as usize).clamp(5, 33);
+                let num_slices = if raw_n.is_multiple_of(2) {
+                    raw_n + 1
+                } else {
+                    raw_n
+                };
+                let mid = num_slices / 2;
+                let src = frame.clone();
+                let mut bank: Vec<RgbaFrame> = Vec::with_capacity(num_slices);
+                for i in 0..num_slices {
+                    if i == mid {
+                        bank.push(src.clone());
+                    } else {
+                        let l_norm = (i as f64 / (num_slices - 1) as f64) - 0.5;
+                        let tau = (t + l_norm * max_time_shift_sec).clamp(0.0, max_t);
+                        bank.push(sampler(tau));
+                    }
+                }
+                let last_idx = (num_slices - 1) as f32;
+                render_xy_par(frame, |x, y| {
+                    let c = rgba_u8_to_f(src.get_pixel(x, y));
+                    let l = (luma_709(c[0], c[1], c[2]) - 0.5).clamp(-0.5, 0.5);
+                    let pos = ((l + 0.5) * last_idx).clamp(0.0, last_idx);
+                    let i0 = (pos.floor() as usize).min(num_slices - 1);
+                    let i1 = (i0 + 1).min(num_slices - 1);
+                    let frac = pos - i0 as f32;
+                    if frac < 1e-4 || i0 == i1 {
+                        bank[i0].get_pixel(x, y)
+                    } else {
+                        let p0 = rgba_u8_to_f(bank[i0].get_pixel(x, y));
+                        let p1 = rgba_u8_to_f(bank[i1].get_pixel(x, y));
+                        rgba_f_to_u8([
+                            lerp(p0[0], p1[0], frac),
+                            lerp(p0[1], p1[1], frac),
+                            lerp(p0[2], p1[2], frac),
+                            lerp(p0[3], p1[3], frac),
+                        ])
+                    }
+                });
+            } else {
+                // Single-frame luminance-driven horizontal slit-scan fallback
+                let max_disp = (num(p, "smoothness", 50.0) as f32 * 0.0025).clamp(0.01, 0.35);
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let c = rgba_u8_to_f(src.get_pixel(x, y));
+                    let l = luma_709(c[0], c[1], c[2]) - 0.5;
+                    rgba_f_to_u8(
+                        src.sample_bilinear_uv(x as f32 / wf + l * max_disp, y as f32 / hf),
+                    )
+                });
+            }
         }
 
         "camera-tracker" | "analysis-track" => {
@@ -837,49 +1191,175 @@ pub(crate) fn apply_sim_vr_time_effect(
         }
 
         "warp-stabilizer" => {
-            // Smooth damped camera-jitter crop + bicubic re-centering stabilization transform
             let smooth_pct = (num(p, "smoothness", 50.0) as f32 / 100.0).clamp(0.0, 2.0);
-            let crop_scale = 1.0 + 0.08 * smooth_pct.min(1.5);
-            let comp_x = -(t as f32 * 2.1).sin() * 0.008 * smooth_pct;
-            let comp_y = -(t as f32 * 1.7).cos() * 0.006 * smooth_pct;
-            let src = frame.clone();
-            render_xy_par(frame, |x, y| {
-                let u = (x as f32 / wf - 0.5) / crop_scale + 0.5 + comp_x;
-                let v = (y as f32 / hf - 0.5) / crop_scale + 0.5 + comp_y;
-                rgba_f_to_u8(src.sample_catmull_rom_uv(u, v))
-            });
+            if let Some(sampler) = sample_frame_at {
+                let comp_strength = smooth_pct.clamp(0.0, 1.0);
+                let dt = if let Some(step) = num_opt(p, "frame_step") {
+                    step.abs()
+                } else {
+                    1.0 / num(p, "fps", 30.0).clamp(1.0, 120.0)
+                }
+                .clamp(1.0 / 120.0, 0.5);
+
+                let ds = if w > 240 { (w / 160).max(1) } else { 1 };
+                let (cur_luma, cw, ch) = extract_luma_grid(frame, ds);
+
+                let offsets = [-2.0_f64, -1.0, 1.0, 2.0];
+                let mut sum_dx = 0.0_f32;
+                let mut sum_dy = 0.0_f32;
+                let mut valid_n = 0u32;
+
+                for &k in &offsets {
+                    let tau = (t + k * dt).clamp(0.0, max_t);
+                    if (tau - t).abs() <= 1e-5 {
+                        continue;
+                    }
+                    let nbr = sampler(tau);
+                    let (nbr_luma, nw, nh) = extract_luma_grid(&nbr, ds);
+                    if nw == cw && nh == ch {
+                        let (dx_c, dy_c) = estimate_translation_sad(&cur_luma, &nbr_luma, cw, ch);
+                        sum_dx += dx_c * ds as f32;
+                        sum_dy += dy_c * ds as f32;
+                        valid_n += 1;
+                    }
+                }
+
+                let (avg_dx, avg_dy) = if valid_n > 0 {
+                    (sum_dx / valid_n as f32, sum_dy / valid_n as f32)
+                } else {
+                    (0.0, 0.0)
+                };
+
+                // Residual shake compensation in normalized UV space:
+                // avg_d = mean(neighbor_pos) - cur_pos, so sampling src at (u - comp_u) moves
+                // the shaken content back toward the temporally smoothed trajectory.
+                let comp_u = (avg_dx * comp_strength) / wf;
+                let comp_v = (avg_dy * comp_strength) / hf;
+                let edge_margin = (comp_u.abs().max(comp_v.abs()) * 2.0).min(0.45);
+                let min_safe_crop = 1.0 / (1.0 - edge_margin).max(0.55);
+                let base_crop = 1.0 + 0.15 * comp_strength;
+                let crop_scale = base_crop.max(min_safe_crop).min(1.5);
+
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let u = (x as f32 / wf - 0.5) / crop_scale + 0.5 - comp_u;
+                    let v = (y as f32 / hf - 0.5) / crop_scale + 0.5 - comp_v;
+                    rgba_f_to_u8(src.sample_catmull_rom_uv(u, v))
+                });
+            } else {
+                // Single-frame damped crop fallback when no temporal source sampler is attached
+                let crop_scale = 1.0 + 0.08 * smooth_pct.min(1.5);
+                let comp_x = -(t as f32 * 2.1).sin() * 0.008 * smooth_pct;
+                let comp_y = -(t as f32 * 1.7).cos() * 0.006 * smooth_pct;
+                let src = frame.clone();
+                render_xy_par(frame, |x, y| {
+                    let u = (x as f32 / wf - 0.5) / crop_scale + 0.5 + comp_x;
+                    let v = (y as f32 / hf - 0.5) / crop_scale + 0.5 + comp_y;
+                    rgba_f_to_u8(src.sample_catmull_rom_uv(u, v))
+                });
+            }
         }
 
         "cc-wire-removal" | "cc-wire-frame-offset" => {
-            // Spatial perpendicular inpainting (wire-removal) or normal-offset patch clone across wire band
-            let band_half = (num(p, "smoothness", 50.0) as f32 * 0.0006).clamp(0.006, 0.06);
-            let clone_offset = if slug == "cc-wire-frame-offset" {
-                0.04
+            // Parameterized finite-segment wire capsule inpainting along true unit normal,
+            // or temporal clean-plate fill for `cc-wire-frame-offset` when temporal sampler is present.
+            let raw_fx = num(p, "from_x", 15.0) as f32;
+            let raw_fy = num(p, "from_y", 40.0) as f32;
+            let raw_tx = num(p, "to_x", 85.0) as f32;
+            let raw_ty = num(p, "to_y", 58.0) as f32;
+            let is_pct = raw_fx.abs() > 1.0
+                || raw_fy.abs() > 1.0
+                || raw_tx.abs() > 1.0
+                || raw_ty.abs() > 1.0;
+            let coord_scale = if is_pct { 0.01_f32 } else { 1.0_f32 };
+            let ax = (raw_fx * coord_scale).clamp(0.0, 1.0) * wf;
+            let ay = (raw_fy * coord_scale).clamp(0.0, 1.0) * hf;
+            let bx = (raw_tx * coord_scale).clamp(0.0, 1.0) * wf;
+            let by = (raw_ty * coord_scale).clamp(0.0, 1.0) * hf;
+
+            let raw_thick = num(p, "thickness", num(p, "smoothness", 8.0)) as f32;
+            let min_dim = wf.min(hf).max(1.0);
+            let thick_px = if raw_thick > 0.0 && raw_thick < 1.0 {
+                (raw_thick * min_dim).clamp(1.0, min_dim * 0.4)
             } else {
-                0.0
+                raw_thick.clamp(1.0, min_dim * 0.4)
             };
+            let half_width = (thick_px * 0.5).max(0.5);
+
+            let ab_x = bx - ax;
+            let ab_y = by - ay;
+            let ab_len2 = ab_x * ab_x + ab_y * ab_y;
+            let ab_len = ab_len2.sqrt();
+            let (nx, ny) = if ab_len > 1e-4 {
+                (-ab_y / ab_len, ab_x / ab_len)
+            } else {
+                (0.0, 1.0)
+            };
+
+            let clean_plate: Option<RgbaFrame> = if slug == "cc-wire-frame-offset" {
+                sample_frame_at.map(|sampler| {
+                    let time_offset = num(p, "time_offset", 1.0 / 15.0);
+                    let tau = (t + time_offset).clamp(0.0, max_t);
+                    sampler(tau)
+                })
+            } else {
+                None
+            };
+
+            let extra_clone = if slug == "cc-wire-frame-offset" {
+                2.5_f32
+            } else {
+                0.0_f32
+            };
+            let sample_off = half_width + 1.5 + extra_clone;
+            let feather = 1.0_f32;
             let src = frame.clone();
+
             render_xy_par(frame, |x, y| {
-                let u = x as f32 / wf;
-                let v = y as f32 / hf;
-                // Diagonal wire line y = x * 0.25 + 0.375
-                let wire_v = u * 0.25 + 0.375;
-                let dist = (v - wire_v).abs();
-                if dist < band_half {
-                    let above = src.sample_bilinear_uv(
-                        u,
-                        (wire_v - band_half * 1.4 - clone_offset).clamp(0.0, 1.0),
-                    );
-                    let below = src.sample_bilinear_uv(
-                        u,
-                        (wire_v + band_half * 1.4 + clone_offset).clamp(0.0, 1.0),
-                    );
-                    let k = ((v - (wire_v - band_half)) / (2.0 * band_half)).clamp(0.0, 1.0);
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let proj = if ab_len2 > 1e-6 {
+                    (((px - ax) * ab_x + (py - ay) * ab_y) / ab_len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let qx = ax + proj * ab_x;
+                let qy = ay + proj * ab_y;
+                let dx = px - qx;
+                let dy = py - qy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= half_width + feather {
+                    let mask = if dist <= half_width {
+                        1.0_f32
+                    } else {
+                        1.0 - smoothstep(half_width, half_width + feather, dist)
+                    };
+                    let orig = rgba_u8_to_f(src.get_pixel(x, y));
+                    let fill = if let Some(ref plate) = clean_plate {
+                        rgba_u8_to_f(plate.get_pixel(x, y))
+                    } else {
+                        let signed_d = (px - ax) * nx + (py - ay) * ny;
+                        let neg = src.sample_bilinear(
+                            qx - nx * sample_off - 0.5,
+                            qy - ny * sample_off - 0.5,
+                        );
+                        let pos = src.sample_bilinear(
+                            qx + nx * sample_off - 0.5,
+                            qy + ny * sample_off - 0.5,
+                        );
+                        let k = ((signed_d + half_width) / (2.0 * half_width)).clamp(0.0, 1.0);
+                        [
+                            lerp(neg[0], pos[0], k),
+                            lerp(neg[1], pos[1], k),
+                            lerp(neg[2], pos[2], k),
+                            lerp(neg[3], pos[3], k),
+                        ]
+                    };
                     rgba_f_to_u8([
-                        lerp(above[0], below[0], k),
-                        lerp(above[1], below[1], k),
-                        lerp(above[2], below[2], k),
-                        lerp(above[3], below[3], k),
+                        lerp(orig[0], fill[0], mask),
+                        lerp(orig[1], fill[1], mask),
+                        lerp(orig[2], fill[2], mask),
+                        lerp(orig[3], fill[3], mask),
                     ])
                 } else {
                     src.get_pixel(x, y)

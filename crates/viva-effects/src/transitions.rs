@@ -2,6 +2,7 @@
 //! parallelized across scanlines with `rayon`.
 
 use crate::luts::{linear_to_srgb, srgb_to_linear};
+use crate::metal_kernels::try_apply_metal_gpu_transition;
 use crate::processor::{
     RgbaFrame, f_to_u8, hash2f, lerp, luma_709, num, num_opt, render_xy_par, rgba_f_to_u8,
     rgba_u8_to_f, smoothstep, str_param,
@@ -368,17 +369,21 @@ pub fn apply_transition(
     let soft = (num(&tr.params, "softness", 10.0) as f32 / 100.0).clamp(0.005, 0.5);
     let disp = (num(&tr.params, "displacement", 25.0) as f32 / 100.0).clamp(0.0, 2.0);
 
-    let w = a.width.min(b.width).max(1);
-    let h = a.height.min(b.height).max(1);
-    let wf = w as f32;
-    let hf = h as f32;
-    let mut out = RgbaFrame::new_solid(w, h, [0, 0, 0, 255]);
-
     let slug = tr
         .transition_type
         .strip_prefix("builtin.")
         .and_then(|s| s.strip_suffix("@1"))
         .unwrap_or(&tr.transition_type);
+
+    if let Some(gpu_out) = try_apply_metal_gpu_transition(a, b, slug, &tr.params, t as f64) {
+        return gpu_out;
+    }
+
+    let w = a.width.min(b.width).max(1);
+    let h = a.height.min(b.height).max(1);
+    let wf = w as f32;
+    let hf = h as f32;
+    let mut out = RgbaFrame::new_solid(w, h, [0, 0, 0, 255]);
 
     match slug {
         // 1. Standard sRGB Cross-Dissolve
