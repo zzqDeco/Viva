@@ -376,42 +376,56 @@ where
                 }
                 "session/request_permission" => {
                     if let Some(req_id) = msg.get("id") {
-                        // Pick first allow option offered by the ACP agent
-                        let opt_id = params
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .and_then(|arr| {
-                                arr.iter().find(|o| {
-                                    o.get("kind")
-                                        .and_then(Value::as_str)
-                                        .map(|k| k.starts_with("allow"))
-                                        .unwrap_or(false)
-                                })
-                            })
-                            .and_then(|o| o.get("optionId"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("allow_once");
-                        send_json(
-                            stdin,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
-                            }),
-                        )
-                        .await?;
+                        let (reply, _) = crate::session_pool::evaluate_permission_request(
+                            req_id,
+                            &params,
+                            project_root,
+                            crate::session_pool::PermissionMode::AutoApproveWorkspace,
+                        );
+                        send_json(stdin, &reply).await?;
                     }
                 }
                 "fs/read_text_file" => {
                     if let Some(req_id) = msg.get("id") {
                         let raw = params.get("path").and_then(Value::as_str).unwrap_or("");
-                        let p = crate::session_pool::resolve_read_path(project_root, raw);
-                        let reply = match std::fs::read_to_string(&p) {
-                            Ok(content) => {
-                                json!({ "jsonrpc": "2.0", "id": req_id, "result": { "content": content } })
-                            }
-                            Err(e) => {
-                                json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32001, "message": e.to_string() } })
+                        let reply = if raw.is_empty() {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32602, "message": "Missing path for fs/read_text_file" }
+                            })
+                        } else {
+                            match crate::session_pool::resolve_sandboxed_read_path(
+                                project_root,
+                                raw,
+                            ) {
+                                Ok(p) => match std::fs::read_to_string(&p) {
+                                    Ok(content) => {
+                                        let sliced = crate::session_pool::slice_text_lines(
+                                            &content,
+                                            params.get("line").and_then(Value::as_u64),
+                                            params.get("limit").and_then(Value::as_u64),
+                                        );
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": { "content": sliced }
+                                        })
+                                    }
+                                    Err(e) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": { "code": -32001, "message": e.to_string() }
+                                    }),
+                                },
+                                Err(_) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32003,
+                                        "message": "Sandbox violation: read path outside project workspace denied"
+                                    }
+                                }),
                             }
                         };
                         send_json(stdin, &reply).await?;
@@ -476,5 +490,157 @@ mod tests {
         assert_eq!(ctx["catalog_counts"]["builtin_effects"], 328);
         assert_eq!(ctx["catalog_counts"]["coreai_models"], 46);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_acp_host_enforces_read_sandbox_and_permission_traversal_over_stdio() {
+        let base =
+            std::env::temp_dir().join(format!("viva-acp-host-sandbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("nested").join("project");
+        let external_dir = base.join("external");
+        let script_dir = base.join("script");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+
+        let outside_secret = base.join("outside_secret.txt");
+        std::fs::write(&outside_secret, "host-secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, workspace.join("sym_outside.txt")).unwrap();
+
+        let authorized_ext = external_dir.join("authorized.txt");
+        std::fs::write(&authorized_ext, "acp-host-external-ok").unwrap();
+        let canon_auth = std::fs::canonicalize(&authorized_ext).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_auth
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let mut media_map = viva_coreai::MediaMap::default();
+        media_map.assets.insert(
+            "host-ext".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "host-ext".to_string(),
+                display_name: "authorized.txt".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 1.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: std::collections::HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&workspace, &media_map).unwrap();
+
+        let script_path = script_dir.join("mock_host_probe.py");
+        let script = format!(
+            r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if raw:
+            return json.loads(raw)
+    return None
+
+def rpc(req_id, method, params):
+    send({{"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}})
+    while True:
+        m = recv()
+        if m is None:
+            return {{}}
+        if m.get("id") == req_id and "method" not in m:
+            return m
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "host-probe", "version": "1.0"}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "sess-host-01"}}}})
+    elif method == "session/prompt":
+        r_hosts = rpc(601, "fs/read_text_file", {{"path": "/etc/hosts"}})
+        r_rel = rpc(602, "fs/read_text_file", {{"path": "../../outside_secret.txt"}})
+        r_sym = rpc(603, "fs/read_text_file", {{"path": "sym_outside.txt"}})
+        r_ext = rpc(604, "fs/read_text_file", {{"path": {ext_uri_json}}})
+        r_perm = rpc(605, "session/request_permission", {{
+            "sessionId": "sess-host-01",
+            "toolCall": {{
+                "toolCallId": "tc-host-escape",
+                "title": "Write ../../outside_write.txt",
+                "kind": "edit",
+                "rawInput": {{"path": "../../outside_write.txt"}}
+            }},
+            "options": [
+                {{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}},
+                {{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}}
+            ]
+        }})
+        summary = json.dumps({{
+            "hosts_code": (r_hosts.get("error") or {{}}).get("code"),
+            "hosts_msg": (r_hosts.get("error") or {{}}).get("message"),
+            "rel_code": (r_rel.get("error") or {{}}).get("code"),
+            "sym_code": (r_sym.get("error") or {{}}).get("code"),
+            "ext_content": (r_ext.get("result") or {{}}).get("content"),
+            "perm_option": ((r_perm.get("result") or {{}}).get("outcome") or {{}}).get("optionId"),
+        }})
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "sess-host-01",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": summary}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            ext_uri_json = serde_json::to_string(&ext_uri).unwrap()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let agent = AcpAgentDescriptor {
+            id: "mock-host-probe".to_string(),
+            display_name: "Mock Host Probe".to_string(),
+            binary_path: PathBuf::from("/usr/bin/env"),
+            acp_args: vec![
+                "python3".to_string(),
+                "-u".to_string(),
+                script_path.to_string_lossy().to_string(),
+            ],
+        };
+        let client = AcpStudioClient::new(agent, None);
+        let res = client
+            .run_editing_prompt(&workspace, "RUN_HOST_SANDBOX_PROBE", |_| {})
+            .await
+            .expect("host sandbox probe turn");
+        let parsed: Value = serde_json::from_str(&res.reply_text).expect("parse host probe json");
+        assert_eq!(parsed["hosts_code"], -32003);
+        assert_eq!(
+            parsed["hosts_msg"],
+            "Sandbox violation: read path outside project workspace denied"
+        );
+        assert_eq!(parsed["rel_code"], -32003);
+        #[cfg(unix)]
+        assert_eq!(parsed["sym_code"], -32003);
+        assert_eq!(parsed["ext_content"], "acp-host-external-ok");
+        assert_eq!(parsed["perm_option"], "reject_once");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

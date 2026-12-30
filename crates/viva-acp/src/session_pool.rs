@@ -14,7 +14,8 @@ use crate::acp_host::{AcpAgentDescriptor, AcpStreamEvent};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -850,7 +851,7 @@ fn extract_locations(obj: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn evaluate_permission_request(
+pub(crate) fn evaluate_permission_request(
     req_id: &Value,
     params: &Value,
     project_root: &Path,
@@ -872,32 +873,39 @@ fn evaluate_permission_request(
         "read" | "search" | "think"
     );
 
+    let find_outside_target = |read_only: bool| -> Option<String> {
+        let candidate_paths = extract_permission_paths(params);
+        for raw in candidate_paths {
+            let check = if read_only {
+                resolve_sandboxed_read_path(project_root, &raw)
+            } else {
+                resolve_sandboxed_write_path(project_root, &raw)
+            };
+            if check.is_err() {
+                return Some(raw);
+            }
+        }
+        None
+    };
+
     let (approved, reason) = match mode {
         PermissionMode::ReadOnly => {
-            if is_read_only_kind {
-                (true, format!("Read-only permission '{tool_kind}' allowed"))
-            } else {
+            if !is_read_only_kind {
                 (
                     false,
                     format!("Mutating permission '{tool_kind}' denied in ReadOnly mode"),
                 )
+            } else if let Some(escaped) = find_outside_target(true) {
+                (
+                    false,
+                    format!("Permission targeting outside project root denied: {escaped}"),
+                )
+            } else {
+                (true, format!("Read-only permission '{tool_kind}' allowed"))
             }
         }
         PermissionMode::AutoApproveWorkspace => {
-            // Check if a mutating tool explicitly targets an absolute path outside project_root
-            let mut outside_target: Option<String> = None;
-            if !is_read_only_kind {
-                let candidate_paths = extract_permission_paths(params);
-                for raw in candidate_paths {
-                    if Path::new(&raw).is_absolute()
-                        && resolve_sandboxed_write_path(project_root, &raw).is_err()
-                    {
-                        outside_target = Some(raw);
-                        break;
-                    }
-                }
-            }
-            if let Some(escaped) = outside_target {
+            if let Some(escaped) = find_outside_target(is_read_only_kind) {
                 (
                     false,
                     format!("Permission targeting outside project root denied: {escaped}"),
@@ -956,15 +964,55 @@ fn evaluate_permission_request(
 
 fn extract_permission_paths(params: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    let mut collect_from_obj = |obj: &Value| {
+        out.extend(
+            extract_locations(obj)
+                .into_iter()
+                .filter(|p| !p.trim().is_empty()),
+        );
+        for key in [
+            "path",
+            "file_path",
+            "filePath",
+            "target_path",
+            "targetPath",
+            "destination",
+            "dest_path",
+            "destPath",
+            "cwd",
+            "directory",
+        ] {
+            if let Some(p) = obj.get(key).and_then(Value::as_str)
+                && !p.trim().is_empty()
+            {
+                out.push(p.to_string());
+            }
+        }
+        for arr_key in ["paths", "files"] {
+            if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(p) = item.as_str()
+                        && !p.trim().is_empty()
+                    {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+    };
+
     if let Some(tc) = params.get("toolCall") {
-        out.extend(extract_locations(tc));
-        if let Some(p) = tc.pointer("/rawInput/path").and_then(Value::as_str) {
-            out.push(p.to_string());
+        collect_from_obj(tc);
+        if let Some(raw_input) = tc.get("rawInput") {
+            collect_from_obj(raw_input);
+            if let Some(raw_str) = raw_input.as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw_str)
+            {
+                collect_from_obj(&parsed);
+            }
         }
     }
-    if let Some(p) = params.get("path").and_then(Value::as_str) {
-        out.push(p.to_string());
-    }
+    collect_from_obj(params);
     out
 }
 
@@ -977,7 +1025,19 @@ fn handle_fs_read_text_file(req_id: &Value, params: &Value, project_root: &Path)
             "error": { "code": -32602, "message": "Missing path for fs/read_text_file" }
         });
     }
-    let resolved = resolve_read_path(project_root, raw);
+    let resolved = match resolve_sandboxed_read_path(project_root, raw) {
+        Ok(path) => path,
+        Err(_) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32003,
+                    "message": "Sandbox violation: read path outside project workspace denied"
+                }
+            });
+        }
+    };
     match std::fs::read_to_string(&resolved) {
         Ok(content) => {
             let sliced = slice_text_lines(
@@ -999,7 +1059,7 @@ fn handle_fs_read_text_file(req_id: &Value, params: &Value, project_root: &Path)
     }
 }
 
-fn slice_text_lines(content: &str, line: Option<u64>, limit: Option<u64>) -> String {
+pub(crate) fn slice_text_lines(content: &str, line: Option<u64>, limit: Option<u64>) -> String {
     if line.is_none() && limit.is_none() {
         return content.to_string();
     }
@@ -1102,14 +1162,26 @@ fn handle_fs_write_text_file(
     }
 }
 
-/// Resolves a path for `fs/read_text_file`, interpreting relative paths against `project_root`.
-pub(crate) fn resolve_read_path(project_root: &Path, raw_path: &str) -> PathBuf {
-    let p = Path::new(raw_path);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        project_root.join(p)
+/// Resolves a read target for `fs/read_text_file` and guarantees it stays strictly inside
+/// the canonicalized `project_root`, OR matches an explicitly imported `@external/...` file
+/// persisted in `<project_root>/.viva/media-map.json`.
+///
+/// Rejects path traversal (`..`), arbitrary external absolute paths, home-directory (`~/...`)
+/// escapes, and symlinks pointing outside the project workspace.
+pub fn resolve_sandboxed_read_path(project_root: &Path, raw_path: &str) -> Result<PathBuf> {
+    const SANDBOX_DENIED: &str = "Sandbox violation: read path outside project workspace denied";
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("{SANDBOX_DENIED}: cannot canonicalize project root"))?;
+    let candidate = build_candidate_path(&canon_root, raw_path, true)
+        .map_err(|_| anyhow::anyhow!("{SANDBOX_DENIED}: {raw_path}"))?;
+    let canon_target = resolve_canonical_allowing_nonexistent_tail(&candidate)
+        .map_err(|_| anyhow::anyhow!("{SANDBOX_DENIED}: {raw_path}"))?;
+    if canon_target.starts_with(&canon_root)
+        || is_authorized_external_media_path(&canon_root, &canon_target)
+    {
+        return Ok(canon_target);
     }
+    bail!("{SANDBOX_DENIED}: {raw_path}")
 }
 
 /// Resolves a write target and guarantees it stays strictly inside `project_root`,
@@ -1119,60 +1191,194 @@ pub(crate) fn resolve_sandboxed_write_path(project_root: &Path, raw_path: &str) 
         bail!("Write outside Viva project root refused: empty path");
     }
     let canonical_root = canonicalize_or_normalize(project_root);
-    let candidate = {
-        let p = Path::new(raw_path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            canonical_root.join(p)
-        }
-    };
-    let resolved = canonicalize_with_nonexistent_tail(&candidate);
+    let candidate = build_candidate_path(&canonical_root, raw_path, false)
+        .map_err(|_| anyhow::anyhow!("Write outside Viva project root refused: {raw_path}"))?;
+    let resolved = resolve_canonical_allowing_nonexistent_tail(&candidate)
+        .map_err(|_| anyhow::anyhow!("Write outside Viva project root refused: {raw_path}"))?;
     if !resolved.starts_with(&canonical_root) {
         bail!("Write outside Viva project root refused: {raw_path}");
     }
     Ok(resolved)
 }
 
+fn build_candidate_path(
+    canon_root: &Path,
+    raw_path: &str,
+    allow_external_uri: bool,
+) -> Result<PathBuf> {
+    if raw_path.trim().is_empty() || raw_path.contains('\0') {
+        bail!("empty or invalid path");
+    }
+    if let Some(rel) = raw_path.strip_prefix("@project/") {
+        if rel.is_empty() || Path::new(rel).is_absolute() {
+            bail!("invalid @project/ path: {raw_path}");
+        }
+        return Ok(canon_root.join(rel));
+    }
+    if let Some(ext) = raw_path.strip_prefix("@external/") {
+        if !allow_external_uri {
+            bail!("@external/ URI not permitted: {raw_path}");
+        }
+        let trimmed = ext.trim_start_matches('/');
+        if trimmed.is_empty() {
+            bail!("invalid @external/ path: {raw_path}");
+        }
+        return Ok(PathBuf::from(format!("/{trimmed}")));
+    }
+    if let Some(rest) = raw_path.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        if path_part.is_empty() {
+            bail!("invalid file:// URI: {raw_path}");
+        }
+        let p = Path::new(path_part);
+        return if p.is_absolute() {
+            Ok(p.to_path_buf())
+        } else {
+            Ok(canon_root.join(p))
+        };
+    }
+    if raw_path == "~" || raw_path.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty() && Path::new(h).is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("cannot resolve home directory for {raw_path}"))?;
+        let mut p = PathBuf::from(home);
+        if let Some(rest) = raw_path.strip_prefix("~/")
+            && !rest.is_empty()
+        {
+            p.push(rest);
+        }
+        return Ok(p);
+    }
+    let p = Path::new(raw_path);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(canon_root.join(p))
+    }
+}
+
+fn is_authorized_external_media_path(canon_root: &Path, canon_target: &Path) -> bool {
+    let map_path = crate::editorial_tools::media_map_path(canon_root);
+    let Ok(canon_map_path) = std::fs::canonicalize(&map_path) else {
+        return false;
+    };
+    if !canon_map_path.starts_with(canon_root) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&canon_map_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(assets) = val.get("assets") else {
+        return false;
+    };
+
+    let mut check_entry = |entry: &Value| -> bool {
+        let Some(media_path) = entry.get("media_path").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(ext_rel) = media_path.strip_prefix("@external/") else {
+            return false;
+        };
+        let trimmed = ext_rel.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let disk_path = PathBuf::from(format!("/{trimmed}"));
+        let Ok(canon_asset) = std::fs::canonicalize(&disk_path) else {
+            return false;
+        };
+        canon_asset.is_file() && canon_asset == canon_target
+    };
+
+    match assets {
+        Value::Object(map) => map.values().any(&mut check_entry),
+        Value::Array(arr) => arr.iter().any(&mut check_entry),
+        _ => false,
+    }
+}
+
 fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| lexically_normalize(path))
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    resolve_canonical_allowing_nonexistent_tail(&abs).unwrap_or(abs)
 }
 
-fn canonicalize_with_nonexistent_tail(path: &Path) -> PathBuf {
-    let normalized = lexically_normalize(path);
-    if let Ok(exact) = std::fs::canonicalize(&normalized) {
-        return exact;
-    }
-    let mut existing = normalized.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return normalized,
-        }
-    }
-    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
-    base
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
 }
 
-fn lexically_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
+fn to_owned_components(path: &Path) -> Vec<OwnedComponent> {
+    path.components()
+        .map(|c| match c {
+            Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(s) => OwnedComponent::Normal(s.to_os_string()),
+        })
+        .collect()
+}
+
+/// Resolves symlinks and `..` components in OS order even when the final target (or an
+/// intermediate directory, or a dangling symlink target) does not exist on disk yet.
+fn resolve_canonical_allowing_nonexistent_tail(path: &Path) -> Result<PathBuf> {
+    if let Ok(exact) = std::fs::canonicalize(path) {
+        return Ok(exact);
+    }
+
+    const MAX_SYMLINK_EXPANSIONS: usize = 40;
+    let mut symlink_expansions = 0usize;
+    let mut current = PathBuf::new();
+    let mut pending: VecDeque<OwnedComponent> = to_owned_components(path).into();
+
+    while let Some(comp) = pending.pop_front() {
         match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+            OwnedComponent::Prefix(p) => current.push(p),
+            OwnedComponent::RootDir => current.push(std::path::MAIN_SEPARATOR_STR),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                current.pop();
             }
-            other => out.push(other.as_os_str()),
+            OwnedComponent::Normal(seg) => {
+                current.push(&seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if meta.file_type().is_symlink() {
+                        symlink_expansions += 1;
+                        if symlink_expansions > MAX_SYMLINK_EXPANSIONS {
+                            bail!("Too many levels of symbolic links");
+                        }
+                        let link_target = std::fs::read_link(&current)?;
+                        current.pop();
+                        if link_target.is_absolute() {
+                            current.clear();
+                        }
+                        for next_comp in to_owned_components(&link_target).into_iter().rev() {
+                            pending.push_front(next_comp);
+                        }
+                    } else if let Ok(canon) = std::fs::canonicalize(&current) {
+                        current = canon;
+                    }
+                }
+            }
         }
     }
-    out
+
+    Ok(current)
 }
 
 #[cfg(test)]
@@ -1672,6 +1878,557 @@ while True:
 
         pool.shutdown_all().await.expect("shutdown pool");
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&script_dir);
+    }
+
+    #[test]
+    fn test_fs_read_text_file_sandbox_blocks_absolute_relative_and_symlink_escapes() {
+        let base = unique_temp_dir("read-sandbox");
+        let workspace = base.join("nested").join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("seed.txt"), "inside-workspace-secret").unwrap();
+
+        let outside_secret = base.join("outside_secret.txt");
+        std::fs::write(&outside_secret, "top-secret-outside").unwrap();
+
+        // Inside-workspace symlinks pointing outside
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_secret, workspace.join("escape_link.txt")).unwrap();
+            let dangling_outside = base.join("nonexistent_dangling_target.txt");
+            std::os::unix::fs::symlink(&dangling_outside, workspace.join("dangling_escape.txt"))
+                .unwrap();
+            let outside_subdir = base.join("outside_sub");
+            std::fs::create_dir_all(&outside_subdir).unwrap();
+            std::os::unix::fs::symlink(&outside_subdir, workspace.join("dir_link")).unwrap();
+        }
+
+        // 1. Absolute path outside workspace (/etc/hosts) -> rejected with -32003
+        let hosts_reply =
+            handle_fs_read_text_file(&json!(1), &json!({ "path": "/etc/hosts" }), &workspace);
+        assert_eq!(hosts_reply["error"]["code"], -32003);
+        assert_eq!(
+            hosts_reply["error"]["message"],
+            "Sandbox violation: read path outside project workspace denied"
+        );
+        assert!(resolve_sandboxed_read_path(&workspace, "/etc/hosts").is_err());
+
+        // 2. Relative `..` traversal to existing outside file -> rejected with -32003
+        let rel_reply = handle_fs_read_text_file(
+            &json!(2),
+            &json!({ "path": "../../outside_secret.txt" }),
+            &workspace,
+        );
+        assert_eq!(rel_reply["error"]["code"], -32003);
+        assert_eq!(
+            rel_reply["error"]["message"],
+            "Sandbox violation: read path outside project workspace denied"
+        );
+        assert!(resolve_sandboxed_read_path(&workspace, "../../outside_secret.txt").is_err());
+
+        // 3. Relative `..` traversal to NONEXISTENT outside file -> rejected with -32003 BEFORE -32001
+        let missing_outside_reply = handle_fs_read_text_file(
+            &json!(3),
+            &json!({ "path": "../../does_not_exist_outside.txt" }),
+            &workspace,
+        );
+        assert_eq!(missing_outside_reply["error"]["code"], -32003);
+
+        // 4. Inside-workspace symlink pointing outside -> rejected with -32003
+        #[cfg(unix)]
+        {
+            let symlink_reply = handle_fs_read_text_file(
+                &json!(4),
+                &json!({ "path": "escape_link.txt" }),
+                &workspace,
+            );
+            assert_eq!(symlink_reply["error"]["code"], -32003);
+            assert!(resolve_sandboxed_read_path(&workspace, "escape_link.txt").is_err());
+
+            // Dangling symlink pointing outside -> rejected with -32003 on BOTH read and write
+            let dangling_read = handle_fs_read_text_file(
+                &json!(5),
+                &json!({ "path": "dangling_escape.txt" }),
+                &workspace,
+            );
+            assert_eq!(dangling_read["error"]["code"], -32003);
+            let (dangling_write, _) = handle_fs_write_text_file(
+                &json!(6),
+                &json!({ "path": "dangling_escape.txt", "content": "pwn" }),
+                &workspace,
+                PermissionMode::AutoApproveWorkspace,
+            );
+            assert_eq!(dangling_write["error"]["code"], -32003);
+            assert!(!base.join("nonexistent_dangling_target.txt").exists());
+
+            // Symlink directory + `..` escape (`dir_link/../outside_secret.txt`) -> rejected with -32003
+            let dir_link_escape = handle_fs_read_text_file(
+                &json!(7),
+                &json!({ "path": "dir_link/../outside_secret.txt" }),
+                &workspace,
+            );
+            assert_eq!(dir_link_escape["error"]["code"], -32003);
+            let dir_link_nonexistent = handle_fs_read_text_file(
+                &json!(8),
+                &json!({ "path": "dir_link/../nonexistent_outside.txt" }),
+                &workspace,
+            );
+            assert_eq!(dir_link_nonexistent["error"]["code"], -32003);
+        }
+
+        // 5. Home directory & file:// & @project/ escapes -> rejected with -32003
+        for escaped in [
+            "~/.ssh/id_rsa",
+            "file:///etc/hosts",
+            "@project/../../outside_secret.txt",
+            "@project//etc/hosts",
+        ] {
+            let reply =
+                handle_fs_read_text_file(&json!(9), &json!({ "path": escaped }), &workspace);
+            assert_eq!(
+                reply["error"]["code"], -32003,
+                "Expected -32003 for escaped path: {escaped}"
+            );
+        }
+
+        // 6. Valid inside-workspace reads succeed (relative & @project/)
+        let ok_rel =
+            handle_fs_read_text_file(&json!(10), &json!({ "path": "seed.txt" }), &workspace);
+        assert_eq!(ok_rel["result"]["content"], "inside-workspace-secret");
+        let ok_proj = handle_fs_read_text_file(
+            &json!(11),
+            &json!({ "path": "@project/seed.txt" }),
+            &workspace,
+        );
+        assert_eq!(ok_proj["result"]["content"], "inside-workspace-secret");
+
+        // 7. Nonexistent file strictly inside workspace returns -32001 (read error), not -32003
+        let missing_inside = handle_fs_read_text_file(
+            &json!(12),
+            &json!({ "path": "missing_inside.txt" }),
+            &workspace,
+        );
+        assert_eq!(missing_inside["error"]["code"], -32001);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fs_read_text_file_allows_authorized_external_media_map_asset_only() {
+        let base = unique_temp_dir("external-allowlist");
+        let workspace = base.join("project");
+        let external_dir = base.join("external_media");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        let authorized_file = external_dir.join("imported_script.txt");
+        let unauthorized_sibling = external_dir.join("private_sibling.txt");
+        std::fs::write(&authorized_file, "authorized-external-content").unwrap();
+        std::fs::write(&unauthorized_sibling, "unauthorized-sibling-secret").unwrap();
+
+        let canon_auth = std::fs::canonicalize(&authorized_file).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_auth
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+
+        let mut media_map = viva_coreai::MediaMap::default();
+        media_map.assets.insert(
+            "ext-transcript".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "ext-transcript".to_string(),
+                display_name: "imported_script.txt".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 1.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: std::collections::HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&workspace, &media_map)
+            .expect("persist .viva/media-map.json");
+
+        // Reading authorized @external/... via URI succeeds
+        let resolved_uri = resolve_sandboxed_read_path(&workspace, &ext_uri)
+            .expect("authorized @external URI should resolve");
+        assert_eq!(resolved_uri, canon_auth);
+        let uri_reply =
+            handle_fs_read_text_file(&json!(1), &json!({ "path": ext_uri }), &workspace);
+        assert_eq!(
+            uri_reply["result"]["content"],
+            "authorized-external-content"
+        );
+
+        // Reading authorized external file via its absolute path also succeeds
+        let abs_reply = handle_fs_read_text_file(
+            &json!(2),
+            &json!({ "path": authorized_file.to_string_lossy() }),
+            &workspace,
+        );
+        assert_eq!(
+            abs_reply["result"]["content"],
+            "authorized-external-content"
+        );
+
+        // Unauthorized sibling in the same external directory MUST be rejected with -32003
+        let canon_unauth = std::fs::canonicalize(&unauthorized_sibling).unwrap();
+        let unauth_uri = format!(
+            "@external/{}",
+            canon_unauth
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let sibling_abs_reply = handle_fs_read_text_file(
+            &json!(3),
+            &json!({ "path": unauthorized_sibling.to_string_lossy() }),
+            &workspace,
+        );
+        assert_eq!(sibling_abs_reply["error"]["code"], -32003);
+        let sibling_uri_reply =
+            handle_fs_read_text_file(&json!(4), &json!({ "path": unauth_uri }), &workspace);
+        assert_eq!(sibling_uri_reply["error"]["code"], -32003);
+
+        // Authorized @external/... assets remain strictly read-only: writes MUST fail with -32003
+        let (ext_write_reply, ext_write_dec) = handle_fs_write_text_file(
+            &json!(5),
+            &json!({ "path": ext_uri, "content": "overwrite-attempt" }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert_eq!(ext_write_reply["error"]["code"], -32003);
+        assert!(!ext_write_dec.approved);
+        assert_eq!(
+            std::fs::read_to_string(&authorized_file).unwrap(),
+            "authorized-external-content"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_permission_request_blocks_relative_and_read_path_traversal() {
+        let base = unique_temp_dir("perm-traversal");
+        let workspace = base.join("nested").join("project");
+        let external_dir = base.join("external");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::write(workspace.join("notes.txt"), "ok").unwrap();
+
+        let authorized_ext = external_dir.join("authorized.txt");
+        std::fs::write(&authorized_ext, "ext-data").unwrap();
+        let canon_auth = std::fs::canonicalize(&authorized_ext).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_auth
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let mut media_map = viva_coreai::MediaMap::default();
+        media_map.assets.insert(
+            "ext-1".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "ext-1".to_string(),
+                display_name: "authorized.txt".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 1.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: std::collections::HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&workspace, &media_map).unwrap();
+
+        let std_options = json!([
+            { "optionId": "allow_once", "kind": "allow_once", "name": "Allow" },
+            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+        ]);
+
+        // 1. Relative path traversal in AutoApproveWorkspace (`../../outside_write.txt`) via locations -> DENIED
+        let (reply_loc, dec_loc) = evaluate_permission_request(
+            &json!(1),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-rel-1",
+                    "title": "Write outside",
+                    "kind": "edit",
+                    "locations": [{ "path": "../../outside_write.txt" }]
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(!dec_loc.approved);
+        assert_eq!(reply_loc["result"]["outcome"]["optionId"], "reject_once");
+
+        // 2. Relative traversal via `rawInput.path` (`subdir/../../../outside_write.txt`) -> DENIED
+        let (reply_raw, dec_raw) = evaluate_permission_request(
+            &json!(2),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-rel-2",
+                    "title": "Write via subdir escape",
+                    "kind": "edit",
+                    "rawInput": { "path": "subdir/../../../outside_write.txt" }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(!dec_raw.approved);
+        assert_eq!(reply_raw["result"]["outcome"]["optionId"], "reject_once");
+
+        // 3. Read-only tool escaping read sandbox (`../../outside_secret.txt`) -> DENIED in BOTH modes
+        for mode in [
+            PermissionMode::AutoApproveWorkspace,
+            PermissionMode::ReadOnly,
+        ] {
+            let (reply_read_esc, dec_read_esc) = evaluate_permission_request(
+                &json!(3),
+                &json!({
+                    "toolCall": {
+                        "toolCallId": "tc-read-esc",
+                        "title": "Read outside",
+                        "kind": "read",
+                        "rawInput": { "path": "../../outside_secret.txt" }
+                    },
+                    "options": std_options
+                }),
+                &workspace,
+                mode,
+            );
+            assert!(
+                !dec_read_esc.approved,
+                "Read escape must be denied in {mode:?}"
+            );
+            assert_eq!(
+                reply_read_esc["result"]["outcome"]["optionId"],
+                "reject_once"
+            );
+        }
+
+        // 4. Read-only tool targeting authorized @external asset -> ALLOWED in BOTH modes
+        for mode in [
+            PermissionMode::AutoApproveWorkspace,
+            PermissionMode::ReadOnly,
+        ] {
+            let (reply_read_ext, dec_read_ext) = evaluate_permission_request(
+                &json!(4),
+                &json!({
+                    "toolCall": {
+                        "toolCallId": "tc-read-ext",
+                        "title": "Read imported external asset",
+                        "kind": "read",
+                        "rawInput": { "path": ext_uri }
+                    },
+                    "options": std_options
+                }),
+                &workspace,
+                mode,
+            );
+            assert!(
+                dec_read_ext.approved,
+                "Authorized @external read should be allowed in {mode:?}"
+            );
+            assert_eq!(
+                reply_read_ext["result"]["outcome"]["optionId"],
+                "allow_once"
+            );
+        }
+
+        // 5. Mutating tool targeting authorized @external asset -> DENIED (read-only allowlist)
+        let (reply_edit_ext, dec_edit_ext) = evaluate_permission_request(
+            &json!(5),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-edit-ext",
+                    "title": "Edit imported external asset",
+                    "kind": "edit",
+                    "rawInput": { "path": ext_uri }
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(!dec_edit_ext.approved);
+        assert_eq!(
+            reply_edit_ext["result"]["outcome"]["optionId"],
+            "reject_once"
+        );
+
+        // 6. Valid inside-workspace edit -> APPROVED in AutoApproveWorkspace
+        let (reply_ok, dec_ok) = evaluate_permission_request(
+            &json!(6),
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-ok-edit",
+                    "title": "Edit workspace notes",
+                    "kind": "edit",
+                    "locations": [{ "path": "notes.txt" }]
+                },
+                "options": std_options
+            }),
+            &workspace,
+            PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(dec_ok.approved);
+        assert_eq!(reply_ok["result"]["outcome"]["optionId"], "allow_once");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_persistent_session_wire_enforces_read_sandbox_and_relative_permission_denial() {
+        let base = unique_temp_dir("wire-read-sandbox");
+        let workspace = base.join("nested").join("project");
+        let external_dir = base.join("external");
+        let script_dir = unique_temp_dir("wire-read-script");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        let outside_secret = base.join("outside_secret.txt");
+        std::fs::write(&outside_secret, "do-not-leak").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, workspace.join("sym_outside.txt")).unwrap();
+
+        let authorized_ext = external_dir.join("media_notes.txt");
+        std::fs::write(&authorized_ext, "wire-authorized-external-ok").unwrap();
+        let canon_auth = std::fs::canonicalize(&authorized_ext).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_auth
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let mut media_map = viva_coreai::MediaMap::default();
+        media_map.assets.insert(
+            "wire-ext".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "wire-ext".to_string(),
+                display_name: "media_notes.txt".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 1.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: std::collections::HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&workspace, &media_map).unwrap();
+
+        let script_path = script_dir.join("mock_sandbox_probe.py");
+        let script = format!(
+            r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if raw:
+            return json.loads(raw)
+    return None
+
+def rpc(req_id, method, params):
+    send({{"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}})
+    while True:
+        m = recv()
+        if m is None:
+            return {{}}
+        if m.get("id") == req_id and "method" not in m:
+            return m
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "sandbox-probe", "version": "1.0"}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "sess-sandbox-01"}}}})
+    elif method == "session/prompt":
+        r_hosts = rpc(501, "fs/read_text_file", {{"path": "/etc/hosts"}})
+        r_rel = rpc(502, "fs/read_text_file", {{"path": "../../outside_secret.txt"}})
+        r_sym = rpc(503, "fs/read_text_file", {{"path": "sym_outside.txt"}})
+        r_ext = rpc(504, "fs/read_text_file", {{"path": {ext_uri_json}}})
+        r_perm = rpc(505, "session/request_permission", {{
+            "sessionId": "sess-sandbox-01",
+            "toolCall": {{
+                "toolCallId": "tc-escape-perm",
+                "title": "Write ../../outside_write.txt",
+                "kind": "edit",
+                "rawInput": {{"path": "../../outside_write.txt"}}
+            }},
+            "options": [
+                {{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}},
+                {{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}}
+            ]
+        }})
+        summary = json.dumps({{
+            "hosts_code": (r_hosts.get("error") or {{}}).get("code"),
+            "rel_code": (r_rel.get("error") or {{}}).get("code"),
+            "sym_code": (r_sym.get("error") or {{}}).get("code"),
+            "ext_content": (r_ext.get("result") or {{}}).get("content"),
+            "perm_option": ((r_perm.get("result") or {{}}).get("outcome") or {{}}).get("optionId"),
+        }})
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "sess-sandbox-01",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": summary}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            ext_uri_json = serde_json::to_string(&ext_uri).unwrap()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let cfg = AcpSessionConfig::new(mock_agent_descriptor(&script_path), &workspace)
+            .with_permission_mode(PermissionMode::AutoApproveWorkspace)
+            .with_context_preamble(false);
+        let mut session = AcpPersistentSession::connect(cfg)
+            .await
+            .expect("connect sandbox probe session");
+
+        let turn = session
+            .prompt_turn("RUN_SANDBOX_PROBE", |_| {})
+            .await
+            .expect("sandbox probe turn");
+        let parsed: Value = serde_json::from_str(&turn.reply_text).expect("parse probe json");
+        assert_eq!(parsed["hosts_code"], -32003);
+        assert_eq!(parsed["rel_code"], -32003);
+        #[cfg(unix)]
+        assert_eq!(parsed["sym_code"], -32003);
+        assert_eq!(parsed["ext_content"], "wire-authorized-external-ok");
+        assert_eq!(parsed["perm_option"], "reject_once");
+        assert_eq!(turn.permission_decisions.len(), 1);
+        assert!(!turn.permission_decisions[0].approved);
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&script_dir);
     }
 }
