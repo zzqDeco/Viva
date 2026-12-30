@@ -6,7 +6,7 @@ use crate::workflow_tools::load_project_info;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -19,9 +19,28 @@ use viva_render::{
     review_timeline_output_with_root, save_frame_png,
 };
 use viva_timeline::{
-    DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
-    parse_archived_sequences_html,
+    DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDiagnostic, TimelineDocument,
+    parse_archived_sequences_html, validate_raw_timeline_html,
 };
+
+fn collect_asset_durations(media_map: &MediaMap) -> HashMap<String, f64> {
+    let mut durations = HashMap::new();
+    for asset in media_map.assets.values() {
+        if asset.duration_sec.is_finite() && asset.duration_sec > 0.0 {
+            durations.insert(asset.media_path.clone(), asset.duration_sec);
+            durations.insert(format!("asset:{}", asset.asset_id), asset.duration_sec);
+            if let Some(rel) = asset.media_path.strip_prefix("@project/") {
+                durations.insert(rel.to_string(), asset.duration_sec);
+            }
+        }
+    }
+    durations
+}
+
+fn dedup_diagnostics(diags: &mut Vec<TimelineDiagnostic>) {
+    let mut seen = HashSet::new();
+    diags.retain(|d| seen.insert((d.code.clone(), d.target_id.clone(), d.message.clone())));
+}
 
 pub struct VivaMcpDispatcher {
     pub workspace: ProjectWorkspace,
@@ -292,8 +311,14 @@ impl VivaMcpDispatcher {
                 {
                     doc.apply_main_track_magnet();
                 }
-                let diags =
-                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
+                let durations = collect_asset_durations(&self.media_map);
+                let mut diags = validate_raw_timeline_html(html);
+                diags.extend(doc.validate_in_workspace_with_media_durations(
+                    &self.workspace.root,
+                    &durations,
+                    |id| fx_cat.contains(id),
+                ));
+                dedup_diagnostics(&mut diags);
                 let errors: Vec<_> = diags
                     .iter()
                     .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -317,9 +342,19 @@ impl VivaMcpDispatcher {
                 }))
             }
             "lint_and_validate" => {
+                let raw_html = fs::read_to_string(self.workspace.active_timeline_path()).ok();
                 let doc = self.workspace.load_active_timeline()?;
-                let diags =
-                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
+                let durations = collect_asset_durations(&self.media_map);
+                let mut diags = raw_html
+                    .as_deref()
+                    .map(validate_raw_timeline_html)
+                    .unwrap_or_default();
+                diags.extend(doc.validate_in_workspace_with_media_durations(
+                    &self.workspace.root,
+                    &durations,
+                    |id| fx_cat.contains(id),
+                ));
+                dedup_diagnostics(&mut diags);
                 let error_count = diags
                     .iter()
                     .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -657,7 +692,6 @@ pub fn run_mcp_stdio_server(project_root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use viva_apple_sys::probe_media_file;
@@ -1153,5 +1187,146 @@ mod tests {
         let _ = fs::remove_file(&outside_abs_png);
         let _ = fs::remove_file(&outside_abs_wav);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_mcp_write_and_lint_validate_raw_html_and_media_map_fc2003() {
+        let root = unique_mcp_dir("raw-html-and-fc2003");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("media/short.mp4"), b"demo-short").unwrap();
+        fs::write(root.join("media/opening-aroll.mp4"), b"demo-aroll").unwrap();
+        fs::write(root.join("media/product-closeup.mp4"), b"demo-broll").unwrap();
+
+        // Register a 2.5s media asset in MediaMap to drive FC2003 checks.
+        mcp.media_map.assets.insert(
+            "short-clip".to_string(),
+            viva_coreai::MediaAssetEntry {
+                asset_id: "short-clip".to_string(),
+                display_name: "short.mp4".to_string(),
+                media_path: "@project/media/short.mp4".to_string(),
+                duration_sec: 2.5,
+                width: Some(1920),
+                height: Some(1080),
+                words: vec![],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        crate::editorial_tools::save_media_map(&root, &mcp.media_map).unwrap();
+
+        let durations = collect_asset_durations(&mcp.media_map);
+        assert_eq!(durations.get("@project/media/short.mp4"), Some(&2.5));
+        assert_eq!(durations.get("asset:short-clip"), Some(&2.5));
+        assert_eq!(durations.get("media/short.mp4"), Some(&2.5));
+
+        // 1. Unsaved raw HTML with FC1009 (invalid fc-output-color), FC1118 (unknown data-fc-*),
+        //    and FC1122 (unknown key inside data-fc-overrides JSON) MUST fail in write_timeline_html.
+        let mut base_doc = TimelineDocument::default_demo("Raw HTML Lint Test");
+        base_doc.tracks[0].clips[0].kind = ClipKind::Video {
+            src: "@project/media/short.mp4".to_string(),
+            media_start: 0.0,
+            muted: false,
+        };
+        base_doc.tracks[0].clips[0].duration = 2.0;
+        base_doc.recompute_duration();
+
+        let raw_bad_html = base_doc
+            .to_html()
+            .replace(
+                "</head>",
+                r#"  <meta name="fc-output-color" content="rec9999-invalid">
+</head>"#,
+            )
+            .replace(
+                "<video ",
+                r#"<video data-fc-bogus-attr="1" data-fc-overrides='{"x":10,"bogusKey":true}' "#,
+            );
+
+        let write_raw_err = mcp
+            .call_tool("write_timeline_html", &json!({ "html": raw_bad_html }))
+            .expect_err(
+                "write_timeline_html must reject unsaved raw HTML with FC1009/FC1118/FC1122",
+            );
+        let write_raw_msg = write_raw_err.to_string();
+        assert!(
+            write_raw_msg.contains("FC1009"),
+            "Expected FC1009 in write_timeline_html error, got: {write_raw_msg}"
+        );
+        assert!(
+            write_raw_msg.contains("FC1118"),
+            "Expected FC1118 in write_timeline_html error, got: {write_raw_msg}"
+        );
+        assert!(
+            write_raw_msg.contains("FC1122"),
+            "Expected FC1122 in write_timeline_html error, got: {write_raw_msg}"
+        );
+
+        // 2. FC2003 source duration overrun MUST fail in write_timeline_html.
+        let mut overrun_doc = base_doc.clone();
+        overrun_doc.tracks[0].clips[0].duration = 5.0; // exceeds 2.5s asset duration
+        overrun_doc.recompute_duration();
+        let overrun_err = mcp
+            .call_tool(
+                "write_timeline_html",
+                &json!({ "html": overrun_doc.to_html() }),
+            )
+            .expect_err("write_timeline_html must reject FC2003 media duration overrun");
+        assert!(
+            overrun_err.to_string().contains("FC2003"),
+            "Expected FC2003 in write_timeline_html error, got: {overrun_err}"
+        );
+
+        // 3. Simulate external disk edit combining raw HTML errors + FC2003, then verify
+        //    lint_and_validate catches all of them AND deduplicates identical diagnostics.
+        let disk_bad_html = overrun_doc
+            .to_html()
+            .replace(
+                "</head>",
+                r#"  <meta name="fc-output-color" content="rec9999-invalid">
+</head>"#,
+            )
+            .replace(
+                "<video ",
+                r#"<video data-fc-bogus-attr="1" data-fc-overrides='{"x":10,"bogusKey":true}' "#,
+            );
+        fs::write(mcp.workspace.active_timeline_path(), &disk_bad_html).unwrap();
+
+        let lint = mcp
+            .call_tool("lint_and_validate", &json!({}))
+            .expect("lint_and_validate should succeed");
+        assert_eq!(lint["valid"], false);
+        let diags = lint["diagnostics"].as_array().unwrap();
+        let codes: HashSet<&str> = diags.iter().filter_map(|d| d["code"].as_str()).collect();
+        assert!(codes.contains("FC1009"), "Expected FC1009 in {lint}");
+        assert!(codes.contains("FC1118"), "Expected FC1118 in {lint}");
+        assert!(codes.contains("FC1122"), "Expected FC1122 in {lint}");
+        assert!(codes.contains("FC2003"), "Expected FC2003 in {lint}");
+
+        let mut seen_tuples = HashSet::new();
+        for d in diags {
+            let key = (
+                d["code"].as_str().unwrap_or_default().to_string(),
+                d["target_id"].as_str().map(String::from),
+                d["message"].as_str().unwrap_or_default().to_string(),
+            );
+            assert!(
+                seen_tuples.insert(key.clone()),
+                "Duplicate diagnostic emitted by lint_and_validate: {key:?}"
+            );
+        }
+
+        // 4. Clean timeline within 2.5s asset duration succeeds in both write_timeline_html and lint_and_validate.
+        let write_ok = mcp
+            .call_tool(
+                "write_timeline_html",
+                &json!({ "html": base_doc.to_html() }),
+            )
+            .expect("valid timeline within media duration should write cleanly");
+        assert_eq!(write_ok["ok"], true);
+        let lint_ok = mcp.call_tool("lint_and_validate", &json!({})).unwrap();
+        assert_eq!(lint_ok["valid"], true, "Expected clean lint: {lint_ok}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

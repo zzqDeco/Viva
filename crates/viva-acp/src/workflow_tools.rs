@@ -1034,7 +1034,7 @@ fn tool_process_media(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Resul
             let p = resolve_media_ref_to_disk_path(&dispatcher.workspace.root, &asset.media_path);
             (p, slugify(aid), asset.duration_sec)
         } else if let Some(raw_path) = args.get("path").and_then(Value::as_str) {
-            let p = resolve_media_ref_to_disk_path(&dispatcher.workspace.root, raw_path);
+            let p = resolve_sandboxed_read_path(&dispatcher.workspace.root, raw_path)?;
             let slug = slugify(p.file_stem().and_then(|s| s.to_str()).unwrap_or("media"));
             (p, slug, 0.0)
         } else {
@@ -3007,6 +3007,9 @@ mod tests {
     fn test_capture_frames_receipt_manage_sequences_project_info_models_and_overrides() {
         let root = unique_workflow_dir("workflow-suite");
         let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::write(root.join("media/opening-aroll.mp4"), b"demo-aroll").unwrap();
+        fs::write(root.join("media/product-closeup.mp4"), b"demo-broll").unwrap();
 
         // 1. list_model_capabilities (full 46 catalog + capability filter + model_id filter)
         let all_models = mcp
@@ -3464,5 +3467,141 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_process_media_path_enforces_read_sandbox() {
+        let base = unique_workflow_dir("process-media-sandbox");
+        let root = base.join("nested").join("project");
+        let external_dir = base.join("external_media");
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // Export a short valid WAV inside the workspace to use as test audio media.
+        let mut src_doc = mcp.workspace.load_active_timeline().unwrap();
+        src_doc.width = 320;
+        src_doc.height = 180;
+        src_doc.fps = 15;
+        src_doc.duration = 0.5;
+        for track in &mut src_doc.tracks {
+            track.clips.retain(|c| c.start < 0.5);
+            for clip in &mut track.clips {
+                if clip.end() > 0.5 {
+                    clip.duration = (0.5 - clip.start).max(0.1);
+                }
+            }
+        }
+        src_doc.transitions.clear();
+        let ws_wav = root.join("media/inside.wav");
+        export_sequence(
+            &mcp.compositor,
+            &src_doc,
+            ExportFormat::Wav,
+            &ws_wav,
+            Some(&root),
+        )
+        .expect("export workspace wav");
+
+        let unregistered_ext = external_dir.join("unregistered.wav");
+        let registered_ext = external_dir.join("registered.wav");
+        fs::copy(&ws_wav, &unregistered_ext).unwrap();
+        fs::copy(&ws_wav, &registered_ext).unwrap();
+
+        // Register only `registered_ext` in .viva/media-map.json as @external/...
+        let canon_reg = fs::canonicalize(&registered_ext).unwrap();
+        let ext_uri = format!(
+            "@external/{}",
+            canon_reg
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        mcp.media_map.assets.insert(
+            "ext-audio".to_string(),
+            MediaAssetEntry {
+                asset_id: "ext-audio".to_string(),
+                display_name: "registered.wav".to_string(),
+                media_path: ext_uri.clone(),
+                duration_sec: 0.5,
+                width: None,
+                height: None,
+                words: vec![],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        save_media_map(&root, &mcp.media_map).unwrap();
+
+        // 1. Unregistered outside absolute path & relative traversal MUST be rejected
+        let err_unreg = mcp
+            .call_tool(
+                "process_media",
+                &json!({
+                    "operation": "denoise_speech",
+                    "path": unregistered_ext.to_string_lossy()
+                }),
+            )
+            .expect_err("process_media must reject unregistered external path");
+        assert!(
+            err_unreg.to_string().contains("Sandbox violation"),
+            "Expected sandbox violation for unregistered external path, got: {err_unreg}"
+        );
+
+        let err_rel = mcp
+            .call_tool(
+                "process_media",
+                &json!({
+                    "operation": "denoise_speech",
+                    "path": "../../external_media/unregistered.wav"
+                }),
+            )
+            .expect_err("process_media must reject relative traversal outside workspace");
+        assert!(
+            err_rel.to_string().contains("Sandbox violation"),
+            "Expected sandbox violation for relative escape, got: {err_rel}"
+        );
+
+        // 2. In-workspace relative path succeeds
+        let ws_res = mcp
+            .call_tool(
+                "process_media",
+                &json!({
+                    "operation": "denoise_speech",
+                    "path": "media/inside.wav",
+                    "output_name": "ws-denoised"
+                }),
+            )
+            .expect("process_media should succeed for in-workspace path");
+        assert_eq!(ws_res["ok"], true);
+        assert!(PathBuf::from(ws_res["outputs"][0]["path"].as_str().unwrap()).is_file());
+
+        // 3. Registered @external asset succeeds via both @external/... URI and absolute path
+        let ext_uri_res = mcp
+            .call_tool(
+                "process_media",
+                &json!({
+                    "operation": "denoise_speech",
+                    "path": ext_uri,
+                    "output_name": "ext-uri-denoised"
+                }),
+            )
+            .expect("process_media should succeed for registered @external URI");
+        assert_eq!(ext_uri_res["ok"], true);
+
+        let ext_abs_res = mcp
+            .call_tool(
+                "process_media",
+                &json!({
+                    "operation": "denoise_speech",
+                    "path": registered_ext.to_string_lossy(),
+                    "output_name": "ext-abs-denoised"
+                }),
+            )
+            .expect("process_media should succeed for registered @external absolute path");
+        assert_eq!(ext_abs_res["ok"], true);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
