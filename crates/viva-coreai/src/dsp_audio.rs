@@ -15,6 +15,18 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use viva_apple_sys::{extract_audio_to_wav, speech_transcribe_audio_file};
+
+static TEMP_EXTRACT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileCleanup(PathBuf);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 // ============================================================================
 // 1. WAV Audio Container (16-bit PCM, 24-bit PCM, 32-bit PCM, 32-bit IEEE Float)
@@ -164,16 +176,16 @@ impl WavAudio {
     }
 }
 
-/// 16-tap Blackman-windowed sinc resampler with automatic anti-aliasing cutoff when downsampling.
-pub fn resample_mono_sinc(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if input.is_empty() || src_rate == 0 || dst_rate == 0 {
+/// 16-tap Blackman-windowed sinc resampler to an exact output sample count with automatic
+/// anti-aliasing cutoff when downsampling.
+fn resample_mono_sinc_to_len(input: &[f32], out_len: usize) -> Vec<f32> {
+    if input.is_empty() || out_len == 0 {
         return Vec::new();
     }
-    if src_rate == dst_rate {
+    if input.len() == out_len {
         return input.to_vec();
     }
-    let ratio = f64::from(dst_rate) / f64::from(src_rate);
-    let out_len = ((input.len() as f64) * ratio).round().max(1.0) as usize;
+    let ratio = out_len as f64 / input.len() as f64;
     let cutoff = ratio.min(1.0) * 0.92;
     let half_taps: isize = 8;
     let half_taps_f = half_taps as f64;
@@ -216,6 +228,19 @@ pub fn resample_mono_sinc(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f3
         output.push(val);
     }
     output
+}
+
+/// 16-tap Blackman-windowed sinc resampler with automatic anti-aliasing cutoff when downsampling.
+pub fn resample_mono_sinc(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if input.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    if src_rate == dst_rate {
+        return input.to_vec();
+    }
+    let ratio = f64::from(dst_rate) / f64::from(src_rate);
+    let out_len = ((input.len() as f64) * ratio).round().max(1.0) as usize;
+    resample_mono_sinc_to_len(input, out_len)
 }
 
 /// Reads a 16-bit PCM, 24-bit PCM, 32-bit PCM, or 32-bit IEEE Float RIFF/WAVE file.
@@ -320,6 +345,37 @@ pub fn read_wav(path: &Path) -> Result<WavAudio> {
         channels,
         bits_per_sample,
         samples,
+    })
+}
+
+/// Loads audio directly from a RIFF/WAVE file, or automatically extracts the audio track from
+/// any video/audio container (`.mp4`, `.mov`, `.m4a`, `.mp3`, `.aiff`, etc.) via macOS
+/// `AVAssetReader` (`viva_apple_sys::extract_audio_to_wav`) into a unique temporary WAV file
+/// that is guaranteed to be deleted before returning.
+pub fn load_audio_any_container(path: &Path) -> Result<WavAudio> {
+    if let Ok(wav) = read_wav(path) {
+        return Ok(wav);
+    }
+    if !path.exists() {
+        bail!("Audio/media file not found: '{}'", path.display());
+    }
+    let seq = TEMP_EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_wav = std::env::temp_dir().join(format!(
+        "viva_coreai_extract_{}_{seq}.wav",
+        std::process::id()
+    ));
+    let _cleanup = TempFileCleanup(tmp_wav.clone());
+    extract_audio_to_wav(path, &tmp_wav, 48_000.0, 2).with_context(|| {
+        format!(
+            "Failed to read '{}' as RIFF/WAVE or extract audio via AVAssetReader",
+            path.display()
+        )
+    })?;
+    read_wav(&tmp_wav).with_context(|| {
+        format!(
+            "Failed to read extracted temporary WAV for '{}'",
+            path.display()
+        )
     })
 }
 
@@ -1574,7 +1630,7 @@ pub fn run_speech_denoise_48k(
     input_path: &Path,
     output_path: &Path,
 ) -> Result<SpeechDenoiseResult> {
-    let raw = read_wav(input_path)?;
+    let raw = load_audio_any_container(input_path)?;
     let audio_48k = if raw.sample_rate != 48_000 {
         raw.resample(48_000)
     } else {
@@ -1684,7 +1740,7 @@ pub fn run_vocal_separation(
     input_path: &Path,
     output_base: Option<&Path>,
 ) -> Result<VocalSeparationResult> {
-    let audio = read_wav(input_path)?;
+    let audio = load_audio_any_container(input_path)?;
     let (left, right) = audio.split_stereo();
     let frame_count = left.len().min(right.len());
     if frame_count == 0 {
@@ -2526,15 +2582,260 @@ fn default_language_for_model(model_id: &str) -> &'static str {
     }
 }
 
-/// Runs real speech segment detection + syllable/word onset boundary alignment for all 5 ASR
-/// (`Transcribe`) and all 6 Forced-Alignment (`WordAlignment`) models.
+const EDGE_PUNCT_CHARS: &[char] = &[
+    ',', '.', '!', '?', ';', ':', '"', '(', ')', '[', ']', '，', '。', '！', '？', '、', '；',
+    '：', '“', '”', '‘', '’', '（', '）', '《', '》', '…', '—', '·',
+];
+
+fn is_sentence_end_punct(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '.' | '!' | '?')
+}
+
+fn is_pure_punctuation(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|c| !c.is_alphanumeric() && !is_cjk_char(c))
+}
+
+fn is_standalone_filler_token(token: &str) -> bool {
+    let core = token
+        .trim()
+        .trim_matches(EDGE_PUNCT_CHARS)
+        .to_ascii_lowercase();
+    matches!(
+        core.as_str(),
+        "嗯" | "呃" | "um" | "uh" | "er" | "erm" | "hmm" | "uhh" | "umm"
+    )
+}
+
+fn is_opening_punct(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | '（' | '《' | '“' | '‘')
+}
+
+fn is_closing_or_attached_punct(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+            | '，'
+            | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | '）'
+            | '》'
+            | '”'
+            | '’'
+            | '…'
+    )
+}
+
+fn append_token_to_segment_text(buf: &mut String, tok: &str) {
+    let t = tok.trim();
+    if t.is_empty() {
+        return;
+    }
+    if is_pure_punctuation(t)
+        && let (Some(prev_ch), Some(next_ch)) = (buf.chars().last(), t.chars().next())
+        && matches!(prev_ch, '，' | ',' | '、')
+        && matches!(next_ch, '，' | ',' | '、')
+    {
+        return;
+    }
+    if let (Some(prev_ch), Some(next_ch)) = (buf.chars().last(), t.chars().next()) {
+        let no_space = is_closing_or_attached_punct(next_ch)
+            || is_opening_punct(prev_ch)
+            || (is_cjk_char(prev_ch) && is_cjk_char(next_ch))
+            || matches!(
+                prev_ch,
+                '，' | '。' | '！' | '？' | '、' | '；' | '：' | '”' | '’' | '）' | '》'
+            );
+        if !no_space {
+            buf.push(' ');
+        }
+    }
+    buf.push_str(t);
+}
+
+fn quantize_step_units(sec: f64, step_ms: u32) -> u64 {
+    let step = f64::from(step_ms.max(1));
+    ((sec.max(0.0) * 1000.0) / step).round() as u64
+}
+
+fn step_units_to_sec(units: u64, step_ms: u32) -> f64 {
+    round_ms((units as f64 * f64::from(step_ms.max(1))) / 1000.0)
+}
+
+fn build_transcript_from_speech_segments<F>(
+    asr_tokens: &[viva_apple_sys::SpeechWordSegment],
+    language: &str,
+    style: TranscriptStyle,
+    itn_enabled: bool,
+    step_ms: u32,
+    speaker_at: F,
+) -> (Vec<TranscriptSegment>, Vec<WordTimestamp>)
+where
+    F: Fn(f64) -> Option<String>,
+{
+    struct PendingSeg {
+        raw_text: String,
+        start_sec: f64,
+        end_sec: f64,
+        conf_sum: f64,
+        word_count: usize,
+    }
+
+    let mut segments_out = Vec::new();
+    let mut words_out = Vec::new();
+    let mut word_counter = 1usize;
+
+    let flush_segment = |pending_opt: &mut Option<PendingSeg>, out: &mut Vec<TranscriptSegment>| {
+        if let Some(p) = pending_opt.take() {
+            let trimmed = p.raw_text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let text = if itn_enabled {
+                apply_itn(trimmed, language)
+            } else {
+                trimmed.to_string()
+            };
+            if text.is_empty() {
+                return;
+            }
+            let mid = 0.5 * (p.start_sec + p.end_sec);
+            let conf = if p.word_count > 0 {
+                (p.conf_sum / p.word_count as f64).clamp(0.1, 1.0) as f32
+            } else {
+                0.85
+            };
+            out.push(TranscriptSegment {
+                start_sec: p.start_sec,
+                end_sec: p.end_sec,
+                text,
+                confidence: conf,
+                speaker: speaker_at(mid),
+            });
+        }
+    };
+
+    let mut pending: Option<PendingSeg> = None;
+    let mut prev_raw_end: Option<f64> = None;
+    let mut prev_word_start_u = 0u64;
+
+    for tok in asr_tokens {
+        let raw_tok = tok.text.trim();
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let ends_sentence = raw_tok
+            .chars()
+            .rev()
+            .find(|c| !c.is_whitespace())
+            .is_some_and(is_sentence_end_punct);
+
+        // Pure punctuation tokens stay on segments_out (preserving punctuation) but never enter words_out.
+        if is_pure_punctuation(raw_tok) {
+            if let Some(ref mut p) = pending {
+                append_token_to_segment_text(&mut p.raw_text, raw_tok);
+                let end_u = quantize_step_units(tok.end_sec.max(tok.start_sec), step_ms);
+                let q_end = step_units_to_sec(end_u, step_ms);
+                if q_end > p.end_sec {
+                    p.end_sec = q_end;
+                }
+            }
+            if ends_sentence {
+                flush_segment(&mut pending, &mut segments_out);
+            }
+            prev_raw_end = Some(tok.end_sec.max(tok.start_sec));
+            continue;
+        }
+
+        // Clean mode drops standalone conversational fillers; Verbatim preserves them.
+        // Do not overwrite prev_raw_end so real >0.45s pauses across dropped fillers still split.
+        if style == TranscriptStyle::Clean && is_standalone_filler_token(raw_tok) {
+            if ends_sentence {
+                flush_segment(&mut pending, &mut segments_out);
+            }
+            continue;
+        }
+
+        // Split segment on pauses > 0.45s between consecutive tokens.
+        if let Some(prev_end) = prev_raw_end
+            && tok.start_sec - prev_end > 0.45
+        {
+            flush_segment(&mut pending, &mut segments_out);
+        }
+
+        let raw_start = tok.start_sec.max(0.0);
+        let raw_end = tok.end_sec.max(raw_start);
+        let s_u = quantize_step_units(raw_start, step_ms).max(prev_word_start_u);
+        let e_u = quantize_step_units(raw_end, step_ms).max(s_u + 1);
+        prev_word_start_u = s_u;
+
+        let w_start = step_units_to_sec(s_u, step_ms);
+        let w_end = step_units_to_sec(e_u, step_ms);
+        let conf = if tok.confidence.is_finite() && tok.confidence > 0.0 {
+            tok.confidence.clamp(0.1, 1.0)
+        } else {
+            0.90
+        };
+
+        let seg_entry = pending.get_or_insert_with(|| PendingSeg {
+            raw_text: String::new(),
+            start_sec: w_start,
+            end_sec: w_end,
+            conf_sum: 0.0,
+            word_count: 0,
+        });
+        append_token_to_segment_text(&mut seg_entry.raw_text, raw_tok);
+        seg_entry.start_sec = seg_entry.start_sec.min(w_start);
+        seg_entry.end_sec = seg_entry.end_sec.max(w_end);
+        seg_entry.conf_sum += f64::from(conf);
+        seg_entry.word_count += 1;
+
+        let clean_word = raw_tok.trim_matches(EDGE_PUNCT_CHARS);
+        if !clean_word.is_empty() {
+            words_out.push(WordTimestamp {
+                word_id: format!("w{word_counter}"),
+                text: clean_word.to_string(),
+                start_sec: w_start,
+                end_sec: w_end,
+                confidence: conf,
+            });
+            word_counter += 1;
+        }
+
+        prev_raw_end = Some(raw_end);
+        if ends_sentence {
+            flush_segment(&mut pending, &mut segments_out);
+        }
+    }
+    flush_segment(&mut pending, &mut segments_out);
+
+    (segments_out, words_out)
+}
+
+/// Runs real speech segment detection + Apple SpeechAnalyzer on-device ASR & syllable/word
+/// boundary alignment for all 5 ASR (`Transcribe`) and all 6 Forced-Alignment (`WordAlignment`) models.
 pub fn run_transcribe_or_align(
     model_id: &str,
     audio_path: &Path,
     language_opt: Option<&str>,
     text_prompt: Option<&str>,
 ) -> Result<TranscriptResult> {
-    let audio = read_wav(audio_path)?;
+    let audio = load_audio_any_container(audio_path)?;
     let duration_sec = audio.duration_sec();
     let mono = audio.to_mono();
     let mono_16k = if audio.sample_rate != 16_000 {
@@ -2569,6 +2870,25 @@ pub fn run_transcribe_or_align(
         speaker_turns
             .iter()
             .find(|turn| t_mid >= turn.start_sec - 0.05 && t_mid <= turn.end_sec + 0.05)
+            .or_else(|| {
+                speaker_turns.iter().min_by(|a, b| {
+                    let da = if t_mid < a.start_sec {
+                        a.start_sec - t_mid
+                    } else if t_mid > a.end_sec {
+                        t_mid - a.end_sec
+                    } else {
+                        0.0
+                    };
+                    let db = if t_mid < b.start_sec {
+                        b.start_sec - t_mid
+                    } else if t_mid > b.end_sec {
+                        t_mid - b.end_sec
+                    } else {
+                        0.0
+                    };
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
             .map(|turn| turn.speaker_id.clone())
     };
 
@@ -2710,58 +3030,85 @@ pub fn run_transcribe_or_align(
             });
         }
     } else {
-        // Pure audio-driven speech & syllable segmentation (no external transcript provided).
-        for (seg_idx, seg) in effective_segments.iter().enumerate() {
-            let onsets = detect_syllable_onsets(
-                &mono_16k,
-                seg.start_sec,
-                seg.end_sec,
+        // Primary unprompted ASR path: macOS 27 on-device SpeechAnalyzer + SpeechTranscriber (ANE).
+        let speech_res = speech_transcribe_audio_file(audio_path, &language).ok();
+        let recognized_segments = speech_res
+            .as_ref()
+            .filter(|res| !res.segments.is_empty())
+            .map(|res| res.segments.as_slice());
+
+        if let Some(asr_tokens) = recognized_segments {
+            let (segs, words) = build_transcript_from_speech_segments(
+                asr_tokens,
+                &language,
+                style,
+                itn_enabled,
                 step_ms,
-                duration_sec,
+                speaker_at,
             );
-            let q_seg_start = quantize_to_step(seg.start_sec, step_ms, duration_sec);
-            let q_seg_end = quantize_to_step(seg.end_sec, step_ms, duration_sec)
-                .max(round_ms((q_seg_start + step_sec).min(duration_sec)));
+            segments_out = segs;
+            words_out = words;
+        }
 
-            let s_idx = ((seg.start_sec * 16_000.0).floor() as usize).min(mono_16k.len());
-            let e_idx = ((seg.end_sec * 16_000.0).ceil() as usize).min(mono_16k.len());
-            let voice_feat = extract_segment_voice_features(&mono_16k[s_idx..e_idx], 16_000);
-            let spk = speaker_at(0.5 * (q_seg_start + q_seg_end));
+        // Acoustic onset fallback ONLY when SpeechAnalyzer returned zero usable speech tokens
+        // (e.g. pure sine wave / synthetic harmonic non-speech fixtures in tests).
+        if words_out.is_empty() || segments_out.is_empty() {
+            words_out.clear();
+            segments_out.clear();
+            word_counter = 1;
 
-            let mut seg_word_labels = Vec::with_capacity(onsets.len());
-            for (o_idx, &(o_t, o_conf)) in onsets.iter().enumerate() {
-                let w_start = o_t.max(q_seg_start).min(q_seg_end);
-                let next_t = onsets.get(o_idx + 1).map(|n| n.0).unwrap_or(q_seg_end);
-                let w_end = next_t
-                    .max(round_ms((w_start + step_sec).min(duration_sec)))
-                    .min(q_seg_end.max(round_ms((w_start + step_sec).min(duration_sec))));
-                let label = format!("syl_{}_{}", seg_idx + 1, o_idx + 1);
-                seg_word_labels.push(label.clone());
-                words_out.push(WordTimestamp {
-                    word_id: format!("w{word_counter}"),
-                    text: label,
-                    start_sec: w_start,
-                    end_sec: w_end,
-                    confidence: ((o_conf + seg.probability) * 0.5).clamp(0.35, 0.99),
+            for (seg_idx, seg) in effective_segments.iter().enumerate() {
+                let onsets = detect_syllable_onsets(
+                    &mono_16k,
+                    seg.start_sec,
+                    seg.end_sec,
+                    step_ms,
+                    duration_sec,
+                );
+                let q_seg_start = quantize_to_step(seg.start_sec, step_ms, duration_sec);
+                let q_seg_end = quantize_to_step(seg.end_sec, step_ms, duration_sec)
+                    .max(round_ms((q_seg_start + step_sec).min(duration_sec)));
+
+                let s_idx = ((seg.start_sec * 16_000.0).floor() as usize).min(mono_16k.len());
+                let e_idx = ((seg.end_sec * 16_000.0).ceil() as usize).min(mono_16k.len());
+                let voice_feat = extract_segment_voice_features(&mono_16k[s_idx..e_idx], 16_000);
+                let spk = speaker_at(0.5 * (q_seg_start + q_seg_end));
+
+                let mut seg_word_labels = Vec::with_capacity(onsets.len());
+                for (o_idx, &(o_t, o_conf)) in onsets.iter().enumerate() {
+                    let w_start = o_t.max(q_seg_start).min(q_seg_end);
+                    let next_t = onsets.get(o_idx + 1).map(|n| n.0).unwrap_or(q_seg_end);
+                    let w_end = next_t
+                        .max(round_ms((w_start + step_sec).min(duration_sec)))
+                        .min(q_seg_end.max(round_ms((w_start + step_sec).min(duration_sec))));
+                    let label = format!("syl_{}_{}", seg_idx + 1, o_idx + 1);
+                    seg_word_labels.push(label.clone());
+                    words_out.push(WordTimestamp {
+                        word_id: format!("w{word_counter}"),
+                        text: label,
+                        start_sec: w_start,
+                        end_sec: w_end,
+                        confidence: ((o_conf + seg.probability) * 0.5).clamp(0.35, 0.99),
+                    });
+                    word_counter += 1;
+                }
+
+                let summary = format!(
+                    "[speech #{}: {} syllables, F0={:.0}Hz, centroid={:.0}Hz, lang={}]",
+                    seg_idx + 1,
+                    seg_word_labels.len(),
+                    voice_feat.mean_pitch_hz,
+                    voice_feat.spectral_centroid_hz,
+                    language
+                );
+                segments_out.push(TranscriptSegment {
+                    start_sec: q_seg_start,
+                    end_sec: q_seg_end,
+                    text: summary,
+                    confidence: seg.probability,
+                    speaker: spk,
                 });
-                word_counter += 1;
             }
-
-            let summary = format!(
-                "[speech #{}: {} syllables, F0={:.0}Hz, centroid={:.0}Hz, lang={}]",
-                seg_idx + 1,
-                seg_word_labels.len(),
-                voice_feat.mean_pitch_hz,
-                voice_feat.spectral_centroid_hz,
-                language
-            );
-            segments_out.push(TranscriptSegment {
-                start_sec: q_seg_start,
-                end_sec: q_seg_end,
-                text: summary,
-                confidence: seg.probability,
-                speaker: spk,
-            });
         }
     }
 
@@ -2807,7 +3154,7 @@ pub struct VoiceReferenceProfile {
 }
 
 pub fn analyze_reference_voice(path: &Path) -> Result<VoiceReferenceProfile> {
-    let audio = read_wav(path)?;
+    let audio = load_audio_any_container(path)?;
     let duration_sec = audio.duration_sec();
     let vad = run_silero_vad(&audio);
     let voiced_dur: f64 = vad.iter().map(|s| s.end_sec - s.start_sec).sum();
@@ -2824,4 +3171,510 @@ pub fn analyze_reference_voice(path: &Path) -> Result<VoiceReferenceProfile> {
         spectral_centroid_hz: feat.spectral_centroid_hz as f32,
         voiced_ratio: (voiced_dur / duration_sec.max(1e-6)).clamp(0.0, 1.0) as f32,
     })
+}
+
+fn wrap_phase(rad: f64) -> f64 {
+    let two_pi = 2.0 * PI;
+    rad - two_pi * (rad / two_pi).round()
+}
+
+/// Identity phase-locked STFT phase-vocoder time-stretch by `stretch_factor` (scales duration
+/// without altering fundamental frequency F0).
+fn phase_vocoder_time_stretch(signal: &[f32], sample_rate: u32, stretch_factor: f64) -> Vec<f32> {
+    if signal.is_empty() || !stretch_factor.is_finite() || stretch_factor <= 0.0 {
+        return signal.to_vec();
+    }
+    let out_len = ((signal.len() as f64) * stretch_factor).round().max(1.0) as usize;
+    if (stretch_factor - 1.0).abs() < 1e-4 {
+        return signal.to_vec();
+    }
+
+    let fft_size = if sample_rate >= 32_000 { 2048 } else { 1024 };
+    let hop_size = fft_size / 4; // 75% overlap COLA Hann
+    let nyquist_bins = fft_size / 2 + 1;
+
+    let in_frames = stft_analyze(signal, fft_size, hop_size);
+    if in_frames.len() < 2 {
+        return resample_mono_sinc_to_len(signal, out_len);
+    }
+
+    let num_in = in_frames.len();
+    let num_out = out_len / hop_size + 1;
+    let expected_advance: Vec<f64> = (0..nyquist_bins)
+        .map(|k| 2.0 * PI * (k as f64) * (hop_size as f64) / (fft_size as f64))
+        .collect();
+
+    let in_mags: Vec<Vec<f64>> = in_frames
+        .iter()
+        .map(|fr| fr.iter().take(nyquist_bins).map(|c| c.norm()).collect())
+        .collect();
+    let in_phases: Vec<Vec<f64>> = in_frames
+        .iter()
+        .map(|fr| {
+            fr.iter()
+                .take(nyquist_bins)
+                .map(|c| c.im.atan2(c.re))
+                .collect()
+        })
+        .collect();
+
+    let mut out_frames = Vec::with_capacity(num_out);
+    let mut prev_out_phase = in_phases[0].clone();
+    let mut cur_out_phase = vec![0.0_f64; nyquist_bins];
+    let mut interp_mag = vec![0.0_f64; nyquist_bins];
+    let mut peaks: Vec<usize> = Vec::with_capacity(nyquist_bins / 3);
+
+    for out_idx in 0..num_out {
+        let t = (out_idx as f64) / stretch_factor;
+        let k0 = (t.floor() as usize).min(num_in - 1);
+        let k1 = (k0 + 1).min(num_in - 1);
+        let alpha = (t - k0 as f64).clamp(0.0, 1.0);
+        let k_ref = if alpha >= 0.5 { k1 } else { k0 };
+
+        for b in 0..nyquist_bins {
+            interp_mag[b] = (1.0 - alpha) * in_mags[k0][b] + alpha * in_mags[k1][b];
+        }
+
+        if out_idx == 0 {
+            cur_out_phase.copy_from_slice(&in_phases[0]);
+        } else {
+            let (pa, pb) = if alpha > 1e-6 && k1 > k0 {
+                (k0, k1)
+            } else if k0 > 0 {
+                (k0 - 1, k0)
+            } else {
+                (0, 1.min(num_in - 1))
+            };
+
+            peaks.clear();
+            for b in 1..(nyquist_bins - 1) {
+                let m = interp_mag[b];
+                if m > 1e-9 && m >= interp_mag[b - 1] && m >= interp_mag[b + 1] {
+                    peaks.push(b);
+                }
+            }
+
+            if peaks.is_empty() {
+                for b in 0..nyquist_bins {
+                    let dphi =
+                        wrap_phase(in_phases[pb][b] - in_phases[pa][b] - expected_advance[b]);
+                    cur_out_phase[b] = prev_out_phase[b] + expected_advance[b] + dphi;
+                }
+            } else {
+                for &p in &peaks {
+                    let dphi =
+                        wrap_phase(in_phases[pb][p] - in_phases[pa][p] - expected_advance[p]);
+                    cur_out_phase[p] = prev_out_phase[p] + expected_advance[p] + dphi;
+                }
+                for (pi_idx, &p) in peaks.iter().enumerate() {
+                    let reg_lo = if pi_idx == 0 {
+                        1
+                    } else {
+                        (peaks[pi_idx - 1] + p) / 2 + 1
+                    };
+                    let reg_hi = if pi_idx + 1 == peaks.len() {
+                        nyquist_bins - 1
+                    } else {
+                        (p + peaks[pi_idx + 1]) / 2 + 1
+                    };
+                    let rot = cur_out_phase[p] - in_phases[k_ref][p];
+                    for b in reg_lo..reg_hi {
+                        if b != p {
+                            cur_out_phase[b] = in_phases[k_ref][b] + rot;
+                        }
+                    }
+                }
+                cur_out_phase[0] = 0.0;
+                cur_out_phase[nyquist_bins - 1] = 0.0;
+            }
+        }
+
+        let mut spec = vec![Complex::default(); fft_size];
+        spec[0] = Complex::new(
+            (1.0 - alpha) * in_frames[k0][0].re + alpha * in_frames[k1][0].re,
+            0.0,
+        );
+        let nyq = fft_size / 2;
+        spec[nyq] = Complex::new(
+            (1.0 - alpha) * in_frames[k0][nyq].re + alpha * in_frames[k1][nyq].re,
+            0.0,
+        );
+        for b in 1..nyq {
+            let mag = interp_mag[b];
+            let ph = cur_out_phase[b];
+            let c = Complex::new(mag * ph.cos(), mag * ph.sin());
+            spec[b] = c;
+            spec[fft_size - b] = Complex::new(c.re, -c.im);
+        }
+
+        prev_out_phase.copy_from_slice(&cur_out_phase);
+        out_frames.push(spec);
+    }
+
+    stft_synthesize(&out_frames, fft_size, hop_size, out_len)
+}
+
+/// Applies a smooth zero-phase STFT spectral-tilt shelf matching `centroid_ratio` around a 1 kHz pivot.
+fn apply_spectral_tilt_shelf(signal: &[f32], sample_rate: u32, centroid_ratio: f64) -> Vec<f32> {
+    if signal.is_empty() || (centroid_ratio - 1.0).abs() < 0.01 {
+        return signal.to_vec();
+    }
+    let fft_size = if sample_rate >= 32_000 { 2048 } else { 1024 };
+    let hop_size = fft_size / 4;
+    let nyq = fft_size / 2;
+    let bin_hz = f64::from(sample_rate) / fft_size as f64;
+    let tilt = centroid_ratio.ln();
+    let pivot_hz = 1000.0_f64;
+
+    let gains: Vec<f64> = (0..=nyq)
+        .map(|k| {
+            if k == 0 {
+                return 1.0;
+            }
+            let freq = (k as f64 * bin_hz).max(80.0);
+            let octaves = (freq / pivot_hz).log2().clamp(-3.0, 3.0);
+            (tilt * 1.25 * (octaves * 0.75).tanh())
+                .exp()
+                .clamp(0.45, 2.2)
+        })
+        .collect();
+
+    stft_process_mono(signal, fft_size, hop_size, |_idx, spec| {
+        for k in 1..nyq {
+            let g = gains[k];
+            spec[k] = spec[k].scale(g);
+            spec[fft_size - k] = spec[fft_size - k].scale(g);
+        }
+        spec[nyq] = spec[nyq].scale(gains[nyq]);
+    })
+}
+
+/// Transfers a reference speaker's pitch (`mean_pitch_hz`) and spectral-tilt timbre
+/// (`spectral_centroid_hz`) onto a synthesized TTS WAV file in-place using an STFT phase-vocoder
+/// time-stretch + windowed-sinc pitch resample + smooth STFT spectral-tilt shelf + peak limiter.
+/// Returns the final frame count written back to `tts_wav_path`.
+pub fn apply_voice_clone_timbre_transfer(
+    tts_wav_path: &Path,
+    reference_profile: &VoiceReferenceProfile,
+) -> Result<u64> {
+    let audio = load_audio_any_container(tts_wav_path)?;
+    if audio.frame_count() == 0 {
+        return Ok(0);
+    }
+    let synth_profile = analyze_reference_voice(tts_wav_path)?;
+
+    let pitch_ratio = if reference_profile.mean_pitch_hz > 55.0 {
+        (f64::from(reference_profile.mean_pitch_hz)
+            / f64::from(synth_profile.mean_pitch_hz).max(60.0))
+        .clamp(0.72, 1.42)
+    } else {
+        1.0
+    };
+    let centroid_ratio = (f64::from(reference_profile.spectral_centroid_hz)
+        / f64::from(synth_profile.spectral_centroid_hz).max(300.0))
+    .clamp(0.75, 1.35);
+
+    let planes = audio.channels_planar();
+    let mut processed_planes = Vec::with_capacity(planes.len());
+
+    for plane in &planes {
+        let orig_len = plane.len();
+        let orig_rms = (plane
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / orig_len.max(1) as f64)
+            .sqrt();
+
+        // 1. Pitch shift by `pitch_ratio` while keeping natural duration:
+        //    STFT phase-vocoder time-stretch by `pitch_ratio`, then sinc resample by `1.0 / pitch_ratio`.
+        let pitched = if (pitch_ratio - 1.0).abs() >= 0.01 {
+            let stretched = phase_vocoder_time_stretch(plane, audio.sample_rate, pitch_ratio);
+            resample_mono_sinc_to_len(&stretched, orig_len)
+        } else {
+            plane.clone()
+        };
+
+        // 2. Smooth STFT spectral-tilt shelf matching reference timbre brightness.
+        let mut tilted = apply_spectral_tilt_shelf(&pitched, audio.sample_rate, centroid_ratio);
+
+        // 3. Match RMS loudness and peak-limit cleanly to guarantee zero clipping.
+        let out_rms = (tilted
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / tilted.len().max(1) as f64)
+            .sqrt();
+        if orig_rms > 1e-6 && out_rms > 1e-6 {
+            let rms_gain = (orig_rms / out_rms).clamp(0.5, 2.0) as f32;
+            for s in &mut tilted {
+                *s *= rms_gain;
+            }
+        }
+        let peak = tilted.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        if peak > 0.96 {
+            let scale = 0.96 / peak;
+            for s in &mut tilted {
+                *s *= scale;
+            }
+        }
+
+        processed_planes.push(tilted);
+    }
+
+    let out_audio = WavAudio::from_planar(audio.sample_rate, 16, &processed_planes);
+    write_wav_pcm16(tts_wav_path, &out_audio)?;
+    Ok(out_audio.frame_count() as u64)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use viva_apple_sys::SpeechWordSegment;
+
+    fn mk_tok(id: &str, text: &str, start: f64, end: f64) -> SpeechWordSegment {
+        SpeechWordSegment {
+            word_id: id.to_string(),
+            text: text.to_string(),
+            start_sec: start,
+            end_sec: end,
+            confidence: 0.94,
+        }
+    }
+
+    #[test]
+    fn test_speech_segment_grouping_clean_verbatim_itn_pauses_and_quantization() {
+        let tokens = vec![
+            mk_tok("w1", "嗯", 0.05, 0.14),
+            mk_tok("w2", "，", 0.14, 0.16),
+            mk_tok("w3", "欢迎", 0.18, 0.42),
+            mk_tok("w4", "使用", 0.43, 0.68),
+            mk_tok("w5", "三百二十八", 0.70, 1.10),
+            mk_tok("w6", "个", 1.12, 1.24),
+            mk_tok("w7", "特效", 1.25, 1.50),
+            mk_tok("w8", "。", 1.50, 1.52),
+            // Pause > 0.45s and speaker change to S2
+            mk_tok("w9", "um", 2.15, 2.28),
+            mk_tok("w10", "Viva", 2.30, 2.55),
+            mk_tok("w11", "原生", 2.58, 2.84),
+            // Pause > 0.45s without terminal punct
+            mk_tok("w12", "剪辑", 3.55, 3.88),
+        ];
+
+        let speaker_fn = |mid: f64| -> Option<String> {
+            if mid < 2.0 {
+                Some("S1".to_string())
+            } else {
+                Some("S2".to_string())
+            }
+        };
+
+        // 1. Clean + ITN + 80ms quantization
+        let (segs_clean, words_clean) = build_transcript_from_speech_segments(
+            &tokens,
+            "zh-CN",
+            TranscriptStyle::Clean,
+            true,
+            80,
+            speaker_fn,
+        );
+        assert_eq!(
+            segs_clean.len(),
+            3,
+            "Expected 3 grouped segments: {segs_clean:?}"
+        );
+        assert_eq!(segs_clean[0].speaker.as_deref(), Some("S1"));
+        assert_eq!(segs_clean[1].speaker.as_deref(), Some("S2"));
+        assert_eq!(segs_clean[2].speaker.as_deref(), Some("S2"));
+        assert!(
+            segs_clean[0].text.contains("328") && segs_clean[0].text.ends_with('。'),
+            "ITN and punctuation must be preserved on segment: {}",
+            segs_clean[0].text
+        );
+        assert!(
+            !segs_clean[0].text.contains('嗯') && !segs_clean[1].text.contains("um"),
+            "Clean mode must remove fillers from segments: {segs_clean:?}"
+        );
+        assert!(
+            words_clean
+                .iter()
+                .all(|w| w.text != "嗯" && w.text != "um" && w.text != "，" && w.text != "。"),
+            "Clean mode must drop fillers and pure punctuation from words_out: {words_clean:?}"
+        );
+        for w in &words_clean {
+            let s_ms = (w.start_sec * 1000.0).round() as i64;
+            let e_ms = (w.end_sec * 1000.0).round() as i64;
+            assert_eq!(s_ms % 80, 0, "80ms grid violated: {w:?}");
+            assert_eq!(e_ms % 80, 0, "80ms grid violated: {w:?}");
+            assert!(w.end_sec > w.start_sec);
+        }
+
+        // 2. Verbatim + no-ITN + 20ms quantization preserves fillers!
+        let (segs_verb, words_verb) = build_transcript_from_speech_segments(
+            &tokens,
+            "zh-CN",
+            TranscriptStyle::Verbatim,
+            false,
+            20,
+            speaker_fn,
+        );
+        assert!(
+            words_verb.iter().any(|w| w.text == "嗯") && words_verb.iter().any(|w| w.text == "um"),
+            "Verbatim mode must retain fillers in words_out: {words_verb:?}"
+        );
+        assert!(
+            segs_verb[0].text.contains("三百二十八") && segs_verb[0].text.contains('嗯'),
+            "Verbatim + no-ITN must preserve raw spoken text: {segs_verb:?}"
+        );
+        for w in &words_verb {
+            let s_ms = (w.start_sec * 1000.0).round() as i64;
+            let e_ms = (w.end_sec * 1000.0).round() as i64;
+            assert_eq!(s_ms % 20, 0, "20ms grid violated: {w:?}");
+            assert_eq!(e_ms % 20, 0, "20ms grid violated: {w:?}");
+        }
+    }
+
+    #[test]
+    fn test_phase_vocoder_voice_clone_timbre_transfer_bidirectional_pitch_and_centroid() {
+        let dir = std::env::temp_dir().join(format!("viva-coreai-dsp-unit-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let make_harmonic = |f0: f64, formants: &[(f64, f64)]| -> WavAudio {
+            let sr = 24_000u32;
+            let dur = 1.6_f64;
+            let frames = (dur * f64::from(sr)) as usize;
+            let mut mono = Vec::with_capacity(frames);
+            for i in 0..frames {
+                let t = i as f64 / f64::from(sr);
+                let mut sum = 0.0_f64;
+                for h in 1..=14 {
+                    let freq = f0 * h as f64;
+                    if freq > 4500.0 {
+                        break;
+                    }
+                    let mut w = 0.16 / (h as f64).powf(0.75);
+                    for &(fc, bw) in formants {
+                        let d = (freq - fc) / bw;
+                        w += 0.9 / (1.0 + d * d);
+                    }
+                    sum += w * (2.0 * PI * freq * t).sin();
+                }
+                mono.push((sum * 0.14).clamp(-0.95, 0.95) as f32);
+            }
+            WavAudio::from_mono(sr, &mono)
+        };
+
+        let base_audio = make_harmonic(165.0, &[(600.0, 160.0), (1600.0, 240.0), (2600.0, 320.0)]);
+        let low_path = dir.join("shift_down.wav");
+        let high_path = dir.join("shift_up.wav");
+        let tilt_only_path = dir.join("tilt_only.wav");
+        write_wav_pcm16(&low_path, &base_audio).expect("write low");
+        write_wav_pcm16(&high_path, &base_audio).expect("write high");
+        write_wav_pcm16(&tilt_only_path, &base_audio).expect("write tilt");
+
+        let base_prof = analyze_reference_voice(&low_path).expect("analyze base");
+        assert!((base_prof.mean_pitch_hz - 165.0).abs() < 8.0);
+
+        // 1. Shift pitch DOWN toward 120 Hz + darker centroid
+        let low_target = VoiceReferenceProfile {
+            duration_sec: 1.6,
+            mean_pitch_hz: 120.0,
+            spectral_centroid_hz: base_prof.spectral_centroid_hz * 0.78,
+            voiced_ratio: 0.95,
+        };
+        let low_frames =
+            apply_voice_clone_timbre_transfer(&low_path, &low_target).expect("shift down failed");
+        assert_eq!(low_frames as usize, base_audio.frame_count());
+        let low_prof = analyze_reference_voice(&low_path).expect("analyze shifted low");
+        assert!(
+            (low_prof.mean_pitch_hz - 120.0).abs() < 12.0,
+            "Expected down-shifted F0 ~120 Hz, got {:.1} Hz",
+            low_prof.mean_pitch_hz
+        );
+        assert!(
+            low_prof.spectral_centroid_hz < base_prof.spectral_centroid_hz,
+            "Expected darker centroid < {:.1} Hz, got {:.1} Hz",
+            base_prof.spectral_centroid_hz,
+            low_prof.spectral_centroid_hz
+        );
+
+        // 2. Shift pitch UP toward 225 Hz + brighter centroid
+        let high_target = VoiceReferenceProfile {
+            duration_sec: 1.6,
+            mean_pitch_hz: 225.0,
+            spectral_centroid_hz: base_prof.spectral_centroid_hz * 1.30,
+            voiced_ratio: 0.95,
+        };
+        let high_frames =
+            apply_voice_clone_timbre_transfer(&high_path, &high_target).expect("shift up failed");
+        assert_eq!(high_frames as usize, base_audio.frame_count());
+        let high_prof = analyze_reference_voice(&high_path).expect("analyze shifted high");
+        assert!(
+            (high_prof.mean_pitch_hz - 225.0).abs() < 15.0,
+            "Expected up-shifted F0 ~225 Hz, got {:.1} Hz",
+            high_prof.mean_pitch_hz
+        );
+        assert!(
+            high_prof.spectral_centroid_hz > base_prof.spectral_centroid_hz,
+            "Expected brighter centroid > {:.1} Hz, got {:.1} Hz",
+            base_prof.spectral_centroid_hz,
+            high_prof.spectral_centroid_hz
+        );
+
+        // 3. Unvoiced reference (mean_pitch_hz <= 55 Hz) keeps F0 intact while still tilting spectrum
+        let tilt_target = VoiceReferenceProfile {
+            duration_sec: 1.6,
+            mean_pitch_hz: 0.0,
+            spectral_centroid_hz: base_prof.spectral_centroid_hz * 1.32,
+            voiced_ratio: 0.0,
+        };
+        let _ = apply_voice_clone_timbre_transfer(&tilt_only_path, &tilt_target)
+            .expect("tilt only failed");
+        let tilt_prof = analyze_reference_voice(&tilt_only_path).expect("analyze tilt only");
+        assert!(
+            (tilt_prof.mean_pitch_hz - base_prof.mean_pitch_hz).abs() < 8.0,
+            "Tilt-only must preserve F0 ~{:.1} Hz, got {:.1} Hz",
+            base_prof.mean_pitch_hz,
+            tilt_prof.mean_pitch_hz
+        );
+        assert!(
+            tilt_prof.spectral_centroid_hz > base_prof.spectral_centroid_hz + 40.0,
+            "Tilt-only must shift centroid upward: base={:.1}, out={:.1}",
+            base_prof.spectral_centroid_hz,
+            tilt_prof.spectral_centroid_hz
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_audio_any_container_cleans_up_temp_file_on_error() {
+        let dir =
+            std::env::temp_dir().join(format!("viva-coreai-bad-container-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let bogus = dir.join("not_media.mp4");
+        fs::write(&bogus, b"not a valid mp4 container").expect("write bogus");
+
+        let err = load_audio_any_container(&bogus);
+        assert!(err.is_err(), "Corrupt container must return error");
+
+        let missing = dir.join("does_not_exist.mov");
+        assert!(
+            load_audio_any_container(&missing).is_err(),
+            "Missing container must return error"
+        );
+
+        // Verify TempFileCleanup RAII guard always removes its unique temp WAV on scope exit.
+        let guard_path = dir.join("temp_extract_guard.wav");
+        fs::write(&guard_path, b"temp").expect("write guard probe");
+        assert!(guard_path.exists());
+        {
+            let _cleanup = TempFileCleanup(guard_path.clone());
+        }
+        assert!(
+            !guard_path.exists(),
+            "TempFileCleanup must delete temporary WAV on drop"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
