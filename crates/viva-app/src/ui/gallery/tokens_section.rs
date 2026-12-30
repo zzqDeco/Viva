@@ -1,11 +1,11 @@
 //! Token showcase sections for the component gallery (colors side by side, typography,
 //! spacing, radii, Lucide icon sizes, and motion timing).
 
+use crate::ui::components::{Icon, IconName, IconSize};
 use crate::ui::theme::{contrast_ratio, VivaTheme};
 use gpui::{
     div, AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled,
 };
-use gpui_component::{Icon, IconName};
 use rust_i18n::t;
 
 /// Render a section container with a title, short description, and body element.
@@ -680,17 +680,17 @@ pub(crate) fn render_icons_and_motion_section(theme: &VivaTheme) -> AnyElement {
     let icon_sizes = [
         (
             "icons.sm · 14px",
-            theme.icons.sm,
+            IconSize::Sm,
             t!("gallery.section.icon_sm_desc").into_owned(),
         ),
         (
             "icons.md · 16px",
-            theme.icons.md,
+            IconSize::Md,
             t!("gallery.section.icon_md_desc").into_owned(),
         ),
         (
             "icons.lg · 20px",
-            theme.icons.lg,
+            IconSize::Lg,
             t!("gallery.section.icon_lg_desc").into_owned(),
         ),
     ];
@@ -707,11 +707,11 @@ pub(crate) fn render_icons_and_motion_section(theme: &VivaTheme) -> AnyElement {
     let mut icon_rows = div().flex().flex_col().gap(theme.spacing.sm);
     for (label, icon_size, desc) in icon_sizes {
         let mut strip = div().flex().items_center().gap(theme.spacing.sm);
-        for name in sample_icons.iter().cloned() {
+        for name in sample_icons.iter().copied() {
             strip = strip.child(
                 Icon::new(name)
                     .size(icon_size)
-                    .text_color(theme.colors.text.primary),
+                    .color(theme.colors.text.primary),
             );
         }
 

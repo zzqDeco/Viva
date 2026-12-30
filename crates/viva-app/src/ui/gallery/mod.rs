@@ -8,12 +8,13 @@ mod components_section;
 pub mod snapshot_diff;
 mod tokens_section;
 
+use crate::ui::components::{Icon, IconName, IconSize};
+use crate::ui::i18n::{current_locale, set_locale, AppLocale};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use gpui::{
     div, prelude::*, size, App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render,
     SharedString, Styled, Window, WindowBounds, WindowOptions,
 };
-use gpui_component::{Icon, IconName};
 use gpui_platform::application;
 use rust_i18n::t;
 use std::process::ExitCode;
@@ -38,7 +39,7 @@ pub enum GallerySection {
 /// Interactive gallery view state.
 pub struct GalleryView {
     pub active_section: GallerySection,
-    pub locale: &'static str,
+    pub locale: AppLocale,
     pub demo: components_section::ComponentDemoState,
 }
 
@@ -47,18 +48,19 @@ impl GalleryView {
         let _ = cx;
         Self {
             active_section: GallerySection::All,
-            locale: "en",
+            locale: current_locale(),
             demo: components_section::ComponentDemoState::default(),
         }
     }
 
     /// Configure mode and locale deterministically (used by snapshot regression tests).
     pub fn new_configured(mode: ThemeMode, locale: &'static str, cx: &mut Context<Self>) -> Self {
-        rust_i18n::set_locale(locale);
+        let parsed = AppLocale::from_code(locale);
+        set_locale(parsed);
         VivaTheme::set_mode(Some(mode), None, cx);
         Self {
             active_section: GallerySection::All,
-            locale,
+            locale: parsed,
             demo: components_section::ComponentDemoState::default(),
         }
     }
@@ -68,9 +70,9 @@ impl GalleryView {
         cx.notify();
     }
 
-    pub fn set_locale(&mut self, locale: &'static str, cx: &mut Context<Self>) {
+    pub fn set_locale(&mut self, locale: AppLocale, cx: &mut Context<Self>) {
         self.locale = locale;
-        rust_i18n::set_locale(locale);
+        set_locale(locale);
         cx.notify();
     }
 
@@ -131,7 +133,7 @@ impl GalleryView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_click(this, window, cx);
             }))
-            .children(icon.map(|name| Icon::new(name).size(theme.icons.sm).text_color(fg)))
+            .children(icon.map(|name| Icon::new(name).size(IconSize::Sm).color(fg)))
             .child(SharedString::from(label))
     }
 
@@ -189,7 +191,7 @@ impl Render for GalleryView {
         VivaTheme::sync_from_window(window, cx);
         let theme = cx.viva_theme().clone();
         let is_dark = theme.mode.is_dark();
-        let is_zh = self.locale == "zh-CN";
+        let is_zh = self.locale == AppLocale::ZhCn;
         let reduce_motion = theme.motion.reduce_motion;
 
         let toolbar = div()
@@ -209,8 +211,8 @@ impl Render for GalleryView {
                     .gap(theme.spacing.sm)
                     .child(
                         Icon::new(IconName::Palette)
-                            .size(theme.icons.lg)
-                            .text_color(theme.colors.accent),
+                            .size(IconSize::Lg)
+                            .color(theme.colors.accent),
                     )
                     .child(
                         div()
@@ -271,7 +273,7 @@ impl Render for GalleryView {
                                 Some(IconName::Globe),
                                 !is_zh,
                                 &theme,
-                                |this, _, cx| this.set_locale("en", cx),
+                                |this, _, cx| this.set_locale(AppLocale::En, cx),
                                 cx,
                             ))
                             .child(self.toggle_pill(
@@ -280,7 +282,7 @@ impl Render for GalleryView {
                                 None,
                                 is_zh,
                                 &theme,
-                                |this, _, cx| this.set_locale("zh-CN", cx),
+                                |this, _, cx| this.set_locale(AppLocale::ZhCn, cx),
                                 cx,
                             )),
                     )
