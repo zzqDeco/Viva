@@ -140,7 +140,12 @@ impl VivaWorkbench {
                     .truncate()
                     .child(SharedString::from(status_text)),
             )
-            .child(div().flex_shrink_0().child(diagnostics_popover))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pr(theme.spacing.xs)
+                    .child(diagnostics_popover),
+            )
     }
 }
 

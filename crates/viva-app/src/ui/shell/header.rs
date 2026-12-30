@@ -2,7 +2,7 @@
 
 use gpui::{
     Anchor, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, div, px,
+    ParentElement, SharedString, Styled, WindowControlArea, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
@@ -13,11 +13,11 @@ use viva_render::ExportFormat;
 use crate::ui::components::{
     Badge, BadgeVariant, Button, ButtonVariant, Icon, IconButton, IconName, IconSize,
 };
-use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
+use crate::ui::theme::{
+    ActiveVivaTheme, TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX, ThemeMode, VivaTheme,
+};
 use crate::workbench::VivaWorkbench;
 
-/// Height of the slim macOS-style top bar (structural layout constant).
-const HEADER_HEIGHT_PX: f32 = 44.0;
 /// Vertical divider thickness inside the header toolbar.
 const HAIRLINE_PX: f32 = 1.0;
 /// Width of the Export dropdown popover menu.
@@ -167,8 +167,9 @@ impl VivaWorkbench {
 
         div()
             .id("shell-header")
-            .h(px(HEADER_HEIGHT_PX))
-            .px(theme.spacing.md)
+            .h(px(TITLEBAR_HEIGHT_PX))
+            .pl(px(TITLEBAR_LEFT_INSET_PX))
+            .pr(theme.spacing.md)
             .flex()
             .items_center()
             .justify_between()
@@ -179,8 +180,10 @@ impl VivaWorkbench {
             .child(
                 div()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
                     .overflow_hidden()
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .gap(theme.spacing.sm)
