@@ -10,10 +10,12 @@
 use anyhow::{Context, Result, bail};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use viva_apple_sys::{
     FoundationModelReply, VisionFaceObservation, foundation_model_respond, metalfx_upscale_rgba,
     vision_detect_faces, vision_image_feature_print, vision_recognize_text,
@@ -21,6 +23,130 @@ use viva_apple_sys::{
 
 static TEMP_CROP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static TEMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PROJECT_FACE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn project_face_mutex(canonical_root: &Path) -> Arc<Mutex<()>> {
+    let table = PROJECT_FACE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(canonical_root.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+#[cfg(unix)]
+mod flock_guard {
+    use anyhow::{Context, Result};
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    pub(super) const LOCK_EX: i32 = 2;
+    pub(super) const LOCK_UN: i32 = 8;
+
+    unsafe extern "C" {
+        pub(super) fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    pub(super) struct ProjectFileLockGuard {
+        file: File,
+    }
+
+    impl ProjectFileLockGuard {
+        pub(super) fn lock_exclusive(lock_path: &Path) -> Result<Self> {
+            if let Some(parent) = lock_path.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create project .viva dir {}", parent.display())
+                })?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(lock_path)
+                .with_context(|| {
+                    format!(
+                        "Failed to open face entity lock file {}",
+                        lock_path.display()
+                    )
+                })?;
+            let fd = file.as_raw_fd();
+            loop {
+                // SAFETY: `fd` is a live open file descriptor owned by `file`, and `LOCK_EX`
+                // is a valid POSIX/BSD `flock(2)` operation.
+                let rc = unsafe { flock(fd, LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to acquire exclusive flock on {}",
+                        lock_path.display()
+                    )
+                });
+            }
+            Ok(Self { file })
+        }
+    }
+
+    impl Drop for ProjectFileLockGuard {
+        fn drop(&mut self) {
+            let fd = self.file.as_raw_fd();
+            loop {
+                // SAFETY: `fd` remains open until `self.file` is dropped after `Drop::drop`,
+                // and `LOCK_UN` releases the advisory lock cleanly.
+                let rc = unsafe { flock(fd, LOCK_UN) };
+                if rc == 0 {
+                    break;
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod flock_guard {
+    use anyhow::Result;
+    use std::path::Path;
+
+    pub(super) struct ProjectFileLockGuard;
+
+    impl ProjectFileLockGuard {
+        pub(super) fn lock_exclusive(_lock_path: &Path) -> Result<Self> {
+            Ok(Self)
+        }
+    }
+}
+
+fn with_project_face_lock<T, F>(project_root: &Path, op: F) -> Result<T>
+where
+    F: FnOnce(&Path) -> Result<T>,
+{
+    let viva_dir = project_root.join(".viva");
+    fs::create_dir_all(&viva_dir)
+        .with_context(|| format!("Failed to create project .viva dir {}", viva_dir.display()))?;
+    let canonical_root =
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let project_mutex = project_face_mutex(&canonical_root);
+    let _in_process_guard = project_mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = FaceEntityRegistry::project_lock_path(&canonical_root);
+    let _file_lock_guard = flock_guard::ProjectFileLockGuard::lock_exclusive(&lock_path)?;
+    op(&canonical_root)
+}
 
 // ============================================================================
 // 1. real-esrgan-x4 & realesr-general-x4v3 (SuperResolution 4×)
@@ -539,6 +665,34 @@ impl FaceEntityRegistry {
         project_root.join(".viva").join("face-entities.json")
     }
 
+    /// Returns `<project_root>/.viva/face-entities.lock`.
+    pub fn project_lock_path(project_root: &Path) -> PathBuf {
+        project_root.join(".viva").join("face-entities.lock")
+    }
+
+    /// Executes the `<project_root>/.viva/face-entities.json` read-modify-write critical section
+    /// (`load_from_project` -> `match_extracted_faces` -> `save_to_project`) under BOTH an
+    /// in-process per-canonical-project mutex and a cross-process POSIX `flock(LOCK_EX)` guard.
+    ///
+    /// Vision ANE extraction (`extract_face_embeddings_from_image`) MUST run before calling this
+    /// helper so heavy ANE FFI inference never holds the project lock.
+    pub fn match_and_persist_in_project(
+        project_root: &Path,
+        extracted: Vec<(VisionFaceObservation, Vec<f32>)>,
+    ) -> Result<Vec<RecognizedFace>> {
+        if extracted.is_empty() {
+            return Ok(Vec::new());
+        }
+        with_project_face_lock(project_root, |canonical_root| {
+            let mut registry = Self::load_from_project(canonical_root)?;
+            let recognized = registry.match_extracted_faces(extracted);
+            if !recognized.is_empty() {
+                registry.save_to_project(canonical_root)?;
+            }
+            Ok(recognized)
+        })
+    }
+
     /// Loads the project-scoped face identity registry from `<project_root>/.viva/face-entities.json`,
     /// returning an empty default registry when the file does not yet exist.
     pub fn load_from_project(project_root: &Path) -> Result<Self> {
@@ -680,33 +834,34 @@ fn find_viva_project_root_for_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Executes project-scoped `faces` / `sface` recognition without any process-global state or
-/// lock held across disk I/O or Vision ANE FFI calls.
+/// Executes project-scoped `faces` / `sface` recognition while keeping Vision ANE FFI
+/// (`extract_face_embeddings_from_image`) completely outside any lock.
 ///
 /// When `project_root` is `Some(root)` (or inferred from an enclosing `.viva/` project directory),
-/// face identity clusters are loaded from and persisted to `<root>/.viva/face-entities.json`.
-/// Otherwise an isolated ephemeral registry is used so distinct projects never leak state.
+/// only the `<root>/.viva/face-entities.json` read-modify-write critical section is serialized via
+/// an in-process per-canonical-project mutex and a cross-process POSIX `flock` lock on
+/// `<root>/.viva/face-entities.lock`. Otherwise an isolated ephemeral registry is used so distinct
+/// projects never leak state.
 pub fn run_sface_recognition_in_project(
     image_path: &Path,
     project_root: Option<&Path>,
 ) -> Result<Vec<RecognizedFace>> {
     // Run Vision ANE detection & feature-print extraction first with zero locks held.
     let extracted = extract_face_embeddings_from_image(image_path)?;
+    if extracted.is_empty() {
+        return Ok(Vec::new());
+    }
     let effective_root = project_root
         .map(Path::to_path_buf)
         .or_else(|| find_viva_project_root_for_path(image_path));
 
-    let mut registry = match effective_root.as_deref() {
-        Some(root) => FaceEntityRegistry::load_from_project(root)?,
-        None => FaceEntityRegistry::default(),
-    };
-    let recognized = registry.match_extracted_faces(extracted);
-    if !recognized.is_empty()
-        && let Some(root) = effective_root.as_deref()
-    {
-        registry.save_to_project(root)?;
+    match effective_root.as_deref() {
+        Some(root) => FaceEntityRegistry::match_and_persist_in_project(root, extracted),
+        None => {
+            let mut registry = FaceEntityRegistry::default();
+            Ok(registry.match_extracted_faces(extracted))
+        }
     }
-    Ok(recognized)
 }
 
 /// Executes `faces` / `sface` face recognition using enclosing project-scoped persistence when
@@ -1043,4 +1198,212 @@ pub fn run_visual_analysis_on_image(
         decision,
         grounded_report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Barrier;
+    use std::thread;
+
+    struct TempFaceProjectDir(PathBuf);
+
+    impl TempFaceProjectDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "viva_coreai_face_lock_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp face project dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFaceProjectDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn synthetic_face_observation(slot: usize) -> VisionFaceObservation {
+        VisionFaceObservation {
+            confidence: 0.99,
+            x: 0.1 + 0.05 * (slot as f64),
+            y: 0.2,
+            width: 0.2,
+            height: 0.2,
+            roll: 0.0,
+            yaw: 0.0,
+            landmark_points: 68,
+        }
+    }
+
+    /// Builds 8 pairwise-orthogonal zero-mean 16-D synthetic embeddings so cosine similarity
+    /// between distinct slots is 0.0 after `center_and_l2_normalize`.
+    fn synthetic_orthogonal_embedding(slot: usize) -> Vec<f32> {
+        let mut emb = vec![0.0_f32; 16];
+        emb[slot * 2] = 1.0;
+        emb[slot * 2 + 1] = -1.0;
+        emb
+    }
+
+    #[test]
+    fn test_concurrent_project_face_clustering_8_threads_zero_lost_updates() {
+        let proj = TempFaceProjectDir::new("concurrent_8_threads");
+        let sub_dir = proj.path().join("media");
+        fs::create_dir_all(&sub_dir).expect("create sub dir for non-canonical path alias");
+
+        // Wave 1: 8 threads race simultaneously to register 8 distinct faces into the same project.
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for slot in 0..8usize {
+            let barrier = Arc::clone(&barrier);
+            // Alternate canonical and non-canonical (`<proj>/media/..`) paths to verify
+            // per-canonical-project mutex unification.
+            let proj_path = if slot.is_multiple_of(2) {
+                proj.path().to_path_buf()
+            } else {
+                proj.path().join("media").join("..")
+            };
+            handles.push(thread::spawn(move || {
+                let extracted = vec![(
+                    synthetic_face_observation(slot),
+                    synthetic_orthogonal_embedding(slot),
+                )];
+                barrier.wait();
+                FaceEntityRegistry::match_and_persist_in_project(&proj_path, extracted)
+                    .expect("locked face cluster update")
+            }));
+        }
+
+        let mut assigned_ids = BTreeSet::new();
+        for handle in handles {
+            let rec = handle.join().expect("thread join");
+            assert_eq!(rec.len(), 1);
+            assert!(
+                rec[0].is_new_entity,
+                "each orthogonal synthetic face must create a new entity"
+            );
+            assigned_ids.insert(rec[0].entity_id.clone());
+        }
+
+        let expected_ids: BTreeSet<String> = (1..=8).map(|i| format!("person_{i}")).collect();
+        assert_eq!(
+            assigned_ids, expected_ids,
+            "all 8 threads must receive distinct person_1..=person_8 IDs with zero lost updates"
+        );
+        assert!(
+            FaceEntityRegistry::project_lock_path(proj.path()).exists(),
+            ".viva/face-entities.lock must be created"
+        );
+
+        let reloaded =
+            FaceEntityRegistry::load_from_project(proj.path()).expect("reload persisted registry");
+        assert_eq!(
+            reloaded.entities().len(),
+            8,
+            "all 8 entities must survive in .viva/face-entities.json"
+        );
+        let persisted_ids: BTreeSet<String> = reloaded
+            .entities()
+            .iter()
+            .map(|e| e.entity_id.clone())
+            .collect();
+        assert_eq!(persisted_ids, expected_ids);
+        assert!(reloaded.entities().iter().all(|e| e.sample_count == 1));
+
+        // Wave 2: 8 concurrent threads re-observe the same 8 embeddings; all must match existing
+        // entities and increment every `sample_count` to 2 with zero lost updates.
+        let barrier2 = Arc::new(Barrier::new(8));
+        let mut handles2 = Vec::with_capacity(8);
+        for slot in 0..8usize {
+            let barrier2 = Arc::clone(&barrier2);
+            let proj_path = proj.path().to_path_buf();
+            handles2.push(thread::spawn(move || {
+                let extracted = vec![(
+                    synthetic_face_observation(slot),
+                    synthetic_orthogonal_embedding(slot),
+                )];
+                barrier2.wait();
+                FaceEntityRegistry::match_and_persist_in_project(&proj_path, extracted)
+                    .expect("second wave locked face cluster update")
+            }));
+        }
+
+        let mut matched_ids = BTreeSet::new();
+        for handle in handles2 {
+            let rec = handle.join().expect("wave 2 thread join");
+            assert_eq!(rec.len(), 1);
+            assert!(
+                !rec[0].is_new_entity,
+                "wave 2 embeddings must match existing entities"
+            );
+            assert!(rec[0].similarity >= 0.99);
+            matched_ids.insert(rec[0].entity_id.clone());
+        }
+        assert_eq!(matched_ids, expected_ids);
+
+        let reloaded2 = FaceEntityRegistry::load_from_project(proj.path())
+            .expect("reload persisted registry after wave 2");
+        assert_eq!(reloaded2.entities().len(), 8);
+        assert!(
+            reloaded2.entities().iter().all(|e| e.sample_count == 2),
+            "every entity must record sample_count == 2 after concurrent wave 2: {:?}",
+            reloaded2.entities()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_project_face_lock_acquires_real_posix_flock() {
+        use std::fs::OpenOptions;
+        use std::os::unix::io::AsRawFd;
+
+        const LOCK_NB: i32 = 4;
+
+        let proj = TempFaceProjectDir::new("posix_flock_probe");
+        let lock_path = with_project_face_lock(proj.path(), |canonical_root| {
+            let lp = FaceEntityRegistry::project_lock_path(canonical_root);
+            // Opening a second independent file description to `.viva/face-entities.lock`
+            // must fail non-blocking `flock(LOCK_EX | LOCK_NB)` with EWOULDBLOCK while held.
+            let probe = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lp)
+                .expect("open lock file for probe");
+            let rc =
+                unsafe { flock_guard::flock(probe.as_raw_fd(), flock_guard::LOCK_EX | LOCK_NB) };
+            assert_eq!(
+                rc, -1,
+                "second open file description must not acquire LOCK_EX while guard is held"
+            );
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock,
+                "contended non-blocking flock must fail with WouldBlock"
+            );
+            Ok(lp)
+        })
+        .expect("with_project_face_lock");
+
+        // Once the guard drops, non-blocking LOCK_EX must succeed immediately.
+        let probe_after = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file after drop");
+        let fd = probe_after.as_raw_fd();
+        let rc = unsafe { flock_guard::flock(fd, flock_guard::LOCK_EX | LOCK_NB) };
+        assert_eq!(rc, 0, "flock must be released when guard drops");
+        let unlock_rc = unsafe { flock_guard::flock(fd, flock_guard::LOCK_UN) };
+        assert_eq!(unlock_rc, 0);
+    }
 }

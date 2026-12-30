@@ -5,7 +5,13 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum number of unreferenced viewing receipts retained per asset in `MediaAssetEntry::issued_receipts`.
+pub const MAX_ISSUED_RECEIPTS_PER_ASSET: usize = 256;
+
+static RECEIPT_ISSUE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -62,6 +68,8 @@ pub struct MediaAssetEntry {
 pub struct MediaMap {
     pub assets: BTreeMap<String, MediaAssetEntry>,
     pub observations: Vec<MediaObservation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    receipt_order: BTreeMap<String, VecDeque<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,12 +197,76 @@ impl MediaMap {
 
     pub fn issue_viewing_receipt(&mut self, asset_id: &str, context_tag: &str) -> Option<String> {
         let asset = self.assets.get_mut(asset_id)?;
-        let mut h = Sha256::new();
-        h.update(asset_id.as_bytes());
-        h.update(context_tag.as_bytes());
-        h.update((asset.issued_receipts.len() as u64).to_le_bytes());
-        let rcpt = format!("rcpt_{}", &hex::encode(h.finalize())[..12]);
+        let mut rcpt;
+        loop {
+            let seq = RECEIPT_ISSUE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut h = Sha256::new();
+            h.update(asset_id.as_bytes());
+            h.update(context_tag.as_bytes());
+            h.update((asset.issued_receipts.len() as u64).to_le_bytes());
+            h.update(seq.to_le_bytes());
+            rcpt = format!("rcpt_{}", &hex::encode(h.finalize())[..12]);
+            if !asset.issued_receipts.contains(&rcpt) {
+                break;
+            }
+        }
+
+        let queue = self.receipt_order.entry(asset_id.to_string()).or_default();
+        if queue.is_empty() && !asset.issued_receipts.is_empty() {
+            let mut pre_existing: Vec<String> = asset.issued_receipts.iter().cloned().collect();
+            pre_existing.sort();
+            queue.extend(pre_existing);
+        }
         asset.issued_receipts.insert(rcpt.clone());
+        queue.push_back(rcpt.clone());
+
+        if asset.issued_receipts.len() > MAX_ISSUED_RECEIPTS_PER_ASSET {
+            let referenced: HashSet<&str> = self
+                .observations
+                .iter()
+                .filter(|o| o.asset_id == asset_id)
+                .filter_map(|o| o.receipt_id.as_deref())
+                .collect();
+
+            // Reconcile queue against `asset.issued_receipts`, removing stale or duplicate entries
+            // while preserving earliest insertion order.
+            let mut seen = HashSet::with_capacity(queue.len());
+            queue.retain(|r| asset.issued_receipts.contains(r) && seen.insert(r.clone()));
+
+            // Include any receipts inserted directly into `asset.issued_receipts` outside
+            // `issue_viewing_receipt` at the front in deterministic order so bounded eviction
+            // covers them too.
+            if seen.len() < asset.issued_receipts.len() {
+                let mut untracked: Vec<String> = asset
+                    .issued_receipts
+                    .iter()
+                    .filter(|r| !seen.contains(*r))
+                    .cloned()
+                    .collect();
+                untracked.sort();
+                for r in untracked.into_iter().rev() {
+                    queue.push_front(r);
+                }
+            }
+
+            // Evict oldest unreferenced receipts while always keeping receipts referenced by
+            // existing observations on this asset and the newly issued receipt.
+            let mut idx = 0;
+            while asset.issued_receipts.len() > MAX_ISSUED_RECEIPTS_PER_ASSET && idx < queue.len() {
+                let is_evictable = {
+                    let candidate = &queue[idx];
+                    candidate != &rcpt && !referenced.contains(candidate.as_str())
+                };
+                if is_evictable {
+                    if let Some(evicted) = queue.remove(idx) {
+                        asset.issued_receipts.remove(&evicted);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
         Some(rcpt)
     }
 
@@ -249,15 +321,22 @@ impl MediaMap {
         });
     }
 
-    /// Records or idempotently replaces a `MediaObservation`, deduplicating by
-    /// `(asset_id, analysis_key, start_ms, end_ms)`. Visual/screen observations require an
-    /// authentic Viva viewing receipt (`receipt_id`).
+    /// Records or idempotently updates a `MediaObservation`.
+    ///
+    /// Visual/screen observations require an authentic Viva viewing receipt (`receipt_id`).
+    /// Receipt-backed observations (`receipt_id.is_some()`) deduplicate only when
+    /// `(asset_id, analysis_key, start_ms, end_ms, text)` all match so multiple distinct manual
+    /// observations on the same interval are preserved. Automatic operator observations
+    /// (`receipt_id.is_none()`) replace stale unreceipted records sharing
+    /// `(asset_id, analysis_key, start_ms, end_ms)`.
     pub fn record_receipt_observation(&mut self, obs: MediaObservation) -> anyhow::Result<()> {
         self.upsert_observation(obs)
     }
 
-    /// Idempotently upserts a `MediaObservation` keyed by `(asset_id, analysis_key, start_ms, end_ms)`,
-    /// replacing any stale record for the same asset, analysis key, and millisecond span.
+    /// Upserts a `MediaObservation` while distinguishing automatic operator output
+    /// (`receipt_id.is_none()`, keyed by `(asset_id, analysis_key, start_ms, end_ms)`) from
+    /// receipt-backed manual observations (`receipt_id.is_some()`, deduplicated only when
+    /// `(asset_id, analysis_key, start_ms, end_ms, text)` all match).
     pub fn upsert_observation(&mut self, obs: MediaObservation) -> anyhow::Result<()> {
         let Some(asset) = self.assets.get(&obs.asset_id) else {
             anyhow::bail!("Unknown asset '{}'", obs.asset_id);
@@ -277,12 +356,25 @@ impl MediaMap {
         }
         let start_ms = sec_to_ms(obs.start_sec);
         let end_ms = sec_to_ms(obs.end_sec);
-        if let Some(existing) = self.observations.iter_mut().find(|o| {
-            o.asset_id == obs.asset_id
-                && o.analysis_key == obs.analysis_key
-                && sec_to_ms(o.start_sec) == start_ms
-                && sec_to_ms(o.end_sec) == end_ms
-        }) {
+        let existing = if obs.receipt_id.is_some() {
+            self.observations.iter_mut().find(|o| {
+                o.receipt_id.is_some()
+                    && o.asset_id == obs.asset_id
+                    && o.analysis_key == obs.analysis_key
+                    && sec_to_ms(o.start_sec) == start_ms
+                    && sec_to_ms(o.end_sec) == end_ms
+                    && o.text == obs.text
+            })
+        } else {
+            self.observations.iter_mut().find(|o| {
+                o.receipt_id.is_none()
+                    && o.asset_id == obs.asset_id
+                    && o.analysis_key == obs.analysis_key
+                    && sec_to_ms(o.start_sec) == start_ms
+                    && sec_to_ms(o.end_sec) == end_ms
+            })
+        };
+        if let Some(existing) = existing {
             *existing = obs;
         } else {
             self.observations.push(obs);
@@ -441,5 +533,281 @@ mod tests {
         });
         assert_eq!(res_proven.truth, TruthValue::ProvenFalse);
         assert!(res_proven.gaps.is_empty());
+    }
+
+    fn map_with_single_asset(asset_id: &str) -> MediaMap {
+        let mut map = MediaMap::default();
+        map.assets.insert(
+            asset_id.to_string(),
+            MediaAssetEntry {
+                asset_id: asset_id.to_string(),
+                display_name: format!("{asset_id}.mp4"),
+                media_path: format!("@project/media/{asset_id}.mp4"),
+                duration_sec: 12.0,
+                width: Some(1920),
+                height: Some(1080),
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: HashSet::new(),
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn test_manual_receipt_observations_protected_and_auto_upserts_idempotent() {
+        let mut map = map_with_single_asset("clip-01");
+        let rcpt = map
+            .issue_viewing_receipt("clip-01", "contact_sheet:frame0")
+            .expect("issue receipt");
+
+        // 1. Two distinct manual receipt-backed observations on identical [0.0, 2.0] interval BOTH survive.
+        map.record_receipt_observation(MediaObservation {
+            id: "obs_m1".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "visual.observation".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "Subject holds silver laptop facing camera".into(),
+            speaker: None,
+            receipt_id: Some(rcpt.clone()),
+        })
+        .expect("record first manual observation");
+        map.record_receipt_observation(MediaObservation {
+            id: "obs_m2".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "visual.observation".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "Lower-third banner mentions Viva v0.2".into(),
+            speaker: None,
+            receipt_id: Some(rcpt.clone()),
+        })
+        .expect("record second distinct manual observation");
+
+        let manual_obs: Vec<&MediaObservation> = map
+            .observations
+            .iter()
+            .filter(|o| o.asset_id == "clip-01" && o.analysis_key == "visual.observation")
+            .collect();
+        assert_eq!(
+            manual_obs.len(),
+            2,
+            "both distinct manual receipt observations on [0.0, 2.0] must survive"
+        );
+
+        // Re-submitting an exact duplicate (same asset, key, interval, text) stays idempotent.
+        map.record_receipt_observation(MediaObservation {
+            id: "obs_m1_dup".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "visual.observation".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "Subject holds silver laptop facing camera".into(),
+            speaker: None,
+            receipt_id: Some(rcpt.clone()),
+        })
+        .expect("deduplicate identical manual observation");
+        assert_eq!(
+            map.observations
+                .iter()
+                .filter(|o| o.asset_id == "clip-01" && o.analysis_key == "visual.observation")
+                .count(),
+            2,
+            "exact duplicate manual observation must deduplicate in place"
+        );
+
+        // 2. Automated operator observation (`receipt_id: None`) on [0.0, 2.0] replaces stale auto output.
+        map.upsert_observation(MediaObservation {
+            id: "obs_auto_1".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "initial rough transcript".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        })
+        .expect("first auto upsert");
+        map.upsert_observation(MediaObservation {
+            id: "obs_auto_2".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "refined transcript after re-run".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        })
+        .expect("second auto upsert");
+
+        let auto_obs: Vec<&MediaObservation> = map
+            .observations
+            .iter()
+            .filter(|o| {
+                o.asset_id == "clip-01"
+                    && o.analysis_key == "speech.transcript"
+                    && o.receipt_id.is_none()
+            })
+            .collect();
+        assert_eq!(
+            auto_obs.len(),
+            1,
+            "re-running an automated operator observation on [0.0, 2.0] must stay idempotent"
+        );
+        assert_eq!(auto_obs[0].text, "refined transcript after re-run");
+
+        // 3. A manual receipt-backed note on the same non-visual key & [0.0, 2.0] must NOT overwrite
+        // the automatic observation, nor be overwritten by a subsequent automatic re-run.
+        map.record_receipt_observation(MediaObservation {
+            id: "obs_manual_note".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "editorial note: slight room echo".into(),
+            speaker: None,
+            receipt_id: Some(rcpt),
+        })
+        .expect("manual receipt note on speech.transcript");
+        map.upsert_observation(MediaObservation {
+            id: "obs_auto_3".into(),
+            asset_id: "clip-01".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "third auto transcript pass".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        })
+        .expect("third auto upsert");
+
+        let speech_obs: Vec<&MediaObservation> = map
+            .observations
+            .iter()
+            .filter(|o| o.asset_id == "clip-01" && o.analysis_key == "speech.transcript")
+            .collect();
+        assert_eq!(
+            speech_obs.len(),
+            2,
+            "automatic upsert and manual receipt observation on identical interval must coexist"
+        );
+        assert!(
+            speech_obs
+                .iter()
+                .any(|o| o.receipt_id.is_none() && o.text == "third auto transcript pass")
+        );
+        assert!(
+            speech_obs
+                .iter()
+                .any(|o| o.receipt_id.is_some() && o.text == "editorial note: slight room echo")
+        );
+    }
+
+    #[test]
+    fn test_issued_receipts_bounded_at_256_retaining_referenced_receipts() {
+        let mut map = map_with_single_asset("clip-bounded");
+        let mut issued = Vec::with_capacity(300);
+
+        for i in 0..300usize {
+            // Use the same context tag to also verify receipts stay unique once capped at 256.
+            let rcpt = map
+                .issue_viewing_receipt("clip-bounded", "coreai:ocr")
+                .expect("issue receipt");
+            issued.push(rcpt.clone());
+
+            // Pin receipt #0 and receipt #4 by referencing them from observations on this asset.
+            if i == 0 || i == 4 {
+                map.record_receipt_observation(MediaObservation {
+                    id: format!("obs_pinned_{i}"),
+                    asset_id: "clip-bounded".into(),
+                    analysis_key: "visual.observation".into(),
+                    start_sec: i as f64,
+                    end_sec: (i + 1) as f64,
+                    text: format!("pinned observation for receipt {i}"),
+                    speaker: None,
+                    receipt_id: Some(rcpt),
+                })
+                .expect("record pinned observation");
+            }
+        }
+
+        // All 300 issued receipt IDs must be distinct.
+        let unique_issued: HashSet<&String> = issued.iter().collect();
+        assert_eq!(unique_issued.len(), 300);
+
+        let asset = map.assets.get("clip-bounded").expect("asset present");
+        assert_eq!(
+            asset.issued_receipts.len(),
+            MAX_ISSUED_RECEIPTS_PER_ASSET,
+            "issued_receipts must be bounded at MAX_ISSUED_RECEIPTS_PER_ASSET (256)"
+        );
+
+        // Referenced receipts (#0 and #4) MUST be retained despite being among the oldest.
+        assert!(
+            asset.issued_receipts.contains(&issued[0]),
+            "referenced receipt #0 must be retained"
+        );
+        assert!(
+            asset.issued_receipts.contains(&issued[4]),
+            "referenced receipt #4 must be retained"
+        );
+
+        // Oldest 44 unreferenced receipts (#1, #2, #3, #5..=#45) must have been evicted in FIFO order.
+        let mut evicted_count = 0usize;
+        for (idx, rcpt) in issued.iter().enumerate() {
+            if idx == 0 || idx == 4 {
+                continue;
+            }
+            if evicted_count < 44 {
+                assert!(
+                    !asset.issued_receipts.contains(rcpt),
+                    "oldest unreferenced receipt #{idx} ({rcpt}) should have been evicted"
+                );
+                evicted_count += 1;
+            } else {
+                assert!(
+                    asset.issued_receipts.contains(rcpt),
+                    "recent unreferenced receipt #{idx} ({rcpt}) should remain retained"
+                );
+            }
+        }
+        assert_eq!(evicted_count, 44);
+
+        // Serde JSON roundtrip preserves receipt insertion order and continues FIFO eviction.
+        let json = serde_json::to_string(&map).expect("serialize media map");
+        let mut reloaded: MediaMap = serde_json::from_str(&json).expect("deserialize media map");
+        let next_rcpt = reloaded
+            .issue_viewing_receipt("clip-bounded", "coreai:ocr")
+            .expect("issue receipt after reload");
+        let reloaded_asset = reloaded.assets.get("clip-bounded").expect("reloaded asset");
+        assert_eq!(
+            reloaded_asset.issued_receipts.len(),
+            MAX_ISSUED_RECEIPTS_PER_ASSET
+        );
+        assert!(reloaded_asset.issued_receipts.contains(&next_rcpt));
+        assert!(reloaded_asset.issued_receipts.contains(&issued[0]));
+        assert!(reloaded_asset.issued_receipts.contains(&issued[4]));
+        assert!(
+            !reloaded_asset.issued_receipts.contains(&issued[46]),
+            "next oldest unreferenced receipt (#46) must be evicted after reload"
+        );
+        assert!(
+            reloaded_asset.issued_receipts.contains(&issued[47]),
+            "receipt #47 must remain retained"
+        );
+
+        // Legacy JSON without `receipt_order` still deserializes cleanly.
+        let legacy_json = r#"{"assets":{"legacy":{"asset_id":"legacy","display_name":"l.mp4","media_path":"@project/media/l.mp4","duration_sec":5.0,"width":null,"height":null,"words":[],"analyzed_spans":[],"issued_receipts":["rcpt_old_01"]}},"observations":[]}"#;
+        let legacy_map: MediaMap =
+            serde_json::from_str(legacy_json).expect("deserialize legacy MediaMap JSON");
+        assert!(
+            legacy_map
+                .assets
+                .get("legacy")
+                .expect("legacy asset")
+                .issued_receipts
+                .contains("rcpt_old_01")
+        );
     }
 }

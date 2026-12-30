@@ -24,8 +24,8 @@ pub use dsp_audio::{
     write_wav_pcm32,
 };
 pub use media_map::{
-    AnalyzedSpan, MediaAssetEntry, MediaMap, MediaMapQuery, MediaMapQueryResult, MediaObservation,
-    TruthValue, WordTimestamp,
+    AnalyzedSpan, MAX_ISSUED_RECEIPTS_PER_ASSET, MediaAssetEntry, MediaMap, MediaMapQuery,
+    MediaMapQueryResult, MediaObservation, TruthValue, WordTimestamp,
 };
 pub use models::{
     ALL_46_MODEL_IDS, AppleCoreAiDriver, CoreAiCapability, CoreAiExecutionOutput,
