@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub mod git_pack;
 pub mod overrides_and_manifests;
+pub mod protocol_diagnostics;
 pub mod speech_editing;
 
 pub use git_pack::{
@@ -33,6 +34,9 @@ pub use overrides_and_manifests::{
     validate_component_manifest, validate_component_manifest_in_dir,
     validate_component_variable_values, validate_no_timeline_references,
     write_project_manifest_html, write_project_manifest_html_with_archived,
+};
+pub use protocol_diagnostics::{
+    ALL_SUPPORTED_FC_CODES, is_builtin_caption_component, validate_raw_timeline_html,
 };
 pub use speech_editing::{
     RetakeCandidate, RetakeGroup, SpeechCutSpan, SpeechEditReport, TakeTranscript, TranscriptWord,
@@ -248,6 +252,72 @@ impl SpeedCurve {
             }
         }
         1.0
+    }
+
+    /// Evaluates the exact analytic instantaneous rate `d/dtau` of [`Self::consumed_source_duration`]
+    /// at clip-local time `tau` for `"linear"`, `"hold"`, `"ease-in"`, `"ease-out"`, and
+    /// `"ease-in-out"` / `"smooth"` easing segments.
+    ///
+    /// Uses right-continuous evaluation at keyframe boundaries so discontinuous `"hold"` steps
+    /// match the right-hand derivative of [`Self::consumed_source_duration`].
+    pub fn instantaneous_rate_at(&self, tau: f64) -> f64 {
+        if self.keys.is_empty() || !tau.is_finite() {
+            return 1.0;
+        }
+        let sorted_storage;
+        let keys = if self.keys.windows(2).all(|w| w[0].t <= w[1].t) {
+            self.keys.as_slice()
+        } else {
+            let mut cloned = self.keys.clone();
+            cloned.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            sorted_storage = cloned;
+            sorted_storage.as_slice()
+        };
+
+        if tau < keys[0].t {
+            return keys[0].rate.max(0.0);
+        }
+        if let Some(last) = keys.last()
+            && tau >= last.t
+        {
+            return last.rate.max(0.0);
+        }
+        for pair in keys.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            if b.t - a.t <= 1e-9 {
+                continue;
+            }
+            if tau >= a.t && tau < b.t {
+                return Self::eval_segment_rate(a, b, tau);
+            }
+        }
+        keys.last().map_or(1.0, |k| k.rate.max(0.0))
+    }
+
+    /// Computes the exact analytic integral of segment `(a, b)` over `[t0, t1]` (`a.t <= t0 <= t1 <= b.t`),
+    /// matching [`Self::consumed_source_duration`] without subtractive cancellation from earlier segments.
+    pub(crate) fn segment_integral(a: &SpeedKey, b: &SpeedKey, t0: f64, t1: f64) -> f64 {
+        let span = b.t - a.t;
+        if span <= 1e-9 || t1 <= t0 {
+            return 0.0;
+        }
+        let ra = a.rate.max(0.0);
+        let rb = b.rate.max(0.0);
+        let u0 = ((t0 - a.t) / span).clamp(0.0, 1.0);
+        let u1 = ((t1 - a.t) / span).clamp(u0, 1.0);
+        let antideriv = |u: f64| -> f64 {
+            match a.ease.as_str() {
+                "hold" => span * ra * u,
+                "ease-in" => span * (ra * u + (rb - ra) * (u * u * u / 3.0)),
+                "ease-out" => span * (ra * u + (rb - ra) * (u * u - u * u * u / 3.0)),
+                "ease-in-out" | "smooth" => {
+                    span * (ra * u + (rb - ra) * (u * u * u - 0.5 * u * u * u * u))
+                }
+                _ => span * (ra * u + 0.5 * (rb - ra) * u * u),
+            }
+        };
+        (antideriv(u1) - antideriv(u0)).max(0.0)
     }
 
     pub(crate) fn eval_segment_rate(a: &SpeedKey, b: &SpeedKey, t: f64) -> f64 {
@@ -894,6 +964,9 @@ impl TimelineDocument {
 
     /// Reconciles both `data-fc-anchor` (`anchor_start`) and `data-fc-anchor-end` (`anchor_end`)
     /// word-anchored clips against updated word timestamps `(asset_id, word_id) -> timestamp_sec`.
+    ///
+    /// Prefer [`Self::reconcile_word_anchor_spans`] when both word start and end timestamps are
+    /// available so `anchor_end` aligns accurately to the word's end coordinate.
     pub fn reconcile_word_anchors(&mut self, word_times: &HashMap<(String, String), f64>) -> usize {
         let mut updated = 0;
         for track in &mut self.tracks {
@@ -939,31 +1012,115 @@ impl TimelineDocument {
         updated
     }
 
-    /// Runs compiler-grade static `lint` and `validate` checks (`FC1xxx` / `FC2xxx`).
+    /// Reconciles `data-fc-anchor` (`anchor_start`) and `data-fc-anchor-end` (`anchor_end`)
+    /// word-anchored clips against `(asset_id, word_id) -> (word_start_sec, word_end_sec)` spans
+    /// in timeline coordinates:
+    /// - `anchor_start` resolves relative to `word_start_sec + anchor.offset_sec`;
+    /// - `anchor_end` resolves relative to `word_end_sec + anchor.offset_sec`, updating
+    ///   `clip.duration = (resolved_end - clip.start).max(0.04)`.
+    pub fn reconcile_word_anchor_spans(
+        &mut self,
+        word_spans: &HashMap<(String, String), (f64, f64)>,
+    ) -> usize {
+        let mut updated = 0;
+        for track in &mut self.tracks {
+            if track.locked {
+                continue;
+            }
+            for clip in &mut track.clips {
+                let mut clip_changed = false;
+
+                if let Some(ref raw) = clip.anchor_start
+                    && let Ok(anchor) = WordAnchor::parse(raw)
+                    && let Some(&(word_start_sec, _word_end_sec)) =
+                        word_spans.get(&(anchor.asset_id, anchor.word_id))
+                {
+                    let target = (word_start_sec + anchor.offset_sec).max(0.0);
+                    if (clip.start - target).abs() > 1e-4 {
+                        clip.start = target;
+                        clip_changed = true;
+                    }
+                }
+
+                if let Some(ref raw_end) = clip.anchor_end
+                    && let Ok(anchor) = WordAnchor::parse(raw_end)
+                    && let Some(&(_word_start_sec, word_end_sec)) =
+                        word_spans.get(&(anchor.asset_id, anchor.word_id))
+                {
+                    let resolved_end = (word_end_sec + anchor.offset_sec).max(0.0);
+                    let target_dur = (resolved_end - clip.start).max(0.04);
+                    if (clip.duration - target_dur).abs() > 1e-4 {
+                        clip.duration = target_dur;
+                        clip_changed = true;
+                    }
+                }
+
+                if clip_changed {
+                    if clip.end() > self.duration {
+                        self.duration = clip.end();
+                    }
+                    updated += 1;
+                }
+            }
+        }
+        updated
+    }
+
+    /// Runs compiler-grade static `lint` and `validate` checks (`FC1xxx` / `FC2xxx` / `FC3xxx` / `FC7xxx`).
     pub fn validate<F>(&self, effect_exists: F) -> Vec<TimelineDiagnostic>
     where
         F: FnMut(&str) -> bool,
     {
-        self.validate_core(None, effect_exists)
+        self.validate_core(None, &[], effect_exists)
     }
 
     /// Runs all static checks from [`Self::validate`] PLUS workspace-aware validation against
     /// `project_root`:
-    /// - loads `source/flova.html` (when present) to enforce `FC2016` against all declared
-    ///   sequences;
+    /// - loads `source/flova.html` (when present) to enforce `FC2016` against all declared active
+    ///   and archived sequences;
     /// - inspects every `ClipKind::Component`'s `source/<composition_src>` parent `manifest.json`
-    ///   (when present on disk) and validates `FC2008`–`FC2010`, `FC2032`–`FC2036` via
-    ///   `validate_component_manifest_in_dir` and `validate_component_variable_values`.
+    ///   (emitting `FC2008` when a non-builtin `Web | Remotion | Hyperframes` component directory
+    ///   exists on disk without `manifest.json`), and validates `FC2008`–`FC2010`, `FC2017`,
+    ///   `FC2030`, `FC2032`–`FC2041`, `FC2302`, `FC2701`–`FC2704`, `FC3005`, `FC3020`.
     pub fn validate_in_workspace<F: Fn(&str) -> bool>(
         &self,
         project_root: &Path,
         effect_exists: F,
     ) -> Vec<TimelineDiagnostic> {
-        let project_manifest = fs::read_to_string(project_root.join("source/flova.html"))
-            .ok()
-            .and_then(|html| overrides_and_manifests::parse_project_manifest_html(&html).ok());
+        self.validate_in_workspace_inner(project_root, None, &effect_exists)
+    }
 
-        let mut diags = self.validate_core(project_manifest.as_ref(), &effect_exists);
+    /// Runs all workspace checks from [`Self::validate_in_workspace`] PLUS source media overrun
+    /// validation (`FC2003`) against caller-supplied `asset_durations` (in seconds).
+    pub fn validate_in_workspace_with_media_durations<F: Fn(&str) -> bool>(
+        &self,
+        project_root: &Path,
+        asset_durations: &HashMap<String, f64>,
+        effect_exists: F,
+    ) -> Vec<TimelineDiagnostic> {
+        self.validate_in_workspace_inner(project_root, Some(asset_durations), &effect_exists)
+    }
+
+    fn validate_in_workspace_inner<F: Fn(&str) -> bool>(
+        &self,
+        project_root: &Path,
+        asset_durations: Option<&HashMap<String, f64>>,
+        effect_exists: &F,
+    ) -> Vec<TimelineDiagnostic> {
+        let flova_html = fs::read_to_string(project_root.join("source/flova.html")).ok();
+        let project_manifest = flova_html
+            .as_deref()
+            .and_then(|html| overrides_and_manifests::parse_project_manifest_html(html).ok());
+        let archived_sequences = flova_html
+            .as_deref()
+            .and_then(|html| overrides_and_manifests::parse_archived_sequences_html(html).ok())
+            .unwrap_or_default();
+
+        let mut diags = self.validate_core(
+            project_manifest.as_ref(),
+            &archived_sequences,
+            effect_exists,
+        );
 
         // Cache parsed manifests per on-disk manifest path so manifest-level diagnostics are
         // emitted once while variable-value validation runs for every component clip instance.
@@ -973,6 +1130,7 @@ impl TimelineDocument {
             for clip in &track.clips {
                 let ClipKind::Component {
                     composition_src,
+                    backend,
                     variables,
                     ..
                 } = &clip.kind
@@ -980,64 +1138,99 @@ impl TimelineDocument {
                     continue;
                 };
 
-                let Some((comp_dir, manifest_path)) =
-                    resolve_component_manifest_path(project_root, composition_src)
-                else {
-                    continue;
-                };
-
-                let cached_manifest = parsed_manifests
-                    .entry(manifest_path.clone())
-                    .or_insert_with(|| match fs::read_to_string(&manifest_path) {
-                        Err(err) => {
+                match resolve_component_manifest_status(project_root, composition_src) {
+                    ComponentManifestStatus::NotOnDisk => continue,
+                    ComponentManifestStatus::MissingManifest { comp_dir } => {
+                        if !protocol_diagnostics::is_builtin_caption_component(composition_src)
+                            && matches!(
+                                backend,
+                                ComponentBackend::Web
+                                    | ComponentBackend::Remotion
+                                    | ComponentBackend::Hyperframes
+                            )
+                        {
                             diags.push(TimelineDiagnostic {
                                 code: "FC2008".to_string(),
                                 severity: DiagnosticSeverity::Error,
                                 message: format!(
-                                    "FC2008: failed to read component manifest '{}': {err}",
-                                    manifest_path.display()
+                                    "FC2008: component '{}' is missing required manifest.json in '{}'",
+                                    composition_src,
+                                    comp_dir.display()
                                 ),
                                 target_id: Some(clip.id.clone()),
                             });
-                            None
                         }
-                        Ok(raw) => {
-                            match overrides_and_manifests::parse_component_manifest_json(&raw) {
+                        continue;
+                    }
+                    ComponentManifestStatus::Found {
+                        comp_dir,
+                        manifest_path,
+                    } => {
+                        let cached_manifest = parsed_manifests
+                            .entry(manifest_path.clone())
+                            .or_insert_with(|| match fs::read_to_string(&manifest_path) {
                                 Err(err) => {
                                     diags.push(TimelineDiagnostic {
                                         code: "FC2008".to_string(),
                                         severity: DiagnosticSeverity::Error,
-                                        message: err.to_string(),
+                                        message: format!(
+                                            "FC2008: failed to read component manifest '{}': {err}",
+                                            manifest_path.display()
+                                        ),
                                         target_id: Some(clip.id.clone()),
                                     });
                                     None
                                 }
-                                Ok(manifest) => {
-                                    let mut m_diags =
-                                        overrides_and_manifests::validate_component_manifest_in_dir(
-                                            &manifest, &comp_dir,
-                                        );
-                                    for d in &mut m_diags {
-                                        if d.target_id.is_none() {
-                                            d.target_id = Some(clip.id.clone());
+                                Ok(raw) => {
+                                    match overrides_and_manifests::parse_component_manifest_json(
+                                        &raw,
+                                    ) {
+                                        Err(err) => {
+                                            diags.push(TimelineDiagnostic {
+                                                code: "FC2008".to_string(),
+                                                severity: DiagnosticSeverity::Error,
+                                                message: err.to_string(),
+                                                target_id: Some(clip.id.clone()),
+                                            });
+                                            None
+                                        }
+                                        Ok(manifest) => {
+                                            let mut m_diags = overrides_and_manifests::validate_component_manifest_in_dir(
+                                                &manifest,
+                                                &comp_dir,
+                                            );
+                                            for d in &mut m_diags {
+                                                if d.target_id.is_none() {
+                                                    d.target_id = Some(clip.id.clone());
+                                                }
+                                            }
+                                            diags.extend(m_diags);
+                                            Some(manifest)
                                         }
                                     }
-                                    diags.extend(m_diags);
-                                    Some(manifest)
                                 }
-                            }
-                        }
-                    });
+                            });
 
-                if let Some(manifest) = cached_manifest {
-                    diags.extend(overrides_and_manifests::validate_component_variable_values(
-                        manifest,
-                        variables,
-                        Some(&clip.id),
-                    ));
+                        if let Some(manifest) = cached_manifest {
+                            diags.extend(
+                                overrides_and_manifests::validate_component_variable_values(
+                                    manifest,
+                                    variables,
+                                    Some(&clip.id),
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
+
+        diags.extend(protocol_diagnostics::validate_workspace_protocol_rules(
+            self,
+            project_root,
+            asset_durations,
+            &parsed_manifests,
+        ));
 
         diags
     }
@@ -1045,6 +1238,7 @@ impl TimelineDocument {
     fn validate_core<F>(
         &self,
         project_manifest: Option<&ProjectManifest>,
+        archived_sequences: &[SequenceEntry],
         mut effect_exists: F,
     ) -> Vec<TimelineDiagnostic>
     where
@@ -1218,9 +1412,16 @@ impl TimelineDocument {
                 });
             }
         }
-        diags.extend(overrides_and_manifests::validate_no_timeline_references(
+        diags.extend(
+            overrides_and_manifests::validate_no_timeline_references_with_archived(
+                self,
+                project_manifest,
+                archived_sequences,
+            ),
+        );
+        diags.extend(protocol_diagnostics::validate_document_protocol_rules(
             self,
-            project_manifest,
+            &mut effect_exists,
         ));
         diags
     }
@@ -2051,40 +2252,67 @@ fn parse_revision_filename(file_name: &str) -> RevisionFileMeta<'_> {
     }
 }
 
-fn resolve_component_manifest_path(
+enum ComponentManifestStatus {
+    Found {
+        comp_dir: PathBuf,
+        manifest_path: PathBuf,
+    },
+    MissingManifest {
+        comp_dir: PathBuf,
+    },
+    NotOnDisk,
+}
+
+fn resolve_component_manifest_status(
     project_root: &Path,
     composition_src: &str,
-) -> Option<(PathBuf, PathBuf)> {
+) -> ComponentManifestStatus {
     let norm = overrides_and_manifests::normalize_rel_path(composition_src);
     let rel_in_source = norm.strip_prefix("source/").unwrap_or(&norm);
     if !overrides_and_manifests::is_safe_relative_path(rel_in_source) {
-        return None;
+        return ComponentManifestStatus::NotOnDisk;
     }
     let source_dir = project_root.join("source");
     let components_root = source_dir.join("components");
     let candidate = source_dir.join(rel_in_source);
 
     let start_dir = if candidate.is_dir() {
-        candidate
+        Some(candidate.clone())
     } else {
-        candidate.parent()?.to_path_buf()
+        candidate.parent().map(Path::to_path_buf)
     };
 
-    let mut cur = start_dir.as_path();
-    while cur != source_dir.as_path() && cur.starts_with(&source_dir) {
-        if cur == components_root.as_path() {
-            break;
+    if let Some(ref start) = start_dir {
+        let mut cur = start.as_path();
+        while cur != source_dir.as_path() && cur.starts_with(&source_dir) {
+            if cur == components_root.as_path() {
+                break;
+            }
+            let manifest_path = cur.join("manifest.json");
+            if manifest_path.is_file() {
+                return ComponentManifestStatus::Found {
+                    comp_dir: cur.to_path_buf(),
+                    manifest_path,
+                };
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
         }
-        let manifest_path = cur.join("manifest.json");
-        if manifest_path.is_file() {
-            return Some((cur.to_path_buf(), manifest_path));
-        }
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
     }
-    None
+
+    if let Some(rest) = rel_in_source.strip_prefix("components/")
+        && let Some(slug) = rest.split('/').next()
+        && !slug.is_empty()
+    {
+        let slug_dir = components_root.join(slug);
+        if slug_dir.is_dir() || candidate.is_file() {
+            return ComponentManifestStatus::MissingManifest { comp_dir: slug_dir };
+        }
+    }
+
+    ComponentManifestStatus::NotOnDisk
 }
 
 pub(crate) fn find_tag_close(s: &str) -> Option<usize> {
@@ -2552,5 +2780,158 @@ mod tests {
             .as_deref(),
             Some("z-index: 2; border-radius: 8px")
         );
+    }
+
+    #[test]
+    fn test_reconcile_word_anchor_spans_aligns_end_to_word_end() {
+        let mut doc = TimelineDocument::default_demo("Word Anchor Spans");
+
+        // cap-1 spans from w1 (+0.1s) to the END of w5 (+0.05s).
+        doc.tracks[1].clips[0].anchor_start = Some("asset:aroll-01#w:w1@+0.1".into());
+        doc.tracks[1].clips[0].anchor_end = Some("asset:aroll-01#w:w5@+0.05".into());
+
+        // cap-2 starts and ends on the SAME word w9 -> duration equals w9's length (0.65s)!
+        doc.tracks[1].clips[1].start = 0.0;
+        doc.tracks[1].clips[1].duration = 1.0;
+        doc.tracks[1].clips[1].anchor_start = Some("asset:aroll-01#w:w9".into());
+        doc.tracks[1].clips[1].anchor_end = Some("asset:aroll-01#w:w9".into());
+
+        let mut word_spans = HashMap::new();
+        word_spans.insert(("aroll-01".into(), "w1".into()), (1.0, 1.55));
+        word_spans.insert(("aroll-01".into(), "w5".into()), (3.20, 4.10));
+        word_spans.insert(("aroll-01".into(), "w9".into()), (5.00, 5.65));
+
+        let updated = doc.reconcile_word_anchor_spans(&word_spans);
+        assert_eq!(updated, 2);
+
+        // cap-1: start = 1.0 + 0.1 = 1.10; end = 4.10 + 0.05 = 4.15 -> duration = 3.05 (NOT 3.20 - 1.10)
+        assert!((doc.tracks[1].clips[0].start - 1.10).abs() < 1e-6);
+        assert!((doc.tracks[1].clips[0].end() - 4.15).abs() < 1e-6);
+        assert!((doc.tracks[1].clips[0].duration - 3.05).abs() < 1e-6);
+
+        // cap-2: start = 5.00; end = 5.65 -> duration = 0.65
+        assert!((doc.tracks[1].clips[1].start - 5.00).abs() < 1e-6);
+        assert!((doc.tracks[1].clips[1].duration - 0.65).abs() < 1e-6);
+
+        // Tiny span clamps to 0.04s minimum duration.
+        word_spans.insert(("aroll-01".into(), "w9".into()), (5.00, 5.01));
+        doc.reconcile_word_anchor_spans(&word_spans);
+        assert!((doc.tracks[1].clips[1].duration - 0.04).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_compositions_timeline_subcomp_archived_fc2016_and_missing_manifest_fc2008() {
+        let dir = unique_temp_dir("subcomp-manifest");
+        let ws = ProjectWorkspace::init_or_open(&dir, "Subcomp & Manifest").unwrap();
+
+        // 1. Create a valid sub-composition under `source/compositions/intro-card.html`.
+        let comps_dir = dir.join("source/compositions");
+        fs::create_dir_all(&comps_dir).unwrap();
+        let sub_doc = TimelineDocument::default_demo("Intro Subcomp");
+        fs::write(comps_dir.join("intro-card.html"), sub_doc.to_html()).unwrap();
+
+        // 2. Create an on-disk web component directory WITHOUT manifest.json.
+        let no_manifest_dir = dir.join("source/components/missing-manifest-widget");
+        fs::create_dir_all(&no_manifest_dir).unwrap();
+        fs::write(
+            no_manifest_dir.join("index.html"),
+            "<!DOCTYPE html><html><body><div>No Manifest</div></body></html>",
+        )
+        .unwrap();
+
+        // 3. Create an archived sequence under `source/flova.html`.
+        let mut manifest = ws.load_manifest().unwrap();
+        let archived = vec![SequenceEntry {
+            id: "seq_old".into(),
+            name: "Archived Cut".into(),
+            href: "compositions/archived-cut.html".into(),
+            is_default: false,
+        }];
+        fs::write(
+            dir.join("source/flova.html"),
+            write_project_manifest_html_with_archived(&manifest, &archived),
+        )
+        .unwrap();
+        manifest.sequences.shrink_to_fit();
+
+        let make_comp = |id: &str, start: f64, src: &str, backend: ComponentBackend| Clip {
+            id: id.into(),
+            label: None,
+            start,
+            duration: 2.0,
+            playback_rate: None,
+            volume: None,
+            fade_in: None,
+            fade_out: None,
+            disabled: false,
+            link_group: None,
+            anchor_start: None,
+            anchor_end: None,
+            speed_curve: None,
+            volume_envelope: None,
+            effects: vec![],
+            style: None,
+            kind: ClipKind::Component {
+                composition_src: src.into(),
+                backend,
+                playback_start: 0.0,
+                variables: BTreeMap::new(),
+            },
+        };
+
+        // Case A: `compositions/intro-card.html` with `ComponentBackend::Timeline` + builtin
+        // `components/flova-caption/index.html` without manifest.json -> ZERO errors!
+        let mut doc = TimelineDocument::default_demo("Compositions OK");
+        doc.tracks[0].clips = vec![
+            make_comp(
+                "sub-compositions",
+                0.0,
+                "compositions/intro-card.html",
+                ComponentBackend::Timeline,
+            ),
+            make_comp(
+                "builtin-cap",
+                2.5,
+                "components/flova-caption/index.html",
+                ComponentBackend::Web,
+            ),
+        ];
+        let clean = doc.validate_in_workspace(&dir, |_| true);
+        assert!(
+            clean
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error),
+            "Expected compositions/ Timeline subcomp + builtin caption to have 0 errors, got: {clean:?}"
+        );
+
+        // Case B: Non-builtin Web component whose directory exists on disk without manifest.json -> FC2008!
+        doc.tracks[0].clips.push(make_comp(
+            "no-manifest-web",
+            5.0,
+            "components/missing-manifest-widget/index.html",
+            ComponentBackend::Web,
+        ));
+        let diags_b = doc.validate_in_workspace(&dir, |_| true);
+        assert!(
+            diags_b
+                .iter()
+                .any(|d| d.code == "FC2008" && d.target_id.as_deref() == Some("no-manifest-web")),
+            "Expected explicit FC2008 for missing manifest.json, got: {diags_b:?}"
+        );
+
+        // Case C: Referencing an archived sequence href from source/flova.html -> FC2016!
+        doc.tracks[0].clips = vec![make_comp(
+            "archived-ref",
+            0.0,
+            "compositions/archived-cut.html",
+            ComponentBackend::Timeline,
+        )];
+        let diags_c = doc.validate_in_workspace(&dir, |_| true);
+        assert!(
+            diags_c.iter().any(|d| d.code == "FC2016"),
+            "Expected FC2016 when referencing archived sequence href, got: {diags_c:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1003,7 +1003,7 @@ fn validate_component_manifest_impl(
 }
 
 /// Validates runtime `data-variable-values` passed on a component clip against `manifest.variables`
-/// (`FC2009`).
+/// (`FC2008` for undeclared keys, `FC2009` for missing required keys or type/range mismatches).
 pub fn validate_component_variable_values(
     manifest: &ComponentManifest,
     values: &BTreeMap<String, serde_json::Value>,
@@ -1022,6 +1022,22 @@ pub fn validate_component_variable_values(
                 });
             }
             None => {}
+        }
+    }
+    if !manifest.variables.is_empty() {
+        for key in values.keys() {
+            if !manifest.variables.contains_key(key)
+                && !matches!(key.as_str(), "trackDefaults" | "defaults" | "captionStyle")
+            {
+                diags.push(TimelineDiagnostic {
+                    code: "FC2008".to_string(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!(
+                        "FC2008: component variable '{key}' is not declared in manifest.json"
+                    ),
+                    target_id: target_id.map(str::to_string),
+                });
+            }
         }
     }
     diags
@@ -1100,15 +1116,23 @@ pub enum SequenceAction {
 /// Checks a [`TimelineDocument`] for `FC2016` (no timeline-referencing-timeline).
 ///
 /// Per Flova Protocol v2, `FC2016` forbids referencing a top-level sequence timeline
-/// (`timelines/*.html`, `flova.html`, `viva.html`, or any sequence `href` listed in
+/// (`timelines/*.html`, `flova.html`, `viva.html`, or any active/archived sequence `href` listed in
 /// `source/flova.html`). A `ComponentBackend::Timeline` clip referencing a reusable
-/// sub-composition under `components/<slug>/...` is valid.
+/// sub-composition under `components/<slug>/...` or `compositions/...` is valid.
 pub fn validate_no_timeline_references(
     doc: &TimelineDocument,
     manifest: Option<&ProjectManifest>,
 ) -> Vec<TimelineDiagnostic> {
+    validate_no_timeline_references_with_archived(doc, manifest, &[])
+}
+
+pub(crate) fn validate_no_timeline_references_with_archived(
+    doc: &TimelineDocument,
+    manifest: Option<&ProjectManifest>,
+    archived_sequences: &[SequenceEntry],
+) -> Vec<TimelineDiagnostic> {
     let mut diags = Vec::new();
-    let known_hrefs: HashSet<String> = manifest
+    let mut known_hrefs: HashSet<String> = manifest
         .map(|m| {
             m.sequences
                 .iter()
@@ -1116,6 +1140,9 @@ pub fn validate_no_timeline_references(
                 .collect()
         })
         .unwrap_or_default();
+    for seq in archived_sequences {
+        known_hrefs.insert(normalize_rel_path(&seq.href));
+    }
 
     for track in &doc.tracks {
         for clip in &track.clips {
@@ -1137,7 +1164,12 @@ pub fn validate_no_timeline_references(
                     || known_hrefs.contains(rel_in_source);
 
                 let is_valid_subcomposition = is_safe_relative_path(rel_in_source)
-                    && rel_in_source.starts_with("components/");
+                    && (rel_in_source
+                        .strip_prefix("components/")
+                        .is_some_and(|rest| !rest.is_empty())
+                        || rel_in_source
+                            .strip_prefix("compositions/")
+                            .is_some_and(|rest| !rest.is_empty()));
 
                 if targets_timeline_path
                     || (*backend == ComponentBackend::Timeline && !is_valid_subcomposition)
