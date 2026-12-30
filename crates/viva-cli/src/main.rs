@@ -3,10 +3,11 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use viva_acp::{AcpStudioClient, discover_acp_agents, run_mcp_stdio_server};
+use viva_acp::{AcpStudioClient, VivaMcpDispatcher, discover_acp_agents, run_mcp_stdio_server};
 use viva_apple_sys::query_coreai_hardware_status;
 use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, global_model_catalog};
 use viva_effects::global_catalog;
+use viva_render::contact_sheet::{PlatformSafeZone, make_contact_sheet_with_root};
 use viva_render::{
     CompositorOptions, ExportFormat, RouteCCompositor, export_sequence, review_timeline_output,
     save_frame_png,
@@ -67,7 +68,31 @@ enum Commands {
         #[arg(long)]
         preview_out: Option<PathBuf>,
     },
-    /// Export the active timeline to mp4, mov, png, srt, vtt, fcpxml, otio, or jianying
+    /// Render a multi-frame timestamped contact sheet with platform safe-zone guides (douyin/xiaohongshu/tiktok/youtube/bilibili)
+    ContactSheet {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value = "bilibili")]
+        platform: String,
+        #[arg(long, default_value_t = 3)]
+        cols: u32,
+        #[arg(long, default_value_t = 3)]
+        rows: u32,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Export or import an immutable Git PACK v2 project snapshot (.pack)
+    Pack {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        export: Option<PathBuf>,
+        #[arg(long)]
+        import: Option<PathBuf>,
+        #[arg(long, default_value = "Viva Git PACK v2 checkpoint")]
+        message: String,
+    },
+    /// Export the active timeline to mp4, mov, wav, png, srt, vtt, fcpxml, otio, xml (Premiere), or jianying
     Export {
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -98,6 +123,7 @@ async fn main() -> Result<()> {
                 "hardware": hw,
                 "registered_builtin_effects": global_catalog().len(),
                 "registered_coreai_models": global_model_catalog().len(),
+                "registered_mcp_tools": VivaMcpDispatcher::list_tools().len(),
                 "detected_acp_agents": discover_acp_agents(),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -203,6 +229,48 @@ async fn main() -> Result<()> {
                     "qa": qa
                 }))?
             );
+        }
+        Commands::ContactSheet {
+            project,
+            platform,
+            cols,
+            rows,
+            out,
+        } => {
+            let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
+            let doc = ws.load_active_timeline()?;
+            let sz = PlatformSafeZone::parse(&platform)
+                .ok_or_else(|| anyhow::anyhow!("Unknown safe-zone platform '{platform}'"))?;
+            let out_png = out.unwrap_or_else(|| ws.root.join("outputs/contact-sheet.png"));
+            let comp = RouteCCompositor::new();
+            let report = make_contact_sheet_with_root(
+                &comp,
+                &doc,
+                cols,
+                rows,
+                sz,
+                &out_png,
+                Some(&ws.root),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Pack {
+            project,
+            export,
+            import,
+            message,
+        } => {
+            let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
+            if let Some(out_pack) = export {
+                let summary = ws.export_git_pack_file(&out_pack, &message)?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else if let Some(in_pack) = import {
+                let bytes = std::fs::read(&in_pack)?;
+                let report = ws.import_git_pack(&bytes)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                anyhow::bail!("Supply either --export <path.pack> or --import <path.pack>");
+            }
         }
         Commands::Export {
             project,
