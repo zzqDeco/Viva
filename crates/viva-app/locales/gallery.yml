@@ -4,3 +4,174 @@ gallery:
   title:
     en: "Viva Component Gallery"
     zh-CN: "Viva 组件画廊"
+  subtitle:
+    en: "Live design tokens and reusable UI primitives"
+    zh-CN: "实时设计 Token 与可复用界面组件"
+  toolbar:
+    light:
+      en: "Light"
+      zh-CN: "浅色"
+    dark:
+      en: "Dark"
+      zh-CN: "深色"
+    english:
+      en: "EN"
+      zh-CN: "EN"
+    chinese:
+      en: "中文"
+      zh-CN: "中文"
+    reduce_motion:
+      en: "Reduce Motion"
+      zh-CN: "减弱动态效果"
+    motion_on:
+      en: "Motion on"
+      zh-CN: "动态效果开启"
+    motion_off:
+      en: "Motion reduced"
+      zh-CN: "动态效果已减弱"
+  nav:
+    all:
+      en: "All"
+      zh-CN: "全部"
+    colors:
+      en: "Colors"
+      zh-CN: "颜色"
+    typography:
+      en: "Typography"
+      zh-CN: "字体"
+    layout:
+      en: "Layout"
+      zh-CN: "布局"
+    icons_motion:
+      en: "Icons & Motion"
+      zh-CN: "图标与动效"
+    components:
+      en: "Components"
+      zh-CN: "组件"
+  section:
+    colors:
+      en: "Semantic Colors"
+      zh-CN: "语义颜色"
+    colors_desc:
+      en: "Neutral gray Light and Dark palettes rendered side by side. Text tokens display WCAG 2.1 contrast against their paired surface."
+      zh-CN: "中性灰浅色与深色色板并排展示。文本 Token 显示与对应背景的 WCAG 2.1 对比度。"
+    col_token:
+      en: "Token"
+      zh-CN: "Token"
+    col_light:
+      en: "Light"
+      zh-CN: "浅色"
+    col_dark:
+      en: "Dark"
+      zh-CN: "深色"
+    group_surfaces:
+      en: "Surfaces"
+      zh-CN: "背景表面"
+    group_borders:
+      en: "Borders"
+      zh-CN: "边框"
+    group_text:
+      en: "Text"
+      zh-CN: "文本"
+    group_accent_status:
+      en: "Accent & Status"
+      zh-CN: "强调色与状态"
+    group_tracks:
+      en: "Timeline Tracks"
+      zh-CN: "时间线轨道"
+    group_diff:
+      en: "Revision Diff"
+      zh-CN: "版本差异高亮"
+    typography:
+      en: "Typography Scale"
+      zh-CN: "字号层级"
+    typography_desc:
+      en: "SF system font scale used across panels, inspectors, and chat."
+      zh-CN: "应用于面板、检查器与对话界面的系统字体字号层级。"
+    sample_headline:
+      en: "Build your edit in plain words"
+      zh-CN: "用自然语言完成你的剪辑"
+    sample_title:
+      en: "Timeline & Transcript"
+      zh-CN: "时间线与文字稿"
+    sample_body:
+      en: "Remove silences between scenes and add bilingual captions automatically."
+      zh-CN: "自动移除镜头间停顿，并生成双语字幕。"
+    sample_label:
+      en: "Clip duration"
+      zh-CN: "片段时长"
+    sample_caption:
+      en: "Saved as revision 12"
+      zh-CN: "已保存为版本 12"
+    spacing:
+      en: "Spacing Scale"
+      zh-CN: "间距刻度"
+    spacing_desc:
+      en: "Six discrete spacing steps for padding, gaps, and layout rhythm."
+      zh-CN: "六档离散间距刻度，用于内边距、元素间距与布局节奏。"
+    radii:
+      en: "Corner Radii"
+      zh-CN: "圆角刻度"
+    radii_desc:
+      en: "Consistent corner curvature across chips, buttons, cards, and pills."
+      zh-CN: "用于标签、按钮、卡片与胶囊元素的统一圆角刻度。"
+    icons:
+      en: "Lucide Icon Sizes"
+      zh-CN: "Lucide 图标尺寸"
+    icons_desc:
+      en: "Lucide vector icons only, strictly limited to 14px, 16px, and 20px."
+      zh-CN: "仅使用 Lucide 矢量图标，尺寸严格限定为 14px、16px、20px。"
+    icon_sm_desc:
+      en: "Inline labels, badges, compact actions"
+      zh-CN: "行内标签、角标、紧凑按钮"
+    icon_md_desc:
+      en: "Standard buttons, list rows, headers"
+      zh-CN: "标准按钮、列表行、面板标题"
+    icon_lg_desc:
+      en: "Icon rail, empty states, modals"
+      zh-CN: "图标栏、空状态、模态框"
+    motion:
+      en: "Motion Timing"
+      zh-CN: "动效时长"
+    motion_desc:
+      en: "Two timing tiers honoring macOS Reduce Motion."
+      zh-CN: "两档动效时长，并响应 macOS 减弱动态效果设置。"
+    motion_fast_use:
+      en: "Hover, press, focus ring, chips, tooltips"
+      zh-CN: "悬停、按下、焦点环、标签、提示"
+    motion_normal_use:
+      en: "Drawer slide, inspector enter, timeline collapse"
+      zh-CN: "抽屉滑出、检查器进出、时间线折叠"
+    motion_reduced_badge:
+      en: "Reduced to 0 ms"
+      zh-CN: "已减弱为 0 ms"
+    components:
+      en: "Shared Primitives"
+      zh-CN: "共享基础组件"
+    components_desc:
+      en: "Interactive state matrix for reusable controls from ui::components."
+      zh-CN: "来自 ui::components 的可复用控件交互状态矩阵。"
+    components_pending:
+      en: "Waiting for ui::components primitives to land — sections mount here automatically."
+      zh-CN: "等待 ui::components 基础组件合入后，将在此自动挂载各组件分区。"
+    state_default:
+      en: "Default"
+      zh-CN: "默认"
+    state_hover:
+      en: "Hover"
+      zh-CN: "悬停"
+    state_pressed:
+      en: "Pressed"
+      zh-CN: "按下"
+    state_focus:
+      en: "Focus"
+      zh-CN: "焦点"
+    state_disabled:
+      en: "Disabled"
+      zh-CN: "禁用"
+    state_selected:
+      en: "Selected"
+      zh-CN: "选中"
+    state_loading:
+      en: "Loading"
+      zh-CN: "加载中"
