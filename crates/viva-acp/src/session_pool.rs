@@ -368,12 +368,7 @@ impl AcpPersistentSession {
 
         let turn_index = self.turn_count;
         let prompt_payload = if turn_index == 0 && self.include_viva_context_preamble {
-            format!(
-                "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {}/source/timelines/landscape-main.html\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.\n\nUser Request: {}",
-                self.project_root.display(),
-                self.project_root.display(),
-                text
-            )
+            crate::acp_host::format_viva_context_preamble(&self.project_root, text)
         } else {
             text.to_string()
         };
@@ -2430,5 +2425,101 @@ while True:
         session.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&script_dir);
+    }
+
+    #[tokio::test]
+    async fn test_session_pool_prompt_preamble_dynamically_tracks_active_sequence() {
+        let base = std::env::temp_dir().join(format!(
+            "viva-session-pool-dynamic-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("project");
+        let script_dir = base.join("script");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+
+        let mut mcp = crate::mcp_server::VivaMcpDispatcher::open(&workspace).expect("open ws");
+        mcp.call_tool(
+            "manage_sequences",
+            &json!({
+                "action": "create",
+                "id": "shorts-reels",
+                "name": "Shorts Reels",
+                "width": 1080,
+                "height": 1920,
+                "fps": 30
+            }),
+        )
+        .expect("create shorts sequence");
+        mcp.call_tool(
+            "manage_sequences",
+            &json!({ "action": "set_default", "id": "shorts-reels" }),
+        )
+        .expect("set_default shorts-reels");
+
+        let expected_rel = crate::acp_host::resolve_active_timeline_relative_path(&workspace);
+        assert!(expected_rel.contains("shorts-reels"));
+        assert!(!expected_rel.contains("landscape-main.html"));
+
+        let script_path = script_dir.join("echo_pool_preamble.py");
+        let script = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "echo-pool", "version": "1.0"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "sess-pool-dyn-01"}})
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-pool-dyn-01",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": prompt_text}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let cfg = AcpSessionConfig::new(mock_agent_descriptor(&script_path), &workspace)
+            .with_permission_mode(PermissionMode::AutoApproveWorkspace)
+            .with_context_preamble(true);
+        let mut session = AcpPersistentSession::connect(cfg)
+            .await
+            .expect("connect persistent session");
+        let turn = session
+            .prompt_turn("Add lower third", |_| {})
+            .await
+            .expect("prompt_turn");
+        assert!(
+            turn.reply_text.contains(&expected_rel),
+            "Expected switched active sequence '{expected_rel}' in session_pool preamble, got: {}",
+            turn.reply_text
+        );
+        assert!(
+            !turn.reply_text.contains("landscape-main.html"),
+            "Hardcoded landscape-main.html must not appear in session_pool preamble: {}",
+            turn.reply_text
+        );
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

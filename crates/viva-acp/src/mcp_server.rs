@@ -75,7 +75,7 @@ impl VivaMcpDispatcher {
             },
             McpToolSpec {
                 name: "lint_and_validate",
-                description: "Run compiler-grade FC1xxx/FC2xxx checks against the active timeline and all 328 registered effects.",
+                description: "Run compiler-grade FC1xxx/FC2xxx checks against the active timeline, all 328 registered effects, on-disk component manifest.json files (FC2008-FC2010, FC2032-FC2036), and source/flova.html sequence rules (FC2016).",
                 input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             },
             McpToolSpec {
@@ -171,11 +171,28 @@ impl VivaMcpDispatcher {
             },
             McpToolSpec {
                 name: "export_sequence",
-                description: "Export the validated timeline to mp4, mov, png, srt, vtt, fcpxml (Final Cut Pro 1.11), otio (DaVinci Resolve), or jianying (Jianying Pro draft).",
+                description: "Export the validated timeline to mp4, mov, mov-alpha/prores4444 (transparent ProRes 4444), wav (PCM audio mix), png, srt, vtt, fcpxml (Final Cut Pro 1.11), otio (DaVinci Resolve), xml/xmeml (Adobe Premiere Pro / FCP7), or jianying (Jianying Pro draft).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "format": { "type": "string", "enum": ["mp4", "mov", "png", "srt", "vtt", "fcpxml", "otio", "jianying"] },
+                        "format": {
+                            "type": "string",
+                            "enum": [
+                                "mp4",
+                                "mov",
+                                "mov-alpha",
+                                "prores4444",
+                                "wav",
+                                "png",
+                                "srt",
+                                "vtt",
+                                "fcpxml",
+                                "otio",
+                                "xml",
+                                "xmeml",
+                                "jianying"
+                            ]
+                        },
                         "destination": { "type": "string" }
                     },
                     "required": ["format", "destination"],
@@ -273,7 +290,8 @@ impl VivaMcpDispatcher {
                 {
                     doc.apply_main_track_magnet();
                 }
-                let diags = doc.validate(|id| fx_cat.contains(id));
+                let diags =
+                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
                 let errors: Vec<_> = diags
                     .iter()
                     .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -298,7 +316,8 @@ impl VivaMcpDispatcher {
             }
             "lint_and_validate" => {
                 let doc = self.workspace.load_active_timeline()?;
-                let diags = doc.validate(|id| fx_cat.contains(id));
+                let diags =
+                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
                 let error_count = diags
                     .iter()
                     .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -484,7 +503,8 @@ impl VivaMcpDispatcher {
             }
             "export_sequence" => {
                 let doc = self.workspace.load_active_timeline()?;
-                let diags = doc.validate(|id| fx_cat.contains(id));
+                let diags =
+                    doc.validate_in_workspace(&self.workspace.root, |id| fx_cat.contains(id));
                 if diags
                     .iter()
                     .any(|d| d.severity == DiagnosticSeverity::Error)
@@ -497,11 +517,15 @@ impl VivaMcpDispatcher {
                     .ok_or_else(|| anyhow::anyhow!("Missing 'format'"))?;
                 let fmt = ExportFormat::parse(fmt_str)
                     .ok_or_else(|| anyhow::anyhow!("Unsupported export format '{fmt_str}'"))?;
-                let dest = PathBuf::from(
-                    args.get("destination")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow::anyhow!("Missing 'destination'"))?,
-                );
+                let raw_dest = args
+                    .get("destination")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Missing 'destination'"))?;
+                let dest = if Path::new(raw_dest).is_absolute() {
+                    PathBuf::from(raw_dest)
+                } else {
+                    self.workspace.root.join(raw_dest)
+                };
                 let outcome = export_sequence(
                     &self.compositor,
                     &doc,
@@ -617,4 +641,278 @@ pub fn run_mcp_stdio_server(project_root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use viva_apple_sys::probe_media_file;
+    use viva_timeline::{Clip, ClipKind, ComponentBackend};
+
+    fn unique_mcp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "viva-mcp-server-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp mcp dir");
+        dir
+    }
+
+    #[test]
+    fn test_export_sequence_schema_enum_and_wav_xml_mov_alpha_execution() {
+        let tools = VivaMcpDispatcher::list_tools();
+        let export_spec = tools
+            .iter()
+            .find(|t| t.name == "export_sequence")
+            .expect("export_sequence tool must exist");
+        let enum_vals: Vec<&str> = export_spec.input_schema["properties"]["format"]["enum"]
+            .as_array()
+            .expect("export_sequence format enum array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let expected_formats = [
+            "mp4",
+            "mov",
+            "mov-alpha",
+            "prores4444",
+            "wav",
+            "png",
+            "srt",
+            "vtt",
+            "fcpxml",
+            "otio",
+            "xml",
+            "xmeml",
+            "jianying",
+        ];
+        for fmt in expected_formats {
+            assert!(
+                enum_vals.contains(&fmt),
+                "export_sequence schema format enum missing '{fmt}': {enum_vals:?}"
+            );
+            assert!(
+                ExportFormat::parse(fmt).is_some(),
+                "ExportFormat::parse must accept '{fmt}'"
+            );
+        }
+        assert_eq!(enum_vals.len(), expected_formats.len());
+
+        let root = unique_mcp_dir("export-formats");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // Keep the test sequence compact (320x180, 15fps, 0.5s) so mov-alpha encodes quickly.
+        let mut doc = mcp.workspace.load_active_timeline().unwrap();
+        doc.width = 320;
+        doc.height = 180;
+        doc.fps = 15;
+        doc.duration = 0.5;
+        for track in &mut doc.tracks {
+            track.clips.retain(|c| c.start < 0.5);
+            for clip in &mut track.clips {
+                if clip.end() > 0.5 {
+                    clip.duration = (0.5 - clip.start).max(0.1);
+                }
+            }
+        }
+        doc.transitions.clear();
+        mcp.workspace
+            .write_active_timeline(&doc, "Compact export test timeline")
+            .unwrap();
+
+        // 1. WAV export via MCP
+        let wav_res = mcp
+            .call_tool(
+                "export_sequence",
+                &json!({ "format": "wav", "destination": "outputs/mix.wav" }),
+            )
+            .expect("MCP export_sequence wav failed");
+        let wav_path = PathBuf::from(wav_res["output_path"].as_str().unwrap());
+        assert!(wav_path.is_file());
+        let wav_bytes = fs::read(&wav_path).unwrap();
+        assert!(wav_bytes.len() > 44);
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+
+        // 2. Premiere XML (`xml`) export via MCP
+        let xml_res = mcp
+            .call_tool(
+                "export_sequence",
+                &json!({ "format": "xml", "destination": "outputs/premiere.xml" }),
+            )
+            .expect("MCP export_sequence xml failed");
+        let xml_path = PathBuf::from(xml_res["output_path"].as_str().unwrap());
+        assert!(xml_path.is_file());
+        let xml_text = fs::read_to_string(&xml_path).unwrap();
+        assert!(
+            xml_text.contains("<xmeml"),
+            "Expected Premiere xmeml payload, got: {}",
+            &xml_text[..xml_text.len().min(200)]
+        );
+
+        // 3. Transparent ProRes 4444 (`mov-alpha`) export via MCP
+        let alpha_res = mcp
+            .call_tool(
+                "export_sequence",
+                &json!({ "format": "mov-alpha", "destination": "outputs/alpha-overlay.mov" }),
+            )
+            .expect("MCP export_sequence mov-alpha failed");
+        let alpha_path = PathBuf::from(alpha_res["output_path"].as_str().unwrap());
+        assert!(alpha_path.is_file());
+        let probed = probe_media_file(&alpha_path).expect("probe mov-alpha output");
+        assert!(probed.has_video);
+        assert_eq!(probed.width, 320);
+        assert_eq!(probed.height, 180);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_lint_and_validate_catches_component_manifest_fc2008_fc2009_and_fc2016() {
+        let root = unique_mcp_dir("manifest-lint");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // Write an invalid component manifest under source/components/bad-widget/manifest.json:
+        // - empty "id" triggers FC2008
+        // - unsupported variable type "invalid-type" + missing required "title" triggers FC2009
+        let comp_dir = root.join("source/components/bad-widget");
+        fs::create_dir_all(&comp_dir).unwrap();
+        fs::write(
+            comp_dir.join("index.html"),
+            "<!DOCTYPE html><div>bad widget</div>",
+        )
+        .unwrap();
+        fs::write(
+            comp_dir.join("manifest.json"),
+            r#"{
+                "id": "",
+                "name": "Bad Widget",
+                "version": 1,
+                "backend": "web",
+                "entry": "index.html",
+                "variables": {
+                    "title": { "type": "string", "required": true },
+                    "broken_var": { "type": "matrix4x4" }
+                },
+                "resources": {
+                    "complete": true,
+                    "items": [
+                        { "id": "entry-html", "path": "index.html", "type": "html" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut doc = mcp.workspace.load_active_timeline().unwrap();
+        doc.tracks[0].clips.push(Clip {
+            id: "comp-bad-widget".to_string(),
+            label: Some("Bad Widget Instance".to_string()),
+            start: doc.duration + 0.5,
+            duration: 2.0,
+            playback_rate: None,
+            volume: None,
+            fade_in: None,
+            fade_out: None,
+            disabled: false,
+            link_group: None,
+            anchor_start: None,
+            anchor_end: None,
+            speed_curve: None,
+            volume_envelope: None,
+            effects: vec![],
+            style: None,
+            kind: ClipKind::Component {
+                composition_src: "components/bad-widget/index.html".to_string(),
+                backend: ComponentBackend::Web,
+                playback_start: 0.0,
+                variables: BTreeMap::new(),
+            },
+        });
+        doc.recompute_duration();
+
+        // 1. write_timeline_html must reject HTML referencing the invalid component manifest
+        let bad_html = doc.to_html();
+        let write_err = mcp
+            .call_tool("write_timeline_html", &json!({ "html": bad_html }))
+            .expect_err("write_timeline_html must fail on FC2008/FC2009 manifest errors");
+        let write_err_msg = write_err.to_string();
+        assert!(
+            write_err_msg.contains("FC2008") && write_err_msg.contains("FC2009"),
+            "Expected FC2008 & FC2009 in write_timeline_html error, got: {write_err_msg}"
+        );
+
+        // 2. Write directly to disk to simulate external edit, then verify lint_and_validate catches FC2008 + FC2009
+        fs::write(mcp.workspace.active_timeline_path(), doc.to_html()).unwrap();
+        let lint = mcp
+            .call_tool("lint_and_validate", &json!({}))
+            .expect("lint_and_validate call");
+        assert_eq!(lint["valid"], false);
+        assert!(lint["error_count"].as_u64().unwrap() >= 2);
+        let codes: HashSet<&str> = lint["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert!(codes.contains("FC2008"), "Expected FC2008 in {lint}");
+        assert!(codes.contains("FC2009"), "Expected FC2009 in {lint}");
+
+        // 3. set_clip_overrides must also enforce workspace manifest validation
+        let ov_err = mcp
+            .call_tool(
+                "set_clip_overrides",
+                &json!({ "clip_id": "shot-a", "opacity": 0.8 }),
+            )
+            .expect_err("set_clip_overrides must reject timeline with workspace manifest errors");
+        assert!(
+            ov_err.to_string().contains("FC2008"),
+            "Expected FC2008 in set_clip_overrides error, got: {ov_err}"
+        );
+
+        // 4. Verify FC2016 check against source/flova.html in write_timeline_html
+        let mut fc2016_doc = TimelineDocument::default_demo("FC2016 Check");
+        fc2016_doc.tracks[0].clips.push(Clip {
+            id: "bad-seq-ref".to_string(),
+            label: None,
+            start: fc2016_doc.duration + 0.5,
+            duration: 2.0,
+            playback_rate: None,
+            volume: None,
+            fade_in: None,
+            fade_out: None,
+            disabled: false,
+            link_group: None,
+            anchor_start: None,
+            anchor_end: None,
+            speed_curve: None,
+            volume_envelope: None,
+            effects: vec![],
+            style: None,
+            kind: ClipKind::Component {
+                composition_src: "timelines/landscape-main.html".to_string(),
+                backend: ComponentBackend::Timeline,
+                playback_start: 0.0,
+                variables: BTreeMap::new(),
+            },
+        });
+        fc2016_doc.recompute_duration();
+        let fc2016_err = mcp
+            .call_tool(
+                "write_timeline_html",
+                &json!({ "html": fc2016_doc.to_html() }),
+            )
+            .expect_err("write_timeline_html must reject FC2016 timeline-as-component ref");
+        assert!(
+            fc2016_err.to_string().contains("FC2016"),
+            "Expected FC2016 error, got: {fc2016_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -1,4 +1,4 @@
-//! 8 REA-verified Flova-parity workflow MCP tools bringing Viva MCP from 26 -> **34** unique tools,
+//! 9 REA-verified Flova-parity workflow MCP tools bringing Viva MCP from 26 -> **35** unique tools,
 //! plus atomic persistence for `.viva/project-info.json` and `.viva/speech-plans/<plan_id>.json`.
 
 use crate::editorial_tools::{
@@ -6,6 +6,7 @@ use crate::editorial_tools::{
     round3, save_media_map, short_hash_hex, slugify, unix_timestamp_now,
 };
 use crate::mcp_server::{McpToolSpec, VivaMcpDispatcher};
+use crate::session_pool::{resolve_sandboxed_read_path, resolve_sandboxed_write_path};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use viva_apple_sys::{
     decode_video_frame_rgba, extract_audio_to_wav, speech_transcribe_audio_file,
-    vision_foreground_subject_mask_png,
+    trim_media_lossless_avfoundation, vision_foreground_subject_mask_png,
 };
 use viva_coreai::{
     AnalyzedSpan, CoreAiCapability, CoreAiExecutionOutput, CoreAiExecutionRequest, CoreAiRuntime,
@@ -153,7 +154,7 @@ pub fn save_speech_plan(project_root: &Path, plan: &SpeechCutPlan) -> Result<Pat
     Ok(path)
 }
 
-/// Returns the 8 new Flova-parity workflow MCP tool specifications.
+/// Returns the 9 Flova-parity workflow MCP tool specifications.
 pub fn workflow_tool_specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
@@ -349,10 +350,27 @@ pub fn workflow_tool_specs() -> Vec<McpToolSpec> {
                 "additionalProperties": false
             }),
         },
+        McpToolSpec {
+            name: "git_pack",
+            description: "Export or import an immutable Git PACK v2 binary snapshot (.pack) of the workspace source/ tree with FIPS 180-4 SHA-1 checksum verification, strictly sandboxed to the project workspace.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["export", "import"]
+                    },
+                    "path": { "type": "string" },
+                    "message": { "type": "string" }
+                },
+                "required": ["action", "path"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
-/// Dispatches any of the 8 Flova-parity workflow MCP tools.
+/// Dispatches any of the 9 Flova-parity workflow MCP tools.
 pub fn dispatch_workflow_tool(
     dispatcher: &mut VivaMcpDispatcher,
     name: &str,
@@ -367,6 +385,7 @@ pub fn dispatch_workflow_tool(
         "manage_sequences" => Some(tool_manage_sequences(dispatcher, args)),
         "write_project_information" => Some(tool_write_project_information(dispatcher, args)),
         "set_clip_overrides" => Some(tool_set_clip_overrides(dispatcher, args)),
+        "git_pack" => Some(tool_git_pack(dispatcher, args)),
         _ => None,
     }
 }
@@ -1273,37 +1292,69 @@ fn tool_process_media(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Resul
                     "Invalid trim_copy bounds [{start_sec}, {end_sec}]: end_sec must be > start_sec >= 0"
                 );
             }
-            let out_mp4 = out_dir.join(format!("{base_stem}-trim.mp4"));
-            let output = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-ss",
-                    &format!("{start_sec:.3}"),
-                    "-to",
-                    &format!("{end_sec:.3}"),
-                    "-i",
-                ])
-                .arg(&disk_path)
-                .args(["-c", "copy"])
-                .arg(&out_mp4)
-                .output()
-                .context("Failed to execute ffmpeg for trim_copy")?;
-            if !output.status.success() {
-                bail!(
-                    "ffmpeg trim_copy failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
+            let in_ext = disk_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mp4")
+                .to_ascii_lowercase();
+            let (out_ext, media_kind) = match in_ext.as_str() {
+                "mov" => ("mov", MediaKind::Video),
+                "m4v" => ("m4v", MediaKind::Video),
+                "m4a" => ("m4a", MediaKind::Audio),
+                "wav" => ("wav", MediaKind::Audio),
+                _ => ("mp4", MediaKind::Video),
+            };
+            let out_path = out_dir.join(format!("{base_stem}-trim.{out_ext}"));
+            let is_non_apple_container = matches!(
+                in_ext.as_str(),
+                "webm" | "mkv" | "avi" | "ts" | "mts" | "m2ts" | "ogg" | "opus" | "flac"
+            );
+
+            let backend = match trim_media_lossless_avfoundation(
+                &disk_path, &out_path, start_sec, end_sec,
+            ) {
+                Ok(()) => "avfoundation_lossless_passthrough",
+                Err(av_err) if is_non_apple_container => {
+                    let output = Command::new("ffmpeg")
+                        .args([
+                            "-y",
+                            "-ss",
+                            &format!("{start_sec:.3}"),
+                            "-to",
+                            &format!("{end_sec:.3}"),
+                            "-i",
+                        ])
+                        .arg(&disk_path)
+                        .args(["-c", "copy"])
+                        .arg(&out_path)
+                        .output()
+                        .with_context(|| {
+                            format!(
+                                "AVFoundation lossless trim rejected '.{in_ext}' ({av_err}) and ffmpeg fallback is unavailable"
+                            )
+                        })?;
+                    if !output.status.success() {
+                        bail!(
+                            "AVFoundation lossless trim failed ({av_err}) and ffmpeg trim_copy fallback failed: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        );
+                    }
+                    "ffmpeg_stream_copy_fallback"
+                }
+                Err(av_err) => {
+                    return Err(av_err).context("Native AVFoundation lossless trim_copy failed");
+                }
+            };
             extra_meta = json!({
-                "backend": "ffmpeg_stream_copy",
+                "backend": backend,
                 "start_sec": round3(start_sec),
                 "end_sec": round3(end_sec)
             });
             outputs.push(register_processed_asset(
                 dispatcher,
                 &format!("{base_stem}-trim"),
-                &out_mp4,
-                MediaKind::Video,
+                &out_path,
+                media_kind,
             )?);
         }
         other => bail!(
@@ -1408,45 +1459,48 @@ fn tool_capture_frames(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Resu
 
     let active_doc = dispatcher.workspace.load_active_timeline()?;
 
-    let (target_asset_id, render_doc) =
-        if let Some(aid) = args.get("asset_id").and_then(Value::as_str) {
-            let asset = dispatcher
-                .media_map
-                .assets
-                .get(aid)
-                .ok_or_else(|| anyhow::anyhow!("Asset '{aid}' not found in MediaMap"))?
-                .clone();
-            let disk_path =
-                resolve_media_ref_to_disk_path(&dispatcher.workspace.root, &asset.media_path);
-            let doc = if disk_path.exists() {
-                build_single_asset_preview_doc(&asset)
-            } else {
-                active_doc
-            };
-            (aid.to_string(), doc)
+    let (target_asset_id, render_doc) = if let Some(aid) =
+        args.get("asset_id").and_then(Value::as_str)
+    {
+        let asset = dispatcher
+            .media_map
+            .assets
+            .get(aid)
+            .ok_or_else(|| anyhow::anyhow!("Asset '{aid}' not found in MediaMap"))?
+            .clone();
+        let disk_path =
+            resolve_media_ref_to_disk_path(&dispatcher.workspace.root, &asset.media_path);
+        let doc = if disk_path.exists() {
+            build_single_asset_preview_doc(&asset)
         } else {
-            let synthetic_id = if let Some(first_id) = dispatcher.media_map.assets.keys().next() {
-                first_id.clone()
-            } else {
-                let id = "timeline-active".to_string();
-                dispatcher.media_map.assets.insert(
-                    id.clone(),
-                    MediaAssetEntry {
-                        asset_id: id.clone(),
-                        display_name: active_doc.title.clone(),
-                        media_path: "@project/source/timelines/landscape-main.html".to_string(),
-                        duration_sec: active_doc.duration,
-                        width: Some(active_doc.width),
-                        height: Some(active_doc.height),
-                        words: vec![],
-                        analyzed_spans: vec![],
-                        issued_receipts: HashSet::new(),
-                    },
-                );
-                id
-            };
-            (synthetic_id, active_doc)
+            active_doc
         };
+        (aid.to_string(), doc)
+    } else {
+        let synthetic_id = if let Some(first_id) = dispatcher.media_map.assets.keys().next() {
+            first_id.clone()
+        } else {
+            let id = "timeline-active".to_string();
+            let active_rel =
+                crate::acp_host::resolve_active_timeline_relative_path(&dispatcher.workspace.root);
+            dispatcher.media_map.assets.insert(
+                id.clone(),
+                MediaAssetEntry {
+                    asset_id: id.clone(),
+                    display_name: active_doc.title.clone(),
+                    media_path: format!("@project/{active_rel}"),
+                    duration_sec: active_doc.duration,
+                    width: Some(active_doc.width),
+                    height: Some(active_doc.height),
+                    words: vec![],
+                    analyzed_spans: vec![],
+                    issued_receipts: HashSet::new(),
+                },
+            );
+            id
+        };
+        (synthetic_id, active_doc)
+    };
 
     let width = args
         .get("width")
@@ -2136,7 +2190,7 @@ fn tool_set_clip_overrides(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         bail!("Clip '{clip_id}' not found in active timeline");
     }
 
-    let diags = doc.validate(|id| fx_cat.contains(id));
+    let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
     let errors: Vec<_> = diags
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -2168,6 +2222,62 @@ fn tool_set_clip_overrides(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         "revision_id": rev.revision_id,
         "bundle_hash": rev.bundle_hash
     }))
+}
+
+fn tool_git_pack(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("Missing required 'action'"))?
+        .trim()
+        .to_ascii_lowercase();
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing required non-empty 'path'"))?;
+
+    match action.as_str() {
+        "export" => {
+            let out_path = resolve_sandboxed_write_path(&dispatcher.workspace.root, raw_path)?;
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Viva workspace Git PACK export");
+            let summary = dispatcher
+                .workspace
+                .export_git_pack_file(&out_path, message)?;
+            Ok(json!({
+                "ok": true,
+                "action": "export",
+                "path": out_path,
+                "message": message,
+                "pack_checksum_sha1": summary.pack_checksum_sha1,
+                "object_count": summary.object_count,
+                "file_count": summary.file_count,
+                "pack_bytes": summary.pack_bytes
+            }))
+        }
+        "import" => {
+            let in_path = resolve_sandboxed_read_path(&dispatcher.workspace.root, raw_path)?;
+            let report = dispatcher.workspace.import_git_pack_file(&in_path)?;
+            Ok(json!({
+                "ok": true,
+                "action": "import",
+                "path": in_path,
+                "pack_checksum_sha1": report.pack_checksum_sha1,
+                "message": report.message,
+                "restored_count": report.restored_files.len(),
+                "restored_files": report.restored_files,
+                "object_count": report.object_count,
+                "active_timeline": dispatcher.workspace.active_timeline_path()
+            }))
+        }
+        other => bail!("Unsupported git_pack action '{other}' (expected export|import)"),
+    }
 }
 
 pub(crate) fn join_word_texts(words: &[WordTimestamp]) -> String {
@@ -3144,6 +3254,214 @@ mod tests {
             .expect("clear clip overrides");
         assert_eq!(ov_clear["cleared"], true);
         assert!(ov_clear["overrides"].is_null());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_git_pack_mcp_export_import_roundtrip_and_sandbox() {
+        let root = unique_workflow_dir("git-pack-mcp");
+        let outside_dir = unique_workflow_dir("git-pack-outside");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // 1. Mutate active timeline to a distinctive V1 state
+        let mut doc_v1 = mcp.workspace.load_active_timeline().unwrap();
+        doc_v1.title = "GitPack Checkpoint Alpha".to_string();
+        mcp.call_tool(
+            "write_timeline_html",
+            &json!({ "html": doc_v1.to_html(), "commit_message": "Alpha state" }),
+        )
+        .expect("write v1 timeline");
+
+        // 2. Export workspace source/ to a sandboxed .pack file
+        let exported = mcp
+            .call_tool(
+                "git_pack",
+                &json!({
+                    "action": "export",
+                    "path": "outputs/packs/alpha.pack",
+                    "message": "Checkpoint Alpha v1"
+                }),
+            )
+            .expect("git_pack export failed");
+        assert_eq!(exported["ok"], true);
+        assert_eq!(exported["action"], "export");
+        assert_eq!(exported["pack_checksum_sha1"].as_str().unwrap().len(), 40);
+        assert!(exported["file_count"].as_u64().unwrap() >= 2);
+        assert!(exported["pack_bytes"].as_u64().unwrap() > 32);
+        let pack_path = root.join("outputs/packs/alpha.pack");
+        assert!(pack_path.is_file());
+
+        // 3. Overwrite timeline with a different V2 state
+        let mut doc_v2 = mcp.workspace.load_active_timeline().unwrap();
+        doc_v2.title = "Mutated Beta State".to_string();
+        mcp.call_tool(
+            "write_timeline_html",
+            &json!({ "html": doc_v2.to_html(), "commit_message": "Beta state" }),
+        )
+        .expect("write v2 timeline");
+        let beta_html = mcp.call_tool("read_timeline_html", &json!({})).unwrap();
+        assert!(
+            beta_html["html"]
+                .as_str()
+                .unwrap()
+                .contains("Mutated Beta State")
+        );
+
+        // 4. Import the .pack back and confirm Alpha state is fully restored
+        let imported = mcp
+            .call_tool(
+                "git_pack",
+                &json!({
+                    "action": "import",
+                    "path": "outputs/packs/alpha.pack"
+                }),
+            )
+            .expect("git_pack import failed");
+        assert_eq!(imported["ok"], true);
+        assert_eq!(imported["action"], "import");
+        assert_eq!(imported["message"], "Checkpoint Alpha v1");
+        assert_eq!(
+            imported["pack_checksum_sha1"],
+            exported["pack_checksum_sha1"]
+        );
+        assert!(imported["restored_count"].as_u64().unwrap() >= 2);
+
+        let restored_html = mcp.call_tool("read_timeline_html", &json!({})).unwrap();
+        assert!(
+            restored_html["html"]
+                .as_str()
+                .unwrap()
+                .contains("GitPack Checkpoint Alpha"),
+            "Expected restored timeline to contain Alpha title"
+        );
+
+        // 5. Sandbox enforcement: reject traversal, external absolute paths, and symlink escapes
+        let outside_pack = outside_dir.join("escape.pack");
+        fs::copy(&pack_path, &outside_pack).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_pack, root.join("escape_link.pack")).unwrap();
+
+        assert!(
+            mcp.call_tool(
+                "git_pack",
+                &json!({ "action": "export", "path": "../../escape.pack" })
+            )
+            .is_err()
+        );
+        assert!(
+            mcp.call_tool(
+                "git_pack",
+                &json!({ "action": "export", "path": outside_pack.to_string_lossy() })
+            )
+            .is_err()
+        );
+        assert!(
+            mcp.call_tool(
+                "git_pack",
+                &json!({ "action": "import", "path": "../../escape.pack" })
+            )
+            .is_err()
+        );
+        assert!(
+            mcp.call_tool(
+                "git_pack",
+                &json!({ "action": "import", "path": "/etc/hosts" })
+            )
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                mcp.call_tool(
+                    "git_pack",
+                    &json!({ "action": "export", "path": "escape_link.pack" })
+                )
+                .is_err()
+            );
+            assert!(
+                mcp.call_tool(
+                    "git_pack",
+                    &json!({ "action": "import", "path": "escape_link.pack" })
+                )
+                .is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn test_process_media_trim_copy_native_avfoundation_without_ffmpeg() {
+        let root = unique_workflow_dir("native-trim-copy");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // 1. Encode a real 1.5s MP4 natively via VideoToolbox / AVAssetWriter
+        let mut src_doc = mcp.workspace.load_active_timeline().unwrap();
+        src_doc.width = 320;
+        src_doc.height = 180;
+        src_doc.fps = 15;
+        src_doc.duration = 1.5;
+        let src_mp4 = root.join("media/trim-source.mp4");
+        fs::create_dir_all(src_mp4.parent().unwrap()).unwrap();
+        export_sequence(
+            &mcp.compositor,
+            &src_doc,
+            ExportFormat::Mp4,
+            &src_mp4,
+            Some(&root),
+        )
+        .expect("export source mp4");
+
+        let imp = mcp
+            .call_tool(
+                "import_local_media",
+                &json!({ "path": "media/trim-source.mp4", "asset_id": "trim-source" }),
+            )
+            .expect("import source mp4");
+        let src_dur = imp["duration_sec"].as_f64().unwrap();
+        assert!(src_dur >= 1.2, "Expected >=1.2s source mp4, got {src_dur}");
+
+        // 2. Run process_media(operation: "trim_copy") -> must succeed natively via AVFoundation
+        let res = mcp
+            .call_tool(
+                "process_media",
+                &json!({
+                    "operation": "trim_copy",
+                    "asset_id": "trim-source",
+                    "start_sec": 0.25,
+                    "end_sec": 1.0,
+                    "output_name": "native-cut"
+                }),
+            )
+            .expect("process_media trim_copy via AVFoundation failed");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["operation"], "trim_copy");
+        assert_eq!(
+            res["metadata"]["backend"],
+            "avfoundation_lossless_passthrough"
+        );
+        let out_entry = &res["outputs"][0];
+        assert_eq!(out_entry["media_kind"], "video");
+        let out_path = PathBuf::from(out_entry["path"].as_str().unwrap());
+        assert!(out_path.is_file());
+
+        let probed = viva_apple_sys::probe_media_file(&out_path).expect("probe trimmed mp4");
+        assert!(probed.has_video);
+        assert_eq!(probed.width, 320);
+        assert_eq!(probed.height, 180);
+        assert!(
+            probed.duration_sec >= 0.35 && probed.duration_sec <= 1.25,
+            "Expected trimmed duration ~0.75s (within keyframe bounds), got {}",
+            probed.duration_sec
+        );
+        assert!(
+            probed.duration_sec < src_dur,
+            "Trimmed clip ({:.3}s) should be shorter than source ({:.3}s)",
+            probed.duration_sec,
+            src_dur
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

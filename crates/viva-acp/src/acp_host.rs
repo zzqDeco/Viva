@@ -263,13 +263,8 @@ impl AcpStudioClient {
             session_id: session_id.clone(),
         });
 
-        // 3. session/prompt with Viva Timeline-as-HTML context preamble
-        let contextual_prompt = format!(
-            "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {}/source/timelines/landscape-main.html\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.\n\nUser Request: {}",
-            project_root.display(),
-            project_root.display(),
-            user_prompt
-        );
+        // 3. session/prompt with dynamic Viva Timeline-as-HTML context preamble
+        let contextual_prompt = format_viva_context_preamble(project_root, user_prompt);
 
         let mut collected_text = String::new();
         send_json(
@@ -309,6 +304,33 @@ impl AcpStudioClient {
             stop_reason,
         })
     }
+}
+
+/// Resolves the active timeline's relative path (e.g. `source/timelines/<active>.html`)
+/// dynamically from `source/flova.html` without mutating the project directory.
+pub(crate) fn resolve_active_timeline_relative_path(project_root: &Path) -> String {
+    let ws = viva_timeline::ProjectWorkspace {
+        root: project_root.to_path_buf(),
+    };
+    let active_abs = ws.active_timeline_path();
+    active_abs
+        .strip_prefix(project_root)
+        .unwrap_or(&active_abs)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Builds the ACP prompt context preamble pointing at the workspace's live active sequence HTML.
+pub(crate) fn format_viva_context_preamble(project_root: &Path, user_prompt: &str) -> String {
+    let rel_active = resolve_active_timeline_relative_path(project_root);
+    let abs_active = project_root.join(&rel_active);
+    format!(
+        "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {} ({})\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.\n\nUser Request: {}",
+        project_root.display(),
+        abs_active.display(),
+        rel_active,
+        user_prompt
+    )
 }
 
 async fn send_json(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<()> {
@@ -484,7 +506,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("viva-mcp-test-proj");
         let _ = std::fs::remove_dir_all(&tmp);
         let mut mcp = VivaMcpDispatcher::open(&tmp).expect("open Viva MCP dispatcher");
-        assert_eq!(VivaMcpDispatcher::list_tools().len(), 34);
+        assert_eq!(VivaMcpDispatcher::list_tools().len(), 35);
 
         let ctx = mcp.call_tool("get_project_context", &json!({})).unwrap();
         assert_eq!(ctx["catalog_counts"]["builtin_effects"], 328);
@@ -640,6 +662,117 @@ while True:
         assert_eq!(parsed["sym_code"], -32003);
         assert_eq!(parsed["ext_content"], "acp-host-external-ok");
         assert_eq!(parsed["perm_option"], "reject_once");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_acp_host_prompt_preamble_dynamically_tracks_active_sequence() {
+        let base =
+            std::env::temp_dir().join(format!("viva-acp-host-dynamic-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("project");
+        let script_dir = base.join("script");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&script_dir).unwrap();
+
+        let mut mcp = VivaMcpDispatcher::open(&workspace).expect("open workspace");
+        assert!(
+            format_viva_context_preamble(&workspace, "Hello")
+                .contains("source/timelines/landscape-main.html")
+        );
+
+        mcp.call_tool(
+            "manage_sequences",
+            &json!({
+                "action": "create",
+                "id": "vertical-cut",
+                "name": "Vertical Cut 9x16",
+                "width": 1080,
+                "height": 1920,
+                "fps": 30,
+                "set_default": false
+            }),
+        )
+        .expect("create vertical sequence");
+        mcp.call_tool(
+            "manage_sequences",
+            &json!({ "action": "set_default", "id": "vertical-cut" }),
+        )
+        .expect("switch default sequence");
+
+        let rel = resolve_active_timeline_relative_path(&workspace);
+        assert!(
+            rel.contains("vertical-cut") && rel.starts_with("source/timelines/"),
+            "Expected active relative timeline path under source/timelines/ for vertical-cut, got: {rel}"
+        );
+        assert!(
+            !rel.contains("landscape-main.html"),
+            "Default sequence should no longer be landscape-main.html: {rel}"
+        );
+
+        // Verify live ACP stdio `session/prompt` payload carries the switched sequence path
+        let script_path = script_dir.join("echo_prompt_agent.py");
+        let script = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "echo-host", "version": "1.0"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "sess-dyn-01"}})
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-dyn-01",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": prompt_text}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let agent = AcpAgentDescriptor {
+            id: "mock-echo-host".to_string(),
+            display_name: "Mock Echo Host".to_string(),
+            binary_path: PathBuf::from("/usr/bin/env"),
+            acp_args: vec![
+                "python3".to_string(),
+                "-u".to_string(),
+                script_path.to_string_lossy().to_string(),
+            ],
+        };
+        let client = AcpStudioClient::new(agent, None);
+        let res = client
+            .run_editing_prompt(&workspace, "Trim intro by 0.5s", |_| {})
+            .await
+            .expect("run_editing_prompt");
+        assert!(
+            res.reply_text.contains(&rel),
+            "Expected dynamic active timeline '{rel}' in ACP host preamble, got: {}",
+            res.reply_text
+        );
+        assert!(
+            !res.reply_text.contains("landscape-main.html"),
+            "Stale hardcoded landscape-main.html must not appear after set_default: {}",
+            res.reply_text
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
