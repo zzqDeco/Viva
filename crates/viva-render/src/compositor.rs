@@ -6,6 +6,7 @@
 //!   HTML/CSS/Canvas components via `viva_apple_sys::webkit_render_html_component_rgba_with_base_dir`
 //!   with a content-hashed 128-entry LRU cache at 1 ms temporal precision.
 
+use crate::audio_mixer::{MIX_SAMPLE_RATE, mix_timeline_audio};
 use crate::captions::{
     blend_straight_pixel, is_caption_clip, is_caption_track, parse_css_color,
     render_adr095_caption_with_duration,
@@ -18,13 +19,15 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 use viva_apple_sys::{
     coretext_render_caption_ex_rgba, webkit_render_html_component_rgba_with_base_dir,
 };
 use viva_effects::{
-    RgbaFrame, apply_effect_chain, apply_effect_chain_with_temporal, apply_transition,
+    EffectChainContext, RgbaFrame, apply_effect_chain_with_context, apply_transition,
     is_temporal_effect,
 };
 use viva_timeline::{Clip, ClipKind, ComponentBackend, TimelineDocument};
@@ -34,6 +37,18 @@ const WEBKIT_LRU_CAPACITY: usize = 128;
 
 /// Bounded LRU capacity for decoded local still images.
 const IMAGE_LRU_CAPACITY: usize = 64;
+
+/// Maximum recursive nesting depth for `ComponentBackend::Timeline` sub-compositions.
+const MAX_SUBTIMELINE_DEPTH: usize = 4;
+
+/// Bounded LRU capacity for parsed `ComponentBackend::Timeline` sub-documents.
+const SUBTIMELINE_CACHE_CAPACITY: usize = 64;
+
+/// Bounded LRU capacity for cached 48 kHz stereo mixed timeline audio buffers.
+const AUDIO_MIX_CACHE_CAPACITY: usize = 8;
+
+/// Real 48 kHz stereo PCM window length supplied to `audio-spectrum` / `audio-waveform`.
+const AUDIO_PCM_WINDOW_FRAMES: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct CompositorOptions {
@@ -63,18 +78,32 @@ struct WebKitCacheKey {
     time_ms: i64,
 }
 
-struct LruFrameEntry {
-    frame: RgbaFrame,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SubtimelineCacheKey {
+    canonical_path: PathBuf,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AudioMixCacheKey {
+    bundle_hash: String,
+    track_count: usize,
+    project_root: Option<PathBuf>,
+}
+
+struct LruEntry<V> {
+    value: V,
     last_used: u64,
 }
 
-struct BoundedFrameLru<K> {
+struct BoundedLru<K, V> {
     capacity: usize,
     clock: u64,
-    entries: HashMap<K, LruFrameEntry>,
+    entries: HashMap<K, LruEntry<V>>,
 }
 
-impl<K: Eq + std::hash::Hash + Clone> BoundedFrameLru<K> {
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
     fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
@@ -84,16 +113,16 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedFrameLru<K> {
         }
     }
 
-    fn get(&mut self, key: &K) -> Option<RgbaFrame> {
+    fn get(&mut self, key: &K) -> Option<V> {
         if let Some(entry) = self.entries.get_mut(key) {
             self.clock = self.clock.wrapping_add(1);
             entry.last_used = self.clock;
-            return Some(entry.frame.clone());
+            return Some(entry.value.clone());
         }
         None
     }
 
-    fn insert(&mut self, key: K, frame: RgbaFrame) {
+    fn insert(&mut self, key: K, value: V) {
         if !self.entries.contains_key(&key)
             && self.entries.len() >= self.capacity
             && let Some(evict_key) = self
@@ -107,8 +136,8 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedFrameLru<K> {
         self.clock = self.clock.wrapping_add(1);
         self.entries.insert(
             key,
-            LruFrameEntry {
-                frame,
+            LruEntry {
+                value,
                 last_used: self.clock,
             },
         );
@@ -120,8 +149,10 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedFrameLru<K> {
 }
 
 pub struct RouteCCompositor {
-    webkit_cache: Mutex<BoundedFrameLru<WebKitCacheKey>>,
-    image_cache: Mutex<BoundedFrameLru<String>>,
+    webkit_cache: Mutex<BoundedLru<WebKitCacheKey, RgbaFrame>>,
+    image_cache: Mutex<BoundedLru<String, RgbaFrame>>,
+    subtimeline_cache: Mutex<BoundedLru<SubtimelineCacheKey, Arc<TimelineDocument>>>,
+    audio_mix_cache: Mutex<BoundedLru<AudioMixCacheKey, Arc<Vec<[f32; 2]>>>>,
     video_decoder: VideoFrameDecoder,
 }
 
@@ -134,8 +165,10 @@ impl Default for RouteCCompositor {
 impl RouteCCompositor {
     pub fn new() -> Self {
         Self {
-            webkit_cache: Mutex::new(BoundedFrameLru::new(WEBKIT_LRU_CAPACITY)),
-            image_cache: Mutex::new(BoundedFrameLru::new(IMAGE_LRU_CAPACITY)),
+            webkit_cache: Mutex::new(BoundedLru::new(WEBKIT_LRU_CAPACITY)),
+            image_cache: Mutex::new(BoundedLru::new(IMAGE_LRU_CAPACITY)),
+            subtimeline_cache: Mutex::new(BoundedLru::new(SUBTIMELINE_CACHE_CAPACITY)),
+            audio_mix_cache: Mutex::new(BoundedLru::new(AUDIO_MIX_CACHE_CAPACITY)),
             video_decoder: VideoFrameDecoder::new(),
         }
     }
@@ -145,10 +178,12 @@ impl RouteCCompositor {
         self.video_decoder.stats()
     }
 
-    /// Clears internal video, image, and WebKit offscreen frame caches.
+    /// Clears internal video, image, sub-timeline, audio mix, and WebKit offscreen frame caches.
     pub fn clear_caches(&self) {
         self.webkit_cache.lock().clear();
         self.image_cache.lock().clear();
+        self.subtimeline_cache.lock().clear();
+        self.audio_mix_cache.lock().clear();
         self.video_decoder.clear_cache();
     }
 
@@ -171,6 +206,29 @@ impl RouteCCompositor {
         opts: &CompositorOptions,
         burn_subtitles: bool,
         transparent_bg: bool,
+    ) -> RgbaFrame {
+        let visited = HashSet::new();
+        self.render_frame_inner(
+            doc,
+            time_sec,
+            opts,
+            burn_subtitles,
+            transparent_bg,
+            0,
+            &visited,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame_inner(
+        &self,
+        doc: &TimelineDocument,
+        time_sec: f64,
+        opts: &CompositorOptions,
+        burn_subtitles: bool,
+        transparent_bg: bool,
+        subcomp_depth: usize,
+        visited_subcomps: &HashSet<PathBuf>,
     ) -> RgbaFrame {
         let w = opts.width.max(64);
         let h = opts.height.max(36);
@@ -212,22 +270,28 @@ impl RouteCCompositor {
                     continue;
                 }
                 let mut fa = self.render_clip_with_effects(
+                    doc,
                     from_clip,
                     time_sec,
                     w,
                     h,
                     opts,
                     on_caption_track,
-                    doc.height,
+                    burn_subtitles,
+                    subcomp_depth,
+                    visited_subcomps,
                 );
                 let mut fb = self.render_clip_with_effects(
+                    doc,
                     to_clip,
                     time_sec,
                     w,
                     h,
                     opts,
                     on_caption_track,
-                    doc.height,
+                    burn_subtitles,
+                    subcomp_depth,
+                    visited_subcomps,
                 );
                 let prog = ((time_sec - tr.start) / tr.duration.max(1e-4)).clamp(0.0, 1.0);
                 apply_canvas_overrides_to_layer(from_clip, &mut fa, doc.width, doc.height);
@@ -248,13 +312,16 @@ impl RouteCCompositor {
                     continue;
                 }
                 let mut layer = self.render_clip_with_effects(
+                    doc,
                     clip,
                     time_sec,
                     w,
                     h,
                     opts,
                     on_caption_track,
-                    doc.height,
+                    burn_subtitles,
+                    subcomp_depth,
+                    visited_subcomps,
                 );
                 apply_canvas_overrides_to_layer(clip, &mut layer, doc.width, doc.height);
                 alpha_over(&mut canvas, &layer);
@@ -270,64 +337,119 @@ impl RouteCCompositor {
     #[allow(clippy::too_many_arguments)]
     fn render_clip_with_effects(
         &self,
+        doc: &TimelineDocument,
         clip: &Clip,
         timeline_t: f64,
         w: u32,
         h: u32,
         opts: &CompositorOptions,
         on_caption_track: bool,
-        doc_height: u32,
+        burn_subtitles: bool,
+        subcomp_depth: usize,
+        visited_subcomps: &HashSet<PathBuf>,
     ) -> RgbaFrame {
         let local_t = (timeline_t - clip.start).max(0.0);
-        let mut layer =
-            self.render_clip_layer_ctx(clip, timeline_t, w, h, opts, on_caption_track, doc_height);
+        let mut layer = self.render_clip_layer_ctx(
+            clip,
+            timeline_t,
+            w,
+            h,
+            opts,
+            on_caption_track,
+            doc.height,
+            burn_subtitles,
+            subcomp_depth,
+            visited_subcomps,
+        );
 
         let has_enabled = clip.effects.iter().any(|fx| fx.enabled);
         if !has_enabled {
             return layer;
         }
 
-        let has_temporal = clip
+        let pre_effect_layer = layer.clone();
+
+        let needs_audio_pcm = clip
+            .effects
+            .iter()
+            .any(|fx| fx.enabled && is_audio_reactive_effect(&fx.effect_type));
+        let mut pcm_window_buf = [[0.0_f32; 2]; AUDIO_PCM_WINDOW_FRAMES];
+        let audio_pcm_window: Option<&[[f32; 2]]> = if needs_audio_pcm {
+            self.extract_timeline_audio_window(
+                doc,
+                timeline_t,
+                opts.project_root.as_deref(),
+                &mut pcm_window_buf,
+            )
+            .then_some(&pcm_window_buf[..])
+        } else {
+            None
+        };
+
+        let needs_temporal_sampler = clip
             .effects
             .iter()
             .any(|fx| fx.enabled && is_temporal_effect(&fx.effect_type));
 
-        if has_temporal {
+        if needs_temporal_sampler {
             let dur = clip.duration.max(0.0);
             let sample_cache: Mutex<HashMap<i64, RgbaFrame>> = Mutex::new(HashMap::new());
             let base_key = (local_t.clamp(0.0, dur) * 1_000_000.0).round() as i64;
-            sample_cache.lock().insert(base_key, layer.clone());
+            sample_cache
+                .lock()
+                .insert(base_key, pre_effect_layer.clone());
 
-            apply_effect_chain_with_temporal(
+            let sample_fn = |tau: f64| -> RgbaFrame {
+                let clamped_tau = if tau.is_finite() {
+                    tau.clamp(0.0, dur)
+                } else {
+                    0.0
+                };
+                let key = (clamped_tau * 1_000_000.0).round() as i64;
+                if let Some(hit) = sample_cache.lock().get(&key).cloned() {
+                    return hit;
+                }
+                let sampled = self.render_clip_layer_ctx(
+                    clip,
+                    clip.start + clamped_tau,
+                    w,
+                    h,
+                    opts,
+                    on_caption_track,
+                    doc.height,
+                    burn_subtitles,
+                    subcomp_depth,
+                    visited_subcomps,
+                );
+                sample_cache.lock().insert(key, sampled.clone());
+                sampled
+            };
+
+            let ctx = EffectChainContext {
+                original_frame: Some(&pre_effect_layer),
+                audio_pcm_window,
+                sample_frame_at: Some(&sample_fn),
+            };
+            apply_effect_chain_with_context(
                 &mut layer,
                 &clip.effects,
                 local_t,
                 clip.duration,
-                |tau| {
-                    let clamped_tau = if tau.is_finite() {
-                        tau.clamp(0.0, dur)
-                    } else {
-                        0.0
-                    };
-                    let key = (clamped_tau * 1_000_000.0).round() as i64;
-                    if let Some(hit) = sample_cache.lock().get(&key).cloned() {
-                        return hit;
-                    }
-                    let sampled = self.render_clip_layer_ctx(
-                        clip,
-                        clip.start + clamped_tau,
-                        w,
-                        h,
-                        opts,
-                        on_caption_track,
-                        doc_height,
-                    );
-                    sample_cache.lock().insert(key, sampled.clone());
-                    sampled
-                },
+                &ctx,
             );
         } else {
-            apply_effect_chain(&mut layer, &clip.effects, local_t, clip.duration);
+            let ctx = EffectChainContext {
+                original_frame: Some(&pre_effect_layer),
+                audio_pcm_window,
+                sample_frame_at: None,
+            };
+            apply_effect_chain_with_context(
+                &mut layer,
+                &clip.effects,
+                local_t,
+                clip.duration,
+                &ctx,
+            );
         }
         layer
     }
@@ -342,6 +464,9 @@ impl RouteCCompositor {
         opts: &CompositorOptions,
         on_caption_track: bool,
         doc_height: u32,
+        burn_subtitles: bool,
+        subcomp_depth: usize,
+        visited_subcomps: &HashSet<PathBuf>,
     ) -> RgbaFrame {
         let local_t = (timeline_t - clip.start).max(0.0);
         match &clip.kind {
@@ -445,7 +570,68 @@ impl RouteCCompositor {
                             )
                         }
                     }
-                    ComponentBackend::Native | ComponentBackend::Timeline => {
+                    ComponentBackend::Timeline => {
+                        if let Some(ref root) = opts.project_root
+                            && let Some(sub_path) = resolve_subtimeline_path(root, composition_src)
+                        {
+                            if subcomp_depth >= MAX_SUBTIMELINE_DEPTH {
+                                return RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+                            }
+                            let canonical = std::fs::canonicalize(&sub_path).unwrap_or(sub_path);
+                            if visited_subcomps.contains(&canonical) {
+                                return RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+                            }
+                            if let Some(sub_doc) = self.load_subtimeline_doc(&canonical) {
+                                let source_t =
+                                    compute_video_source_time(clip, *playback_start, local_t);
+                                let max_t = if sub_doc.duration.is_finite() {
+                                    sub_doc.duration.max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                let sub_time = source_t.clamp(0.0, max_t);
+                                let mut next_visited = visited_subcomps.clone();
+                                next_visited.insert(canonical);
+                                let sub_opts = CompositorOptions {
+                                    width: w,
+                                    height: h,
+                                    show_safe_zones: false,
+                                    project_root: opts.project_root.clone(),
+                                };
+                                return self.render_frame_inner(
+                                    &sub_doc,
+                                    sub_time,
+                                    &sub_opts,
+                                    burn_subtitles,
+                                    true,
+                                    subcomp_depth + 1,
+                                    &next_visited,
+                                );
+                            }
+                        }
+                        if caption_clip {
+                            render_adr095_caption_with_duration(
+                                variables,
+                                None,
+                                comp_t,
+                                clip.duration,
+                                w,
+                                h,
+                                doc_height,
+                            )
+                        } else {
+                            render_native_vector_component(
+                                composition_src,
+                                variables,
+                                comp_t,
+                                clip.duration,
+                                w,
+                                h,
+                                doc_height,
+                            )
+                        }
+                    }
+                    ComponentBackend::Native => {
                         if caption_clip {
                             render_adr095_caption_with_duration(
                                 variables,
@@ -471,6 +657,69 @@ impl RouteCCompositor {
                 }
             }
         }
+    }
+
+    fn load_subtimeline_doc(&self, canonical_path: &Path) -> Option<Arc<TimelineDocument>> {
+        let meta = std::fs::metadata(canonical_path).ok()?;
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cache_key = SubtimelineCacheKey {
+            canonical_path: canonical_path.to_path_buf(),
+            len: meta.len(),
+            mtime_nanos,
+        };
+        if let Some(hit) = self.subtimeline_cache.lock().get(&cache_key) {
+            return Some(hit);
+        }
+        let html_text = std::fs::read_to_string(canonical_path).ok()?;
+        let parsed = Arc::new(TimelineDocument::from_html(&html_text).ok()?);
+        self.subtimeline_cache
+            .lock()
+            .insert(cache_key, Arc::clone(&parsed));
+        Some(parsed)
+    }
+
+    fn extract_timeline_audio_window(
+        &self,
+        doc: &TimelineDocument,
+        time_sec: f64,
+        project_root: Option<&Path>,
+        out_buf: &mut [[f32; 2]; AUDIO_PCM_WINDOW_FRAMES],
+    ) -> bool {
+        let cache_key = AudioMixCacheKey {
+            bundle_hash: doc.seal_bundle_hash(),
+            track_count: doc.tracks.len(),
+            project_root: project_root.map(Path::to_path_buf),
+        };
+        let mixed = if let Some(hit) = self.audio_mix_cache.lock().get(&cache_key) {
+            hit
+        } else {
+            let Ok(mix_res) = mix_timeline_audio(doc, project_root) else {
+                return false;
+            };
+            let arc = Arc::new(mix_res.samples);
+            self.audio_mix_cache
+                .lock()
+                .insert(cache_key, Arc::clone(&arc));
+            arc
+        };
+
+        out_buf.fill([0.0, 0.0]);
+        let t_clamped = if time_sec.is_finite() {
+            time_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let start_frame = (t_clamped * MIX_SAMPLE_RATE as f64) as usize;
+        if start_frame < mixed.len() {
+            let avail = (mixed.len() - start_frame).min(out_buf.len());
+            out_buf[..avail].copy_from_slice(&mixed[start_frame..start_frame + avail]);
+        }
+        true
     }
 
     fn try_load_local_image(
@@ -1021,4 +1270,1084 @@ fn apply_canvas_overrides_to_layer(clip: &Clip, layer: &mut RgbaFrame, doc_w: u3
     }
 
     *layer = dst;
+}
+
+/// Returns `true` when `effect_type` is an audio-reactive generator effect consuming real stereo
+/// PCM via `EffectChainContext::audio_pcm_window`.
+fn is_audio_reactive_effect(effect_type: &str) -> bool {
+    let slug = effect_type
+        .strip_prefix("builtin.")
+        .and_then(|s| s.strip_suffix("@1"))
+        .unwrap_or(effect_type);
+    matches!(slug, "audio-spectrum" | "audio-waveform")
+}
+
+/// Resolves a `ComponentBackend::Timeline` `composition_src` under `project_root/source/`
+/// (supporting `"components/..."`, `"compositions/..."`, `"source/..."`, and leading `"./"` or
+/// `"@project/"`) while rejecting absolute or parent-traversing paths.
+fn resolve_subtimeline_path(root: &Path, composition_src: &str) -> Option<PathBuf> {
+    let mut trimmed = composition_src.trim().replace('\\', "/");
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("@project/") {
+        trimmed = rest.to_string();
+    }
+    let rel_in_source = trimmed.strip_prefix("source/").unwrap_or(&trimmed);
+    if rel_in_source.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel_in_source);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+
+    let is_html_file = |p: &Path| -> bool {
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+    };
+
+    let primary = root.join("source").join(rel_in_source);
+    if is_html_file(&primary) {
+        return Some(primary);
+    }
+    let secondary = root.join(&trimmed);
+    if is_html_file(&secondary) {
+        return Some(secondary);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio_mixer::write_wav_pcm16_stereo;
+    use std::f64::consts::PI;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use viva_timeline::{EffectInstance, Track};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_compositor_test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "viva-compositor-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_clip(id: &str, start: f64, duration: f64, kind: ClipKind) -> Clip {
+        Clip {
+            id: id.into(),
+            label: None,
+            start,
+            duration,
+            playback_rate: None,
+            volume: None,
+            fade_in: None,
+            fade_out: None,
+            disabled: false,
+            link_group: None,
+            anchor_start: None,
+            anchor_end: None,
+            speed_curve: None,
+            volume_envelope: None,
+            effects: vec![],
+            style: None,
+            kind,
+        }
+    }
+
+    fn make_doc(id: &str, w: u32, h: u32, duration: f64, tracks: Vec<Track>) -> TimelineDocument {
+        TimelineDocument {
+            id: id.into(),
+            composition_id: id.into(),
+            title: id.into(),
+            format_version: 2,
+            fps: 30,
+            width: w,
+            height: h,
+            duration,
+            main_magnet_track_id: tracks.last().map(|t| t.id.clone()),
+            transitions: vec![],
+            markers: vec![],
+            tracks,
+        }
+    }
+
+    fn make_track(id: &str, clips: Vec<Clip>) -> Track {
+        Track {
+            id: id.into(),
+            name: id.into(),
+            hidden: false,
+            muted: false,
+            locked: false,
+            duck_spans: vec![],
+            clips,
+        }
+    }
+
+    #[test]
+    fn test_recursive_subtimeline_compositing_depth_and_cycle_guard() {
+        let root = unique_compositor_test_dir("subcomp");
+        let w = 160u32;
+        let h = 90u32;
+        let comp_dir = root.join("source/compositions");
+        let badge_dir = root.join("source/components/badge");
+        let media_dir = root.join("media");
+        fs::create_dir_all(&comp_dir).unwrap();
+        fs::create_dir_all(&badge_dir).unwrap();
+        fs::create_dir_all(&media_dir).unwrap();
+
+        // Background blue solid
+        let bg_png = media_dir.join("bg_blue.png");
+        save_frame_png(&RgbaFrame::new_solid(w, h, [20, 40, 210, 255]), &bg_png).unwrap();
+
+        // Lower-third overlay PNG: top transparent [0,0,0,0], bottom band solid crimson [230,40,40,255]
+        let lt_png = media_dir.join("lower_third_bar.png");
+        let mut lt_frame = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 60..85 {
+            for x in 15..145 {
+                lt_frame.set_pixel(x, y, [230, 40, 40, 255]);
+            }
+        }
+        save_frame_png(&lt_frame, &lt_png).unwrap();
+
+        // Write sub-composition `source/compositions/lower-third.html`
+        let lt_doc = make_doc(
+            "lower-third",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "lt-bar",
+                    0.0,
+                    2.0,
+                    ClipKind::Image {
+                        src: "@project/media/lower_third_bar.png".into(),
+                    },
+                )],
+            )],
+        );
+        fs::write(comp_dir.join("lower-third.html"), lt_doc.to_html()).unwrap();
+
+        // Main timeline: v1 (top) = ComponentBackend::Timeline lower-third, v2 (bottom) = blue solid
+        let main_doc = make_doc(
+            "main",
+            w,
+            h,
+            2.0,
+            vec![
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "sub-lt",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/lower-third.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "bg",
+                        0.0,
+                        2.0,
+                        ClipKind::Image {
+                            src: "@project/media/bg_blue.png".into(),
+                        },
+                    )],
+                ),
+            ],
+        );
+
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: Some(root.clone()),
+        };
+        let frame = comp.render_frame(&main_doc, 0.5, &opts);
+
+        // Top half must preserve underlying blue background (proving transparent_bg = true!)
+        assert_eq!(
+            frame.get_pixel(80, 20),
+            [20, 40, 210, 255],
+            "Transparent upper region of sub-timeline must show underlying background track"
+        );
+        // Bottom band must render the sub-timeline's crimson bar
+        assert_eq!(
+            frame.get_pixel(80, 72),
+            [230, 40, 40, 255],
+            "Bottom band must composite recursive sub-timeline content"
+        );
+
+        // Test `playback_start` + `source/compositions/...` + `components/...` resolution
+        let red_png = media_dir.join("red.png");
+        let green_png = media_dir.join("green.png");
+        save_frame_png(&RgbaFrame::new_solid(w, h, [220, 30, 30, 255]), &red_png).unwrap();
+        save_frame_png(&RgbaFrame::new_solid(w, h, [30, 220, 60, 255]), &green_png).unwrap();
+        let two_phase_doc = make_doc(
+            "two-phase",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![
+                    make_clip(
+                        "p1",
+                        0.0,
+                        1.0,
+                        ClipKind::Image {
+                            src: "@project/media/red.png".into(),
+                        },
+                    ),
+                    make_clip(
+                        "p2",
+                        1.0,
+                        1.0,
+                        ClipKind::Image {
+                            src: "@project/media/green.png".into(),
+                        },
+                    ),
+                ],
+            )],
+        );
+        fs::write(comp_dir.join("two-phase.html"), two_phase_doc.to_html()).unwrap();
+        fs::write(badge_dir.join("index.html"), two_phase_doc.to_html()).unwrap();
+
+        let offset_doc = make_doc(
+            "offset-test",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "tp",
+                    0.0,
+                    2.0,
+                    ClipKind::Component {
+                        composition_src: "source/compositions/two-phase.html".into(),
+                        backend: ComponentBackend::Timeline,
+                        playback_start: 1.0,
+                        variables: BTreeMap::new(),
+                    },
+                )],
+            )],
+        );
+        let offset_frame = comp.render_frame(&offset_doc, 0.2, &opts);
+        assert_eq!(
+            offset_frame.get_pixel(80, 45),
+            [30, 220, 60, 255],
+            "playback_start=1.0 at t=0.2 must evaluate sub-timeline at t=1.2 (green phase)"
+        );
+
+        let badge_doc = make_doc(
+            "badge-test",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "bd",
+                    0.0,
+                    2.0,
+                    ClipKind::Component {
+                        composition_src: "components/badge/index.html".into(),
+                        backend: ComponentBackend::Timeline,
+                        playback_start: 0.0,
+                        variables: BTreeMap::new(),
+                    },
+                )],
+            )],
+        );
+        let badge_frame = comp.render_frame(&badge_doc, 0.3, &opts);
+        assert_eq!(
+            badge_frame.get_pixel(80, 45),
+            [220, 30, 30, 255],
+            "components/badge/index.html Timeline sub-comp must resolve and render"
+        );
+
+        // Fallback when project_root is None -> renders native vector card without panicking
+        let no_root_opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: None,
+        };
+        let fallback_doc = make_doc(
+            "fallback",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "fb",
+                    0.0,
+                    2.0,
+                    ClipKind::Component {
+                        composition_src: "compositions/lower-third.html".into(),
+                        backend: ComponentBackend::Timeline,
+                        playback_start: 0.0,
+                        variables: BTreeMap::from([(
+                            "title".into(),
+                            serde_json::json!("FALLBACK CARD"),
+                        )]),
+                    },
+                )],
+            )],
+        );
+        let fb_frame = comp.render_frame_ext(&fallback_doc, 0.5, &no_root_opts, true, true);
+        let fb_opaque = fb_frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 20)
+            .count();
+        assert!(
+            fb_opaque > 100,
+            "Fallback vector card must render when project_root is None (got {fb_opaque} opaque px)"
+        );
+
+        // Cyclic sub-composition guard: cycle_a.html -> cycle_b.html -> cycle_a.html
+        let yellow_top_png = media_dir.join("yellow_top.png");
+        let mut yt = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 4..20 {
+            for x in 10..150 {
+                yt.set_pixel(x, y, [240, 220, 20, 255]);
+            }
+        }
+        save_frame_png(&yt, &yellow_top_png).unwrap();
+
+        let cyan_bot_png = media_dir.join("cyan_bot.png");
+        let mut cb = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 70..86 {
+            for x in 10..150 {
+                cb.set_pixel(x, y, [20, 210, 230, 255]);
+            }
+        }
+        save_frame_png(&cb, &cyan_bot_png).unwrap();
+
+        let cycle_a = make_doc(
+            "cycle-a",
+            w,
+            h,
+            2.0,
+            vec![
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "call-b",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/cycle_b.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "y-top",
+                        0.0,
+                        2.0,
+                        ClipKind::Image {
+                            src: "@project/media/yellow_top.png".into(),
+                        },
+                    )],
+                ),
+            ],
+        );
+        let cycle_b = make_doc(
+            "cycle-b",
+            w,
+            h,
+            2.0,
+            vec![
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "call-a",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/cycle_a.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "c-bot",
+                        0.0,
+                        2.0,
+                        ClipKind::Image {
+                            src: "@project/media/cyan_bot.png".into(),
+                        },
+                    )],
+                ),
+            ],
+        );
+        fs::write(comp_dir.join("cycle_a.html"), cycle_a.to_html()).unwrap();
+        fs::write(comp_dir.join("cycle_b.html"), cycle_b.to_html()).unwrap();
+
+        let cycle_root = make_doc(
+            "cycle-root",
+            w,
+            h,
+            2.0,
+            vec![
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "enter-a",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/cycle_a.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "bg",
+                        0.0,
+                        2.0,
+                        ClipKind::Image {
+                            src: "@project/media/bg_blue.png".into(),
+                        },
+                    )],
+                ),
+            ],
+        );
+        let cyc_frame = comp.render_frame(&cycle_root, 0.5, &opts);
+        assert_eq!(cyc_frame.get_pixel(80, 12), [240, 220, 20, 255]);
+        assert_eq!(cyc_frame.get_pixel(80, 78), [20, 210, 230, 255]);
+        assert_eq!(cyc_frame.get_pixel(80, 45), [20, 40, 210, 255]);
+
+        // Depth cap guard: chain d1 -> d2 -> d3 -> d4 (depth 4 renders) -> d5 (depth 5 capped!)
+        let mag_png = media_dir.join("magenta_d4.png");
+        let mut mag = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 20..40 {
+            for x in 20..140 {
+                mag.set_pixel(x, y, [220, 30, 220, 255]);
+            }
+        }
+        save_frame_png(&mag, &mag_png).unwrap();
+
+        let white_png = media_dir.join("white_d5.png");
+        let mut wh = RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 50..70 {
+            for x in 20..140 {
+                wh.set_pixel(x, y, [250, 250, 250, 255]);
+            }
+        }
+        save_frame_png(&wh, &white_png).unwrap();
+
+        let d5_doc = make_doc(
+            "d5",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "w5",
+                    0.0,
+                    2.0,
+                    ClipKind::Image {
+                        src: "@project/media/white_d5.png".into(),
+                    },
+                )],
+            )],
+        );
+        fs::write(comp_dir.join("d5.html"), d5_doc.to_html()).unwrap();
+
+        let d4_doc = make_doc(
+            "d4",
+            w,
+            h,
+            2.0,
+            vec![
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "call-d5",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/d5.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "m4",
+                        0.0,
+                        2.0,
+                        ClipKind::Image {
+                            src: "@project/media/magenta_d4.png".into(),
+                        },
+                    )],
+                ),
+            ],
+        );
+        fs::write(comp_dir.join("d4.html"), d4_doc.to_html()).unwrap();
+
+        for (lvl, next) in [(3, "d4.html"), (2, "d3.html"), (1, "d2.html")] {
+            let doc_lvl = make_doc(
+                &format!("d{lvl}"),
+                w,
+                h,
+                2.0,
+                vec![make_track(
+                    "v1",
+                    vec![make_clip(
+                        &format!("call-next-{lvl}"),
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: format!("compositions/{next}"),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                )],
+            );
+            fs::write(comp_dir.join(format!("d{lvl}.html")), doc_lvl.to_html()).unwrap();
+        }
+
+        let depth_root = make_doc(
+            "depth-root",
+            w,
+            h,
+            2.0,
+            vec![
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "enter-d1",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/d1.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "bg",
+                        0.0,
+                        2.0,
+                        ClipKind::Image {
+                            src: "@project/media/bg_blue.png".into(),
+                        },
+                    )],
+                ),
+            ],
+        );
+        let depth_frame = comp.render_frame(&depth_root, 0.5, &opts);
+        assert_eq!(
+            depth_frame.get_pixel(80, 30),
+            [220, 30, 220, 255],
+            "Depth 4 sub-composition must still render"
+        );
+        assert_eq!(
+            depth_frame.get_pixel(80, 60),
+            [20, 40, 210, 255],
+            "Depth 5 sub-composition must be capped at MAX_SUBTIMELINE_DEPTH=4"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_effect_chain_context_prefix_echo_cc_composite_and_audio_spectrum() {
+        let root = unique_compositor_test_dir("fx-ctx");
+        let w = 160u32;
+        let h = 90u32;
+        let comp_dir = root.join("source/compositions");
+        let media_dir = root.join("media");
+        fs::create_dir_all(&comp_dir).unwrap();
+        fs::create_dir_all(&media_dir).unwrap();
+
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: Some(root.clone()),
+        };
+
+        // ---------------------------------------------------------------------
+        // (a) [tint, echo]: upstream color grade MUST apply to historical echo trails
+        // ---------------------------------------------------------------------
+        let left_box_png = media_dir.join("left_white.png");
+        let mut left_frame = RgbaFrame::new_solid(w, h, [0, 0, 0, 255]);
+        for y in 25..65 {
+            for x in 16..56 {
+                left_frame.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        save_frame_png(&left_frame, &left_box_png).unwrap();
+
+        let right_box_png = media_dir.join("right_white.png");
+        let mut right_frame = RgbaFrame::new_solid(w, h, [0, 0, 0, 255]);
+        for y in 25..65 {
+            for x in 104..144 {
+                right_frame.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        save_frame_png(&right_frame, &right_box_png).unwrap();
+
+        let moving_doc = make_doc(
+            "moving-box",
+            w,
+            h,
+            1.0,
+            vec![make_track(
+                "v1",
+                vec![
+                    make_clip(
+                        "box-left",
+                        0.0,
+                        0.5,
+                        ClipKind::Image {
+                            src: "@project/media/left_white.png".into(),
+                        },
+                    ),
+                    make_clip(
+                        "box-right",
+                        0.5,
+                        0.5,
+                        ClipKind::Image {
+                            src: "@project/media/right_white.png".into(),
+                        },
+                    ),
+                ],
+            )],
+        );
+        fs::write(comp_dir.join("moving_box.html"), moving_doc.to_html()).unwrap();
+
+        let mut echo_clip = make_clip(
+            "moving-echo",
+            0.0,
+            1.0,
+            ClipKind::Component {
+                composition_src: "compositions/moving_box.html".into(),
+                backend: ComponentBackend::Timeline,
+                playback_start: 0.0,
+                variables: BTreeMap::new(),
+            },
+        );
+        echo_clip.effects = vec![
+            EffectInstance {
+                id: "fx-tint".into(),
+                effect_type: "builtin.tint@1".into(),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("map_white".into(), serde_json::json!("#FF0000")),
+                    ("map_black".into(), serde_json::json!("#000000")),
+                    ("amount".into(), serde_json::json!(1.0)),
+                ]),
+            },
+            EffectInstance {
+                id: "fx-echo".into(),
+                effect_type: "builtin.echo@1".into(),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("echo_time".into(), serde_json::json!(0.25)),
+                    ("samples".into(), serde_json::json!(3)),
+                    ("decay".into(), serde_json::json!(0.85)),
+                    ("operator".into(), serde_json::json!("screen")),
+                ]),
+            },
+        ];
+        let echo_doc = make_doc(
+            "echo-prefix",
+            w,
+            h,
+            1.0,
+            vec![make_track("v1", vec![echo_clip])],
+        );
+        let echo_frame = comp.render_frame(&echo_doc, 0.6, &opts);
+        let right_px = echo_frame.get_pixel(124, 45);
+        let trail_px = echo_frame.get_pixel(36, 45);
+        assert!(
+            right_px[0] > 180 && right_px[1] < 25 && right_px[2] < 25,
+            "Current-frame box must be red-tinted, got {right_px:?}"
+        );
+        assert!(
+            trail_px[0] > 140 && trail_px[1] < 25 && trail_px[2] < 25,
+            "Historical echo trail at (36,45) MUST inherit upstream red tint (not ungraded white!), got {trail_px:?}"
+        );
+
+        // ---------------------------------------------------------------------
+        // (b) cc-composite blends processed tint/blur with pre-chain original pixels
+        // ---------------------------------------------------------------------
+        let green_png = media_dir.join("solid_green.png");
+        save_frame_png(&RgbaFrame::new_solid(w, h, [20, 220, 40, 255]), &green_png).unwrap();
+
+        let fx_red_tint = EffectInstance {
+            id: "tint-red".into(),
+            effect_type: "builtin.tint@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("map_white".into(), serde_json::json!("#FF0000")),
+                ("map_black".into(), serde_json::json!("#000000")),
+                ("amount".into(), serde_json::json!(1.0)),
+            ]),
+        };
+        let fx_cc = EffectInstance {
+            id: "cc-comp".into(),
+            effect_type: "builtin.cc-composite@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("mode".into(), serde_json::json!("normal")),
+                ("opacity".into(), serde_json::json!(0.5)),
+                ("rgb_only".into(), serde_json::json!(true)),
+            ]),
+        };
+
+        let mut tint_only_clip = make_clip(
+            "g1",
+            0.0,
+            1.0,
+            ClipKind::Image {
+                src: "@project/media/solid_green.png".into(),
+            },
+        );
+        tint_only_clip.effects = vec![fx_red_tint.clone()];
+        let tint_only_frame = comp.render_frame(
+            &make_doc(
+                "tint-only",
+                w,
+                h,
+                1.0,
+                vec![make_track("v1", vec![tint_only_clip])],
+            ),
+            0.2,
+            &opts,
+        );
+        let px_tinted = tint_only_frame.get_pixel(80, 45);
+        assert!(
+            px_tinted[0] > 100 && px_tinted[1] < 15,
+            "Pure red tint on green must strip green channel, got {px_tinted:?}"
+        );
+
+        let mut cc_clip = make_clip(
+            "g2",
+            0.0,
+            1.0,
+            ClipKind::Image {
+                src: "@project/media/solid_green.png".into(),
+            },
+        );
+        cc_clip.effects = vec![fx_red_tint, fx_cc];
+        let cc_frame = comp.render_frame(
+            &make_doc("tint-cc", w, h, 1.0, vec![make_track("v1", vec![cc_clip])]),
+            0.2,
+            &opts,
+        );
+        let px_cc = cc_frame.get_pixel(80, 45);
+        assert!(
+            px_cc[0] > 55 && px_cc[1] > 95,
+            "cc-composite(normal, 0.5) must blend processed red with original pre-chain green, got {px_cc:?}"
+        );
+
+        // Also test gaussian-blur + cc-composite(difference) on a sharp split image
+        let split_png = media_dir.join("split_bw.png");
+        let mut split_img = RgbaFrame::new_solid(w, h, [0, 0, 0, 255]);
+        for y in 0..h {
+            for x in (w / 2)..w {
+                split_img.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        save_frame_png(&split_img, &split_png).unwrap();
+        let mut blur_cc_clip = make_clip(
+            "blur-cc",
+            0.0,
+            1.0,
+            ClipKind::Image {
+                src: "@project/media/split_bw.png".into(),
+            },
+        );
+        blur_cc_clip.effects = vec![
+            EffectInstance {
+                id: "blur".into(),
+                effect_type: "builtin.gaussian-blur@1".into(),
+                enabled: true,
+                params: BTreeMap::from([("radius".into(), serde_json::json!(6.0))]),
+            },
+            EffectInstance {
+                id: "cc-diff".into(),
+                effect_type: "builtin.cc-composite@1".into(),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("mode".into(), serde_json::json!("difference")),
+                    ("opacity".into(), serde_json::json!(1.0)),
+                ]),
+            },
+        ];
+        let blur_cc_frame = comp.render_frame(
+            &make_doc(
+                "blur-cc-doc",
+                w,
+                h,
+                1.0,
+                vec![make_track("v1", vec![blur_cc_clip])],
+            ),
+            0.2,
+            &opts,
+        );
+        let edge_diff = blur_cc_frame.get_pixel(w / 2 - 2, h / 2)[0];
+        let flat_diff = blur_cc_frame.get_pixel(6, h / 2)[0];
+        assert!(
+            edge_diff > 15 && flat_diff < 5,
+            "gaussian-blur + cc-composite(difference) must highlight blurred boundary (edge={edge_diff}, flat={flat_diff})"
+        );
+
+        // ---------------------------------------------------------------------
+        // (c) audio-spectrum & audio-waveform with real 440 Hz WAV vs silent track
+        // ---------------------------------------------------------------------
+        let black_png = media_dir.join("solid_black.png");
+        save_frame_png(&RgbaFrame::new_solid(w, h, [0, 0, 0, 255]), &black_png).unwrap();
+
+        let sr = MIX_SAMPLE_RATE as usize;
+        let samples_440: Vec<[f32; 2]> = (0..sr)
+            .map(|i| {
+                let s = (2.0 * PI * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.8;
+                [s, s]
+            })
+            .collect();
+        let samples_silent = vec![[0.0_f32; 2]; sr];
+        let wav_440 = media_dir.join("tone_440.wav");
+        let wav_silent = media_dir.join("silent.wav");
+        write_wav_pcm16_stereo(&wav_440, &samples_440, MIX_SAMPLE_RATE).unwrap();
+        write_wav_pcm16_stereo(&wav_silent, &samples_silent, MIX_SAMPLE_RATE).unwrap();
+
+        let make_audio_fx_doc = |id: &str, fx_type: &str, wav_src: Option<&str>| {
+            let mut v_clip = make_clip(
+                "black-canvas",
+                0.0,
+                1.0,
+                ClipKind::Image {
+                    src: "@project/media/solid_black.png".into(),
+                },
+            );
+            v_clip.effects = vec![EffectInstance {
+                id: "aud-fx".into(),
+                effect_type: fx_type.into(),
+                enabled: true,
+                params: BTreeMap::from([
+                    ("primary_color".into(), serde_json::json!("#38BDF8")),
+                    ("secondary_color".into(), serde_json::json!("#A855F7")),
+                    ("intensity".into(), serde_json::json!(1.0)),
+                ]),
+            }];
+            let mut tracks = vec![make_track("v1", vec![v_clip])];
+            if let Some(src) = wav_src {
+                tracks.push(make_track(
+                    "a1",
+                    vec![make_clip(
+                        "aud-clip",
+                        0.0,
+                        1.0,
+                        ClipKind::Audio {
+                            src: src.into(),
+                            media_start: 0.0,
+                        },
+                    )],
+                ));
+            }
+            make_doc(id, w, h, 1.0, tracks)
+        };
+
+        let spec_440 = comp.render_frame(
+            &make_audio_fx_doc(
+                "spec-440",
+                "builtin.audio-spectrum@1",
+                Some("@project/media/tone_440.wav"),
+            ),
+            0.5,
+            &opts,
+        );
+        let spec_silent = comp.render_frame(
+            &make_audio_fx_doc(
+                "spec-sil",
+                "builtin.audio-spectrum@1",
+                Some("@project/media/silent.wav"),
+            ),
+            0.5,
+            &opts,
+        );
+        let spec_no_audio = comp.render_frame(
+            &make_audio_fx_doc("spec-none", "builtin.audio-spectrum@1", None),
+            0.5,
+            &opts,
+        );
+
+        let count_lit = |f: &RgbaFrame| -> usize {
+            f.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 20 || px[1] > 20 || px[2] > 20)
+                .count()
+        };
+        let lit_440 = count_lit(&spec_440);
+        let lit_silent = count_lit(&spec_silent);
+        let lit_no_audio = count_lit(&spec_no_audio);
+        assert!(
+            lit_440 > 50,
+            "audio-spectrum with 440 Hz WAV must render visible FFT bars (lit={lit_440})"
+        );
+        assert_eq!(
+            lit_silent, 0,
+            "audio-spectrum with silent WAV must render flat zero bars (lit={lit_silent})"
+        );
+        assert_eq!(
+            lit_no_audio, 0,
+            "audio-spectrum with no audio track must render flat zero bars (lit={lit_no_audio})"
+        );
+        assert_ne!(spec_440.data, spec_silent.data);
+
+        // Verify FFT spectrum is truly non-flat across frequency bands (peak >> quiet high band)
+        let mut band_lit = [0usize; 24];
+        for y in 0..h {
+            for x in 0..w {
+                let px = spec_440.get_pixel(x, y);
+                if px[0] > 20 || px[1] > 20 || px[2] > 20 {
+                    let b = ((x as usize) * 24 / w as usize).min(23);
+                    band_lit[b] += 1;
+                }
+            }
+        }
+        let max_band = *band_lit.iter().max().unwrap();
+        let min_band = *band_lit.iter().min().unwrap();
+        assert!(
+            max_band > min_band + 15,
+            "440 Hz FFT spectrum must be non-flat across bands (max={max_band}, min={min_band}, bands={band_lit:?})"
+        );
+
+        // Verify audio-waveform also responds to real 440 Hz PCM vs silence
+        let wave_440 = comp.render_frame(
+            &make_audio_fx_doc(
+                "wave-440",
+                "builtin.audio-waveform@1",
+                Some("@project/media/tone_440.wav"),
+            ),
+            0.5,
+            &opts,
+        );
+        let wave_silent = comp.render_frame(
+            &make_audio_fx_doc(
+                "wave-sil",
+                "builtin.audio-waveform@1",
+                Some("@project/media/silent.wav"),
+            ),
+            0.5,
+            &opts,
+        );
+        let off_center_energy = |f: &RgbaFrame| -> u64 {
+            let mut sum = 0u64;
+            let mid = h as i32 / 2;
+            for y in 0..h {
+                if (y as i32 - mid).abs() > 10 {
+                    for x in 0..w {
+                        let px = f.get_pixel(x, y);
+                        sum += u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]);
+                    }
+                }
+            }
+            sum
+        };
+        assert!(
+            off_center_energy(&wave_440) > off_center_energy(&wave_silent) * 2 + 5_000,
+            "audio-waveform with 440 Hz WAV must deflect off centerline vs silent track"
+        );
+
+        // Verify newly added temporal effects are wired through is_temporal_effect
+        for fx_id in [
+            "builtin.shadow-highlight-temporal@1",
+            "builtin.auto-levels-temporal@1",
+            "builtin.auto-contrast-temporal@1",
+            "builtin.auto-color-temporal@1",
+        ] {
+            assert!(
+                is_temporal_effect(fx_id),
+                "{fx_id} must trigger temporal sampler wiring"
+            );
+        }
+        let mut sh_clip = make_clip(
+            "sh-temp",
+            0.0,
+            1.0,
+            ClipKind::Component {
+                composition_src: "compositions/moving_box.html".into(),
+                backend: ComponentBackend::Timeline,
+                playback_start: 0.0,
+                variables: BTreeMap::new(),
+            },
+        );
+        sh_clip.effects = vec![EffectInstance {
+            id: "sh".into(),
+            effect_type: "builtin.shadow-highlight-temporal@1".into(),
+            enabled: true,
+            params: BTreeMap::new(),
+        }];
+        let sh_frame = comp.render_frame(
+            &make_doc("sh-doc", w, h, 1.0, vec![make_track("v1", vec![sh_clip])]),
+            0.6,
+            &opts,
+        );
+        assert_eq!(sh_frame.data.len(), (w * h * 4) as usize);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
