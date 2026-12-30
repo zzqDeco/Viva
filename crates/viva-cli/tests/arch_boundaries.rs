@@ -19,6 +19,7 @@ fn enforce_unidirectional_crate_layering() {
         (
             "viva-acp",
             &[
+                "viva-apple-sys",
                 "viva-timeline",
                 "viva-effects",
                 "viva-coreai",
