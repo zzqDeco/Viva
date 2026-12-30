@@ -132,6 +132,7 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.stop_playback();
         self.selected_clip_id = Some(clip_id.clone());
 
         for track in &self.doc.tracks {
@@ -417,7 +418,7 @@ impl VivaWorkbench {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.is_playing = false;
+                    this.stop_playback();
                     this.is_scrubbing = true;
                     this.scrub_to_window_x(f32::from(event.position.x), cx);
                     cx.stop_propagation();
@@ -603,6 +604,7 @@ impl VivaWorkbench {
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                             window.focus(&this.focus_handle, cx);
+                            this.stop_playback();
                             this.selected_clip_id = Some(cid.clone());
                             this.playhead_sec = jump_start.clamp(0.0, this.doc.duration);
                             this.refresh_preview();

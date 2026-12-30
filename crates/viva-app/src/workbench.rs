@@ -15,21 +15,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use viva_acp::{AcpAgentDescriptor, discover_acp_agents};
-use viva_apple_sys::{CoreAiHardwareStatus, query_coreai_hardware_status};
+use viva_acp::{AcpAgentDescriptor, AcpCancelHandle, discover_acp_agents, load_media_map};
+use viva_apple_sys::{
+    CoreAiHardwareStatus, audio_player_play_wav, audio_player_status, audio_player_stop,
+    query_coreai_hardware_status,
+};
 use viva_coreai::{
     ALL_46_MODEL_IDS, CoreAiExecutionRequest, CoreAiRuntime, MediaMap, global_model_catalog,
 };
 use viva_effects::{ALL_328_EFFECT_IDS, EffectCategory, global_catalog};
 use viva_render::{
     CompositorOptions, ExportFormat, QaReport, RouteCCompositor, export_sequence,
-    review_timeline_output,
+    render_timeline_audio_wav, review_timeline_output,
 };
 use viva_timeline::{
     ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
 };
 
-use crate::chat_composer::ChatComposerState;
+use crate::chat_composer::{ChatComposerState, PersistentAcpBridge};
 use crate::inspector_view::default_param_value;
 use crate::timeline_view::{TrimDragState, format_smpte};
 
@@ -273,6 +276,7 @@ pub struct VivaWorkbench {
     pub(crate) effect_filter: EffectFilter,
     pub(crate) playhead_sec: f64,
     pub(crate) is_playing: bool,
+    pub(crate) playback_generation: u64,
     pub(crate) show_safe_zones: bool,
     pub(crate) timeline_px_per_sec: f32,
     pub(crate) selected_clip_id: Option<String>,
@@ -290,7 +294,34 @@ pub struct VivaWorkbench {
     pub(crate) acp_agents: Vec<AcpAgentDescriptor>,
     pub(crate) selected_acp_idx: usize,
     pub(crate) acp_busy: bool,
+    pub(crate) acp_bridge: PersistentAcpBridge,
+    pub(crate) active_cancel_handle: Option<AcpCancelHandle>,
+    pub(crate) active_acp_session_id: Option<String>,
+    pub(crate) transcribing_asset_id: Option<String>,
     pub(crate) chat: ChatComposerState,
+}
+
+impl Drop for VivaWorkbench {
+    fn drop(&mut self) {
+        let _ = audio_player_stop();
+    }
+}
+
+/// Returns `true` when `doc` contains at least one enabled audible `<audio>` or unmuted `<video>`
+/// clip on a non-muted track.
+pub fn timeline_has_audible_clips(doc: &TimelineDocument) -> bool {
+    doc.tracks.iter().any(|track| {
+        !track.muted
+            && track.clips.iter().any(|clip| {
+                if clip.disabled || clip.duration <= 0.0 || clip.volume.unwrap_or(1.0) <= 1e-4 {
+                    return false;
+                }
+                matches!(
+                    clip.kind,
+                    ClipKind::Audio { .. } | ClipKind::Video { muted: false, .. }
+                )
+            })
+    })
 }
 
 impl Focusable for VivaWorkbench {
@@ -342,10 +373,12 @@ impl VivaWorkbench {
             ));
         }
 
+        let media_map = load_media_map(&workspace.root);
+
         Self {
             workspace,
             doc,
-            media_map: MediaMap::demo_populated(),
+            media_map,
             compositor,
             hardware,
             focus_handle: cx.focus_handle(),
@@ -354,6 +387,7 @@ impl VivaWorkbench {
             effect_filter: EffectFilter::All,
             playhead_sec: 1.2,
             is_playing: false,
+            playback_generation: 0,
             show_safe_zones: true,
             timeline_px_per_sec: 56.0,
             selected_clip_id: Some("shot-a".to_string()),
@@ -369,6 +403,10 @@ impl VivaWorkbench {
             acp_agents,
             selected_acp_idx: 0,
             acp_busy: false,
+            acp_bridge: PersistentAcpBridge::new(),
+            active_cancel_handle: None,
+            active_acp_session_id: None,
+            transcribing_asset_id: None,
             chat: ChatComposerState::new(initial_notes),
         }
     }
@@ -410,8 +448,14 @@ impl VivaWorkbench {
         self.refresh_preview();
     }
 
-    pub(crate) fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+    pub(crate) fn stop_playback(&mut self) {
         self.is_playing = false;
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        let _ = audio_player_stop();
+    }
+
+    pub(crate) fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+        self.stop_playback();
         self.playhead_sec = (self.playhead_sec + delta_sec).clamp(0.0, self.doc.duration);
         self.refresh_preview();
         cx.notify();
@@ -479,38 +523,113 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        self.is_playing = !self.is_playing;
         if self.is_playing {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(42))
-                        .await;
-                    let keep_going = this
-                        .update(cx, |view, cx| {
-                            if !view.is_playing {
-                                return false;
-                            }
-                            view.playhead_sec += 0.042;
-                            if view.playhead_sec >= view.doc.duration {
-                                view.playhead_sec = 0.0;
-                            }
-                            view.refresh_preview();
-                            cx.notify();
-                            true
+            self.stop_playback();
+            cx.notify();
+            return;
+        }
+
+        self.is_playing = true;
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        let generation = self.playback_generation;
+        let doc_snapshot = self.doc.clone();
+        let workspace_root = self.workspace.root.clone();
+        let mix_wav = workspace_root.join(".viva").join("preview-mix.wav");
+        let start_playhead = self.playhead_sec.clamp(0.0, self.doc.duration);
+        let has_audible = timeline_has_audible_clips(&doc_snapshot);
+
+        cx.spawn(async move |this, cx| {
+            let mut audio_mix_ready = false;
+            let mut audio_clock_active = false;
+
+            if has_audible {
+                let mix_path_bg = mix_wav.clone();
+                let root_bg = workspace_root.clone();
+                let rendered = cx
+                    .background_executor()
+                    .spawn(async move {
+                        render_timeline_audio_wav(&doc_snapshot, &mix_path_bg, Some(&root_bg))
+                    })
+                    .await;
+
+                if rendered.is_ok() {
+                    let still_active = this
+                        .update(cx, |view, _| {
+                            view.is_playing && view.playback_generation == generation
                         })
                         .unwrap_or(false);
-                    if !keep_going {
-                        break;
+                    if !still_active {
+                        let _ = audio_player_stop();
+                        return;
                     }
+                    audio_mix_ready = true;
+                    audio_clock_active = audio_player_play_wav(&mix_wav, start_playhead)
+                        .map(|st| st.is_playing)
+                        .unwrap_or(false);
                 }
-            })
-            .detach();
-        }
+            }
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(42))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !view.is_playing || view.playback_generation != generation {
+                            return false;
+                        }
+
+                        let mut wrapped = false;
+                        if let Ok(status) = audio_player_status()
+                            && status.is_playing
+                        {
+                            audio_clock_active = true;
+                            view.playhead_sec = status.current_time_sec;
+                            if view.playhead_sec >= view.doc.duration - 0.02 {
+                                wrapped = true;
+                            }
+                        } else if audio_clock_active
+                            && view.playhead_sec >= (view.doc.duration - 0.15).max(0.0)
+                        {
+                            // Audio player naturally reached end of mixed timeline -> loop wrap
+                            wrapped = true;
+                        } else {
+                            // Headless host / silent timeline fallback clock
+                            view.playhead_sec += 0.042;
+                            if view.playhead_sec >= view.doc.duration {
+                                wrapped = true;
+                            }
+                        }
+
+                        if wrapped {
+                            let _ = audio_player_stop();
+                            view.playhead_sec = 0.0;
+                            audio_clock_active = if audio_mix_ready {
+                                audio_player_play_wav(&mix_wav, 0.0)
+                                    .map(|st| st.is_playing)
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                        }
+
+                        view.refresh_preview();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.notify();
     }
 
     pub(crate) fn split_selected_at_playhead(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback();
         let Some(ref target_id) = self.selected_clip_id.clone() else {
             self.status_banner = "请先在时间线上点击选择一个片段".into();
             cx.notify();
@@ -578,6 +697,7 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn delete_selected_clip(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback();
         let Some(ref target_id) = self.selected_clip_id.clone() else {
             return;
         };
@@ -685,6 +805,7 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn undo_last_revision(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback();
         if let Ok(revs) = self.workspace.list_revisions()
             && revs.len() >= 2
         {
@@ -988,7 +1109,7 @@ impl VivaWorkbench {
                                 "⏮ 开头",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.is_playing = false;
+                                    this.stop_playback();
                                     this.playhead_sec = 0.0;
                                     this.refresh_preview();
                                     cx.notify();
@@ -1155,16 +1276,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_composer::{ChatComposerState, ChatMessageRole};
+    use crate::chat_composer::{ChatComposerState, ChatMessageRole, PersistentAcpBridge};
     use crate::inspector_view::{
-        clamp_and_step_param, excise_time_span_on_main_track, excise_transcript_observation,
-        import_local_media_file, parse_hex_color_rgb,
+        clamp_and_step_param, excise_speech_words, excise_time_span_on_main_track,
+        excise_transcript_observation, import_local_media_file, parse_hex_color_rgb,
+        transcribe_asset_audio_to_media_map,
     };
     use crate::timeline_view::{
         MIN_CLIP_DURATION_SEC, TrimEdge, compute_trimmed_clip_bounds, format_smpte, scrub_x_to_time,
     };
-    use viva_acp::{AcpPromptResult, AcpStreamEvent};
+    use std::collections::HashSet;
+    use viva_acp::{AcpPromptResult, AcpStreamEvent, PermissionMode, save_media_map};
+    use viva_coreai::{MediaAssetEntry, MediaObservation, WordTimestamp};
     use viva_effects::EffectParamKind;
+    use viva_timeline::{Clip, ComponentBackend, Track};
 
     #[test]
     fn smoke_test_pipeline_passes_and_serializes_json() {
@@ -1444,6 +1569,579 @@ mod tests {
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .collect();
         assert!(errs.is_empty(), "unexpected diagnostics: {errs:?}");
+
+        // Verify `.viva/media-map.json` was persisted automatically by import_local_media_file
+        let reloaded_map = load_media_map(&tmp);
+        assert!(
+            reloaded_map.assets.contains_key(&info.asset_id),
+            "persisted .viva/media-map.json must contain imported asset"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chat_composer_ime_utf8_utf16_preedit_commit_and_enter_guard() {
+        let mut chat = ChatComposerState::new(vec![]);
+        // Mix ASCII, 3-byte CJK, and 4-byte surrogate-pair emoji ("🎬" = 4 UTF-8 bytes, 2 UTF-16 code units)
+        chat.insert_str("剪辑🎬");
+        assert_eq!(chat.input_text, "剪辑🎬");
+        assert_eq!(chat.text_length_utf16(), 4); // '剪'(1) + '辑'(1) + '🎬'(2)
+        assert_eq!(chat.offset_to_utf16(3), 1);
+        assert_eq!(chat.offset_to_utf16(6), 2);
+        assert_eq!(chat.offset_to_utf16(10), 4);
+        assert_eq!(chat.offset_from_utf16(2), 6);
+        assert_eq!(chat.offset_from_utf16(4), 10);
+        assert_eq!(chat.range_to_utf16(&(3..10)), 1..4);
+        assert_eq!(chat.range_from_utf16(&(1..4)), 3..10);
+        assert!(chat.should_submit_on_enter());
+
+        // Start Chinese Pinyin IME preedit via replace_and_mark_text_in_utf16_range
+        chat.replace_and_mark_text_in_utf16_range(None, "zhuan'chang", Some(11..11));
+        assert_eq!(chat.input_text, "剪辑🎬zhuan'chang");
+        assert_eq!(chat.marked_range, Some(10..21));
+        assert_eq!(chat.marked_utf16_range(), Some(4..15));
+        assert_eq!(chat.selected_range, 21..21);
+        // Enter MUST NOT submit while IME preedit marked_range is active!
+        assert!(!chat.should_submit_on_enter());
+
+        // IME updates preedit candidate in-place (range=None replaces active marked_range)
+        chat.replace_and_mark_text_in_utf16_range(None, "转场", Some(0..2));
+        assert_eq!(chat.input_text, "剪辑🎬转场");
+        assert_eq!(chat.marked_range, Some(10..16));
+        assert_eq!(chat.selected_range, 10..16);
+        assert!(!chat.should_submit_on_enter());
+
+        // Commit final IME text containing newline -> \r/\n filtered into spaces, marked_range cleared
+        chat.replace_text_in_utf16_range(None, "转场\r\n特效");
+        assert_eq!(chat.input_text, "剪辑🎬转场 特效");
+        assert_eq!(chat.marked_range, None);
+        assert_eq!(
+            chat.selected_range,
+            chat.input_text.len()..chat.input_text.len()
+        );
+        assert!(chat.should_submit_on_enter());
+
+        // Verify text_for_utf16_range extracts exact UTF-16 slice across emoji boundary
+        let (adj, slice) = chat.text_for_utf16_range(1..6);
+        assert_eq!(adj, 1..6);
+        assert_eq!(slice, "辑🎬转场");
+    }
+
+    #[test]
+    fn media_map_persistence_reload_and_canonical_speech_word_deletion_preserves_av_pair() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-mediamap-speech-{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Build canonical timeline with paired <video> + <audio> sharing link_group "pair-a1000001"
+        // plus a word-anchored caption referencing asset:aroll-01#w:w3
+        let mut doc = TimelineDocument {
+            id: "speech-test".into(),
+            composition_id: "main".into(),
+            title: "Speech Edit Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 6.0,
+            main_magnet_track_id: Some("video-1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "captions".into(),
+                    name: "Captions".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "cap-w3".into(),
+                        label: Some("Caption W3".into()),
+                        start: 4.0,
+                        duration: 1.5,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: Some("asset:aroll-01#w:w3".into()),
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-caption/index.html".into(),
+                            backend: ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([(
+                                "text".into(),
+                                serde_json::json!("收尾词"),
+                            )]),
+                        },
+                    }],
+                },
+                Track {
+                    id: "video-1".into(),
+                    name: "V1".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "vid-1".into(),
+                        label: Some("A-Roll Video".into()),
+                        start: 0.0,
+                        duration: 6.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: Some("pair-a1000001".into()),
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Video {
+                            src: "@project/media/aroll-01.mp4".into(),
+                            media_start: 0.0,
+                            muted: true,
+                        },
+                    }],
+                },
+                Track {
+                    id: "audio-1".into(),
+                    name: "A1".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "aud-1".into(),
+                        label: Some("A-Roll Mic".into()),
+                        start: 0.0,
+                        duration: 6.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: Some("pair-a1000001".into()),
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/aroll-01-mic.wav".into(),
+                            media_start: 0.0,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        // Persist MediaMap to `.viva/media-map.json` and verify cross-component reload
+        let mut map = MediaMap::default();
+        map.assets.insert(
+            "aroll-01".into(),
+            MediaAssetEntry {
+                asset_id: "aroll-01".into(),
+                display_name: "aroll-01.mp4".into(),
+                media_path: "@project/media/aroll-01.mp4".into(),
+                duration_sec: 6.0,
+                width: Some(1920),
+                height: Some(1080),
+                words: vec![
+                    WordTimestamp {
+                        word_id: "w1".into(),
+                        text: "开场词".into(),
+                        start_sec: 0.2,
+                        end_sec: 1.5,
+                        confidence: 0.99,
+                    },
+                    WordTimestamp {
+                        word_id: "w2".into(),
+                        text: "口误词".into(),
+                        start_sec: 1.8,
+                        end_sec: 3.4,
+                        confidence: 0.95,
+                    },
+                    WordTimestamp {
+                        word_id: "w3".into(),
+                        text: "收尾词".into(),
+                        start_sec: 4.0,
+                        end_sec: 5.5,
+                        confidence: 0.99,
+                    },
+                ],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        map.observations.push(MediaObservation {
+            id: "obs_cut_w2".into(),
+            asset_id: "aroll-01".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 1.8,
+            end_sec: 3.4,
+            text: "口误词".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        });
+
+        save_media_map(&tmp, &map).expect("save_media_map succeeds");
+        let mut reloaded = load_media_map(&tmp);
+        assert_eq!(reloaded.assets["aroll-01"].words.len(), 3);
+        assert_eq!(reloaded.observations.len(), 1);
+
+        // Execute canonical word deletion via excise_speech_words (wrapping apply_speech_word_deletions)
+        let report = excise_speech_words(&mut doc, &mut reloaded, "aroll-01", &["w2".into()], 0.05)
+            .expect("speech edit report returned");
+        assert_eq!(report.deleted_word_count, 1);
+        assert!(report.removed_duration_sec > 1.5);
+        assert_eq!(report.new_link_groups.len(), 2);
+        assert!(report.updated_anchors_count >= 1);
+
+        // Verify paired video + audio clips both split into 2 segments sharing fresh `pair-<hex>` IDs
+        let v_clips = &doc.tracks.iter().find(|t| t.id == "video-1").unwrap().clips;
+        let a_clips = &doc.tracks.iter().find(|t| t.id == "audio-1").unwrap().clips;
+        assert_eq!(v_clips.len(), 2);
+        assert_eq!(a_clips.len(), 2);
+        for idx in 0..2 {
+            let vlg = v_clips[idx]
+                .link_group
+                .as_deref()
+                .expect("video link_group");
+            let alg = a_clips[idx]
+                .link_group
+                .as_deref()
+                .expect("audio link_group");
+            assert!(vlg.starts_with("pair-"), "expected pair-<hex>, got {vlg}");
+            assert_ne!(vlg, "pair-a1000001");
+            assert_eq!(
+                vlg, alg,
+                "video and paired audio link_group must stay locked"
+            );
+        }
+
+        // Verify data-fc-anchor caption moved earlier onto the compacted timeline coordinate of w3
+        let cap = &doc
+            .tracks
+            .iter()
+            .find(|t| t.id == "captions")
+            .unwrap()
+            .clips[0];
+        assert_eq!(cap.anchor_start.as_deref(), Some("asset:aroll-01#w:w3"));
+        assert!(
+            cap.start < 2.2,
+            "anchored caption should shift earlier after removing w2, got {}",
+            cap.start
+        );
+
+        // Persist updated MediaMap and verify w2 was pruned while w1 & w3 stay intact
+        save_media_map(&tmp, &reloaded).expect("re-save media map");
+        let persisted_after = load_media_map(&tmp);
+        let remaining_ids: Vec<&str> = persisted_after.assets["aroll-01"]
+            .words
+            .iter()
+            .map(|w| w.word_id.as_str())
+            .collect();
+        assert_eq!(remaining_ids, vec!["w1", "w3"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persistent_acp_bridge_retains_multiturn_session_and_live_cancels() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-acp-bridge-test-{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mock_script = tmp.join("mock_acp_agent.py");
+        std::fs::write(
+            &mock_script,
+            r#"import json, sys, threading
+
+session_id = "sess-viva-persist-42"
+turn_counter = 0
+memory = []
+cancel_flag = threading.Event()
+pending = []
+cv = threading.Condition()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def reader():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        if msg.get("method") in ("session/cancel", "notifications/cancelled"):
+            cancel_flag.set()
+            continue
+        with cv:
+            pending.append(msg)
+            cv.notify_all()
+    with cv:
+        pending.append(None)
+        cv.notify_all()
+
+threading.Thread(target=reader, daemon=True).start()
+
+while True:
+    with cv:
+        while not pending:
+            cv.wait()
+        msg = pending.pop(0)
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-persistent", "version": "1.0.0"}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        turn_counter += 1
+        cancel_flag.clear()
+        prompt = (params.get("prompt") or [{}])[0].get("text", "")
+        if "SLOW_CANCEL_TEST" in prompt:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "WORKING"}
+                    }
+                }
+            })
+            got = cancel_flag.wait(timeout=5.0)
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"stopReason": "cancelled" if got else "end_turn"}
+            })
+        else:
+            if "REMEMBER:" in prompt:
+                token = prompt.split("REMEMBER:", 1)[1].strip().split()[0]
+                memory.append(token)
+            reply = f"TURN={turn_counter};MEM={','.join(memory)}"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": reply}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+
+        let agent = AcpAgentDescriptor {
+            id: "mock-acp".into(),
+            display_name: "Mock Persistent ACP".into(),
+            binary_path: PathBuf::from("python3"),
+            acp_args: vec![mock_script.to_string_lossy().to_string()],
+        };
+
+        let bridge = PersistentAcpBridge::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Turn 1: establishes persistent session and stores context in memory
+            let mut turn1 = bridge
+                .send_prompt(
+                    agent.clone(),
+                    tmp.clone(),
+                    None,
+                    "REMEMBER:viva_alpha".into(),
+                    PermissionMode::AutoApproveWorkspace,
+                )
+                .unwrap();
+            let handle1 = turn1.cancel_handle_rx.await.expect("turn 1 cancel handle");
+            assert_eq!(handle1.session_id(), "sess-viva-persist-42");
+            let r1 = turn1.result_rx.await.unwrap().expect("turn 1 succeeds");
+            assert_eq!(r1.turn_index, 0);
+            assert_eq!(r1.session_id, "sess-viva-persist-42");
+            assert!(r1.reply_text.contains("TURN=1;MEM=viva_alpha"));
+            while turn1.event_rx.try_recv().is_ok() {}
+
+            // Turn 2: reuses the SAME persistent process & sessionId and retains Turn 1 memory
+            let turn2 = bridge
+                .send_prompt(
+                    agent.clone(),
+                    tmp.clone(),
+                    None,
+                    "REMEMBER:viva_beta".into(),
+                    PermissionMode::AutoApproveWorkspace,
+                )
+                .unwrap();
+            let handle2 = turn2.cancel_handle_rx.await.expect("turn 2 cancel handle");
+            assert_eq!(handle2.session_id(), r1.session_id);
+            let r2 = turn2.result_rx.await.unwrap().expect("turn 2 succeeds");
+            assert_eq!(r2.turn_index, 1);
+            assert_eq!(r2.session_id, r1.session_id);
+            assert!(
+                r2.reply_text.contains("TURN=2;MEM=viva_alpha,viva_beta"),
+                "expected retained multi-turn context, got: {}",
+                r2.reply_text
+            );
+
+            // Turn 3: live cancellation via AcpCancelHandle interrupts in-flight generation
+            let mut turn3 = bridge
+                .send_prompt(
+                    agent.clone(),
+                    tmp.clone(),
+                    None,
+                    "SLOW_CANCEL_TEST".into(),
+                    PermissionMode::AutoApproveWorkspace,
+                )
+                .unwrap();
+            let handle3 = turn3.cancel_handle_rx.await.expect("turn 3 cancel handle");
+            // Wait until agent signals it started working
+            while let Some(ev) = turn3.event_rx.recv().await {
+                if matches!(ev, AcpStreamEvent::TextDelta(ref s) if s.contains("WORKING")) {
+                    break;
+                }
+            }
+            bridge.cancel_with_handle(handle3);
+            let r3 = turn3
+                .result_rx
+                .await
+                .unwrap()
+                .expect("cancelled turn completes cleanly");
+            assert!(r3.cancelled, "expected cancelled=true, got {r3:?}");
+            assert_eq!(r3.stop_reason, "cancelled");
+            assert_eq!(r3.session_id, r1.session_id);
+
+            // Reset session spawns a clean turn_index=0 session on next prompt
+            let _ = bridge.reset_session().await;
+            let turn4 = bridge
+                .send_prompt(
+                    agent,
+                    tmp.clone(),
+                    None,
+                    "fresh check".into(),
+                    PermissionMode::AutoApproveWorkspace,
+                )
+                .unwrap();
+            let r4 = turn4
+                .result_rx
+                .await
+                .unwrap()
+                .expect("post-reset turn succeeds");
+            assert_eq!(r4.turn_index, 0);
+            assert!(r4.reply_text.contains("TURN=1;MEM="));
+        });
+
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn timeline_has_audible_clips_detects_audio_and_unmuted_video() {
+        let mut doc = TimelineDocument::default_demo("Audio Check");
+        assert!(timeline_has_audible_clips(&doc));
+
+        for tr in &mut doc.tracks {
+            tr.muted = true;
+        }
+        assert!(!timeline_has_audible_clips(&doc));
+    }
+
+    #[test]
+    fn speech_analyzer_transcribe_persists_media_map_and_probes_wav_duration() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-asr-ui-test-{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Synthesize a 2.0-second 48 kHz WAV with speech-band modulated voice harmonics
+        let sample_rate = 48_000_u32;
+        let total_frames = (sample_rate as usize) * 2;
+        let mut samples = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let t = i as f64 / sample_rate as f64;
+            let val = if (0.2..1.7).contains(&t) {
+                let env = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * 4.5 * t).sin().powi(2);
+                let tone = 0.25 * (2.0 * std::f64::consts::PI * 210.0 * t).sin()
+                    + 0.18 * (2.0 * std::f64::consts::PI * 630.0 * t).sin()
+                    + 0.12 * (2.0 * std::f64::consts::PI * 1260.0 * t).sin();
+                (tone * env) as f32
+            } else {
+                0.0
+            };
+            samples.push([val, val]);
+        }
+        let src_wav = tmp.join("narration-sample.wav");
+        viva_render::write_wav_pcm16_stereo(&src_wav, &samples, sample_rate)
+            .expect("write test wav");
+
+        let mut doc = TimelineDocument::default_demo("ASR Test");
+        let mut map = MediaMap::default();
+        let imported =
+            import_local_media_file(&tmp, &mut doc, &mut map, &src_wav).expect("import local wav");
+        assert_eq!(imported.media_kind, "audio");
+        // Verify AVURLAsset probe recorded real ~2.0s duration instead of hardcoded 6.0s
+        let probed_dur = map.assets[&imported.asset_id].duration_sec;
+        assert!(
+            (probed_dur - 2.0).abs() < 0.25,
+            "expected probed WAV duration ~2.0s, got {probed_dur}"
+        );
+
+        // Execute SpeechAnalyzer + SenseVoice transcription into MediaMap & `.viva/media-map.json`
+        let (word_count, obs_count) =
+            transcribe_asset_audio_to_media_map(&tmp, &mut map, &imported.asset_id)
+                .expect("transcribe_asset_audio_to_media_map succeeds");
+        assert!(word_count > 0, "expected recognized words from WAV");
+        assert!(obs_count > 0, "expected speech.transcript observation");
+
+        // Reload `.viva/media-map.json` from disk and verify words + observations persisted
+        let reloaded = load_media_map(&tmp);
+        assert_eq!(reloaded.assets[&imported.asset_id].words.len(), word_count);
+        assert!(
+            reloaded
+                .observations
+                .iter()
+                .any(|o| o.asset_id == imported.asset_id && o.analysis_key == "speech.transcript")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
