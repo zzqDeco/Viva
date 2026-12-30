@@ -100,6 +100,13 @@ fn sec_to_ms(sec: f64) -> i64 {
     (sec * 1000.0).round() as i64
 }
 
+/// Returns `true` when `receipt_id` belongs to an automated operator output (`None` or a
+/// `coreai:*` receipt issued for CoreAI visual/media operators) rather than a human viewing
+/// receipt (such as `rcpt_*` from contact sheets or frame captures).
+pub fn is_automated_operator_receipt(receipt_id: Option<&str>) -> bool {
+    receipt_id.is_none_or(|r| r.starts_with("coreai:"))
+}
+
 impl MediaMap {
     pub fn demo_populated() -> Self {
         let mut map = Self::default();
@@ -195,8 +202,18 @@ impl MediaMap {
         map
     }
 
+    /// Issues an authentic viewing receipt for `asset_id`.
+    ///
+    /// Automated CoreAI operators pass a `coreai:*` `context_tag` and receive a `coreai:rcpt_*`
+    /// receipt so `MediaMap::upsert_observation` can replace stale automated observations on
+    /// re-runs without touching human viewing receipts (`rcpt_*`).
     pub fn issue_viewing_receipt(&mut self, asset_id: &str, context_tag: &str) -> Option<String> {
         let asset = self.assets.get_mut(asset_id)?;
+        let prefix = if context_tag.starts_with("coreai:") {
+            "coreai:rcpt_"
+        } else {
+            "rcpt_"
+        };
         let mut rcpt;
         loop {
             let seq = RECEIPT_ISSUE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -205,7 +222,7 @@ impl MediaMap {
             h.update(context_tag.as_bytes());
             h.update((asset.issued_receipts.len() as u64).to_le_bytes());
             h.update(seq.to_le_bytes());
-            rcpt = format!("rcpt_{}", &hex::encode(h.finalize())[..12]);
+            rcpt = format!("{prefix}{}", &hex::encode(h.finalize())[..12]);
             if !asset.issued_receipts.contains(&rcpt) {
                 break;
             }
@@ -324,19 +341,20 @@ impl MediaMap {
     /// Records or idempotently updates a `MediaObservation`.
     ///
     /// Visual/screen observations require an authentic Viva viewing receipt (`receipt_id`).
-    /// Receipt-backed observations (`receipt_id.is_some()`) deduplicate only when
-    /// `(asset_id, analysis_key, start_ms, end_ms, text)` all match so multiple distinct manual
-    /// observations on the same interval are preserved. Automatic operator observations
-    /// (`receipt_id.is_none()`) replace stale unreceipted records sharing
-    /// `(asset_id, analysis_key, start_ms, end_ms)`.
+    /// Human viewing receipt observations (e.g. `rcpt_*`, where `is_automated_operator_receipt`
+    /// is `false`) deduplicate only when `(asset_id, analysis_key, start_ms, end_ms, text)` all
+    /// match so multiple distinct manual observations on the same interval are preserved.
+    /// Automated operator observations (`None` or `coreai:*`) replace stale automated records
+    /// sharing `(asset_id, analysis_key, start_ms, end_ms)` without modifying human observations.
     pub fn record_receipt_observation(&mut self, obs: MediaObservation) -> anyhow::Result<()> {
         self.upsert_observation(obs)
     }
 
-    /// Upserts a `MediaObservation` while distinguishing automatic operator output
-    /// (`receipt_id.is_none()`, keyed by `(asset_id, analysis_key, start_ms, end_ms)`) from
-    /// receipt-backed manual observations (`receipt_id.is_some()`, deduplicated only when
-    /// `(asset_id, analysis_key, start_ms, end_ms, text)` all match).
+    /// Upserts a `MediaObservation` while distinguishing automated operator output
+    /// (`is_automated_operator_receipt`: `None` or `coreai:*`, keyed by
+    /// `(asset_id, analysis_key, start_ms, end_ms)`) from human viewing-receipt observations
+    /// (e.g. `rcpt_*`, deduplicated only when `(asset_id, analysis_key, start_ms, end_ms, text)`
+    /// all match).
     pub fn upsert_observation(&mut self, obs: MediaObservation) -> anyhow::Result<()> {
         let Some(asset) = self.assets.get(&obs.asset_id) else {
             anyhow::bail!("Unknown asset '{}'", obs.asset_id);
@@ -356,9 +374,10 @@ impl MediaMap {
         }
         let start_ms = sec_to_ms(obs.start_sec);
         let end_ms = sec_to_ms(obs.end_sec);
-        let existing = if obs.receipt_id.is_some() {
+        let is_auto = is_automated_operator_receipt(obs.receipt_id.as_deref());
+        let existing = if !is_auto {
             self.observations.iter_mut().find(|o| {
-                o.receipt_id.is_some()
+                !is_automated_operator_receipt(o.receipt_id.as_deref())
                     && o.asset_id == obs.asset_id
                     && o.analysis_key == obs.analysis_key
                     && sec_to_ms(o.start_sec) == start_ms
@@ -367,7 +386,7 @@ impl MediaMap {
             })
         } else {
             self.observations.iter_mut().find(|o| {
-                o.receipt_id.is_none()
+                is_automated_operator_receipt(o.receipt_id.as_deref())
                     && o.asset_id == obs.asset_id
                     && o.analysis_key == obs.analysis_key
                     && sec_to_ms(o.start_sec) == start_ms
@@ -808,6 +827,133 @@ mod tests {
                 .expect("legacy asset")
                 .issued_receipts
                 .contains("rcpt_old_01")
+        );
+    }
+
+    #[test]
+    fn test_automated_coreai_visual_rerun_replaces_in_place_preserving_human_receipt() {
+        assert!(is_automated_operator_receipt(None));
+        assert!(is_automated_operator_receipt(Some("coreai:ocr")));
+        assert!(is_automated_operator_receipt(Some(
+            "coreai:rcpt_0123456789ab"
+        )));
+        assert!(!is_automated_operator_receipt(Some("rcpt_0123456789ab")));
+
+        let mut map = map_with_single_asset("clip-vis");
+        let human_rcpt = map
+            .issue_viewing_receipt("clip-vis", "contact_sheet:frame0")
+            .expect("issue human receipt");
+        assert!(human_rcpt.starts_with("rcpt_"));
+        assert!(!is_automated_operator_receipt(Some(&human_rcpt)));
+
+        for (analysis_key, context_tag, human_text, auto_text_v1, auto_text_v2) in [
+            (
+                "visual.decision",
+                "coreai:intern-decision-2b-mlx4",
+                "Human review: crisp hero shot suitable for opener",
+                "Automated v1: indoor desk scene",
+                "Automated v2: indoor desk scene with laptop and key light",
+            ),
+            (
+                "visual.ocr",
+                "coreai:ocr",
+                "Human verified title: VIVA STUDIO",
+                "VIVA STUD10",
+                "VIVA STUDIO v0.2.2",
+            ),
+        ] {
+            // Human viewing-receipt observation on [1.0, 3.0].
+            map.record_receipt_observation(MediaObservation {
+                id: format!("human_{analysis_key}"),
+                asset_id: "clip-vis".into(),
+                analysis_key: analysis_key.into(),
+                start_sec: 1.0,
+                end_sec: 3.0,
+                text: human_text.into(),
+                speaker: None,
+                receipt_id: Some(human_rcpt.clone()),
+            })
+            .expect("record human visual observation");
+
+            // First automated CoreAI run on the exact same [1.0, 3.0] span.
+            let auto_rcpt_1 = map
+                .issue_viewing_receipt("clip-vis", context_tag)
+                .expect("issue first coreai receipt");
+            assert!(auto_rcpt_1.starts_with("coreai:"));
+            assert!(is_automated_operator_receipt(Some(&auto_rcpt_1)));
+
+            map.upsert_observation(MediaObservation {
+                id: format!("auto_v1_{analysis_key}"),
+                asset_id: "clip-vis".into(),
+                analysis_key: analysis_key.into(),
+                start_sec: 1.0,
+                end_sec: 3.0,
+                text: auto_text_v1.into(),
+                speaker: None,
+                receipt_id: Some(auto_rcpt_1),
+            })
+            .expect("first automated visual upsert");
+
+            // Re-run automated CoreAI operator with a fresh coreai:* receipt and changed text.
+            let auto_rcpt_2 = map
+                .issue_viewing_receipt("clip-vis", context_tag)
+                .expect("issue second coreai receipt");
+            assert!(auto_rcpt_2.starts_with("coreai:"));
+
+            map.upsert_observation(MediaObservation {
+                id: format!("auto_v2_{analysis_key}"),
+                asset_id: "clip-vis".into(),
+                analysis_key: analysis_key.into(),
+                start_sec: 1.0,
+                end_sec: 3.0,
+                text: auto_text_v2.into(),
+                speaker: None,
+                receipt_id: Some(auto_rcpt_2.clone()),
+            })
+            .expect("second automated visual upsert replaces stale auto observation");
+
+            let entries: Vec<&MediaObservation> = map
+                .observations
+                .iter()
+                .filter(|o| o.asset_id == "clip-vis" && o.analysis_key == analysis_key)
+                .collect();
+            assert_eq!(
+                entries.len(),
+                2,
+                "{analysis_key}: expected 1 human + 1 replaced automated observation"
+            );
+            assert!(
+                entries.iter().any(|o| {
+                    o.receipt_id.as_deref() == Some(human_rcpt.as_str()) && o.text == human_text
+                }),
+                "{analysis_key}: human rcpt_* observation must remain untouched"
+            );
+            assert!(
+                entries.iter().any(|o| {
+                    o.receipt_id.as_deref() == Some(auto_rcpt_2.as_str()) && o.text == auto_text_v2
+                }),
+                "{analysis_key}: latest automated coreai:* observation must replace stale output in place"
+            );
+            assert!(
+                entries.iter().all(|o| o.text != auto_text_v1),
+                "{analysis_key}: stale automated observation text must not remain"
+            );
+        }
+
+        // Unissued coreai:* receipt on visual.* must still be rejected by receipt validation.
+        let forged = map.upsert_observation(MediaObservation {
+            id: "forged_coreai".into(),
+            asset_id: "clip-vis".into(),
+            analysis_key: "visual.ocr".into(),
+            start_sec: 1.0,
+            end_sec: 3.0,
+            text: "forged".into(),
+            speaker: None,
+            receipt_id: Some("coreai:forged_not_issued".into()),
+        });
+        assert!(
+            forged.is_err(),
+            "unverified coreai:* receipt must still fail issued_receipts validation"
         );
     }
 }

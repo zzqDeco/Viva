@@ -638,9 +638,12 @@ impl CoreAiAssetRegistry {
         if let Some(mut disk_hit) = Self::load_cached_specialization_from_dir(&cache_dir)
             && disk_hit.inspection.specialized
             && disk_hit.sha256 == actual_sha256
-            && disk_hit.bundle_path == bundle_path
+            && (is_external || disk_hit.bundle_path == bundle_path)
         {
             disk_hit.model_id = model_id.to_string();
+            disk_hit.bundle_path = bundle_path;
+            disk_hit.bundle_kind = classify_bundle_kind(&disk_hit.bundle_path);
+            disk_hit.inspection.path = disk_hit.bundle_path.to_string_lossy().into_owned();
             disk_hit.expected_sha256 = expected;
             disk_hit.digest_verified = digest_verified;
             if let Ok(mut guard) = memory_cache().lock() {
@@ -1283,6 +1286,98 @@ mod tests {
             fs::read_to_string(&local_cache_path).expect("re-read local cache"),
             local_cache_before,
             "local cache must still be untouched after parent-traversal external bundle"
+        );
+    }
+
+    #[test]
+    fn test_identical_external_bundles_share_content_addressed_cache_across_paths() {
+        let root_dir = TempAssetDir::new("external_shared_cache_root");
+        let outside_a = TempAssetDir::new("external_shared_cache_a");
+        let outside_b = TempAssetDir::new("external_shared_cache_b");
+        let reg = CoreAiAssetRegistry::new(root_dir.path());
+
+        let bundle_a = outside_a.path().join("copy_a.mlmodelc");
+        let bundle_b = outside_b.path().join("copy_b.mlmodelc");
+        for bundle in [&bundle_a, &bundle_b] {
+            fs::create_dir_all(bundle).expect("create external bundle dir");
+            fs::write(bundle.join("metadata.json"), b"{\"name\":\"shared-ext\"}")
+                .expect("write metadata");
+            fs::write(
+                bundle.join("weights.bin"),
+                b"\x10\x20\x30\x40identical-coreai-weights",
+            )
+            .expect("write weights");
+        }
+
+        let sha_a = compute_asset_sha256(&bundle_a).expect("hash bundle A");
+        let sha_b = compute_asset_sha256(&bundle_b).expect("hash bundle B");
+        assert_eq!(
+            sha_a, sha_b,
+            "identical bundles must share the same SHA-256"
+        );
+
+        let shared_cache_path = root_dir
+            .path()
+            .join(EXTERNAL_CACHE_DIR)
+            .join(&sha_a)
+            .join(CACHE_FILENAME);
+        let root_prefix = format!("{}::", root_dir.path().display());
+        let clear_test_memory_cache = || {
+            if let Ok(mut guard) = memory_cache().lock() {
+                guard.retain(|k, _| !k.starts_with(&root_prefix));
+            }
+        };
+
+        let calls = AtomicUsize::new(0);
+        let rec_a1 = reg
+            .inspect_and_specialize_cached_with("ext-model-a", Some(&bundle_a), Some(&sha_a), |p| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(fake_inspection(p, true))
+            })
+            .expect("initial specialization for external bundle A");
+        assert!(rec_a1.inspection.specialized);
+        assert!(rec_a1.digest_verified);
+        assert_eq!(rec_a1.model_id, "ext-model-a");
+        assert_eq!(rec_a1.bundle_path, bundle_a);
+        assert_eq!(rec_a1.bundle_kind, "mlmodelc");
+        assert_eq!(rec_a1.inspection.path, bundle_a.to_string_lossy());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            shared_cache_path.exists(),
+            "content-addressed cache must exist at _external/<sha256>/specialization_cache.json"
+        );
+
+        // Alternate across both paths repeatedly while clearing memory_cache() before each lookup;
+        // every subsequent lookup must hit `_external/<sha256>/specialization_cache.json` without
+        // re-invoking `inspect_fn`.
+        for (model_id, path, expected_opt) in [
+            ("ext-model-b", &bundle_b, None),
+            ("ext-model-a", &bundle_a, Some(sha_a.as_str())),
+            ("ext-model-b", &bundle_b, Some(sha_b.as_str())),
+            ("ext-model-a", &bundle_a, None),
+        ] {
+            clear_test_memory_cache();
+            let hit = reg
+                .inspect_and_specialize_cached_with(model_id, Some(path), expected_opt, |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("disk cache at _external/<sha256> should satisfy alternating lookup");
+                })
+                .expect("content-addressed disk cache hit");
+            assert!(hit.inspection.specialized);
+            assert_eq!(hit.model_id, model_id);
+            assert_eq!(hit.bundle_path, *path);
+            assert_eq!(hit.bundle_kind, "mlmodelc");
+            assert_eq!(hit.inspection.path, path.to_string_lossy());
+            assert_eq!(hit.sha256, sha_a);
+            assert_eq!(hit.expected_sha256.as_deref(), expected_opt);
+            assert_eq!(hit.digest_verified, expected_opt.is_some());
+            assert_eq!(hit.cached_at_unix_sec, rec_a1.cached_at_unix_sec);
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "inspect_fn must be invoked only once across alternating external paths"
         );
     }
 }
