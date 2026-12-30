@@ -75,6 +75,7 @@ fn main() {
     for fw in [
         "Foundation",
         "AppKit",
+        "CryptoKit",
         "CoreFoundation",
         "CoreGraphics",
         "CoreText",

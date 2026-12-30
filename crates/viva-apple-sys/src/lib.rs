@@ -89,6 +89,19 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    fn viva_apple_webkit_render_rgba_ext(
+        html_ptr: *const u8,
+        html_len: usize,
+        props_ptr: *const u8,
+        props_len: usize,
+        base_dir_ptr: *const u8,
+        base_dir_len: usize,
+        time_sec: f64,
+        width: i32,
+        height: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     fn viva_apple_probe_media_json(
         path_ptr: *const u8,
         path_len: usize,
@@ -180,6 +193,21 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    fn viva_apple_metal_compute_chain_rgba(
+        in_rgba_ptr: *const u8,
+        in_rgba_len: usize,
+        width: i32,
+        height: i32,
+        pass_count: usize,
+        msl_ptrs: *const *const u8,
+        msl_lens: *const usize,
+        entry_ptrs: *const *const u8,
+        entry_lens: *const usize,
+        uniform_ptrs: *const *const u8,
+        uniform_lens: *const usize,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     fn viva_apple_audio_player_play_json(
         path_ptr: *const u8,
         path_len: usize,
@@ -206,6 +234,85 @@ unsafe extern "C" {
         bg_b: u8,
         bg_a: u8,
         has_bg: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_coretext_caption_ex_rgba(
+        text_ptr: *const u8,
+        text_len: usize,
+        width: i32,
+        height: i32,
+        center_x: f32,
+        center_y: f32,
+        base_font_px: f32,
+        geom_scale: f32,
+        fg_r: u8,
+        fg_g: u8,
+        fg_b: u8,
+        fg_a: u8,
+        hl_r: u8,
+        hl_g: u8,
+        hl_b: u8,
+        hl_a: u8,
+        has_hl: i32,
+        hl_progress: f32,
+        bg_r: u8,
+        bg_g: u8,
+        bg_b: u8,
+        bg_a: u8,
+        has_bg: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_asset_writer_begin(
+        out_path_ptr: *const u8,
+        out_path_len: usize,
+        codec_id: i32,
+        width: i32,
+        height: i32,
+        fps: i32,
+        has_audio: i32,
+        out_session_id: *mut u64,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_asset_writer_append_frame_rgba(
+        session_id: u64,
+        rgba_ptr: *const u8,
+        rgba_len: usize,
+        frame_index: i64,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_asset_writer_append_audio_f32(
+        session_id: u64,
+        pcm_ptr: *const f32,
+        float_count: usize,
+        start_sample_frame: i64,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_asset_writer_finish(
+        session_id: u64,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_asset_writer_cancel(session_id: u64) -> i32;
+    fn viva_apple_decode_audio_pcm_f32(
+        path_ptr: *const u8,
+        path_len: usize,
+        target_sample_rate: u32,
+        channels: u32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn viva_apple_trim_media_lossless_json(
+        in_path_ptr: *const u8,
+        in_path_len: usize,
+        out_path_ptr: *const u8,
+        out_path_len: usize,
+        start_sec: f64,
+        end_sec: f64,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
@@ -321,19 +428,31 @@ pub struct SoundClassificationTag {
 }
 
 pub fn query_coreai_hardware_status() -> Result<CoreAiHardwareStatus> {
-    let (bytes, _) = call_ffi(|p, l| unsafe { viva_apple_coreai_status_json(p, l) });
+    let (bytes, code) = call_ffi(|p, l| unsafe { viva_apple_coreai_status_json(p, l) });
+    if code != 0 {
+        bail!(
+            "CoreAI hardware status query failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub fn inspect_and_specialize_coreai_asset(path: &Path) -> Result<CoreAiAssetInspection> {
     let s = path.to_string_lossy();
-    let (bytes, _) =
+    let (bytes, code) =
         call_ffi(|p, l| unsafe { viva_apple_coreai_inspect_asset_json(s.as_ptr(), s.len(), p, l) });
+    if code < 0 {
+        bail!(
+            "CoreAI asset inspection failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub fn foundation_model_respond(instructions: &str, prompt: &str) -> Result<FoundationModelReply> {
-    let (bytes, _) = call_ffi(|p, l| unsafe {
+    let (bytes, code) = call_ffi(|p, l| unsafe {
         viva_apple_foundation_model_prompt_json(
             instructions.as_ptr(),
             instructions.len(),
@@ -343,6 +462,12 @@ pub fn foundation_model_respond(instructions: &str, prompt: &str) -> Result<Foun
             l,
         )
     });
+    if code < 0 {
+        bail!(
+            "FoundationModels prompt failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -350,7 +475,7 @@ pub fn vision_foreground_subject_mask_png(image_bytes: &[u8]) -> Result<Vec<u8>>
     let (bytes, code) = call_ffi(|p, l| unsafe {
         viva_apple_vision_foreground_mask_png(image_bytes.as_ptr(), image_bytes.len(), p, l)
     });
-    if code < 0 {
+    if code != 0 || bytes.is_empty() {
         bail!(
             "Vision foreground mask error ({code}): {}",
             String::from_utf8_lossy(&bytes)
@@ -363,7 +488,7 @@ pub fn vision_person_segmentation_png(image_bytes: &[u8]) -> Result<Vec<u8>> {
     let (bytes, code) = call_ffi(|p, l| unsafe {
         viva_apple_vision_person_mask_png(image_bytes.as_ptr(), image_bytes.len(), p, l)
     });
-    if code < 0 {
+    if code != 0 || bytes.is_empty() {
         bail!(
             "Vision person segmentation error ({code}): {}",
             String::from_utf8_lossy(&bytes)
@@ -383,8 +508,11 @@ pub fn vision_recognize_text(image_path: &Path) -> Result<Vec<VisionOcrObservati
     let (bytes, code) =
         call_ffi(|p, l| unsafe { viva_apple_vision_ocr_json(s.as_ptr(), s.len(), p, l) });
     let w: Wrap = serde_json::from_slice(&bytes)?;
-    if code < 0 {
-        bail!("Vision OCR failed: {}", w.error.unwrap_or_default());
+    if code != 0 || w.error.is_some() {
+        bail!(
+            "Vision OCR failed (code {code}): {}",
+            w.error.unwrap_or_default()
+        );
     }
     Ok(w.items)
 }
@@ -400,9 +528,9 @@ pub fn vision_detect_faces(image_path: &Path) -> Result<Vec<VisionFaceObservatio
     let (bytes, code) =
         call_ffi(|p, l| unsafe { viva_apple_vision_faces_json(s.as_ptr(), s.len(), p, l) });
     let w: Wrap = serde_json::from_slice(&bytes)?;
-    if code < 0 {
+    if code != 0 || w.error.is_some() {
         bail!(
-            "Vision face detection failed: {}",
+            "Vision face detection failed (code {code}): {}",
             w.error.unwrap_or_default()
         );
     }
@@ -420,10 +548,11 @@ pub fn vision_image_feature_print(image_path: &Path) -> Result<Vec<f32>> {
     let (bytes, code) =
         call_ffi(|p, l| unsafe { viva_apple_vision_feature_print_json(s.as_ptr(), s.len(), p, l) });
     let w: Wrap = serde_json::from_slice(&bytes)?;
-    if code < 0 {
+    if code != 0 || w.error.is_some() || w.vector.is_empty() {
         bail!(
-            "Vision feature print failed: {}",
-            w.error.unwrap_or_default()
+            "Vision feature print failed (code {code}): {}",
+            w.error
+                .unwrap_or_else(|| "empty_feature_print_vector".to_string())
         );
     }
     Ok(w.vector)
@@ -440,8 +569,11 @@ pub fn sound_classify_audio(audio_path: &Path) -> Result<Vec<SoundClassification
     let (bytes, code) =
         call_ffi(|p, l| unsafe { viva_apple_sound_classify_json(s.as_ptr(), s.len(), p, l) });
     let w: Wrap = serde_json::from_slice(&bytes)?;
-    if code < 0 {
-        bail!("SoundAnalysis failed: {}", w.error.unwrap_or_default());
+    if code != 0 || w.error.is_some() {
+        bail!(
+            "SoundAnalysis failed (code {code}): {}",
+            w.error.unwrap_or_default()
+        );
     }
     Ok(w.tags)
 }
@@ -455,7 +587,7 @@ pub fn tts_synthesize_to_wav(text: &str, language: &str, output_wav: &Path) -> R
         error: Option<String>,
     }
     let out = output_wav.to_string_lossy();
-    let (bytes, _) = call_ffi(|p, l| unsafe {
+    let (bytes, code) = call_ffi(|p, l| unsafe {
         viva_apple_tts_synthesize_wav(
             text.as_ptr(),
             text.len(),
@@ -468,9 +600,9 @@ pub fn tts_synthesize_to_wav(text: &str, language: &str, output_wav: &Path) -> R
         )
     });
     let w: Wrap = serde_json::from_slice(&bytes)?;
-    if !w.ok {
+    if code != 0 || !w.ok {
         bail!(
-            "AVSpeechSynthesizer failed: {}",
+            "AVSpeechSynthesizer failed (code {code}): {}",
             w.error.unwrap_or_default()
         );
     }
@@ -482,8 +614,9 @@ pub fn nl_sentence_embedding(text: &str, language: &str) -> Result<Vec<f64>> {
     struct Wrap {
         #[serde(default)]
         vector: Vec<f64>,
+        error: Option<String>,
     }
-    let (bytes, _) = call_ffi(|p, l| unsafe {
+    let (bytes, code) = call_ffi(|p, l| unsafe {
         viva_apple_nl_sentence_embedding_json(
             text.as_ptr(),
             text.len(),
@@ -494,11 +627,18 @@ pub fn nl_sentence_embedding(text: &str, language: &str) -> Result<Vec<f64>> {
         )
     });
     let w: Wrap = serde_json::from_slice(&bytes)?;
+    if code != 0 || w.vector.is_empty() {
+        bail!(
+            "NLEmbedding sentence embedding failed (code {code}): {}",
+            w.error
+                .unwrap_or_else(|| "empty_embedding_vector".to_string())
+        );
+    }
     Ok(w.vector)
 }
 
 /// Route-C: Renders an HTML/CSS/Canvas motion-graphics component at deterministic timestamp `time_sec`
-/// using macOS's system `WKWebView` (zero Electron, zero bundled Chromium), returning raw RGBA8 pixels.
+/// using macOS's system `WKWebView` (zero Electron, zero bundled Chromium), returning straight RGBA8 pixels.
 pub fn webkit_render_html_component_rgba(
     html: &str,
     props_json: &str,
@@ -506,22 +646,64 @@ pub fn webkit_render_html_component_rgba(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>> {
+    webkit_render_html_component_rgba_with_base_dir(html, props_json, time_sec, width, height, None)
+}
+
+/// Route-C extended variant accepting an optional local `base_dir` (passed as `baseURL` to
+/// `WKWebView.loadHTMLString(_:baseURL:)`), reusing a bounded main-thread `WKWebView` pool and
+/// returning straight RGBA8 pixels. Returns a clean error immediately instead of deadlocking when
+/// invoked off the main thread in a headless process without an active `NSApplication` RunLoop.
+pub fn webkit_render_html_component_rgba_with_base_dir(
+    html: &str,
+    props_json: &str,
+    time_sec: f64,
+    width: u32,
+    height: u32,
+    base_dir: Option<&Path>,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        bail!("Invalid WKWebView render dimensions: {width}x{height}");
+    }
+    let base_str = base_dir.map(|p| p.to_string_lossy()).unwrap_or_default();
     let (bytes, code) = call_ffi(|p, l| unsafe {
-        viva_apple_webkit_render_rgba(
-            html.as_ptr(),
-            html.len(),
-            props_json.as_ptr(),
-            props_json.len(),
-            time_sec,
-            width as i32,
-            height as i32,
-            p,
-            l,
-        )
+        if base_dir.is_none() {
+            viva_apple_webkit_render_rgba(
+                html.as_ptr(),
+                html.len(),
+                props_json.as_ptr(),
+                props_json.len(),
+                time_sec,
+                width as i32,
+                height as i32,
+                p,
+                l,
+            )
+        } else {
+            viva_apple_webkit_render_rgba_ext(
+                html.as_ptr(),
+                html.len(),
+                props_json.as_ptr(),
+                props_json.len(),
+                base_str.as_ptr(),
+                base_str.len(),
+                time_sec,
+                width as i32,
+                height as i32,
+                p,
+                l,
+            )
+        }
     });
-    if code != 0 || bytes.len() != (width as usize * height as usize * 4) {
+    let expected = width as usize * height as usize * 4;
+    if code != 0 {
         bail!(
-            "WKWebView Route-C offscreen capture failed (code {code}, len {})",
+            "WKWebView Route-C offscreen capture failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    if bytes.len() != expected {
+        bail!(
+            "WKWebView Route-C offscreen capture size mismatch (expected {expected}, got {})",
             bytes.len()
         );
     }
@@ -826,7 +1008,7 @@ pub fn speech_transcribe_audio_file(
     language: &str,
 ) -> Result<SpeechTranscriptionResult> {
     let s = audio_path.to_string_lossy();
-    let (bytes, _) = call_ffi(|p, l| unsafe {
+    let (bytes, code) = call_ffi(|p, l| unsafe {
         viva_apple_speech_transcribe_json(
             s.as_ptr(),
             s.len(),
@@ -836,6 +1018,12 @@ pub fn speech_transcribe_audio_file(
             l,
         )
     });
+    if code != 0 {
+        bail!(
+            "Speech transcription FFI failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -857,7 +1045,7 @@ pub fn detect_voice_activity_spans(
         viva_apple_vad_spans_json(s.as_ptr(), s.len(), threshold_db, min_silence_sec, p, l)
     });
     let w: Wrap = serde_json::from_slice(&bytes)?;
-    if code < 0 {
+    if code != 0 || w.error.is_some() {
         bail!(
             "Accelerate VAD failed (code {code}): {}",
             w.error.unwrap_or_default()
@@ -1013,6 +1201,83 @@ pub fn metal_dispatch_rgba_transition_kernel(
     Ok(bytes)
 }
 
+/// Descriptor for a single GPU compute shader pass within [`metal_dispatch_rgba_chain`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetalPassSpec<'a> {
+    pub msl_source: &'a str,
+    pub entry_point: &'a str,
+    pub uniform_bytes: &'a [u8],
+}
+
+/// Executes a multi-pass RGBA8 Metal compute shader chain inside **one** `MTLCommandBuffer`:
+/// allocates two shared GPU textures (`texA`, `texB`), uploads `in_rgba` once, encodes all passes
+/// sequentially ping-ponging `texA <-> texB`, commits/waits once, and reads back `out_rgba` once.
+pub fn metal_dispatch_rgba_chain(
+    in_rgba: &[u8],
+    width: u32,
+    height: u32,
+    passes: &[MetalPassSpec<'_>],
+) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || in_rgba.len() != expected {
+        bail!(
+            "Invalid RGBA buffer for Metal compute chain: {}x{} expected {expected} bytes, got {}",
+            width,
+            height,
+            in_rgba.len()
+        );
+    }
+    if passes.is_empty() {
+        return Ok(in_rgba.to_vec());
+    }
+
+    let mut msl_ptrs = Vec::with_capacity(passes.len());
+    let mut msl_lens = Vec::with_capacity(passes.len());
+    let mut entry_ptrs = Vec::with_capacity(passes.len());
+    let mut entry_lens = Vec::with_capacity(passes.len());
+    let mut uniform_ptrs = Vec::with_capacity(passes.len());
+    let mut uniform_lens = Vec::with_capacity(passes.len());
+
+    for pass in passes {
+        msl_ptrs.push(pass.msl_source.as_ptr());
+        msl_lens.push(pass.msl_source.len());
+        entry_ptrs.push(pass.entry_point.as_ptr());
+        entry_lens.push(pass.entry_point.len());
+        uniform_ptrs.push(if pass.uniform_bytes.is_empty() {
+            ptr::null()
+        } else {
+            pass.uniform_bytes.as_ptr()
+        });
+        uniform_lens.push(pass.uniform_bytes.len());
+    }
+
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_metal_compute_chain_rgba(
+            in_rgba.as_ptr(),
+            in_rgba.len(),
+            width as i32,
+            height as i32,
+            passes.len(),
+            msl_ptrs.as_ptr(),
+            msl_lens.as_ptr(),
+            entry_ptrs.as_ptr(),
+            entry_lens.as_ptr(),
+            uniform_ptrs.as_ptr(),
+            uniform_lens.as_ptr(),
+            p,
+            l,
+        )
+    });
+    if code != 0 || bytes.len() != expected {
+        bail!(
+            "Metal compute chain ({} passes) failed (code {code}): {}",
+            passes.len(),
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    Ok(bytes)
+}
+
 /// Starts non-blocking realtime playback of a mixed `.wav` file from `start_time_sec` using macOS
 /// `AVAudioPlayer`. Degrades gracefully without panicking on headless hosts lacking audio devices.
 pub fn audio_player_play_wav(wav_path: &Path, start_time_sec: f64) -> Result<AudioPlayerStatus> {
@@ -1085,6 +1350,334 @@ pub fn coretext_render_caption_rgba(
         );
     }
     Ok(bytes)
+}
+
+/// Extended CoreText vector caption renderer with O(L) `CTTypesetterSuggestLineBreak` word-boundary
+/// wrapping at `base_font_px`, geometric `Pop` scaling (`geom_scale`) around `(center_x, center_y)`
+/// without mid-animation text re-wrapping, and smooth karaoke horizontal sweep highlighting
+/// (`highlight_rgba`, `highlight_progress` in `0.0..=1.0`). Returns straight RGBA8 pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn coretext_render_caption_ex_rgba(
+    text: &str,
+    width: u32,
+    height: u32,
+    center_x: f32,
+    center_y: f32,
+    base_font_px: f32,
+    geom_scale: f32,
+    fg_rgba: [u8; 4],
+    highlight_rgba: Option<[u8; 4]>,
+    highlight_progress: f32,
+    bg_rgba: Option<[u8; 4]>,
+) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 {
+        bail!("Invalid CoreText caption canvas dimensions {width}x{height}");
+    }
+    let (hl, has_hl) = match highlight_rgba {
+        Some(c) if c[3] > 0 => (c, 1_i32),
+        _ => ([0, 0, 0, 0], 0_i32),
+    };
+    let (bg, has_bg) = match bg_rgba {
+        Some(c) if c[3] > 0 => (c, 1_i32),
+        _ => ([0, 0, 0, 0], 0_i32),
+    };
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_coretext_caption_ex_rgba(
+            text.as_ptr(),
+            text.len(),
+            width as i32,
+            height as i32,
+            center_x,
+            center_y,
+            base_font_px,
+            geom_scale,
+            fg_rgba[0],
+            fg_rgba[1],
+            fg_rgba[2],
+            fg_rgba[3],
+            hl[0],
+            hl[1],
+            hl[2],
+            hl[3],
+            has_hl,
+            highlight_progress,
+            bg[0],
+            bg[1],
+            bg[2],
+            bg[3],
+            has_bg,
+            p,
+            l,
+        )
+    });
+    if code != 0 || bytes.len() != expected {
+        bail!(
+            "CoreText extended caption render failed (code {code}, len {} vs {expected}): {}",
+            bytes.len(),
+            if code != 0 {
+                String::from_utf8_lossy(&bytes)
+            } else {
+                std::borrow::Cow::Borrowed("")
+            }
+        );
+    }
+    Ok(bytes)
+}
+
+/// Hardware-accelerated native macOS `AVAssetWriter` video codecs (zero `ffmpeg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeVideoCodec {
+    H264,
+    Hevc,
+    ProRes422,
+    ProRes4444Alpha,
+}
+
+impl NativeVideoCodec {
+    fn ffi_id(self) -> i32 {
+        match self {
+            Self::H264 => 0,
+            Self::Hevc => 1,
+            Self::ProRes422 => 2,
+            Self::ProRes4444Alpha => 3,
+        }
+    }
+}
+
+struct AssetWriterSessionGuard {
+    session_id: u64,
+    finished: bool,
+}
+
+impl Drop for AssetWriterSessionGuard {
+    fn drop(&mut self) {
+        if !self.finished && self.session_id != 0 {
+            unsafe {
+                let _ = viva_apple_asset_writer_cancel(self.session_id);
+            }
+        }
+    }
+}
+
+/// Encodes a video + optional 48 kHz stereo audio track directly via macOS native `AVAssetWriter`
+/// and `VideoToolbox` (zero `ffmpeg`). Supports H.264 / HEVC (`.mp4` + 48 kHz stereo AAC) and
+/// Apple ProRes 422 / ProRes 4444 Alpha (`.mov` + 48 kHz stereo 32-bit float Linear PCM).
+///
+/// `render_frame_rgba` receives each 0-based frame index and must return straight RGBA8 pixels
+/// (`width * height * 4` bytes). `stereo_48k_interleaved` contains interleaved stereo `[L, R, ...]`
+/// 48 kHz `f32` samples (pass `&[]` for video-only output).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_video_avassetwriter(
+    output_path: &Path,
+    codec: NativeVideoCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total_frames: usize,
+    stereo_48k_interleaved: &[f32],
+    render_frame_rgba: &mut dyn FnMut(usize) -> Vec<u8>,
+) -> Result<()> {
+    if width < 16 || height < 16 || fps == 0 || total_frames == 0 {
+        bail!(
+            "Invalid AVAssetWriter encode parameters: {width}x{height} @ {fps}fps, {total_frames} frames"
+        );
+    }
+    if !stereo_48k_interleaved.len().is_multiple_of(2) {
+        bail!(
+            "stereo_48k_interleaved must have even length (L/R pairs), got {}",
+            stereo_48k_interleaved.len()
+        );
+    }
+
+    let out_str = output_path.to_string_lossy();
+    let has_audio = !stereo_48k_interleaved.is_empty();
+    let mut session_id: u64 = 0;
+    let (err_bytes, begin_code) = call_ffi(|p, l| unsafe {
+        viva_apple_asset_writer_begin(
+            out_str.as_ptr(),
+            out_str.len(),
+            codec.ffi_id(),
+            width as i32,
+            height as i32,
+            fps as i32,
+            i32::from(has_audio),
+            &mut session_id,
+            p,
+            l,
+        )
+    });
+    if begin_code != 0 || session_id == 0 {
+        bail!(
+            "AVAssetWriter begin failed (code {begin_code}): {}",
+            String::from_utf8_lossy(&err_bytes)
+        );
+    }
+
+    let mut guard = AssetWriterSessionGuard {
+        session_id,
+        finished: false,
+    };
+
+    let expected_frame_bytes = width as usize * height as usize * 4;
+    let total_audio_frames = stereo_48k_interleaved.len() / 2;
+    let mut audio_cursor: usize = 0;
+    const AUDIO_CHUNK_FRAMES: usize = 4096;
+
+    let append_audio_range = |start_frame: usize, end_frame: usize| -> Result<()> {
+        let mut cur = start_frame;
+        while cur < end_frame {
+            let chunk_end = (cur + AUDIO_CHUNK_FRAMES).min(end_frame);
+            let slice = &stereo_48k_interleaved[cur * 2..chunk_end * 2];
+            let (a_err, a_code) = call_ffi(|p, l| unsafe {
+                viva_apple_asset_writer_append_audio_f32(
+                    session_id,
+                    slice.as_ptr(),
+                    slice.len(),
+                    cur as i64,
+                    p,
+                    l,
+                )
+            });
+            if a_code != 0 {
+                bail!(
+                    "AVAssetWriter append audio failed at sample frame {cur} (code {a_code}): {}",
+                    String::from_utf8_lossy(&a_err)
+                );
+            }
+            cur = chunk_end;
+        }
+        Ok(())
+    };
+
+    for frame_idx in 0..total_frames {
+        let rgba = render_frame_rgba(frame_idx);
+        if rgba.len() != expected_frame_bytes {
+            bail!(
+                "AVAssetWriter frame {frame_idx} RGBA length mismatch: expected {expected_frame_bytes}, got {}",
+                rgba.len()
+            );
+        }
+        let (f_err, f_code) = call_ffi(|p, l| unsafe {
+            viva_apple_asset_writer_append_frame_rgba(
+                session_id,
+                rgba.as_ptr(),
+                rgba.len(),
+                frame_idx as i64,
+                p,
+                l,
+            )
+        });
+        if f_code != 0 {
+            bail!(
+                "AVAssetWriter append video frame {frame_idx} failed (code {f_code}): {}",
+                String::from_utf8_lossy(&f_err)
+            );
+        }
+
+        if has_audio && audio_cursor < total_audio_frames {
+            let target_audio_end = if frame_idx + 1 == total_frames {
+                total_audio_frames
+            } else {
+                (((frame_idx + 1) as u64 * 48_000) / u64::from(fps)).min(total_audio_frames as u64)
+                    as usize
+            };
+            if target_audio_end > audio_cursor {
+                append_audio_range(audio_cursor, target_audio_end)?;
+                audio_cursor = target_audio_end;
+            }
+        }
+    }
+
+    if has_audio && audio_cursor < total_audio_frames {
+        append_audio_range(audio_cursor, total_audio_frames)?;
+    }
+
+    guard.finished = true;
+    let (fin_err, fin_code) =
+        call_ffi(|p, l| unsafe { viva_apple_asset_writer_finish(session_id, p, l) });
+    if fin_code != 0 {
+        bail!(
+            "AVAssetWriter finish failed (code {fin_code}): {}",
+            String::from_utf8_lossy(&fin_err)
+        );
+    }
+    Ok(())
+}
+
+/// Decodes an audio track directly to interleaved `f32` PCM samples at `target_sample_rate` and
+/// `channels` using macOS `AVAssetReader` (zero temporary files, zero `ffmpeg`).
+pub fn decode_audio_pcm_f32(
+    media_path: &Path,
+    target_sample_rate: u32,
+    channels: u32,
+) -> Result<Vec<f32>> {
+    if target_sample_rate < 8_000 || channels == 0 || channels > 8 {
+        bail!("Invalid audio PCM decode parameters: sr={target_sample_rate}, channels={channels}");
+    }
+    let s = media_path.to_string_lossy();
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_decode_audio_pcm_f32(s.as_ptr(), s.len(), target_sample_rate, channels, p, l)
+    });
+    if code != 0 {
+        bail!(
+            "AVAssetReader direct f32 PCM decode failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    if !bytes.len().is_multiple_of(4) {
+        bail!(
+            "AVAssetReader f32 PCM byte length {} is not a multiple of 4",
+            bytes.len()
+        );
+    }
+    let samples = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    Ok(samples)
+}
+
+/// Losslessly trims a local media file to `[start_sec, end_sec]` using macOS `AVAssetExportSession`
+/// passthrough (with automatic `AVAssetReader` + `AVAssetWriter` passthrough fallback, zero `ffmpeg`).
+pub fn trim_media_lossless_avfoundation(
+    input_path: &Path,
+    output_path: &Path,
+    start_sec: f64,
+    end_sec: f64,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Wrap {
+        ok: bool,
+        error: Option<String>,
+    }
+    if !start_sec.is_finite() || !end_sec.is_finite() || start_sec < 0.0 || end_sec <= start_sec {
+        bail!("Invalid lossless trim range: [{start_sec}, {end_sec}]");
+    }
+    let inp = input_path.to_string_lossy();
+    let out = output_path.to_string_lossy();
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_trim_media_lossless_json(
+            inp.as_ptr(),
+            inp.len(),
+            out.as_ptr(),
+            out.len(),
+            start_sec,
+            end_sec,
+            p,
+            l,
+        )
+    });
+    let w: Wrap = serde_json::from_slice(&bytes)?;
+    if code != 0 || !w.ok {
+        bail!(
+            "AVFoundation lossless trim failed (code {code}): {}",
+            w.error.unwrap_or_default()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1500,5 +2093,715 @@ mod tests {
         let _ = audio_player_play_wav(&out_wav.path, 0.1).expect("audio_player_play_wav");
         let _ = audio_player_status().expect("audio_player_status");
         audio_player_stop().expect("audio_player_stop");
+    }
+
+    fn encode_solid_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        let mut row = Vec::with_capacity(1 + width as usize * 4);
+        row.push(0u8); // filter type 0 (None)
+        for _ in 0..width {
+            row.extend_from_slice(&rgba);
+        }
+        let mut raw = Vec::with_capacity(height as usize * row.len());
+        for _ in 0..height {
+            raw.extend_from_slice(&row);
+        }
+        let mut adler_a: u32 = 1;
+        let mut adler_b: u32 = 0;
+        for &b in &raw {
+            adler_a = (adler_a + u32::from(b)) % 65_521;
+            adler_b = (adler_b + adler_a) % 65_521;
+        }
+        let adler = (adler_b << 16) | adler_a;
+
+        let mut zlib = Vec::with_capacity(raw.len() + 32);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65_535);
+            let is_final = offset + chunk_len >= raw.len();
+            zlib.push(u8::from(is_final));
+            let len_u16 = chunk_len as u16;
+            zlib.extend_from_slice(&len_u16.to_le_bytes());
+            zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn test_vision_person_segmentation_blank_image_returns_err_not_empty_png() {
+        let blank_png = encode_solid_rgba_png(96, 96, [120, 125, 130, 255]);
+        let person_res = vision_person_segmentation_png(&blank_png);
+        assert!(
+            person_res.is_err(),
+            "vision_person_segmentation_png on blank solid-color image MUST return Err, got Ok({} bytes)",
+            person_res.as_ref().map_or(0, Vec::len)
+        );
+        let fg_res = vision_foreground_subject_mask_png(&blank_png);
+        assert!(
+            fg_res.is_err(),
+            "vision_foreground_subject_mask_png on blank solid-color image MUST return Err, got Ok({} bytes)",
+            fg_res.as_ref().map_or(0, Vec::len)
+        );
+
+        // Blank valid PNG file should yield Ok(vec![]) for OCR & faces, while missing path yields Err
+        let blank_file = TempFileGuard::new("blank_vision", "png");
+        std::fs::write(&blank_file.path, &blank_png).expect("write blank png");
+        let ocr_empty = vision_recognize_text(&blank_file.path).expect("blank png OCR");
+        assert!(ocr_empty.is_empty());
+        let faces_empty = vision_detect_faces(&blank_file.path).expect("blank png faces");
+        assert!(faces_empty.is_empty());
+
+        let missing = Path::new("/tmp/viva_definitely_missing_vision_image_999999.png");
+        assert!(vision_recognize_text(missing).is_err());
+        assert!(vision_detect_faces(missing).is_err());
+        assert!(vision_image_feature_print(missing).is_err());
+        assert!(sound_classify_audio(missing).is_err());
+
+        // Unsupported NLEmbedding language code must return Err (never Ok(vec![]))
+        assert!(
+            nl_sentence_embedding("hello", "xx-INVALID").is_err(),
+            "invalid NLEmbedding language must return Err"
+        );
+    }
+
+    #[test]
+    fn test_webkit_headless_worker_thread_returns_err_immediately_without_deadlock() {
+        let handle = std::thread::spawn(|| {
+            let start = std::time::Instant::now();
+            let r1 = webkit_render_html_component_rgba(
+                "<html><body><h1>Hello</h1></body></html>",
+                r#"{"title":"Viva"}"#,
+                0.0,
+                128,
+                72,
+            );
+            let r2 = webkit_render_html_component_rgba_with_base_dir(
+                "<html><body><h1>Hello</h1></body></html>",
+                r#"{"title":"Viva"}"#,
+                0.25,
+                128,
+                72,
+                Some(Path::new("/tmp")),
+            );
+            (r1, r2, start.elapsed())
+        });
+        let (r1, r2, elapsed) = handle.join().expect("worker thread panicked");
+        assert!(
+            elapsed.as_secs_f64() < 3.0,
+            "headless webkit call must return immediately without deadlocking, took {:?}",
+            elapsed
+        );
+        let e1 = r1.expect_err("headless worker webkit render must return Err");
+        let e2 = r2.expect_err("headless worker webkit ext render must return Err");
+        assert!(
+            e1.to_string()
+                .contains("webkit_offscreen_requires_active_main_runloop"),
+            "unexpected webkit error: {e1}"
+        );
+        assert!(
+            e2.to_string()
+                .contains("webkit_offscreen_requires_active_main_runloop"),
+            "unexpected webkit ext error: {e2}"
+        );
+    }
+
+    #[test]
+    fn test_metal_dispatch_rgba_chain_single_command_buffer_3_passes() {
+        let msl = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct PassU { float factor; };
+        kernel void pass_scale_r(
+            texture2d<float, access::read> in_tex [[texture(0)]],
+            texture2d<float, access::write> out_tex [[texture(1)]],
+            constant PassU& u [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= out_tex.get_width() || gid.y >= out_tex.get_height()) return;
+            float4 px = in_tex.read(gid);
+            out_tex.write(float4(clamp(px.r * u.factor, 0.0f, 1.0f), px.g, px.b, px.a), gid);
+        }
+        kernel void pass_swap_rb(
+            texture2d<float, access::read> in_tex [[texture(0)]],
+            texture2d<float, access::write> out_tex [[texture(1)]],
+            constant PassU& u [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= out_tex.get_width() || gid.y >= out_tex.get_height()) return;
+            float4 px = in_tex.read(gid);
+            out_tex.write(float4(px.b, px.g, px.r, px.a), gid);
+        }
+        kernel void pass_add_g(
+            texture2d<float, access::read> in_tex [[texture(0)]],
+            texture2d<float, access::write> out_tex [[texture(1)]],
+            constant PassU& u [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= out_tex.get_width() || gid.y >= out_tex.get_height()) return;
+            float4 px = in_tex.read(gid);
+            out_tex.write(float4(px.r, clamp(px.g + u.factor, 0.0f, 1.0f), px.b, px.a), gid);
+        }
+        "#;
+
+        let u1 = 0.5_f32.to_ne_bytes();
+        let u2 = 0.0_f32.to_ne_bytes();
+        let u3 = 0.25_f32.to_ne_bytes();
+
+        let mut img = vec![0u8; 32 * 32 * 4];
+        for px in img.as_chunks_mut::<4>().0 {
+            *px = [200, 100, 240, 255];
+        }
+
+        // Empty chain returns identity
+        let id = metal_dispatch_rgba_chain(&img, 32, 32, &[]).expect("empty chain failed");
+        assert_eq!(id, img);
+
+        // 3-pass chain in ONE MTLCommandBuffer:
+        // [200, 100, 240, 255] -> scale R * 0.5 -> [100, 100, 240, 255]
+        //                      -> swap R/B      -> [240, 100, 100, 255]
+        //                      -> add G +0.25   -> [240, 164, 100, 255]
+        let passes = [
+            MetalPassSpec {
+                msl_source: msl,
+                entry_point: "pass_scale_r",
+                uniform_bytes: &u1,
+            },
+            MetalPassSpec {
+                msl_source: msl,
+                entry_point: "pass_swap_rb",
+                uniform_bytes: &u2,
+            },
+            MetalPassSpec {
+                msl_source: msl,
+                entry_point: "pass_add_g",
+                uniform_bytes: &u3,
+            },
+        ];
+        let out = metal_dispatch_rgba_chain(&img, 32, 32, &passes)
+            .expect("3-pass Metal compute chain failed");
+        let p = pixel_at(&out, 32, 16, 16);
+        assert!(
+            (i32::from(p[0]) - 240).abs() <= 3
+                && (i32::from(p[1]) - 164).abs() <= 3
+                && (i32::from(p[2]) - 100).abs() <= 3
+                && p[3] == 255,
+            "expected 3-pass chain RGBA ~[240, 164, 100, 255], got {p:?}"
+        );
+
+        // Concurrent threads hammering VivaMetalPipelineCache to verify thread safety
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let img_c = img.clone();
+                std::thread::spawn(move || {
+                    let u1 = 0.5_f32.to_ne_bytes();
+                    let u2 = 0.0_f32.to_ne_bytes();
+                    let u3 = 0.25_f32.to_ne_bytes();
+                    let ps = [
+                        MetalPassSpec {
+                            msl_source: msl,
+                            entry_point: "pass_scale_r",
+                            uniform_bytes: &u1,
+                        },
+                        MetalPassSpec {
+                            msl_source: msl,
+                            entry_point: "pass_swap_rb",
+                            uniform_bytes: &u2,
+                        },
+                        MetalPassSpec {
+                            msl_source: msl,
+                            entry_point: "pass_add_g",
+                            uniform_bytes: &u3,
+                        },
+                    ];
+                    metal_dispatch_rgba_chain(&img_c, 32, 32, &ps)
+                })
+            })
+            .collect();
+        for h in handles {
+            let res = h
+                .join()
+                .expect("metal worker panicked")
+                .expect("concurrent metal chain failed");
+            assert_eq!(res.len(), 32 * 32 * 4);
+        }
+    }
+
+    #[test]
+    fn test_coretext_caption_ex_word_wrap_pop_scale_and_karaoke_highlight() {
+        let w = 480u32;
+        let h = 240u32;
+        let text = "Extraordinary Apple Silicon Video Editing";
+
+        fn ink_bbox(rgba: &[u8], w: u32, h: u32) -> (u32, u32, u32, u32) {
+            let mut min_x = w;
+            let mut max_x = 0u32;
+            let mut min_y = h;
+            let mut max_y = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let px = pixel_at(rgba, w, x, y);
+                    if px[3] > 20 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            (min_x, min_y, max_x, max_y)
+        }
+
+        // 1. Word-boundary wrapping + Pop geom_scale comparison (1.0 vs 1.3)
+        let normal = coretext_render_caption_ex_rgba(
+            text,
+            w,
+            h,
+            240.0,
+            120.0,
+            30.0,
+            1.0,
+            [255, 255, 255, 255],
+            None,
+            0.0,
+            None,
+        )
+        .expect("coretext normal render failed");
+        let popped = coretext_render_caption_ex_rgba(
+            text,
+            w,
+            h,
+            240.0,
+            120.0,
+            30.0,
+            1.3,
+            [255, 255, 255, 255],
+            None,
+            0.0,
+            None,
+        )
+        .expect("coretext pop scale render failed");
+
+        let bb_norm = ink_bbox(&normal, w, h);
+        let bb_pop = ink_bbox(&popped, w, h);
+        let norm_w = bb_norm.2.saturating_sub(bb_norm.0);
+        let norm_h = bb_norm.3.saturating_sub(bb_norm.1);
+        let pop_w = bb_pop.2.saturating_sub(bb_pop.0);
+        let pop_h = bb_pop.3.saturating_sub(bb_pop.1);
+        assert!(
+            norm_w > 60 && norm_h > 40,
+            "unexpected normal bbox: {bb_norm:?}"
+        );
+        assert!(
+            pop_w > norm_w + 15 && pop_h > norm_h + 10,
+            "Pop geom_scale=1.3 must expand text bounds proportionally: norm=({norm_w}x{norm_h}) vs pop=({pop_w}x{pop_h})"
+        );
+
+        // 2. Smooth karaoke highlight sweep on single-line English phrase
+        let single_line = "Hello Apple Silicon";
+        let hl_col = [255, 220, 40, 255]; // vivid warm gold
+        let fg_col = [245, 245, 255, 255]; // crisp cool white
+
+        let kar0 = coretext_render_caption_ex_rgba(
+            single_line,
+            w,
+            h,
+            240.0,
+            120.0,
+            32.0,
+            1.0,
+            fg_col,
+            Some(hl_col),
+            0.0,
+            None,
+        )
+        .expect("karaoke progress=0.0 failed");
+        let kar50 = coretext_render_caption_ex_rgba(
+            single_line,
+            w,
+            h,
+            240.0,
+            120.0,
+            32.0,
+            1.0,
+            fg_col,
+            Some(hl_col),
+            0.5,
+            None,
+        )
+        .expect("karaoke progress=0.5 failed");
+        let kar100 = coretext_render_caption_ex_rgba(
+            single_line,
+            w,
+            h,
+            240.0,
+            120.0,
+            32.0,
+            1.0,
+            fg_col,
+            Some(hl_col),
+            1.0,
+            None,
+        )
+        .expect("karaoke progress=1.0 failed");
+
+        let count_gold_and_white = |rgba: &[u8], x0: u32, x1: u32| -> (usize, usize) {
+            let mut gold = 0usize;
+            let mut white = 0usize;
+            for y in 0..h {
+                for x in x0..x1 {
+                    let px = pixel_at(rgba, w, x, y);
+                    if px[3] > 200 {
+                        if px[0] > 200 && px[1] > 160 && px[2] < 100 {
+                            gold += 1;
+                        } else if px[0] > 200 && px[1] > 200 && px[2] > 200 {
+                            white += 1;
+                        }
+                    }
+                }
+            }
+            (gold, white)
+        };
+
+        let (gold0, white0) = count_gold_and_white(&kar0, 0, w);
+        let (gold50_left, _) = count_gold_and_white(&kar50, 0, w / 2);
+        let (gold50_right, white50_right) = count_gold_and_white(&kar50, w / 2, w);
+        let (gold100, white100) = count_gold_and_white(&kar100, 0, w);
+
+        assert_eq!(gold0, 0, "progress=0.0 must have zero highlight pixels");
+        assert!(white0 > 50, "progress=0.0 must have foreground glyphs");
+        assert!(
+            gold50_left > 25 && white50_right > 25 && gold50_right == 0,
+            "progress=0.5 must highlight left half ({gold50_left} gold) and keep right half fg ({white50_right} white, {gold50_right} gold)"
+        );
+        assert!(
+            gold100 > gold50_left && white100 == 0,
+            "progress=1.0 must highlight full line ({gold100} gold, {white100} white)"
+        );
+
+        // 3. CJK + Emoji UTF-16 surrogate pair safety in CTTypesetterSuggestLineBreak
+        let cjk_emoji = coretext_render_caption_ex_rgba(
+            "欢迎使用 Viva 🎬 原生 Apple Silicon 剪辑工作台",
+            w,
+            h,
+            240.0,
+            120.0,
+            28.0,
+            1.15,
+            fg_col,
+            Some(hl_col),
+            0.4,
+            Some([10, 15, 25, 190]),
+        )
+        .expect("CJK+Emoji coretext render failed");
+        assert_eq!(cjk_emoji.len(), (w * h * 4) as usize);
+        let bb_cjk = ink_bbox(&cjk_emoji, w, h);
+        assert!(
+            bb_cjk.2 > bb_cjk.0 + 40 && bb_cjk.3 > bb_cjk.1 + 20,
+            "expected non-empty CJK+Emoji bbox, got {bb_cjk:?}"
+        );
+    }
+
+    #[test]
+    fn test_avassetwriter_h264_mp4_prores4444_alpha_mov_pcm_and_lossless_trim() {
+        // Synthesize 1.0s stereo 48 kHz sine wave (440 Hz L, 660 Hz R)
+        let sr = 48_000usize;
+        let mut stereo_1s = Vec::with_capacity(sr * 2);
+        for i in 0..sr {
+            let t = i as f64 / sr as f64;
+            let l = (0.4 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+            let r = (0.35 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as f32;
+            stereo_1s.push(l);
+            stereo_1s.push(r);
+        }
+
+        // 1. Encode H.264 + AAC .mp4 with ZERO ffmpeg
+        let h264_mp4 = TempFileGuard::new("native_h264", "mp4");
+        let w = 320u32;
+        let h = 180u32;
+        encode_video_avassetwriter(
+            &h264_mp4.path,
+            NativeVideoCodec::H264,
+            w,
+            h,
+            30,
+            30,
+            &stereo_1s,
+            &mut |frame_idx| {
+                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                let shift = ((frame_idx * 6) % 180) as u8;
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = ((y * w + x) * 4) as usize;
+                        if x < w / 2 {
+                            rgba[idx] = 230;
+                            rgba[idx + 1] = shift;
+                            rgba[idx + 2] = 30;
+                            rgba[idx + 3] = 255;
+                        } else {
+                            rgba[idx] = 30;
+                            rgba[idx + 1] = 220;
+                            rgba[idx + 2] = 230;
+                            rgba[idx + 3] = 255;
+                        }
+                    }
+                }
+                rgba
+            },
+        )
+        .expect("encode_video_avassetwriter H264 failed");
+
+        let probe_mp4 = probe_media_file(&h264_mp4.path).expect("probe H264 mp4 failed");
+        assert!(probe_mp4.has_video && probe_mp4.has_audio);
+        assert_eq!(probe_mp4.width, w);
+        assert_eq!(probe_mp4.height, h);
+        assert!((probe_mp4.nominal_fps - 30.0).abs() < 1.5);
+        assert!((probe_mp4.duration_sec - 1.0).abs() < 0.2);
+
+        let f0 = decode_video_frame_rgba(&h264_mp4.path, 0.0, 0, 0)
+            .expect("decode_video_frame_rgba H264 failed");
+        let left_px = pixel_at(&f0.rgba, f0.width, 40, 90);
+        let right_px = pixel_at(&f0.rgba, f0.width, 280, 90);
+        assert!(
+            left_px[0] > 180 && left_px[2] < 80,
+            "H264 left half should be red, got {left_px:?}"
+        );
+        assert!(
+            right_px[1] > 170 && right_px[2] > 170,
+            "H264 right half should be cyan, got {right_px:?}"
+        );
+
+        let pcm_mp4 =
+            decode_audio_pcm_f32(&h264_mp4.path, 48_000, 2).expect("decode_audio_pcm_f32 mp4");
+        assert!(
+            pcm_mp4.len() >= 40_000 * 2,
+            "expected ~1s stereo 48kHz PCM samples, got {}",
+            pcm_mp4.len()
+        );
+        let rms_mp4 = (pcm_mp4
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / pcm_mp4.len() as f64)
+            .sqrt();
+        assert!(
+            rms_mp4 > 0.15 && rms_mp4 < 0.5,
+            "unexpected H264 AAC decoded RMS: {rms_mp4}"
+        );
+
+        // Lossless trim via AVFoundation (zero ffmpeg)
+        let trimmed_mp4 = TempFileGuard::new("native_trimmed", "mp4");
+        trim_media_lossless_avfoundation(&h264_mp4.path, &trimmed_mp4.path, 0.2, 0.7)
+            .expect("trim_media_lossless_avfoundation failed");
+        let probe_trim = probe_media_file(&trimmed_mp4.path).expect("probe trimmed mp4 failed");
+        assert!(probe_trim.has_video && probe_trim.has_audio);
+        assert!(
+            probe_trim.duration_sec >= 0.3 && probe_trim.duration_sec <= 0.85,
+            "expected trimmed duration ~0.5s, got {}",
+            probe_trim.duration_sec
+        );
+
+        // 2. Encode ProRes 4444 Alpha + 48 kHz stereo Linear PCM .mov with ZERO ffmpeg
+        let prores_mov = TempFileGuard::new("native_prores4444", "mov");
+        let half_sec_audio = &stereo_1s[..(sr / 2) * 2];
+        encode_video_avassetwriter(
+            &prores_mov.path,
+            NativeVideoCodec::ProRes4444Alpha,
+            w,
+            h,
+            30,
+            15,
+            half_sec_audio,
+            &mut |_| {
+                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = ((y * w + x) * 4) as usize;
+                        match (y < h / 2, x < w / 2) {
+                            (true, true) => {
+                                // Opaque red
+                                rgba[idx] = 220;
+                                rgba[idx + 1] = 30;
+                                rgba[idx + 2] = 30;
+                                rgba[idx + 3] = 255;
+                            }
+                            (true, false) => {
+                                // Semi-transparent green (alpha = 128)
+                                rgba[idx] = 40;
+                                rgba[idx + 1] = 220;
+                                rgba[idx + 2] = 60;
+                                rgba[idx + 3] = 128;
+                            }
+                            (false, true) => {
+                                // Fully transparent
+                                rgba[idx] = 0;
+                                rgba[idx + 1] = 0;
+                                rgba[idx + 2] = 0;
+                                rgba[idx + 3] = 0;
+                            }
+                            (false, false) => {
+                                // Opaque blue
+                                rgba[idx] = 30;
+                                rgba[idx + 1] = 60;
+                                rgba[idx + 2] = 220;
+                                rgba[idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                rgba
+            },
+        )
+        .expect("encode_video_avassetwriter ProRes4444Alpha failed");
+
+        let probe_mov = probe_media_file(&prores_mov.path).expect("probe ProRes4444 mov failed");
+        assert!(probe_mov.has_video && probe_mov.has_audio);
+        assert_eq!(probe_mov.width, w);
+        assert_eq!(probe_mov.height, h);
+
+        let mf0 = decode_video_frame_rgba(&prores_mov.path, 0.0, 0, 0)
+            .expect("decode_video_frame_rgba ProRes4444 failed");
+        let q_tl = pixel_at(&mf0.rgba, mf0.width, 40, 40);
+        let q_tr = pixel_at(&mf0.rgba, mf0.width, 280, 40);
+        let q_bl = pixel_at(&mf0.rgba, mf0.width, 40, 140);
+        let q_br = pixel_at(&mf0.rgba, mf0.width, 280, 140);
+        println!(
+            "ProRes4444 decoded quadrants: TL={q_tl:?} TR(semi)={q_tr:?} BL(transp)={q_bl:?} BR={q_br:?}"
+        );
+        assert!(
+            q_tl[0] > 180 && q_tl[3] > 240,
+            "ProRes4444 TL should be opaque red, got {q_tl:?}"
+        );
+        assert!(
+            q_tr[1] > 160 && q_tr[3] >= 90 && q_tr[3] <= 170,
+            "ProRes4444 TR should be semi-transparent straight green (~[40,220,60,128]), got {q_tr:?}"
+        );
+        assert!(
+            q_bl[3] <= 15,
+            "ProRes4444 BL should preserve full transparency (alpha ~0), got {q_bl:?}"
+        );
+        assert!(
+            q_br[2] > 180 && q_br[3] > 240,
+            "ProRes4444 BR should be opaque blue, got {q_br:?}"
+        );
+
+        let pcm_mov =
+            decode_audio_pcm_f32(&prores_mov.path, 48_000, 2).expect("decode_audio_pcm_f32 mov");
+        assert!(
+            pcm_mov.len() >= 20_000 * 2,
+            "expected ~0.5s stereo 48kHz Linear PCM samples, got {}",
+            pcm_mov.len()
+        );
+        // Verify direct mono downmix via AVAssetReader (1 channel, 16 kHz)
+        let pcm_mono =
+            decode_audio_pcm_f32(&prores_mov.path, 16_000, 1).expect("decode_audio_pcm_f32 mono");
+        assert!(
+            pcm_mono.len() >= 6_000 && pcm_mono.len() <= 12_000,
+            "expected ~0.5s mono 16kHz PCM samples, got {}",
+            pcm_mono.len()
+        );
+
+        // 3. Also verify HEVC (.mp4) and ProRes 422 (.mov) codecs end-to-end
+        let hevc_mp4 = TempFileGuard::new("native_hevc", "mp4");
+        encode_video_avassetwriter(
+            &hevc_mp4.path,
+            NativeVideoCodec::Hevc,
+            160,
+            90,
+            30,
+            10,
+            &[],
+            &mut |_| vec![200u8; 160 * 90 * 4],
+        )
+        .expect("encode_video_avassetwriter Hevc failed");
+        let p_hevc = probe_media_file(&hevc_mp4.path).expect("probe HEVC failed");
+        assert!(p_hevc.has_video && !p_hevc.has_audio);
+        assert_eq!(p_hevc.width, 160);
+        assert_eq!(p_hevc.height, 90);
+
+        let prores422_mov = TempFileGuard::new("native_prores422", "mov");
+        encode_video_avassetwriter(
+            &prores422_mov.path,
+            NativeVideoCodec::ProRes422,
+            160,
+            90,
+            30,
+            10,
+            &[],
+            &mut |_| vec![180u8; 160 * 90 * 4],
+        )
+        .expect("encode_video_avassetwriter ProRes422 failed");
+        let p_422 = probe_media_file(&prores422_mov.path).expect("probe ProRes422 failed");
+        assert!(p_422.has_video && !p_422.has_audio);
+        assert_eq!(p_422.width, 160);
+        assert_eq!(p_422.height, 90);
+    }
+
+    #[test]
+    fn test_speech_transcriber_strict_locale_matching() {
+        let wav = TempFileGuard::new("strict_locale", "wav");
+        let frames = tts_synthesize_to_wav("Hello Viva strict locale check.", "en-US", &wav.path)
+            .expect("tts failed");
+        assert!(frames > 500);
+
+        // Request an exotic locale (`is-IS`, Icelandic) unlikely to be installed on macOS;
+        // SpeechTranscriber MUST NOT silently fall back to an unrelated installed locale!
+        let res = speech_transcribe_audio_file(&wav.path, "is-IS")
+            .expect("speech_transcribe_audio_file failed");
+        if res.backend.as_deref() == Some("SpeechAnalyzer.SpeechTranscriber") {
+            let reason = res.reason.as_deref().unwrap_or("");
+            if !res.segments.is_empty() {
+                // Only valid if Icelandic is genuinely installed
+                assert!(
+                    res.locale
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .starts_with("is"),
+                    "SpeechTranscriber must NEVER fall back to another language: {res:#?}"
+                );
+            } else {
+                assert!(
+                    res.available && res.authorized,
+                    "missing locale should report available=true, authorized=true: {res:#?}"
+                );
+                assert!(
+                    reason.contains("requested_locale_not_installed"),
+                    "expected requested_locale_not_installed reason, got: {res:#?}"
+                );
+            }
+        }
     }
 }
