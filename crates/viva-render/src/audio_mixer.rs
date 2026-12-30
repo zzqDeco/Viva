@@ -9,10 +9,14 @@
 //! natural `audio-reverb`/`audio-delay` DSP ring-out tails (up to 1.5s), pre-sorted O(1)
 //! `VolumeEnvelope` evaluation, track-level `VoiceDuckSpan` ducking, and BS.1770-4 / EBU R128 QA.
 
+use crate::compositor::{
+    MAX_SUBTIMELINE_DEPTH, apply_parent_variables_to_subtimeline, resolve_subtimeline_path,
+};
 use crate::video_decoder::{integrate_speed_curve, resolve_media_path};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::io::Write;
@@ -20,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use viva_effects::{EffectStage, apply_audio_effect, global_catalog};
 use viva_timeline::{
-    Clip, ClipKind, SpeedCurve, TimelineDocument, VoiceDuckSpan, VolumeEnvelope, VolumePoint,
+    Clip, ClipKind, ComponentBackend, SpeedCurve, TimelineDocument, VoiceDuckSpan, VolumeEnvelope,
+    VolumePoint,
 };
 
 /// Canonical broadcast sample rate for Viva's stereo audio mix bus.
@@ -75,6 +80,18 @@ pub fn mix_timeline_audio_window(
     duration_sec: f64,
     project_root: Option<&Path>,
 ) -> Result<AudioMixResult> {
+    let visited = HashSet::new();
+    mix_timeline_audio_window_inner(doc, start_sec, duration_sec, project_root, 0, &visited)
+}
+
+fn mix_timeline_audio_window_inner(
+    doc: &TimelineDocument,
+    start_sec: f64,
+    duration_sec: f64,
+    project_root: Option<&Path>,
+    depth: usize,
+    visited: &HashSet<PathBuf>,
+) -> Result<AudioMixResult> {
     let win_start = if start_sec.is_finite() {
         start_sec.max(0.0)
     } else {
@@ -98,6 +115,8 @@ pub fn mix_timeline_audio_window(
 
     // Per-call decoded source PCM cache so multiple clips sharing a source file decode once.
     let mut source_pcm_cache: HashMap<PathBuf, Vec<[f32; 2]>> = HashMap::new();
+    // Per-call pre-mixed sub-timeline cache keyed by (track_idx, clip_idx) for handle lookahead.
+    let mut subtimeline_mix_cache: HashMap<(usize, usize), Option<AudioMixResult>> = HashMap::new();
 
     // Pre-index clip metadata for crossfade handle calculation across adjacent clips.
     struct ClipHandleMeta {
@@ -108,17 +127,18 @@ pub fn mix_timeline_audio_window(
     }
     let mut clip_handles: HashMap<&str, ClipHandleMeta> = HashMap::new();
 
-    for track in &doc.tracks {
+    for (track_idx, track) in doc.tracks.iter().enumerate() {
         if track.muted {
             continue;
         }
-        for clip in &track.clips {
+        for (clip_idx, clip) in track.clips.iter().enumerate() {
             if clip.disabled || clip.duration <= 0.0 {
                 continue;
             }
-            let Some((src, media_start)) = active_audio_clip_source(clip) else {
+            let Some(audio_src) = active_audio_clip_source(clip) else {
                 continue;
             };
+            let media_start = audio_src.media_start();
             let rate = clip_nominal_abs_rate(clip);
             let is_rev = clip_is_reversed(clip);
             let head_avail_sec = if !is_rev && clip.speed_curve.is_none() {
@@ -135,23 +155,46 @@ pub fn mix_timeline_audio_window(
                 .map(|tr| (tr.start + tr.duration - clip.end()).max(0.0))
                 .fold(0.0_f64, f64::max);
 
-            let tail_avail_sec = if max_needed_tail > 1e-6 {
-                if let Some(resolved) = resolve_media_path(src, project_root)
-                    && resolved.exists()
-                {
-                    if let Ok(pcm) = get_or_decode_source(&resolved, &mut source_pcm_cache) {
-                        let src_dur_sec = pcm.len() as f64 / sr_f;
-                        let consumed = clip_consumed_source_sec(clip);
-                        let remaining_src =
-                            (src_dur_sec - (media_start.max(0.0) + consumed)).max(0.0);
-                        if !is_rev && clip.speed_curve.is_none() {
-                            (remaining_src / rate).min(max_needed_tail)
+            let tail_avail_sec = if max_needed_tail > 1e-6 && !is_rev && clip.speed_curve.is_none()
+            {
+                let src_dur_sec = match audio_src {
+                    AudioClipSource::Media { src, .. } => {
+                        if let Some(resolved) = resolve_media_path(src, project_root)
+                            && resolved.exists()
+                            && let Ok(pcm) = get_or_decode_source(&resolved, &mut source_pcm_cache)
+                        {
+                            Some(pcm.len() as f64 / sr_f)
                         } else {
-                            0.0
+                            None
                         }
-                    } else {
-                        0.0
                     }
+                    AudioClipSource::Subtimeline {
+                        composition_src,
+                        variables,
+                        ..
+                    } => {
+                        if let Ok(maybe_mix) = mix_subtimeline_clip_source(
+                            composition_src,
+                            variables,
+                            project_root,
+                            depth,
+                            visited,
+                        ) {
+                            let dur = maybe_mix
+                                .as_ref()
+                                .filter(|m| m.active_clips_mixed > 0)
+                                .map(|m| m.samples.len() as f64 / sr_f);
+                            subtimeline_mix_cache.insert((track_idx, clip_idx), maybe_mix);
+                            dur
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(src_dur_sec) = src_dur_sec {
+                    let consumed = clip_consumed_source_sec(clip);
+                    let remaining_src = (src_dur_sec - (media_start.max(0.0) + consumed)).max(0.0);
+                    (remaining_src / rate).min(max_needed_tail)
                 } else {
                     0.0
                 }
@@ -171,17 +214,18 @@ pub fn mix_timeline_audio_window(
         }
     }
 
-    for track in &doc.tracks {
+    for (track_idx, track) in doc.tracks.iter().enumerate() {
         if track.muted {
             continue;
         }
-        for clip in &track.clips {
+        for (clip_idx, clip) in track.clips.iter().enumerate() {
             if clip.disabled || clip.duration <= 0.0 {
                 continue;
             }
-            let Some((src, media_start)) = active_audio_clip_source(clip) else {
+            let Some(audio_src) = active_audio_clip_source(clip) else {
                 continue;
             };
+            let media_start = audio_src.media_start();
 
             let has_tail_dsp = clip_has_tail_dsp(clip);
             let dsp_tail_sec = if has_tail_dsp {
@@ -223,16 +267,49 @@ pub fn mix_timeline_audio_window(
                 continue;
             }
 
-            let Some(resolved) = resolve_media_path(src, project_root) else {
-                missing_media_sources.push(src.to_string());
-                continue;
+            let owned_sub_pcm: Vec<[f32; 2]>;
+            let (source_pcm, clip_active_count): (&[[f32; 2]], usize) = match audio_src {
+                AudioClipSource::Media { src, .. } => {
+                    let Some(resolved) = resolve_media_path(src, project_root) else {
+                        missing_media_sources.push(src.to_string());
+                        continue;
+                    };
+                    if !resolved.exists() {
+                        missing_media_sources.push(src.to_string());
+                        continue;
+                    }
+                    let pcm = get_or_decode_source(&resolved, &mut source_pcm_cache)?;
+                    (pcm, 1)
+                }
+                AudioClipSource::Subtimeline {
+                    composition_src,
+                    variables,
+                    ..
+                } => {
+                    let maybe_mix = if let Some(cached) =
+                        subtimeline_mix_cache.remove(&(track_idx, clip_idx))
+                    {
+                        cached
+                    } else {
+                        mix_subtimeline_clip_source(
+                            composition_src,
+                            variables,
+                            project_root,
+                            depth,
+                            visited,
+                        )?
+                    };
+                    let Some(sub_mix) = maybe_mix else {
+                        continue;
+                    };
+                    missing_media_sources.extend(sub_mix.missing_media_sources);
+                    if sub_mix.active_clips_mixed == 0 || sub_mix.samples.is_empty() {
+                        continue;
+                    }
+                    owned_sub_pcm = sub_mix.samples;
+                    (owned_sub_pcm.as_slice(), sub_mix.active_clips_mixed)
+                }
             };
-            if !resolved.exists() {
-                missing_media_sources.push(src.to_string());
-                continue;
-            }
-
-            let source_pcm = get_or_decode_source(&resolved, &mut source_pcm_cache)?;
             if source_pcm.is_empty() {
                 continue;
             }
@@ -432,7 +509,7 @@ pub fn mix_timeline_audio_window(
                 master[dst_idx][1] += sample[1] * g;
             }
 
-            active_clips_mixed += 1;
+            active_clips_mixed += clip_active_count;
         }
     }
 
@@ -479,9 +556,33 @@ pub fn render_timeline_audio_window_wav(
     ))
 }
 
-fn active_audio_clip_source(clip: &Clip) -> Option<(&str, f64)> {
+enum AudioClipSource<'a> {
+    Media {
+        src: &'a str,
+        media_start: f64,
+    },
+    Subtimeline {
+        composition_src: &'a str,
+        playback_start: f64,
+        variables: &'a BTreeMap<String, Value>,
+    },
+}
+
+impl AudioClipSource<'_> {
+    fn media_start(&self) -> f64 {
+        match *self {
+            Self::Media { media_start, .. } => media_start,
+            Self::Subtimeline { playback_start, .. } => playback_start,
+        }
+    }
+}
+
+fn active_audio_clip_source(clip: &Clip) -> Option<AudioClipSource<'_>> {
     match &clip.kind {
-        ClipKind::Audio { src, media_start } => Some((src.as_str(), *media_start)),
+        ClipKind::Audio { src, media_start } => Some(AudioClipSource::Media {
+            src: src.as_str(),
+            media_start: *media_start,
+        }),
         ClipKind::Video {
             src,
             media_start,
@@ -490,11 +591,64 @@ fn active_audio_clip_source(clip: &Clip) -> Option<(&str, f64)> {
             if *muted {
                 None
             } else {
-                Some((src.as_str(), *media_start))
+                Some(AudioClipSource::Media {
+                    src: src.as_str(),
+                    media_start: *media_start,
+                })
             }
         }
+        ClipKind::Component {
+            composition_src,
+            backend: ComponentBackend::Timeline,
+            playback_start,
+            variables,
+        } => Some(AudioClipSource::Subtimeline {
+            composition_src: composition_src.as_str(),
+            playback_start: *playback_start,
+            variables,
+        }),
         ClipKind::Image { .. } | ClipKind::Component { .. } => None,
     }
+}
+
+fn mix_subtimeline_clip_source(
+    composition_src: &str,
+    variables: &BTreeMap<String, Value>,
+    project_root: Option<&Path>,
+    depth: usize,
+    visited: &HashSet<PathBuf>,
+) -> Result<Option<AudioMixResult>> {
+    if depth >= MAX_SUBTIMELINE_DEPTH {
+        return Ok(None);
+    }
+    let Some(root) = project_root else {
+        return Ok(None);
+    };
+    let Some(sub_path) = resolve_subtimeline_path(root, composition_src) else {
+        return Ok(None);
+    };
+    let canonical = fs::canonicalize(&sub_path).unwrap_or(sub_path);
+    if visited.contains(&canonical) {
+        return Ok(None);
+    }
+    let Ok(html_text) = fs::read_to_string(&canonical) else {
+        return Ok(None);
+    };
+    let Ok(parsed_sub) = TimelineDocument::from_html(&html_text) else {
+        return Ok(None);
+    };
+    let templated_sub = apply_parent_variables_to_subtimeline(&parsed_sub, variables);
+    let mut next_visited = visited.clone();
+    next_visited.insert(canonical);
+    let sub_mix = mix_timeline_audio_window_inner(
+        &templated_sub,
+        0.0,
+        templated_sub.duration,
+        project_root,
+        depth + 1,
+        &next_visited,
+    )?;
+    Ok(Some(sub_mix))
 }
 
 fn clip_is_reversed(clip: &Clip) -> bool {
