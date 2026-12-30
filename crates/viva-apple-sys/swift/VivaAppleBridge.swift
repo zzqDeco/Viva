@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import CoreText
 import CoreImage
 import CoreVideo
 import CoreMedia
@@ -3043,4 +3044,218 @@ public func vivaAppleAudioPlayerStatusJson(
 ) -> Int32 {
     let res = VivaAudioTransport.shared.status()
     return writeJsonOut(res, code: 0, outPtr, outLen)
+}
+
+// MARK: - 16. Thread-Safe `CoreText` PingFang SC / SF Pro Vector Caption Rasterizer (Straight RGBA8)
+
+@_cdecl("viva_apple_coretext_caption_rgba")
+public func vivaAppleCoreTextCaptionRgba(
+    _ textPtr: UnsafePointer<UInt8>?,
+    _ textLen: Int,
+    _ width: Int32,
+    _ height: Int32,
+    _ centerX: Float,
+    _ centerY: Float,
+    _ fontPx: Float,
+    _ fgR: UInt8,
+    _ fgG: UInt8,
+    _ fgB: UInt8,
+    _ fgA: UInt8,
+    _ bgR: UInt8,
+    _ bgG: UInt8,
+    _ bgB: UInt8,
+    _ bgA: UInt8,
+    _ hasBg: Int32,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let w = Int(width)
+    let h = Int(height)
+    guard w > 0, h > 0 else {
+        return writeStringOut("invalid_caption_canvas_dims", code: -1, outPtr, outLen)
+    }
+    let rawText = sliceToString(textPtr, textLen).trimmingCharacters(in: .whitespacesAndNewlines)
+    let totalBytes = w * h * 4
+    if rawText.isEmpty || fgA == 0 {
+        return writeOut(Data(count: totalBytes), code: 0, outPtr, outLen)
+    }
+
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+              data: nil,
+              width: w,
+              height: h,
+              bitsPerComponent: 8,
+              bytesPerRow: w * 4,
+              space: cs,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ),
+          let bufBase = ctx.data else {
+        return writeStringOut("cgcontext_alloc_failed", code: -2, outPtr, outLen)
+    }
+
+    ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.setAllowsFontSmoothing(true)
+    ctx.setShouldSmoothFonts(true)
+
+    let fSize = CGFloat(max(8.0, fontPx))
+    let ctFont = CTFontCreateWithName("PingFangSC-Semibold" as CFString, fSize, nil)
+    let maxLineW = max(32.0, CGFloat(w) * 0.84)
+
+    // Wrap lines cleanly using exact CoreText typographic advance widths
+    var wrappedLines: [String] = []
+    for paragraph in rawText.components(separatedBy: .newlines) {
+        let trimmed = paragraph.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { continue }
+        var current = ""
+        for ch in trimmed {
+            let candidate = current + String(ch)
+            let attr = [kCTFontAttributeName as NSAttributedString.Key: ctFont]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: candidate, attributes: attr))
+            let candW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            if candW > maxLineW && !current.isEmpty {
+                wrappedLines.append(current.trimmingCharacters(in: .whitespaces))
+                current = ch == " " ? "" : String(ch)
+            } else {
+                current = candidate
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty {
+            wrappedLines.append(tail)
+        }
+    }
+    if wrappedLines.count > 4 {
+        wrappedLines = Array(wrappedLines.prefix(4))
+    }
+    if wrappedLines.isEmpty {
+        return writeOut(Data(count: totalBytes), code: 0, outPtr, outLen)
+    }
+
+    let fgColor = CGColor(
+        colorSpace: cs,
+        components: [
+            CGFloat(fgR) / 255.0,
+            CGFloat(fgG) / 255.0,
+            CGFloat(fgB) / 255.0,
+            CGFloat(fgA) / 255.0
+        ]
+    ) ?? CGColor(gray: 1.0, alpha: 1.0)
+
+    let strokeAlpha = hasBg != 0
+        ? min(1.0, (CGFloat(fgA) / 255.0) * 0.55)
+        : min(1.0, (CGFloat(fgA) / 255.0) * 0.90)
+    let strokeColor = CGColor(
+        colorSpace: cs,
+        components: [0.03, 0.04, 0.06, strokeAlpha]
+    ) ?? CGColor(gray: 0.0, alpha: strokeAlpha)
+
+    var ctLines: [(CTLine, CTLine, CGFloat, CGFloat, CGFloat)] = []
+    var maxW: CGFloat = 0.0
+    for txt in wrappedLines {
+        let fillAttrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(rawValue: kCTFontAttributeName as String): ctFont,
+            NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): fgColor
+        ]
+        let strokeAttrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(rawValue: kCTFontAttributeName as String): ctFont,
+            NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): strokeColor
+        ]
+        let fillLine = CTLineCreateWithAttributedString(NSAttributedString(string: txt, attributes: fillAttrs))
+        let strokeLine = CTLineCreateWithAttributedString(NSAttributedString(string: txt, attributes: strokeAttrs))
+        var asc: CGFloat = 0
+        var desc: CGFloat = 0
+        var lead: CGFloat = 0
+        let lw = CGFloat(CTLineGetTypographicBounds(fillLine, &asc, &desc, &lead))
+        maxW = max(maxW, lw)
+        ctLines.append((fillLine, strokeLine, lw, asc, desc))
+    }
+
+    let lineH = fSize * 1.28
+    let blockH = CGFloat(ctLines.count - 1) * lineH + fSize * 1.08
+    let padX = max(6.0, fSize * 0.52)
+    let padY = max(4.0, fSize * 0.28)
+    let boxW = min(CGFloat(w) - 2.0, maxW + padX * 2.0)
+    let boxH = min(CGFloat(h) - 2.0, blockH + padY * 2.0)
+
+    // Note: CGContext has bottom-left origin (y=0 at bottom), whereas input `centerY` is top-down!
+    let cx = CGFloat(centerX)
+    let cyBottomUp = CGFloat(h) - CGFloat(centerY)
+    let boxX = max(1.0, min(CGFloat(w) - boxW - 1.0, cx - boxW * 0.5))
+    let boxY = max(1.0, min(CGFloat(h) - boxH - 1.0, cyBottomUp - boxH * 0.5))
+
+    if hasBg != 0 && bgA > 0 {
+        if let bgCol = CGColor(
+            colorSpace: cs,
+            components: [
+                CGFloat(bgR) / 255.0,
+                CGFloat(bgG) / 255.0,
+                CGFloat(bgB) / 255.0,
+                CGFloat(bgA) / 255.0
+            ]
+        ) {
+            let rad = min(boxH * 0.45, fSize * 0.26)
+            let path = CGPath(
+                roundedRect: CGRect(x: boxX, y: boxY, width: boxW, height: boxH),
+                cornerWidth: rad,
+                cornerHeight: rad,
+                transform: nil
+            )
+            ctx.setFillColor(bgCol)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+    }
+
+    let strokeR = max(1.0, min(2.6, fSize * 0.065))
+    let topBaseline = boxY + boxH - padY - fSize * 0.84
+    ctx.textMatrix = .identity
+
+    for (idx, (fillLine, strokeLine, lw, _, _)) in ctLines.enumerated() {
+        let lx = boxX + (boxW - lw) * 0.5
+        let ly = topBaseline - CGFloat(idx) * lineH
+
+        // Draw crisp 4-way outline + drop shadow pass
+        if strokeAlpha > 0.01 {
+            let offsets: [(CGFloat, CGFloat)] = [
+                (-strokeR, 0), (strokeR, 0), (0, -strokeR), (0, strokeR),
+                (strokeR * 0.75, -strokeR * 0.85)
+            ]
+            for (ox, oy) in offsets {
+                ctx.textPosition = CGPoint(x: lx + ox, y: ly + oy)
+                CTLineDraw(strokeLine, ctx)
+            }
+        }
+        ctx.textPosition = CGPoint(x: lx, y: ly)
+        CTLineDraw(fillLine, ctx)
+    }
+
+    // Un-premultiply CGContext premultipliedLast RGBA8 -> straight RGBA8 for Porter-Duff compositing
+    let rawPtr = bufBase.assumingMemoryBound(to: UInt8.self)
+    var outData = Data(count: totalBytes)
+    outData.withUnsafeMutableBytes { dstRaw in
+        guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for i in stride(from: 0, to: totalBytes, by: 4) {
+            let a = Int(rawPtr[i + 3])
+            if a == 0 {
+                dst[i] = 0
+                dst[i + 1] = 0
+                dst[i + 2] = 0
+                dst[i + 3] = 0
+            } else if a == 255 {
+                dst[i] = rawPtr[i]
+                dst[i + 1] = rawPtr[i + 1]
+                dst[i + 2] = rawPtr[i + 2]
+                dst[i + 3] = 255
+            } else {
+                dst[i] = UInt8(min(255, (Int(rawPtr[i]) * 255 + a / 2) / a))
+                dst[i + 1] = UInt8(min(255, (Int(rawPtr[i + 1]) * 255 + a / 2) / a))
+                dst[i + 2] = UInt8(min(255, (Int(rawPtr[i + 2]) * 255 + a / 2) / a))
+                dst[i + 3] = UInt8(a)
+            }
+        }
+    }
+    return writeOut(outData, code: 0, outPtr, outLen)
 }

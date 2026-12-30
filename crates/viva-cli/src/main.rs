@@ -9,8 +9,8 @@ use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, global_model_catalog};
 use viva_effects::global_catalog;
 use viva_render::contact_sheet::{PlatformSafeZone, make_contact_sheet_with_root};
 use viva_render::{
-    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence, review_timeline_output,
-    save_frame_png,
+    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence,
+    review_timeline_output_with_root, save_frame_png,
 };
 use viva_timeline::ProjectWorkspace;
 
@@ -221,7 +221,7 @@ async fn main() -> Result<()> {
                 },
             );
             save_frame_png(&frame, &png_path)?;
-            let qa = review_timeline_output(&comp, &doc, 2.0);
+            let qa = review_timeline_output_with_root(&comp, &doc, 2.0, Some(&ws.root));
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
