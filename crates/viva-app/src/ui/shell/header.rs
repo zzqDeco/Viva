@@ -1,13 +1,18 @@
 //! Slim macOS-native header / title-bar chrome using `ui::components`, `ui::theme`, and `t!()`.
 
 use gpui::{
-    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div,
-    px,
+    Anchor, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, Styled, div, px,
 };
+use gpui_component::Sizable as _;
+use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
+use gpui_component::popover::Popover;
 use rust_i18n::t;
 use viva_render::ExportFormat;
 
-use crate::ui::components::{Badge, BadgeVariant, Button, ButtonVariant, IconButton, IconName};
+use crate::ui::components::{
+    Badge, BadgeVariant, Button, ButtonVariant, Icon, IconButton, IconName, IconSize,
+};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use crate::workbench::VivaWorkbench;
 
@@ -15,16 +20,150 @@ use crate::workbench::VivaWorkbench;
 const HEADER_HEIGHT_PX: f32 = 44.0;
 /// Vertical divider thickness inside the header toolbar.
 const HAIRLINE_PX: f32 = 1.0;
+/// Width of the Export dropdown popover menu.
+const EXPORT_MENU_WIDTH_PX: f32 = 228.0;
 
 impl VivaWorkbench {
     pub(crate) fn render_shell_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
-        let gpu_badge = self
-            .hardware
-            .as_ref()
-            .map(|h| t!("shell.header.gpu_badge", device = h.metal_device.as_str()).into_owned())
-            .unwrap_or_else(|| t!("shell.header.gpu_default").into_owned());
         let is_dark = theme.mode == ThemeMode::Dark;
+        let wb_entity = cx.entity();
+        let export_label = t!("shell.header.export_menu").into_owned();
+        let export_menu_theme = theme.clone();
+
+        let export_trigger = GpuiButton::new("btn-export-menu")
+            .primary()
+            .small()
+            .rounded(theme.radii.md)
+            .text_size(theme.typography.label)
+            .gap(theme.spacing.xs)
+            .icon(
+                Icon::new(IconName::Download)
+                    .size(IconSize::Sm)
+                    .into_gpui_icon(&theme),
+            )
+            .label(export_label)
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::Sm)
+                    .color(theme.colors.text.on_fill),
+            );
+
+        let export_popover = Popover::new("shell-export-popover")
+            .anchor(Anchor::TopRight)
+            .trigger(export_trigger)
+            .content(move |popover_state, _window, cx| {
+                let state_entity = cx.entity();
+                let items = [
+                    (
+                        "export-item-mp4",
+                        IconName::Film,
+                        t!("shell.header.export_mp4").into_owned(),
+                        t!("shell.header.export_mp4_hint").into_owned(),
+                        ExportFormat::Mp4,
+                        "viva-master.mp4",
+                        true,
+                    ),
+                    (
+                        "export-item-fcpxml",
+                        IconName::FileCode,
+                        t!("shell.header.export_fcpxml").into_owned(),
+                        t!("shell.header.export_fcpxml_hint").into_owned(),
+                        ExportFormat::Fcpxml,
+                        "viva-sequence.fcpxml",
+                        false,
+                    ),
+                    (
+                        "export-item-otio",
+                        IconName::FileBraces,
+                        t!("shell.header.export_otio").into_owned(),
+                        t!("shell.header.export_otio_hint").into_owned(),
+                        ExportFormat::Otio,
+                        "viva-sequence.otio",
+                        false,
+                    ),
+                    (
+                        "export-item-jianying",
+                        IconName::Scissors,
+                        t!("shell.header.export_jianying").into_owned(),
+                        t!("shell.header.export_jianying_hint").into_owned(),
+                        ExportFormat::Jianying,
+                        "viva-jianying-draft",
+                        false,
+                    ),
+                ];
+
+                let mut menu = div()
+                    .w(px(EXPORT_MENU_WIDTH_PX))
+                    .py(export_menu_theme.spacing.xs)
+                    .flex()
+                    .flex_col()
+                    .gap(export_menu_theme.spacing.xs);
+
+                for (id, icon, title, hint, fmt, out_name, is_primary) in items {
+                    let wb = wb_entity.clone();
+                    let st = state_entity.clone();
+                    let hover_bg = export_menu_theme.colors.bg.hover;
+                    let fg = export_menu_theme.colors.text.primary;
+                    let sub_fg = export_menu_theme.colors.text.secondary;
+                    let icon_fg = if is_primary {
+                        export_menu_theme.colors.accent_text
+                    } else {
+                        export_menu_theme.colors.text.secondary
+                    };
+                    let radius = export_menu_theme.radii.md;
+                    let pad_x = export_menu_theme.spacing.sm;
+                    let pad_y = export_menu_theme.spacing.xs;
+                    let gap = export_menu_theme.spacing.sm;
+                    let title_sz = export_menu_theme.typography.label;
+                    let hint_sz = export_menu_theme.typography.caption;
+
+                    menu = menu.child(
+                        div()
+                            .id(id)
+                            .px(pad_x)
+                            .py(pad_y)
+                            .rounded(radius)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(gap)
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_: &MouseDownEvent, window, cx: &mut App| {
+                                    st.update(cx, |p, cx| p.dismiss(window, cx));
+                                    wb.update(cx, |this, cx| {
+                                        this.run_export(fmt, out_name, cx);
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child(Icon::new(icon).size(IconSize::Sm).color(icon_fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(title_sz)
+                                            .text_color(fg)
+                                            .child(SharedString::from(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(hint_sz)
+                                            .text_color(sub_fg)
+                                            .child(SharedString::from(hint)),
+                                    ),
+                            ),
+                    );
+                }
+                let _ = popover_state;
+                menu
+            });
 
         div()
             .id("shell-header")
@@ -58,8 +197,7 @@ impl VivaWorkbench {
                             .text_size(theme.typography.body)
                             .text_color(theme.colors.text.primary)
                             .child(SharedString::from(self.doc.title.clone())),
-                    )
-                    .child(Badge::new(gpu_badge).variant(BadgeVariant::Neutral)),
+                    ),
             )
             .child(
                 div()
@@ -76,7 +214,7 @@ impl VivaWorkbench {
                             .tooltip(t!("shell.header.auto_close_gaps").into_owned())
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.doc.apply_main_track_magnet();
-                                this.commit_doc(&t!("shell.status.magnet_done").into_owned());
+                                this.commit_doc(&t!("shell.status.magnet_done"));
                                 cx.notify();
                             })),
                     )
@@ -112,43 +250,7 @@ impl VivaWorkbench {
                             })),
                     )
                     .child(header_divider(&theme))
-                    .child(
-                        Button::new("btn-fcpxml")
-                            .sm()
-                            .variant(ButtonVariant::Secondary)
-                            .label(t!("shell.header.export_fcpxml").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.run_export(ExportFormat::Fcpxml, "viva-sequence.fcpxml", cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-otio")
-                            .sm()
-                            .variant(ButtonVariant::Secondary)
-                            .label(t!("shell.header.export_otio").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.run_export(ExportFormat::Otio, "viva-sequence.otio", cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-jy")
-                            .sm()
-                            .variant(ButtonVariant::Secondary)
-                            .label(t!("shell.header.export_jianying").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.run_export(ExportFormat::Jianying, "viva-jianying-draft", cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-mp4")
-                            .sm()
-                            .variant(ButtonVariant::Primary)
-                            .icon(IconName::Download)
-                            .label(t!("shell.header.export_mp4").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
-                            })),
-                    )
+                    .child(export_popover)
                     .child(header_divider(&theme))
                     .child(
                         IconButton::new("btn-command-palette", IconName::Command)

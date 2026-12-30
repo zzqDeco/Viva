@@ -27,9 +27,24 @@ shell:
     export_jianying:
       en: "Jianying"
       zh-CN: "剪映"
+    export_menu:
+      en: "Export"
+      zh-CN: "导出"
     export_mp4:
       en: "Export MP4"
       zh-CN: "导出 MP4"
+    export_mp4_hint:
+      en: "Hardware-accelerated video"
+      zh-CN: "硬件加速视频导出"
+    export_fcpxml_hint:
+      en: "Final Cut Pro timeline"
+      zh-CN: "Final Cut Pro 时间线"
+    export_otio_hint:
+      en: "OpenTimelineIO interchange"
+      zh-CN: "OpenTimelineIO 通用格式"
+    export_jianying_hint:
+      en: "Jianying / CapCut draft"
+      zh-CN: "剪映草稿工程"
     commands:
       en: "Commands"
       zh-CN: "命令面板"
@@ -150,6 +165,21 @@ shell:
     bundle_label:
       en: "Bundle %{hash}"
       zh-CN: "版本哈希 %{hash}"
+    diagnostics_title:
+      en: "Workspace details"
+      zh-CN: "工作区详情"
+    diagnostics_tooltip:
+      en: "View hardware, bundle ID, and system details"
+      zh-CN: "查看硬件、版本哈希与系统信息"
+    diagnostics_hardware:
+      en: "Hardware"
+      zh-CN: "硬件加速"
+    diagnostics_bundle:
+      en: "Bundle ID"
+      zh-CN: "版本哈希"
+    diagnostics_paths:
+      en: "Environment"
+      zh-CN: "运行环境"
     ready_hint:
       en: "Space Play · ←/→ Frame · S Split · ⌫ Delete · ⌘Z Undo"
       zh-CN: "Space 播放 · ←/→ 逐帧 · S 分割 · ⌫ 删除 · ⌘Z 撤销"

@@ -21,6 +21,17 @@ impl VivaWorkbench {
         self.doc.tracks.iter().all(|tr| tr.clips.is_empty())
     }
 
+    /// Returns `true` once the user has sent a prompt or received an assistant reply.
+    pub(crate) fn has_chat_conversation(&self) -> bool {
+        self.chat.messages.iter().any(|m| {
+            matches!(
+                m.role,
+                crate::chat_composer::ChatMessageRole::User
+                    | crate::chat_composer::ChatMessageRole::Assistant
+            )
+        })
+    }
+
     /// Imports external files dropped onto the empty-project drop zone.
     pub(crate) fn import_external_paths(
         &mut self,
@@ -65,16 +76,17 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Renders the centered empty/new-project state with `chat`'s large composer + media drop zone.
+    /// Renders the centered empty/new-project state with optional centered composer + media drop zone.
     pub(crate) fn render_empty_project_canvas(
         &mut self,
+        show_composer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
         let accent = theme.colors.accent;
         let accent_muted = theme.colors.accent_muted;
-        let composer_el = self.render_empty_composer(window, cx);
+        let composer_el = show_composer.then(|| self.render_empty_composer(window, cx));
 
         div()
             .id("shell-empty-canvas")
@@ -115,8 +127,8 @@ impl VivaWorkbench {
                                     )),
                             ),
                     )
-                    // Large centered composer mounted from `chat`.
-                    .child(composer_el)
+                    // Large centered composer mounted from `chat` (hidden once chat column opens).
+                    .children(composer_el)
                     // Drag-and-drop media zone (`ExternalPaths`).
                     .child(
                         div()

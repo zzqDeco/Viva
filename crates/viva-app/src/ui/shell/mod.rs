@@ -32,6 +32,8 @@ pub struct ShellState {
     pub layout: ShellLayoutState,
     /// Tracks the last clip ID observed so selecting a different clip re-opens the Inspector.
     last_selected_clip_id: Option<String>,
+    /// Developer/runtime startup diagnostics shown in the footer details popover rather than chat.
+    pub diagnostics: Vec<String>,
 }
 
 impl ShellState {
@@ -40,6 +42,16 @@ impl ShellState {
         Self {
             layout: ShellLayoutState::load_default(),
             last_selected_clip_id: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// Loads persisted layout and attaches startup diagnostics for the footer details popover.
+    pub fn load_with_diagnostics(diagnostics: Vec<String>) -> Self {
+        Self {
+            layout: ShellLayoutState::load_default(),
+            last_selected_clip_id: None,
+            diagnostics,
         }
     }
 
@@ -133,6 +145,11 @@ impl VivaWorkbench {
         let drawer_open = self.shell.layout.drawer_open;
         let show_inspector = self.is_inspector_visible();
         let bottom_expanded = self.shell.layout.bottom_expanded;
+        let show_empty_canvas = self.is_project_empty();
+        let has_chat_activity = self.has_chat_conversation();
+        // Keep only ONE composer visible at a time: hide the right chat column while the
+        // empty-project centered composer is shown.
+        let show_chat_column = !show_empty_canvas || has_chat_activity;
 
         let drawer_w = self.shell.layout.drawer_width;
         let inspector_w = self.shell.layout.inspector_width;
@@ -147,8 +164,8 @@ impl VivaWorkbench {
             DrawerKind::AiModels => crate::ui::drawers::DrawerTab::AiModels,
         };
         let drawer_el = self.render_drawer(active_drawer_tab, window, cx);
-        let canvas_el = if self.is_project_empty() {
-            self.render_empty_project_canvas(window, cx)
+        let canvas_el = if show_empty_canvas {
+            self.render_empty_project_canvas(!has_chat_activity, window, cx)
                 .into_any_element()
         } else {
             let preview_el = self.render_preview_stage(cx);
@@ -260,11 +277,13 @@ impl VivaWorkbench {
                                             dirty = true;
                                         }
                                     }
-                                    let cw = f32::from(sizes[3]);
-                                    if (this.shell.layout.chat_width - cw).abs() > 1.0 {
-                                        this.shell.layout.chat_width =
-                                            cw.clamp(MIN_CHAT_WIDTH_PX, MAX_CHAT_WIDTH_PX);
-                                        dirty = true;
+                                    if !this.is_project_empty() || this.has_chat_conversation() {
+                                        let cw = f32::from(sizes[3]);
+                                        if (this.shell.layout.chat_width - cw).abs() > 1.0 {
+                                            this.shell.layout.chat_width =
+                                                cw.clamp(MIN_CHAT_WIDTH_PX, MAX_CHAT_WIDTH_PX);
+                                            dirty = true;
+                                        }
                                     }
                                     if dirty {
                                         this.shell.layout.save_default();
@@ -303,6 +322,7 @@ impl VivaWorkbench {
                         )
                         .child(
                             resizable_panel()
+                                .visible(show_chat_column)
                                 .fixed()
                                 .size(px(chat_w))
                                 .size_range(px(MIN_CHAT_WIDTH_PX)..px(MAX_CHAT_WIDTH_PX))
@@ -384,5 +404,9 @@ mod tests {
         st.close_inspector();
         assert!(!st.should_show_inspector(Some("clip-a"), false));
         assert!(st.should_show_inspector(Some("clip-b"), false));
+
+        // Diagnostics attach cleanly for the footer details popover.
+        let diag_state = ShellState::load_with_diagnostics(vec!["Timeline source: /tmp".into()]);
+        assert_eq!(diag_state.diagnostics.len(), 1);
     }
 }

@@ -1225,8 +1225,8 @@ impl VivaWorkbench {
             active_cancel_handle: None,
             active_acp_session_id: None,
             transcribing_asset_id: None,
-            chat: ChatComposerState::new(initial_notes),
-            shell: ShellState::load(),
+            chat: ChatComposerState::new(vec![]),
+            shell: ShellState::load_with_diagnostics(initial_notes),
             chat_ui: crate::ui::chat::ChatUiState::default(),
             drawers_ui: crate::ui::drawers::DrawersUiState::default(),
             palette_ui: crate::ui::palette::PaletteState::default(),
@@ -1902,14 +1902,11 @@ impl VivaWorkbench {
         match split_clip_in_doc(&mut self.doc, target_id, t) {
             SplitClipOutcome::Split { .. } => {
                 let time_str = format!("{t:.2}");
-                self.commit_doc(
-                    &t!(
-                        "shell.status.split_done",
-                        clip = target_id.as_str(),
-                        time = time_str.as_str()
-                    )
-                    .into_owned(),
-                );
+                self.commit_doc(&t!(
+                    "shell.status.split_done",
+                    clip = target_id.as_str(),
+                    time = time_str.as_str()
+                ));
             }
             SplitClipOutcome::TrackLocked(track_name) => {
                 self.status_banner =
@@ -1954,9 +1951,7 @@ impl VivaWorkbench {
             self.doc.apply_main_track_magnet();
             self.selected_clip_id = None;
             self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-            self.commit_doc(
-                &t!("shell.status.delete_done", clip = target_id.as_str()).into_owned(),
-            );
+            self.commit_doc(&t!("shell.status.delete_done", clip = target_id.as_str()));
             cx.notify();
         }
     }
@@ -1995,14 +1990,11 @@ impl VivaWorkbench {
             }
         }
         if attached {
-            self.commit_doc(
-                &t!(
-                    "shell.status.effect_added",
-                    clip = clip_id.as_str(),
-                    effect = effect_id
-                )
-                .into_owned(),
-            );
+            self.commit_doc(&t!(
+                "shell.status.effect_added",
+                clip = clip_id.as_str(),
+                effect = effect_id
+            ));
             cx.notify();
         }
     }
@@ -2041,7 +2033,7 @@ impl VivaWorkbench {
             }
         }
         if applied {
-            self.commit_doc(&t!("shell.status.lut_changed", preset = preset).into_owned());
+            self.commit_doc(&t!("shell.status.lut_changed", preset = preset));
             cx.notify();
         }
     }
