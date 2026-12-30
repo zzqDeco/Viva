@@ -10,10 +10,13 @@ mod tokens_section;
 
 use crate::ui::components::{Button, ButtonVariant, Icon, IconName, IconSize};
 use crate::ui::i18n::{AppLocale, current_locale, set_locale};
-use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
+use crate::ui::theme::{
+    ActiveVivaTheme, TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX, ThemeMode, VivaTheme,
+    titlebar_options, window_background_appearance,
+};
 use gpui::{
     App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
-    Window, WindowBounds, WindowOptions, div, prelude::*, size,
+    Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 use rust_i18n::t;
@@ -147,16 +150,21 @@ impl Render for GalleryView {
             .items_center()
             .justify_between()
             .gap(theme.spacing.lg)
-            .px(theme.spacing.lg)
-            .py(theme.spacing.md)
+            .min_h(px(TITLEBAR_HEIGHT_PX))
+            .pl(px(TITLEBAR_LEFT_INSET_PX))
+            .pr(theme.spacing.lg)
+            .py(theme.spacing.sm)
             .bg(theme.colors.bg.sidebar)
             .border_b_1()
             .border_color(theme.colors.border.subtle)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(theme.spacing.sm)
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         Icon::new(IconName::Palette)
                             .size(IconSize::Lg)
@@ -350,6 +358,8 @@ pub fn run() -> ExitCode {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(titlebar_options()),
+                    window_background: window_background_appearance(),
                     focus: true,
                     ..Default::default()
                 },
