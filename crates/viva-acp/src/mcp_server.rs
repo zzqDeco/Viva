@@ -14,8 +14,8 @@ use viva_coreai::{
 };
 use viva_effects::global_catalog;
 use viva_render::{
-    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence, review_timeline_output,
-    save_frame_png,
+    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence,
+    review_timeline_output_with_root, save_frame_png,
 };
 use viva_timeline::{
     DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
@@ -474,7 +474,12 @@ impl VivaMcpDispatcher {
                     .get("sample_fps")
                     .and_then(Value::as_f64)
                     .unwrap_or(2.0);
-                let rep = review_timeline_output(&self.compositor, &doc, fps);
+                let rep = review_timeline_output_with_root(
+                    &self.compositor,
+                    &doc,
+                    fps,
+                    Some(&self.workspace.root),
+                );
                 Ok(serde_json::to_value(rep)?)
             }
             "export_sequence" => {

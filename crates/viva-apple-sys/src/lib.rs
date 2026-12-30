@@ -189,6 +189,26 @@ unsafe extern "C" {
     ) -> i32;
     fn viva_apple_audio_player_stop_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     fn viva_apple_audio_player_status_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
+    fn viva_apple_coretext_caption_rgba(
+        text_ptr: *const u8,
+        text_len: usize,
+        width: i32,
+        height: i32,
+        center_x: f32,
+        center_y: f32,
+        font_px: f32,
+        fg_r: u8,
+        fg_g: u8,
+        fg_b: u8,
+        fg_a: u8,
+        bg_r: u8,
+        bg_g: u8,
+        bg_b: u8,
+        bg_a: u8,
+        has_bg: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     #[cfg(test)]
     fn viva_apple_write_test_mp4_json(
         out_path_ptr: *const u8,
@@ -1013,6 +1033,58 @@ pub fn audio_player_stop() -> Result<()> {
 pub fn audio_player_status() -> Result<AudioPlayerStatus> {
     let (bytes, _) = call_ffi(|p, l| unsafe { viva_apple_audio_player_status_json(p, l) });
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Renders an ADR-095 multilingual (CJK / Latin / Emoji) caption layer onto a straight-RGBA8
+/// transparent `width × height` buffer using macOS native `CoreText` (`PingFang SC` + system cascade).
+#[allow(clippy::too_many_arguments)]
+pub fn coretext_render_caption_rgba(
+    text: &str,
+    width: u32,
+    height: u32,
+    center_x: f32,
+    center_y: f32,
+    font_px: f32,
+    fg_rgba: [u8; 4],
+    bg_rgba: Option<[u8; 4]>,
+) -> Result<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if width == 0 || height == 0 {
+        bail!("Invalid CoreText caption canvas dimensions {width}x{height}");
+    }
+    let (bg, has_bg) = match bg_rgba {
+        Some(c) if c[3] > 0 => (c, 1_i32),
+        _ => ([0, 0, 0, 0], 0_i32),
+    };
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_coretext_caption_rgba(
+            text.as_ptr(),
+            text.len(),
+            width as i32,
+            height as i32,
+            center_x,
+            center_y,
+            font_px,
+            fg_rgba[0],
+            fg_rgba[1],
+            fg_rgba[2],
+            fg_rgba[3],
+            bg[0],
+            bg[1],
+            bg[2],
+            bg[3],
+            has_bg,
+            p,
+            l,
+        )
+    });
+    if code != 0 || bytes.len() != expected {
+        bail!(
+            "CoreText caption render failed (code {code}, len {} vs {expected})",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

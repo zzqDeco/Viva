@@ -77,6 +77,7 @@ fn main() {
         "AppKit",
         "CoreFoundation",
         "CoreGraphics",
+        "CoreText",
         "CoreImage",
         "CoreVideo",
         "CoreMedia",

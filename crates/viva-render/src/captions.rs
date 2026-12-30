@@ -434,27 +434,35 @@ pub fn render_adr095_caption(
     };
     cy += offset_y;
 
+    let fg_a = ((cfg.color[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+    let fg_col = [cfg.color[0], cfg.color[1], cfg.color[2], fg_a];
+    let bg_col = cfg.background.map(|bg| {
+        let pill_a = ((bg[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+        [bg[0], bg[1], bg[2], pill_a]
+    });
+
+    // Primary path: macOS native `CoreText` (`PingFang SC` + system font cascade) vector typography
+    // rendering true anti-aliased Chinese/multilingual glyphs onto straight RGBA8.
+    if let Ok(ct_rgba) = viva_apple_sys::coretext_render_caption_rgba(
+        &cfg.text, w, h, cx, cy, eff_font, fg_col, bg_col,
+    ) {
+        return RgbaFrame {
+            width: w,
+            height: h,
+            data: ct_rgba,
+        };
+    }
+
     let box_x = (cx - box_w * 0.5).clamp(1.0, (w as f32 - box_w - 1.0).max(1.0));
     let box_y = (cy - box_h * 0.5).clamp(1.0, (h as f32 - box_h - 1.0).max(1.0));
 
     // Optional rounded pill background (default is "none", leaving pixels around glyphs transparent)
-    if let Some(bg) = cfg.background {
-        let pill_a = ((bg[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
+    if let Some(bg) = bg_col {
         let radius = (eff_font * 0.26).min(box_h * 0.45);
-        draw_rounded_rect_aa(
-            &mut layer,
-            box_x,
-            box_y,
-            box_w,
-            box_h,
-            radius,
-            [bg[0], bg[1], bg[2], pill_a],
-        );
+        draw_rounded_rect_aa(&mut layer, box_x, box_y, box_w, box_h, radius, bg);
     }
 
-    // Text glyphs: render crisp dark outline/shadow first, then foreground color
-    let fg_a = ((cfg.color[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;
-    let fg_col = [cfg.color[0], cfg.color[1], cfg.color[2], fg_a];
+    // Fallback bitmap glyph rasterizer
     let stroke_a = if cfg.background.is_some() {
         (110.0 * opacity).round().clamp(0.0, 255.0) as u8
     } else {

@@ -235,7 +235,30 @@ impl RouteCCompositor {
         };
 
         if !non_temporal_effects.is_empty() {
-            apply_effect_chain(&mut layer, &non_temporal_effects, local_t, clip.duration);
+            let needs_temporal_sampler = non_temporal_effects
+                .iter()
+                .any(|fx| viva_effects::is_temporal_effect(&fx.effect_type));
+            if needs_temporal_sampler {
+                viva_effects::apply_effect_chain_with_temporal(
+                    &mut layer,
+                    &non_temporal_effects,
+                    local_t,
+                    clip.duration,
+                    |tau| {
+                        self.render_clip_layer_ctx(
+                            clip,
+                            clip.start + tau.clamp(0.0, clip.duration),
+                            w,
+                            h,
+                            opts,
+                            on_caption_track,
+                            doc_height,
+                        )
+                    },
+                );
+            } else {
+                apply_effect_chain(&mut layer, &non_temporal_effects, local_t, clip.duration);
+            }
         }
         layer
     }

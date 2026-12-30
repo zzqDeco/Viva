@@ -5031,6 +5031,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "viva-apple-sys",
  "viva-coreai",
  "viva-effects",
  "viva-render",
@@ -5105,6 +5106,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "viva-apple-sys",
  "viva-timeline",
 ]
 

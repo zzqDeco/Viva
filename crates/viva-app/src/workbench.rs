@@ -26,7 +26,7 @@ use viva_coreai::{
 use viva_effects::{ALL_328_EFFECT_IDS, EffectCategory, global_catalog};
 use viva_render::{
     CompositorOptions, ExportFormat, QaReport, RouteCCompositor, export_sequence,
-    render_timeline_audio_wav, review_timeline_output,
+    render_timeline_audio_wav, review_timeline_output_with_root,
 };
 use viva_timeline::{
     ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
@@ -1001,7 +1001,12 @@ impl VivaWorkbench {
                         "成片质检",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            let qa = review_timeline_output(&this.compositor, &this.doc, 2.0);
+                            let qa = review_timeline_output_with_root(
+                                &this.compositor,
+                                &this.doc,
+                                2.0,
+                                Some(&this.workspace.root),
+                            );
                             this.status_banner = format!(
                                 "QA Review: {} (抽样 {} 帧, 平均亮度 {:.1}, 告警 {} 项)",
                                 if qa.passed { "通过" } else { "存在错误" },
