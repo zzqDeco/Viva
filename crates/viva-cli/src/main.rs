@@ -4,17 +4,23 @@ mod bench_and_bundle;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
-use viva_acp::{AcpStudioClient, VivaMcpDispatcher, discover_acp_agents, run_mcp_stdio_server};
-use viva_apple_sys::query_coreai_hardware_status;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use viva_acp::{
+    AcpStudioClient, VivaMcpDispatcher, discover_acp_agents, load_media_map, run_mcp_stdio_server,
+};
+use viva_apple_sys::{probe_media_file, query_coreai_hardware_status};
 use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, global_model_catalog};
 use viva_effects::{CameraLogPreset, global_catalog};
 use viva_render::contact_sheet::{PlatformSafeZone, make_contact_sheet_with_root};
 use viva_render::{
-    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence,
+    CompositorOptions, ExportFormat, RouteCCompositor, export_sequence, resolve_media_path,
     review_timeline_output_with_root, save_frame_png,
 };
-use viva_timeline::{ALL_SUPPORTED_FC_CODES, ProjectWorkspace};
+use viva_timeline::{
+    ALL_SUPPORTED_FC_CODES, ClipKind, DiagnosticSeverity, ProjectWorkspace, TimelineDiagnostic,
+    TimelineDocument, validate_raw_timeline_html,
+};
 
 #[derive(Parser)]
 #[command(
@@ -38,10 +44,14 @@ enum Commands {
         #[arg(long, default_value = "Viva Studio Project")]
         title: String,
     },
-    /// Run compiler-grade FC1xxx/FC2xxx lint & validation checks on the active HTML timeline
+    /// Run compiler-grade FC1xxx/FC2xxx lint & validation checks on a project directory or HTML timeline file
     Validate {
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
+        /// Project directory or direct `.html` timeline file path (defaults to `.`)
+        #[arg(value_name = "PATH")]
+        target: Option<PathBuf>,
+        /// Project directory or direct `.html` timeline file path (alternative `--project` flag)
+        #[arg(long = "project", value_name = "PATH", conflicts_with = "target")]
+        project: Option<PathBuf>,
     },
     /// Search or describe all 328 built-in AE-grade builtin.*@1 effects & transitions
     Effects {
@@ -158,18 +168,9 @@ async fn main() -> Result<()> {
                 }))?
             );
         }
-        Commands::Validate { project } => {
-            let ws = ProjectWorkspace::init_or_open(&project, "Viva")?;
-            let doc = ws.load_active_timeline()?;
-            let cat = global_catalog();
-            let diags = doc.validate_in_workspace(&ws.root, |id| cat.contains(id));
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "bundle_hash": doc.seal_bundle_hash(),
-                    "diagnostics": diags
-                }))?
-            );
+        Commands::Validate { target, project } => {
+            let project = target.or(project).unwrap_or_else(|| PathBuf::from("."));
+            run_validate(project)?;
         }
         Commands::Effects { query, describe } => {
             let cat = global_catalog();
@@ -333,6 +334,173 @@ async fn main() -> Result<()> {
             let report = bench_and_bundle::build_macos_app_bundle(&output, &sign_identity)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+    }
+    Ok(())
+}
+
+fn non_empty_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn infer_workspace_root(html_path: &Path) -> PathBuf {
+    let abs = if html_path.is_absolute() {
+        html_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(html_path)
+    } else {
+        html_path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        if comp != Component::CurDir {
+            normalized.push(comp.as_os_str());
+        }
+    }
+    let parent = normalized.parent().unwrap_or_else(|| Path::new("."));
+    if parent.file_name().is_some_and(|n| n == "timelines")
+        && let Some(grandparent) = parent.parent()
+        && grandparent.file_name().is_some_and(|n| n == "source")
+        && let Some(root) = grandparent.parent()
+    {
+        return non_empty_path(root);
+    }
+    if parent.file_name().is_some_and(|n| n == "source")
+        && let Some(root) = parent.parent()
+    {
+        return non_empty_path(root);
+    }
+    non_empty_path(parent)
+}
+
+fn collect_asset_durations(workspace_root: &Path, doc: &TimelineDocument) -> HashMap<String, f64> {
+    let mut asset_durations = HashMap::new();
+    let media_map = load_media_map(workspace_root);
+    for asset in media_map.assets.values() {
+        if asset.duration_sec.is_finite() && asset.duration_sec > 0.0 {
+            asset_durations.insert(asset.media_path.clone(), asset.duration_sec);
+            asset_durations.insert(format!("asset:{}", asset.asset_id), asset.duration_sec);
+            if let Some(stripped) = asset.media_path.strip_prefix("@project/") {
+                asset_durations.insert(stripped.to_string(), asset.duration_sec);
+            }
+        }
+    }
+
+    for track in &doc.tracks {
+        for clip in &track.clips {
+            let src = match &clip.kind {
+                ClipKind::Video { src, .. } | ClipKind::Audio { src, .. } => src,
+                _ => continue,
+            };
+            if asset_durations.contains_key(src)
+                || src
+                    .strip_prefix("@project/")
+                    .is_some_and(|stripped| asset_durations.contains_key(stripped))
+            {
+                continue;
+            }
+            let disk_path = resolve_media_path(src, Some(workspace_root))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    if !src.starts_with("@project/")
+                        && !src.starts_with("@external/")
+                        && !Path::new(src).is_absolute()
+                    {
+                        let in_source = workspace_root.join("source").join(src);
+                        if in_source.is_file() {
+                            return Some(in_source);
+                        }
+                    }
+                    None
+                });
+            if let Some(disk) = disk_path
+                && let Ok(info) = probe_media_file(&disk)
+                && info.duration_sec.is_finite()
+                && info.duration_sec > 0.0
+            {
+                asset_durations.insert(src.clone(), info.duration_sec);
+                if let Some(stripped) = src.strip_prefix("@project/") {
+                    asset_durations
+                        .entry(stripped.to_string())
+                        .or_insert(info.duration_sec);
+                }
+            }
+        }
+    }
+
+    asset_durations
+}
+
+fn dedup_diagnostics(diags: &mut Vec<TimelineDiagnostic>) {
+    let mut seen = HashSet::new();
+    diags.retain(|d| seen.insert((d.code.clone(), d.target_id.clone(), d.message.clone())));
+}
+
+fn run_validate(project: PathBuf) -> Result<()> {
+    let (raw_html, workspace_root) = if project.is_file()
+        || project
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+    {
+        let raw_html = std::fs::read_to_string(&project)?;
+        let workspace_root = infer_workspace_root(&project);
+        (raw_html, workspace_root)
+    } else {
+        let ws = if project.join("source/flova.html").is_file() {
+            ProjectWorkspace { root: project }
+        } else {
+            match ProjectWorkspace::init_or_open(&project, "Viva") {
+                Ok(ws) => ws,
+                Err(err) if err.to_string().contains("FC1008") => {
+                    ProjectWorkspace { root: project }
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let html_path = ws.active_timeline_path();
+        let raw_html = std::fs::read_to_string(&html_path)?;
+        (raw_html, ws.root)
+    };
+
+    let mut diags = validate_raw_timeline_html(&raw_html);
+    match TimelineDocument::from_html(&raw_html) {
+        Ok(doc) => {
+            let asset_durations = collect_asset_durations(&workspace_root, &doc);
+            let cat = global_catalog();
+            diags.extend(doc.validate_in_workspace_with_media_durations(
+                &workspace_root,
+                &asset_durations,
+                |id| cat.contains(id),
+            ));
+            dedup_diagnostics(&mut diags);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "bundle_hash": doc.seal_bundle_hash(),
+                    "diagnostics": diags
+                }))?
+            );
+        }
+        Err(err) if err.to_string().contains("FC1008") => {
+            diags.push(TimelineDiagnostic {
+                code: "FC1008".into(),
+                severity: DiagnosticSeverity::Error,
+                message: err.to_string(),
+                target_id: None,
+            });
+            dedup_diagnostics(&mut diags);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "bundle_hash": "",
+                    "diagnostics": diags
+                }))?
+            );
+        }
+        Err(err) => return Err(err),
     }
     Ok(())
 }
