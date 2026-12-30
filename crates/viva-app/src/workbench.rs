@@ -10,31 +10,42 @@ use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use viva_acp::{AcpAgentDescriptor, AcpCancelHandle, discover_acp_agents, load_media_map};
+use viva_acp::{
+    AcpAgentDescriptor, AcpCancelHandle, PermissionMode, discover_acp_agents, load_media_map,
+};
 use viva_apple_sys::{
     CoreAiHardwareStatus, audio_player_play_wav, audio_player_status, audio_player_stop,
-    query_coreai_hardware_status,
+    extract_audio_waveform_and_loudness, query_coreai_hardware_status,
 };
 use viva_coreai::{
-    ALL_46_MODEL_IDS, CoreAiExecutionRequest, CoreAiRuntime, MediaMap, global_model_catalog,
+    ALL_46_MODEL_IDS, CoreAiCapability, CoreAiExecutionRequest, CoreAiRuntime, MediaMap,
+    global_model_catalog,
 };
 use viva_effects::{ALL_328_EFFECT_IDS, EffectCategory, global_catalog};
 use viva_render::{
     CompositorOptions, ExportFormat, QaReport, RouteCCompositor, export_sequence,
-    render_timeline_audio_wav, review_timeline_output_with_root,
+    render_timeline_audio_wav, resolve_media_path, review_timeline_output_with_root,
 };
 use viva_timeline::{
-    ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
+    ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, RevisionRecord, SequenceAction,
+    SequenceEntry, TimelineDocument, Track, VoiceDuckSpan,
 };
 
-use crate::chat_composer::{ChatComposerState, PersistentAcpBridge};
-use crate::inspector_view::default_param_value;
+use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
+use crate::inspector_view::{ParamSliderDragState, default_param_value};
 use crate::timeline_view::{TrimDragState, format_smpte};
+use crate::{DeleteClip, ExportMp4, RedoEdit, SplitClip, TogglePlay, ToggleSafeZones, UndoEdit};
+
+/// Debounce/coalescing window for rapid parameter stepper clicks or slider drags (Issue #24).
+pub const PARAM_COALESCE_WINDOW_MS: u64 = 350;
+
+/// Sliding audio preview mix window size in seconds for low-latency playback startup (Issue #26).
+pub const AUDIO_PREVIEW_WINDOW_SEC: f64 = 15.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
@@ -42,6 +53,67 @@ pub enum LeftTab {
     Effects328,
     CoreAi46,
     Transcript,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreAiGroupFilter {
+    All,
+    SpeechAndAsr,
+    AudioAndMusic,
+    VisionAndVlm,
+    FaceMattingSr,
+    NativeRuntime,
+}
+
+impl CoreAiGroupFilter {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部能力",
+            Self::SpeechAndAsr => "语音/ASR",
+            Self::AudioAndMusic => "音频/节拍",
+            Self::VisionAndVlm => "视觉/OCR",
+            Self::FaceMattingSr => "人脸/抠像/超分",
+            Self::NativeRuntime => "原生引擎",
+        }
+    }
+
+    pub(crate) fn matches(self, cap: CoreAiCapability) -> bool {
+        match self {
+            Self::All => true,
+            Self::SpeechAndAsr => matches!(
+                cap,
+                CoreAiCapability::Transcribe
+                    | CoreAiCapability::WordAlignment
+                    | CoreAiCapability::VoiceActivity
+                    | CoreAiCapability::SpeakerDiarization
+                    | CoreAiCapability::SpeechSynthesis
+                    | CoreAiCapability::VoiceCloning
+            ),
+            Self::AudioAndMusic => matches!(
+                cap,
+                CoreAiCapability::AudioUnderstanding
+                    | CoreAiCapability::MusicTagging
+                    | CoreAiCapability::BeatTracking
+                    | CoreAiCapability::SpeechDenoise
+                    | CoreAiCapability::VocalSeparation
+            ),
+            Self::VisionAndVlm => matches!(
+                cap,
+                CoreAiCapability::VisualDecision
+                    | CoreAiCapability::VisualDescription
+                    | CoreAiCapability::ImageTextEmbedding
+                    | CoreAiCapability::Ocr
+            ),
+            Self::FaceMattingSr => matches!(
+                cap,
+                CoreAiCapability::FaceDetection
+                    | CoreAiCapability::FaceRecognition
+                    | CoreAiCapability::Matting
+                    | CoreAiCapability::SuperResolution
+            ),
+            Self::NativeRuntime => matches!(cap, CoreAiCapability::NativeSystemRuntime),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +334,341 @@ pub fn run_smoke_test() -> Result<SmokeTestReport> {
     result
 }
 
+/// Computes a Nyquist-oversampled playback tick interval (`1 / (fps * 2)`) for `fps` clamped to
+/// `[12, 120]`, ensuring frame-exact stepping at 24/30/60fps without 23.8 Hz judder (Issue #26).
+pub fn frame_aligned_tick_interval(fps: u32) -> Duration {
+    let clamped = fps.clamp(12, 120) as f64;
+    Duration::from_secs_f64(1.0 / (clamped * 2.0))
+}
+
+/// Computes preview canvas dimensions preserving the active sequence aspect ratio inside the
+/// `640×360` preview monitor (e.g. `1920×1080 -> 640×360`, `1080×1920 -> 202×360`).
+pub fn preview_dimensions_for_doc(doc: &TimelineDocument) -> (u32, u32) {
+    let w = doc.width.max(1) as f64;
+    let h = doc.height.max(1) as f64;
+    let aspect = w / h;
+    let (pw, ph) = if aspect >= 16.0 / 9.0 {
+        (640.0, (640.0 / aspect).round())
+    } else {
+        ((360.0 * aspect).round(), 360.0)
+    };
+    let even_w = ((pw as u32).clamp(128, 640) / 2) * 2;
+    let even_h = ((ph as u32).clamp(128, 360) / 2) * 2;
+    (even_w.max(128), even_h.max(128))
+}
+
+/// Deterministic lightweight procedural 24-bucket waveform peak fallback when a media file is
+/// synthetic or does not exist on disk yet.
+pub fn procedural_waveform_peaks(seed_key: &str, bucket_count: usize) -> Vec<f32> {
+    let count = bucket_count.max(1);
+    let mut hash = 0x811C_9DC5_u32;
+    for b in seed_key.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let phase = i as f32 / count as f32;
+        hash = hash.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let rand01 = ((hash >> 16) as f32) / 65535.0;
+        let env = 0.35 + 0.45 * (phase * std::f32::consts::PI).sin().abs();
+        let val = (env * (0.45 + 0.55 * rand01)).clamp(0.12, 0.96);
+        out.push(val);
+    }
+    out
+}
+
+/// Extracts `bucket_count` normalized audio peak bars via macOS `AVAssetReader` + `Accelerate`
+/// (`extract_audio_waveform_and_loudness`), gracefully falling back to deterministic procedural
+/// peaks when the media file does not exist on disk yet.
+pub fn extract_or_fallback_waveform_peaks(
+    src: &str,
+    project_root: Option<&Path>,
+    bucket_count: usize,
+) -> Vec<f32> {
+    let count = bucket_count.max(1);
+    if let Some(resolved) = resolve_media_path(src, project_root)
+        && resolved.is_file()
+        && let Ok(wf) = extract_audio_waveform_and_loudness(&resolved, count)
+        && !wf.buckets.is_empty()
+    {
+        return wf
+            .buckets
+            .iter()
+            .map(|b| b.peak_norm.clamp(0.08, 1.0))
+            .collect();
+    }
+    procedural_waveform_peaks(src, count)
+}
+
+/// Builds a trimmed sub-window [`TimelineDocument`] covering
+/// `[window_start_sec, (window_start_sec + window_duration_sec).min(doc.duration)]`, shifting all
+/// overlapping audible clips, ducking spans, volume envelopes, and audio crossfades by
+/// `-window_start_sec` so long timelines mix only an immediate `<= 15s` chunk in `< 25 ms` before
+/// audio playback begins (Issue #26).
+pub fn build_audio_preview_window_doc(
+    doc: &TimelineDocument,
+    window_start_sec: f64,
+    window_duration_sec: f64,
+) -> TimelineDocument {
+    let doc_dur = if doc.duration.is_finite() {
+        doc.duration.max(0.0)
+    } else {
+        0.0
+    };
+    let win_start = if window_start_sec.is_finite() {
+        window_start_sec.clamp(0.0, doc_dur)
+    } else {
+        0.0
+    };
+    let win_len_req = if window_duration_sec.is_finite() {
+        window_duration_sec.max(0.1)
+    } else {
+        AUDIO_PREVIEW_WINDOW_SEC
+    };
+    let win_end = (win_start + win_len_req).min(doc_dur);
+    let actual_len = (win_end - win_start).max(0.0);
+
+    let mut tracks = Vec::new();
+    let mut active_clip_ids: HashSet<String> = HashSet::new();
+
+    for track in &doc.tracks {
+        if track.muted {
+            continue;
+        }
+        let mut shifted_clips = Vec::new();
+        for clip in &track.clips {
+            if clip.disabled || clip.duration <= 0.0 || clip.volume.unwrap_or(1.0) <= 1e-4 {
+                continue;
+            }
+            if !matches!(
+                clip.kind,
+                ClipKind::Audio { .. } | ClipKind::Video { muted: false, .. }
+            ) {
+                continue;
+            }
+            let c_start = clip.start.max(0.0);
+            let c_end = c_start + clip.duration;
+            let ov_start = c_start.max(win_start);
+            let ov_end = c_end.min(win_end);
+            if ov_end <= ov_start + 1e-6 {
+                continue;
+            }
+
+            let trim_head = (ov_start - c_start).max(0.0);
+            let trim_tail = (c_end - ov_end).max(0.0);
+            let rate = clip.playback_rate.unwrap_or(1.0).abs().clamp(0.125, 16.0);
+
+            let mut shifted = clip.clone();
+            shifted.start = (ov_start - win_start).max(0.0);
+            shifted.duration = (ov_end - ov_start).max(0.0);
+            match &mut shifted.kind {
+                ClipKind::Audio { media_start, .. } | ClipKind::Video { media_start, .. } => {
+                    *media_start = (*media_start + trim_head * rate).max(0.0);
+                }
+                _ => {}
+            }
+            if trim_head > 1e-6
+                && let Some(fi) = shifted.fade_in
+            {
+                let rem = fi - trim_head;
+                shifted.fade_in = if rem > 1e-4 { Some(rem) } else { None };
+            }
+            if trim_tail > 1e-6
+                && let Some(fo) = shifted.fade_out
+            {
+                let rem = fo - trim_tail;
+                shifted.fade_out = if rem > 1e-4 { Some(rem) } else { None };
+            }
+            if trim_head > 1e-6
+                && let Some(ref mut env) = shifted.volume_envelope
+            {
+                for pt in &mut env.points {
+                    pt.t -= trim_head;
+                }
+            }
+
+            active_clip_ids.insert(shifted.id.clone());
+            shifted_clips.push(shifted);
+        }
+
+        if shifted_clips.is_empty() {
+            continue;
+        }
+
+        let shifted_ducks: Vec<VoiceDuckSpan> = track
+            .duck_spans
+            .iter()
+            .filter_map(|d| {
+                let ds = d.start.max(win_start);
+                let de = d.end.min(win_end);
+                if de > ds + 1e-6 {
+                    Some(VoiceDuckSpan {
+                        start: (ds - win_start).max(0.0),
+                        end: (de - win_start).min(actual_len),
+                        gain: d.gain,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        tracks.push(Track {
+            id: track.id.clone(),
+            name: track.name.clone(),
+            hidden: track.hidden,
+            muted: false,
+            locked: track.locked,
+            duck_spans: shifted_ducks,
+            clips: shifted_clips,
+        });
+    }
+
+    let shifted_transitions = doc
+        .transitions
+        .iter()
+        .filter(|tr| {
+            tr.audio == "crossfade"
+                && (active_clip_ids.contains(&tr.from) || active_clip_ids.contains(&tr.to))
+                && tr.start + tr.duration > win_start + 1e-6
+                && tr.start < win_end - 1e-6
+        })
+        .map(|tr| {
+            let mut cloned = tr.clone();
+            cloned.start -= win_start;
+            cloned
+        })
+        .collect();
+
+    TimelineDocument {
+        id: doc.id.clone(),
+        composition_id: doc.composition_id.clone(),
+        title: doc.title.clone(),
+        format_version: doc.format_version,
+        fps: doc.fps,
+        width: doc.width,
+        height: doc.height,
+        duration: actual_len,
+        main_magnet_track_id: None,
+        transitions: shifted_transitions,
+        markers: vec![],
+        tracks,
+    }
+}
+
+/// Commits `doc` to `workspace` while maintaining multi-step Undo/Redo history:
+/// 1. If `revision_cursor` points behind HEAD (`cursor < revs.len() - 1`), truncates the abandoned
+///    future redo branch via `workspace.truncate_revisions_after(&revs[cursor].revision_id)`.
+/// 2. If `coalesce_key == Some((clip_id, param_name))` matches `last_param_edit` within `350 ms`,
+///    coalesces onto the current head snapshot by truncating after `revs[len - 2]` before saving.
+pub fn commit_workspace_revision(
+    workspace: &ProjectWorkspace,
+    doc: &TimelineDocument,
+    msg: &str,
+    revision_cursor: &mut Option<usize>,
+    last_param_edit: &mut Option<(String, String, Instant)>,
+    coalesce_key: Option<(&str, &str)>,
+    now: Instant,
+) -> Result<RevisionRecord> {
+    let mut revs = workspace.list_revisions()?;
+
+    // 1. Branch truncation when editing from an earlier undone revision
+    if let Some(cursor) = *revision_cursor
+        && !revs.is_empty()
+    {
+        let clamped_cursor = cursor.min(revs.len() - 1);
+        if clamped_cursor + 1 < revs.len() {
+            let _ = workspace.truncate_revisions_after(&revs[clamped_cursor].revision_id);
+            revs.truncate(clamped_cursor + 1);
+            *last_param_edit = None;
+        }
+    }
+
+    // 2. Parameter stepper / slider debounce coalescing within 350 ms
+    if let Some((clip_id, param_name)) = coalesce_key {
+        let should_coalesce = matches!(
+            last_param_edit.as_ref(),
+            Some((prev_clip, prev_param, prev_time))
+                if prev_clip == clip_id
+                    && prev_param == param_name
+                    && now.saturating_duration_since(*prev_time)
+                        <= Duration::from_millis(PARAM_COALESCE_WINDOW_MS)
+        );
+        if should_coalesce && revs.len() >= 2 {
+            let keep_prev_id = &revs[revs.len() - 2].revision_id;
+            let _ = workspace.truncate_revisions_after(keep_prev_id);
+            revs.pop();
+        }
+        *last_param_edit = Some((clip_id.to_string(), param_name.to_string(), now));
+    } else {
+        *last_param_edit = None;
+    }
+
+    let rec = workspace.write_active_timeline(doc, msg)?;
+    let new_head_idx = revs.len();
+    *revision_cursor = Some(new_head_idx);
+    Ok(rec)
+}
+
+/// Steps `revision_cursor` backward by 1 revision (all the way to index `0`) and restores that
+/// snapshot onto disk and into memory. Returns `Ok(None)` when already at the initial revision.
+pub fn undo_workspace_revision(
+    workspace: &ProjectWorkspace,
+    revision_cursor: &mut Option<usize>,
+    last_param_edit: &mut Option<(String, String, Instant)>,
+) -> Result<Option<(TimelineDocument, RevisionRecord, usize, usize)>> {
+    let revs = workspace.list_revisions()?;
+    if revs.is_empty() {
+        *revision_cursor = None;
+        *last_param_edit = None;
+        return Ok(None);
+    }
+    let cur = revision_cursor
+        .unwrap_or(revs.len() - 1)
+        .min(revs.len() - 1);
+    if cur == 0 {
+        *revision_cursor = Some(0);
+        *last_param_edit = None;
+        return Ok(None);
+    }
+    let target_idx = cur - 1;
+    let target = revs[target_idx].clone();
+    let restored = workspace.restore_revision(&target.revision_id)?;
+    *revision_cursor = Some(target_idx);
+    *last_param_edit = None;
+    Ok(Some((restored, target, target_idx, revs.len())))
+}
+
+/// Steps `revision_cursor` forward by 1 revision (up to `revs.len() - 1`) and restores that
+/// snapshot onto disk and into memory. Returns `Ok(None)` when already at the latest revision.
+pub fn redo_workspace_revision(
+    workspace: &ProjectWorkspace,
+    revision_cursor: &mut Option<usize>,
+    last_param_edit: &mut Option<(String, String, Instant)>,
+) -> Result<Option<(TimelineDocument, RevisionRecord, usize, usize)>> {
+    let revs = workspace.list_revisions()?;
+    if revs.is_empty() {
+        *revision_cursor = None;
+        *last_param_edit = None;
+        return Ok(None);
+    }
+    let cur = revision_cursor
+        .unwrap_or(revs.len() - 1)
+        .min(revs.len() - 1);
+    if cur + 1 >= revs.len() {
+        *revision_cursor = Some(revs.len() - 1);
+        *last_param_edit = None;
+        return Ok(None);
+    }
+    let target_idx = cur + 1;
+    let target = revs[target_idx].clone();
+    let restored = workspace.restore_revision(&target.revision_id)?;
+    *revision_cursor = Some(target_idx);
+    *last_param_edit = None;
+    Ok(Some((restored, target, target_idx, revs.len())))
+}
+
 pub struct VivaWorkbench {
     pub(crate) workspace: ProjectWorkspace,
     pub(crate) doc: TimelineDocument,
@@ -271,9 +678,13 @@ pub struct VivaWorkbench {
 
     pub(crate) focus_handle: FocusHandle,
     pub(crate) chat_focus_handle: FocusHandle,
+    pub(crate) effect_search_focus_handle: FocusHandle,
 
     pub(crate) left_tab: LeftTab,
     pub(crate) effect_filter: EffectFilter,
+    pub(crate) effect_search_query: String,
+    pub(crate) coreai_group_filter: CoreAiGroupFilter,
+    pub(crate) show_legacy_coreai_aliases: bool,
     pub(crate) playhead_sec: f64,
     pub(crate) is_playing: bool,
     pub(crate) playback_generation: u64,
@@ -281,9 +692,22 @@ pub struct VivaWorkbench {
     pub(crate) timeline_px_per_sec: f32,
     pub(crate) selected_clip_id: Option<String>,
 
+    /// Multi-step Undo/Redo cursor index into `workspace.list_revisions()` (Issue #24).
+    pub(crate) revision_cursor: Option<usize>,
+    /// Tracks `(clip_id, param_name, last_edit_time)` for 350 ms parameter coalescing (Issue #24).
+    pub(crate) last_param_edit: Option<(String, String, Instant)>,
+
+    /// Active project sequences parsed from `source/flova.html` (Issue #25).
+    pub(crate) sequences: Vec<SequenceEntry>,
+    /// Cached 24-bucket normalized audio waveform peaks keyed by media `src` path (Issue #25).
+    pub(crate) waveform_cache: HashMap<String, Vec<f32>>,
+    pub(crate) waveform_pending: HashSet<String>,
+
     pub(crate) ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) is_scrubbing: bool,
     pub(crate) trim_drag: Option<TrimDragState>,
+    pub(crate) slider_bounds_map: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
+    pub(crate) active_slider_drag: Option<ParamSliderDragState>,
 
     pub(crate) preview_image: Arc<RenderImage>,
     pub(crate) pending_old_image: Option<Arc<RenderImage>>,
@@ -293,6 +717,8 @@ pub struct VivaWorkbench {
 
     pub(crate) acp_agents: Vec<AcpAgentDescriptor>,
     pub(crate) selected_acp_idx: usize,
+    pub(crate) acp_permission_mode: PermissionMode,
+    pub(crate) resolved_viva_cli: Option<PathBuf>,
     pub(crate) acp_busy: bool,
     pub(crate) acp_bridge: PersistentAcpBridge,
     pub(crate) active_cancel_handle: Option<AcpCancelHandle>,
@@ -337,16 +763,26 @@ impl VivaWorkbench {
         let doc = workspace
             .load_active_timeline()
             .unwrap_or_else(|_| TimelineDocument::default_demo("Viva 原生剪辑演示工程"));
+        let sequences = workspace
+            .load_manifest()
+            .map(|m| m.sequences)
+            .unwrap_or_default();
+        let revision_cursor = workspace
+            .list_revisions()
+            .ok()
+            .and_then(|revs| revs.len().checked_sub(1));
         let compositor = Arc::new(RouteCCompositor::new());
         let hardware = query_coreai_hardware_status().ok();
         let acp_agents = discover_acp_agents();
+        let resolved_viva_cli = resolve_viva_cli_binary();
 
+        let (pw, ph) = preview_dimensions_for_doc(&doc);
         let first_frame = compositor.render_frame(
             &doc,
-            1.2,
+            1.2_f64.min(doc.duration),
             &CompositorOptions {
-                width: 640,
-                height: 360,
+                width: pw,
+                height: ph,
                 show_safe_zones: true,
                 project_root: Some(workspace.root.clone()),
             },
@@ -372,10 +808,20 @@ impl VivaWorkbench {
                 acp_agents[0].display_name
             ));
         }
+        if let Some(ref cli) = resolved_viva_cli {
+            initial_notes.push(format!("Viva MCP CLI 就绪：{}", cli.display()));
+        }
 
         let media_map = load_media_map(&workspace.root);
+        let initial_clip = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == "shot-a")
+            .or_else(|| doc.tracks.iter().flat_map(|t| t.clips.iter()).next())
+            .map(|c| c.id.clone());
 
-        Self {
+        let mut wb = Self {
             workspace,
             doc,
             media_map,
@@ -383,41 +829,113 @@ impl VivaWorkbench {
             hardware,
             focus_handle: cx.focus_handle(),
             chat_focus_handle: cx.focus_handle(),
+            effect_search_focus_handle: cx.focus_handle(),
             left_tab: LeftTab::Effects328,
             effect_filter: EffectFilter::All,
+            effect_search_query: String::new(),
+            coreai_group_filter: CoreAiGroupFilter::All,
+            show_legacy_coreai_aliases: false,
             playhead_sec: 1.2,
             is_playing: false,
             playback_generation: 0,
             show_safe_zones: true,
             timeline_px_per_sec: 56.0,
-            selected_clip_id: Some("shot-a".to_string()),
+            selected_clip_id: initial_clip,
+            revision_cursor,
+            last_param_edit: None,
+            sequences,
+            waveform_cache: HashMap::new(),
+            waveform_pending: HashSet::new(),
             ruler_bounds: Arc::new(Mutex::new(None)),
             is_scrubbing: false,
             trim_drag: None,
+            slider_bounds_map: Arc::new(Mutex::new(HashMap::new())),
+            active_slider_drag: None,
             preview_image,
             pending_old_image: None,
             last_qa: None,
             status_banner:
-                "0 Errors · Space 播放 · ←/→ 逐帧 · Shift+←/→ ±1s · S 分割 · ⌫ 删除 · ⌘Z 撤销"
+                "0 Errors · Space 播放 · ←/→ 逐帧 · S 分割 · ⌫ 删除 · ⌘Z 撤销 · ⌘⇧Z 重做"
                     .to_string(),
             acp_agents,
             selected_acp_idx: 0,
+            acp_permission_mode: PermissionMode::AutoApproveWorkspace,
+            resolved_viva_cli,
             acp_busy: false,
             acp_bridge: PersistentAcpBridge::new(),
             active_cancel_handle: None,
             active_acp_session_id: None,
             transcribing_asset_id: None,
             chat: ChatComposerState::new(initial_notes),
+        };
+        wb.playhead_sec = wb.playhead_sec.clamp(0.0, wb.doc.duration);
+        wb.refresh_missing_waveforms(cx);
+        wb
+    }
+
+    pub(crate) fn refresh_missing_waveforms(&mut self, cx: &mut Context<Self>) {
+        let mut to_extract = Vec::new();
+        for track in &self.doc.tracks {
+            for clip in &track.clips {
+                let src = match &clip.kind {
+                    ClipKind::Audio { src, .. }
+                    | ClipKind::Video {
+                        src, muted: false, ..
+                    } => src,
+                    _ => continue,
+                };
+                if self.waveform_cache.contains_key(src) || self.waveform_pending.contains(src) {
+                    continue;
+                }
+                let exists_on_disk = resolve_media_path(src, Some(&self.workspace.root))
+                    .is_some_and(|p| p.is_file());
+                if !exists_on_disk {
+                    self.waveform_cache
+                        .insert(src.clone(), procedural_waveform_peaks(src, 24));
+                } else {
+                    self.waveform_pending.insert(src.clone());
+                    to_extract.push(src.clone());
+                }
+            }
         }
+
+        if to_extract.is_empty() {
+            return;
+        }
+        let root = self.workspace.root.clone();
+        cx.spawn(async move |this, cx| {
+            let extracted = cx
+                .background_executor()
+                .spawn(async move {
+                    to_extract
+                        .into_iter()
+                        .map(|src| {
+                            let peaks = extract_or_fallback_waveform_peaks(&src, Some(&root), 24);
+                            (src, peaks)
+                        })
+                        .collect::<Vec<(String, Vec<f32>)>>()
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                for (src, peaks) in extracted {
+                    view.waveform_pending.remove(&src);
+                    view.waveform_cache.insert(src, peaks);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_preview(&mut self) {
+        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
         let frame = self.compositor.render_frame(
             &self.doc,
             self.playhead_sec,
             &CompositorOptions {
-                width: 640,
-                height: 360,
+                width: pw,
+                height: ph,
                 show_safe_zones: self.show_safe_zones,
                 project_root: Some(self.workspace.root.clone()),
             },
@@ -428,13 +946,29 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn commit_doc(&mut self, msg: &str) {
+        self.commit_doc_inner(msg, None);
+    }
+
+    pub(crate) fn commit_doc_coalesced(&mut self, msg: &str, clip_id: &str, param_name: &str) {
+        self.commit_doc_inner(msg, Some((clip_id, param_name)));
+    }
+
+    fn commit_doc_inner(&mut self, msg: &str, coalesce_key: Option<(&str, &str)>) {
         let cat = global_catalog();
         let diags = self.doc.validate(|id| cat.contains(id));
         let err_count = diags
             .iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .count();
-        match self.workspace.write_active_timeline(&self.doc, msg) {
+        match commit_workspace_revision(
+            &self.workspace,
+            &self.doc,
+            msg,
+            &mut self.revision_cursor,
+            &mut self.last_param_edit,
+            coalesce_key,
+            Instant::now(),
+        ) {
             Ok(rev) => {
                 self.status_banner = format!(
                     "{err_count} Errors · 已保存快照 {} · {}",
@@ -454,6 +988,13 @@ impl VivaWorkbench {
         let _ = audio_player_stop();
     }
 
+    pub(crate) fn hot_restart_playback_audio(&mut self, cx: &mut Context<Self>) {
+        if self.is_playing {
+            let _ = audio_player_stop();
+            self.start_playback_from_playhead(cx);
+        }
+    }
+
     pub(crate) fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
         self.stop_playback();
         self.playhead_sec = (self.playhead_sec + delta_sec).clamp(0.0, self.doc.duration);
@@ -467,8 +1008,10 @@ impl VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Never intercept typing when the ACP Chat Input Box holds keyboard focus
-        if self.chat_focus_handle.is_focused(window) {
+        // Never intercept typing when the ACP Chat Input Box or Effect Search holds keyboard focus
+        if self.chat_focus_handle.is_focused(window)
+            || self.effect_search_focus_handle.is_focused(window)
+        {
             return;
         }
 
@@ -476,9 +1019,20 @@ impl VivaWorkbench {
         let mods = ks.modifiers;
         let key = ks.key.as_str();
 
-        // Cmd+Z restores previous revision snapshot
-        if mods.platform && !mods.control && !mods.alt && key == "z" {
-            self.undo_last_revision(cx);
+        // Cmd+Shift+Z or Cmd+Y performs multi-step Redo
+        if mods.platform
+            && !mods.control
+            && !mods.alt
+            && ((mods.shift && key == "z") || (!mods.shift && key == "y"))
+        {
+            self.redo_revision(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+Z (without Shift) performs multi-step Undo
+        if mods.platform && !mods.shift && !mods.control && !mods.alt && key == "z" {
+            self.undo_revision(cx);
             cx.stop_propagation();
             return;
         }
@@ -528,27 +1082,50 @@ impl VivaWorkbench {
             cx.notify();
             return;
         }
+        self.start_playback_from_playhead(cx);
+        cx.notify();
+    }
 
+    pub(crate) fn start_playback_from_playhead(&mut self, cx: &mut Context<Self>) {
         self.is_playing = true;
         self.playback_generation = self.playback_generation.wrapping_add(1);
         let generation = self.playback_generation;
         let doc_snapshot = self.doc.clone();
         let workspace_root = self.workspace.root.clone();
-        let mix_wav = workspace_root.join(".viva").join("preview-mix.wav");
-        let start_playhead = self.playhead_sec.clamp(0.0, self.doc.duration);
-        let has_audible = timeline_has_audible_clips(&doc_snapshot);
+        let doc_duration = doc_snapshot.duration.max(0.1);
+        let fps = doc_snapshot.fps.clamp(12, 120) as f64;
+        let tick_interval = frame_aligned_tick_interval(doc_snapshot.fps);
+        let initial_start = self.playhead_sec.clamp(0.0, (doc_duration - 0.02).max(0.0));
+
+        enum LoopStep {
+            Stop,
+            Continue { playhead: f64 },
+            AdvanceWindow { next_start: f64, wrapped: bool },
+        }
 
         cx.spawn(async move |this, cx| {
-            let mut audio_mix_ready = false;
+            let mut slot = 0_usize;
+            let mut window_start_sec = initial_start;
+            let mut window_end_sec =
+                (window_start_sec + AUDIO_PREVIEW_WINDOW_SEC).min(doc_duration);
             let mut audio_clock_active = false;
 
-            if has_audible {
-                let mix_path_bg = mix_wav.clone();
+            // Render ONLY the immediate <= 15s window before starting audio playback (< 25 ms startup)
+            let initial_win_doc = build_audio_preview_window_doc(
+                &doc_snapshot,
+                window_start_sec,
+                AUDIO_PREVIEW_WINDOW_SEC,
+            );
+            if initial_win_doc.duration > 0.02 && timeline_has_audible_clips(&initial_win_doc) {
+                let mix_wav = workspace_root
+                    .join(".viva")
+                    .join(format!("preview-mix-{slot}.wav"));
+                let mix_bg = mix_wav.clone();
                 let root_bg = workspace_root.clone();
                 let rendered = cx
                     .background_executor()
                     .spawn(async move {
-                        render_timeline_audio_wav(&doc_snapshot, &mix_path_bg, Some(&root_bg))
+                        render_timeline_audio_wav(&initial_win_doc, &mix_bg, Some(&root_bg))
                     })
                     .await;
 
@@ -559,72 +1136,304 @@ impl VivaWorkbench {
                         })
                         .unwrap_or(false);
                     if !still_active {
-                        let _ = audio_player_stop();
                         return;
                     }
-                    audio_mix_ready = true;
-                    audio_clock_active = audio_player_play_wav(&mix_wav, start_playhead)
+                    audio_clock_active = audio_player_play_wav(&mix_wav, 0.0)
                         .map(|st| st.is_playing)
                         .unwrap_or(false);
                 }
             }
 
+            let mut last_tick = Instant::now();
+            let mut last_rendered_frame_idx: Option<i64> =
+                Some((window_start_sec * fps).floor() as i64);
+            let mut prefetched_next: Option<gpui::Task<Option<(PathBuf, f64, f64)>>> = None;
+            let mut prefetched_for_start: Option<f64> = None;
+
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(42))
-                    .await;
-                let keep_going = this
+                cx.background_executor().timer(tick_interval).await;
+                let now = Instant::now();
+                let dt_sec = now.duration_since(last_tick).as_secs_f64().clamp(0.0, 0.25);
+                last_tick = now;
+
+                let step = this
                     .update(cx, |view, cx| {
                         if !view.is_playing || view.playback_generation != generation {
-                            return false;
+                            return LoopStep::Stop;
                         }
 
-                        let mut wrapped = false;
-                        if let Ok(status) = audio_player_status()
-                            && status.is_playing
-                        {
-                            audio_clock_active = true;
-                            view.playhead_sec = status.current_time_sec;
-                            if view.playhead_sec >= view.doc.duration - 0.02 {
-                                wrapped = true;
-                            }
-                        } else if audio_clock_active
-                            && view.playhead_sec >= (view.doc.duration - 0.15).max(0.0)
-                        {
-                            // Audio player naturally reached end of mixed timeline -> loop wrap
-                            wrapped = true;
-                        } else {
-                            // Headless host / silent timeline fallback clock
-                            view.playhead_sec += 0.042;
-                            if view.playhead_sec >= view.doc.duration {
-                                wrapped = true;
-                            }
-                        }
-
-                        if wrapped {
-                            let _ = audio_player_stop();
-                            view.playhead_sec = 0.0;
-                            audio_clock_active = if audio_mix_ready {
-                                audio_player_play_wav(&mix_wav, 0.0)
-                                    .map(|st| st.is_playing)
-                                    .unwrap_or(false)
+                        if audio_clock_active {
+                            if let Ok(status) = audio_player_status()
+                                && status.is_playing
+                            {
+                                view.playhead_sec = (window_start_sec + status.current_time_sec)
+                                    .clamp(0.0, doc_duration);
                             } else {
-                                false
+                                // Current window finished playing on AVAudioPlayer
+                                view.playhead_sec = window_end_sec;
+                            }
+                        } else {
+                            // Deterministic wall-clock progression for silent windows / headless hosts
+                            view.playhead_sec = (view.playhead_sec + dt_sec).min(doc_duration);
+                        }
+
+                        if view.playhead_sec >= doc_duration - 0.02 {
+                            return LoopStep::AdvanceWindow {
+                                next_start: 0.0,
+                                wrapped: true,
+                            };
+                        }
+                        if window_end_sec < doc_duration - 0.02
+                            && view.playhead_sec >= window_end_sec - 0.03
+                        {
+                            return LoopStep::AdvanceWindow {
+                                next_start: window_end_sec,
+                                wrapped: false,
                             };
                         }
 
-                        view.refresh_preview();
-                        cx.notify();
-                        true
+                        let target_frame_idx = (view.playhead_sec * fps).floor() as i64;
+                        if last_rendered_frame_idx != Some(target_frame_idx) {
+                            last_rendered_frame_idx = Some(target_frame_idx);
+                            view.refresh_preview();
+                            cx.notify();
+                        }
+                        LoopStep::Continue {
+                            playhead: view.playhead_sec,
+                        }
                     })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+                    .unwrap_or(LoopStep::Stop);
+
+                match step {
+                    LoopStep::Stop => break,
+                    LoopStep::Continue { playhead } => {
+                        // Prefetch the next 15s window 2 seconds before boundary onto the alternate slot
+                        if window_end_sec < doc_duration - 0.02
+                            && playhead >= (window_end_sec - 2.0).max(window_start_sec)
+                            && prefetched_next.is_none()
+                        {
+                            let next_start = window_end_sec;
+                            let next_slot = (slot + 1) % 2;
+                            let next_doc = build_audio_preview_window_doc(
+                                &doc_snapshot,
+                                next_start,
+                                AUDIO_PREVIEW_WINDOW_SEC,
+                            );
+                            let next_end = (next_start + next_doc.duration).min(doc_duration);
+                            let root_bg = workspace_root.clone();
+                            let wav_path = root_bg
+                                .join(".viva")
+                                .join(format!("preview-mix-{next_slot}.wav"));
+                            prefetched_for_start = Some(next_start);
+                            prefetched_next = Some(cx.background_executor().spawn(async move {
+                                if next_doc.duration > 0.02
+                                    && timeline_has_audible_clips(&next_doc)
+                                    && render_timeline_audio_wav(
+                                        &next_doc,
+                                        &wav_path,
+                                        Some(&root_bg),
+                                    )
+                                    .is_ok()
+                                {
+                                    Some((wav_path, next_start, next_end))
+                                } else {
+                                    None
+                                }
+                            }));
+                        }
+                    }
+                    LoopStep::AdvanceWindow {
+                        next_start,
+                        wrapped,
+                    } => {
+                        let ready_audio = if let Some(task) = prefetched_next.take()
+                            && prefetched_for_start
+                                .take()
+                                .is_some_and(|s| (s - next_start).abs() < 0.05)
+                        {
+                            task.await
+                        } else {
+                            prefetched_for_start = None;
+                            let next_slot = (slot + 1) % 2;
+                            let next_doc = build_audio_preview_window_doc(
+                                &doc_snapshot,
+                                next_start,
+                                AUDIO_PREVIEW_WINDOW_SEC,
+                            );
+                            let next_doc_dur = next_doc.duration;
+                            if next_doc_dur > 0.02 && timeline_has_audible_clips(&next_doc) {
+                                let wav_path = workspace_root
+                                    .join(".viva")
+                                    .join(format!("preview-mix-{next_slot}.wav"));
+                                let wav_bg = wav_path.clone();
+                                let root_bg = workspace_root.clone();
+                                let rendered = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        render_timeline_audio_wav(
+                                            &next_doc,
+                                            &wav_bg,
+                                            Some(&root_bg),
+                                        )
+                                    })
+                                    .await;
+                                if rendered.is_ok() {
+                                    Some((
+                                        wav_path,
+                                        next_start,
+                                        (next_start + next_doc_dur).min(doc_duration),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+
+                        slot = (slot + 1) % 2;
+
+                        let still_active = this
+                            .update(cx, |view, cx| {
+                                if !view.is_playing || view.playback_generation != generation {
+                                    return false;
+                                }
+                                let _ = audio_player_stop();
+                                window_start_sec = next_start;
+                                window_end_sec =
+                                    (next_start + AUDIO_PREVIEW_WINDOW_SEC).min(doc_duration);
+                                audio_clock_active =
+                                    if let Some((ref wav_path, ws, we)) = ready_audio {
+                                        window_start_sec = ws;
+                                        window_end_sec = we;
+                                        audio_player_play_wav(wav_path, 0.0)
+                                            .map(|st| st.is_playing)
+                                            .unwrap_or(false)
+                                    } else {
+                                        false
+                                    };
+                                view.playhead_sec = next_start;
+                                let target_frame_idx = (view.playhead_sec * fps).floor() as i64;
+                                if wrapped || last_rendered_frame_idx != Some(target_frame_idx) {
+                                    last_rendered_frame_idx = Some(target_frame_idx);
+                                    view.refresh_preview();
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !still_active {
+                            break;
+                        }
+                        last_tick = Instant::now();
+                    }
                 }
             }
         })
         .detach();
+    }
 
+    pub(crate) fn switch_sequence(&mut self, seq_id: &str, cx: &mut Context<Self>) {
+        self.stop_playback();
+        match self.workspace.manage_sequences(SequenceAction::SetDefault {
+            id: seq_id.to_string(),
+        }) {
+            Ok(manifest) => {
+                self.sequences = manifest.sequences;
+                match self.workspace.load_active_timeline() {
+                    Ok(reloaded) => {
+                        self.doc = reloaded;
+                        self.selected_clip_id = self
+                            .doc
+                            .tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .next()
+                            .map(|c| c.id.clone());
+                        self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
+                        self.revision_cursor = self
+                            .workspace
+                            .list_revisions()
+                            .ok()
+                            .and_then(|r| r.len().checked_sub(1));
+                        self.last_param_edit = None;
+                        self.status_banner = format!(
+                            "已切换序列: {} ({}×{} @ {}fps)",
+                            self.doc.title, self.doc.width, self.doc.height, self.doc.fps
+                        );
+                        self.refresh_preview();
+                        self.refresh_missing_waveforms(cx);
+                    }
+                    Err(e) => {
+                        self.status_banner = format!("加载序列时间线失败: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                self.status_banner = format!("切换序列失败: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn create_quick_sequence(&mut self, portrait_9_16: bool, cx: &mut Context<Self>) {
+        self.stop_playback();
+        let existing_ids: HashSet<&str> = self.sequences.iter().map(|s| s.id.as_str()).collect();
+        let prefix = if portrait_9_16 {
+            "seq_vertical"
+        } else {
+            "seq_landscape"
+        };
+        let mut idx = 1_usize;
+        let seq_id = loop {
+            let cand = format!("{prefix}_{idx}");
+            if !existing_ids.contains(cand.as_str()) {
+                break cand;
+            }
+            idx += 1;
+        };
+        let (width, height, name) = if portrait_9_16 {
+            (1080, 1920, format!("竖屏序列 9:16 #{idx}"))
+        } else {
+            (1920, 1080, format!("横屏序列 16:9 #{idx}"))
+        };
+
+        match self.workspace.manage_sequences(SequenceAction::Create {
+            id: seq_id,
+            name: name.clone(),
+            href: None,
+            width: Some(width),
+            height: Some(height),
+            fps: Some(self.doc.fps.clamp(24, 60)),
+            set_default: true,
+        }) {
+            Ok(manifest) => {
+                self.sequences = manifest.sequences;
+                if let Ok(reloaded) = self.workspace.load_active_timeline() {
+                    self.doc = reloaded;
+                    self.selected_clip_id = self
+                        .doc
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.clips.iter())
+                        .next()
+                        .map(|c| c.id.clone());
+                    self.playhead_sec = 0.0;
+                    self.revision_cursor = self
+                        .workspace
+                        .list_revisions()
+                        .ok()
+                        .and_then(|r| r.len().checked_sub(1));
+                    self.last_param_edit = None;
+                    self.status_banner = format!("已新建并切换序列: {name} ({width}×{height})");
+                    self.refresh_preview();
+                    self.refresh_missing_waveforms(cx);
+                }
+            }
+            Err(e) => {
+                self.status_banner = format!("创建新序列失败: {e}");
+            }
+        }
         cx.notify();
     }
 
@@ -804,23 +1613,61 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn undo_last_revision(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn undo_revision(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
-        if let Ok(revs) = self.workspace.list_revisions()
-            && revs.len() >= 2
-        {
-            let prev = &revs[revs.len() - 2];
-            if let Ok(restored) = self.workspace.restore_revision(&prev.revision_id) {
+        match undo_workspace_revision(
+            &self.workspace,
+            &mut self.revision_cursor,
+            &mut self.last_param_edit,
+        ) {
+            Ok(Some((restored, rev, idx, total))) => {
                 self.doc = restored;
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-                self.status_banner =
-                    format!("已回滚至快照 {} ({})", prev.revision_id, prev.message);
+                self.status_banner = format!(
+                    "已撤销至快照 {}/{total} · {} ({})",
+                    idx + 1,
+                    rev.revision_id,
+                    rev.message
+                );
                 self.refresh_preview();
-                cx.notify();
-                return;
+                self.refresh_missing_waveforms(cx);
+            }
+            Ok(None) => {
+                self.status_banner = "当前已是初始版本快照，无可继续撤销".into();
+            }
+            Err(e) => {
+                self.status_banner = format!("撤销失败: {e}");
             }
         }
-        self.status_banner = "当前已是初始版本快照".into();
+        cx.notify();
+    }
+
+    pub(crate) fn redo_revision(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback();
+        match redo_workspace_revision(
+            &self.workspace,
+            &mut self.revision_cursor,
+            &mut self.last_param_edit,
+        ) {
+            Ok(Some((restored, rev, idx, total))) => {
+                self.doc = restored;
+                self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
+                self.status_banner = format!(
+                    "已重做至快照 {}/{total} · {} ({})",
+                    idx + 1,
+                    rev.revision_id,
+                    rev.message
+                );
+                self.refresh_preview();
+                self.refresh_missing_waveforms(cx);
+            }
+            Ok(None) => {
+                self.status_banner = "当前已是最新版本快照，无可重做操作".into();
+            }
+            Err(e) => {
+                self.status_banner = format!("重做失败: {e}");
+            }
+        }
         cx.notify();
     }
 
@@ -887,6 +1734,7 @@ impl Render for VivaWorkbench {
 
         div()
             .id("viva-workbench-root")
+            .key_context("VivaWorkbench")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -894,6 +1742,29 @@ impl Render for VivaWorkbench {
             .bg(rgb(0x090B10))
             .text_color(rgb(0xE2E8F0))
             .text_sm()
+            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
+                this.undo_revision(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| {
+                this.redo_revision(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| {
+                this.toggle_playback(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitClip, _, cx| {
+                this.split_selected_at_playhead(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteClip, _, cx| {
+                this.delete_selected_clip(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSafeZones, _, cx| {
+                this.show_safe_zones = !this.show_safe_zones;
+                this.refresh_preview();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ExportMp4, _, cx| {
+                this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_stage_key_down(event, window, cx);
             }))
@@ -925,7 +1796,7 @@ impl Render for VivaWorkbench {
                     .flex_1()
                     .flex()
                     .overflow_hidden()
-                    .child(self.render_left_browser(cx))
+                    .child(self.render_left_browser(window, cx))
                     .child(self.render_center_stage(cx))
                     .child(self.render_right_panel(window, cx)),
             )
@@ -1020,10 +1891,18 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-undo",
-                        "回退快照 (⌘Z)",
+                        "撤销 (⌘Z)",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.undo_last_revision(cx);
+                            this.undo_revision(cx);
+                        }),
+                    ))
+                    .child(action_btn(
+                        "btn-redo",
+                        "重做 (⌘⇧Z)",
+                        0x1E293B,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.redo_revision(cx);
                         }),
                     ))
                     .child(action_btn(
@@ -1065,12 +1944,85 @@ impl VivaWorkbench {
         let tc = format_smpte(self.playhead_sec, self.doc.fps);
         let total_tc = format_smpte(self.doc.duration, self.doc.fps);
 
+        // Multi-Sequence Switcher Header Bar (`source/flova.html`)
+        let mut seq_tabs = div().flex().items_center().gap_1().overflow_hidden();
+        for seq in &self.sequences {
+            let sid = seq.id.clone();
+            let active = seq.is_default;
+            let label = if active {
+                format!("{} ({}×{})", seq.name, self.doc.width, self.doc.height)
+            } else {
+                seq.name.clone()
+            };
+            seq_tabs = seq_tabs.child(
+                div()
+                    .id(SharedString::from(format!("seq-tab-{}", seq.id)))
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
+                    .border_1()
+                    .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
+                    .hover(|s| s.opacity(0.9))
+                    .text_xs()
+                    .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            if !active {
+                                this.switch_sequence(&sid, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(SharedString::from(label)),
+            );
+        }
+
+        let seq_bar = div()
+            .h(px(34.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .bg(rgb(0x0D111A))
+            .border_b_1()
+            .border_color(rgb(0x1E293B))
+            .child(seq_tabs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(action_btn(
+                        "btn-new-seq-9-16",
+                        "＋ 新序列 9:16",
+                        0x161E2E,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.create_quick_sequence(true, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(action_btn(
+                        "btn-new-seq-16-9",
+                        "＋ 新序列 16:9",
+                        0x161E2E,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.create_quick_sequence(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
+            );
+
         div()
             .flex_1()
             .h_full()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .child(seq_bar)
             // Top: Route-C Metal Preview Monitor
             .child(
                 div()
@@ -1281,15 +2233,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_composer::{ChatComposerState, ChatMessageRole, PersistentAcpBridge};
+    use crate::chat_composer::{
+        ChatComposerState, ChatMessageRole, PersistentAcpBridge, resolve_viva_cli_binary_with_env,
+    };
     use crate::inspector_view::{
-        clamp_and_step_param, excise_speech_words, excise_time_span_on_main_track,
-        excise_transcript_observation, import_local_media_file, parse_hex_color_rgb,
-        transcribe_asset_audio_to_media_map,
+        clamp_and_step_param, effect_matches_search, excise_speech_words,
+        excise_time_span_on_main_track, excise_transcript_observation,
+        group_coreai_models_by_capability, import_local_media_file, parse_hex_color_rgb,
+        slider_x_to_param_value, transcribe_asset_audio_to_media_map,
     };
     use crate::timeline_view::{
-        MIN_CLIP_DURATION_SEC, TrimEdge, compute_trimmed_clip_bounds, format_smpte, scrub_x_to_time,
+        MIN_CLIP_DURATION_SEC, MIN_CLIP_WIDTH_PX, TrimEdge, clip_timeline_left_px,
+        clip_timeline_width_px, compute_clamped_trimmed_clip_bounds, compute_neighbor_clamp_bounds,
+        compute_trimmed_clip_bounds, format_smpte, scrub_x_to_time,
     };
+    use crate::{build_macos_keybindings, build_macos_menus};
     use std::collections::HashSet;
     use viva_acp::{AcpPromptResult, AcpStreamEvent, PermissionMode, save_media_map};
     use viva_coreai::{MediaAssetEntry, MediaObservation, WordTimestamp};
@@ -2131,6 +3089,18 @@ while True:
             "expected probed WAV duration ~2.0s, got {probed_dur}"
         );
 
+        // Verify real AVAssetReader + Accelerate vDSP 24-bucket waveform extraction on the imported WAV
+        let real_peaks = extract_or_fallback_waveform_peaks(
+            &map.assets[&imported.asset_id].media_path,
+            Some(&tmp),
+            24,
+        );
+        assert_eq!(real_peaks.len(), 24);
+        assert!(
+            real_peaks.iter().any(|&p| p > 0.25),
+            "real WAV waveform should have strong non-silent peak buckets, got {real_peaks:?}"
+        );
+
         // Execute SpeechAnalyzer + SenseVoice transcription into MediaMap & `.viva/media-map.json`
         let (word_count, obs_count) =
             transcribe_asset_audio_to_media_map(&tmp, &mut map, &imported.asset_id)
@@ -2149,5 +3119,546 @@ while True:
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue24_multi_step_undo_redo_branch_truncation_and_param_coalescing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-issue24-undo-{nanos}"));
+        let ws = ProjectWorkspace::init_or_open(&tmp, "Undo/Redo Test").expect("init workspace");
+        let mut doc = ws.load_active_timeline().expect("load initial doc");
+        let mut cursor = ws.list_revisions().unwrap().len().checked_sub(1);
+        let mut last_param_edit: Option<(String, String, Instant)> = None;
+        let base_t = Instant::now();
+
+        let initial_title = doc.title.clone();
+        assert_eq!(cursor, Some(0));
+
+        // 3 distinct edits
+        for i in 1..=3 {
+            doc.title = format!("Edit {i}");
+            commit_workspace_revision(
+                &ws,
+                &doc,
+                &format!("Edit step {i}"),
+                &mut cursor,
+                &mut last_param_edit,
+                None,
+                base_t + Duration::from_secs(i),
+            )
+            .expect("commit edit");
+        }
+        assert_eq!(ws.list_revisions().unwrap().len(), 4);
+        assert_eq!(cursor, Some(3));
+
+        // 3 consecutive Undos walk step-by-step all the way back to index 0
+        let (r2, _, idx2, _) = undo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+            .unwrap()
+            .expect("undo 1");
+        assert_eq!(r2.title, "Edit 2");
+        assert_eq!(idx2, 2);
+
+        let (r1, _, idx1, _) = undo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+            .unwrap()
+            .expect("undo 2");
+        assert_eq!(r1.title, "Edit 1");
+        assert_eq!(idx1, 1);
+
+        let (r0, _, idx0, _) = undo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+            .unwrap()
+            .expect("undo 3");
+        assert_eq!(r0.title, initial_title);
+        assert_eq!(idx0, 0);
+
+        // Further undo at index 0 is a clean no-op
+        assert!(
+            undo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cursor, Some(0));
+
+        // 2 consecutive Redos restore Edit 1 -> Edit 2
+        let (redo1, _, ridx1, _) = redo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+            .unwrap()
+            .expect("redo 1");
+        assert_eq!(redo1.title, "Edit 1");
+        assert_eq!(ridx1, 1);
+
+        let (mut doc_at_2, _, ridx2, _) =
+            redo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+                .unwrap()
+                .expect("redo 2");
+        assert_eq!(doc_at_2.title, "Edit 2");
+        assert_eq!(ridx2, 2);
+
+        // New edit after Undo/Redo at index 2 truncates the abandoned Edit 3 branch!
+        doc_at_2.title = "Branch Edit 2B".into();
+        commit_workspace_revision(
+            &ws,
+            &doc_at_2,
+            "Branch off index 2",
+            &mut cursor,
+            &mut last_param_edit,
+            None,
+            base_t + Duration::from_secs(10),
+        )
+        .expect("branch commit");
+        let after_branch = ws.list_revisions().unwrap();
+        assert_eq!(
+            after_branch.len(),
+            4,
+            "abandoned Edit 3 must be truncated and replaced by Branch Edit 2B"
+        );
+        assert_eq!(cursor, Some(3));
+        assert!(
+            redo_workspace_revision(&ws, &mut cursor, &mut last_param_edit)
+                .unwrap()
+                .is_none(),
+            "no redo entries should remain past newly branched head"
+        );
+
+        // Parameter coalescing: 5 rapid edits on same (clip, param) within 350ms produce ONLY 1 snapshot
+        let revs_before_drag = ws.list_revisions().unwrap().len();
+        let drag_t0 = base_t + Duration::from_secs(20);
+        for step in 0..5 {
+            doc_at_2.title = format!("Slider drag step {step}");
+            commit_workspace_revision(
+                &ws,
+                &doc_at_2,
+                &format!("Adjust exposure {step}"),
+                &mut cursor,
+                &mut last_param_edit,
+                Some(("shot-a", "exposure")),
+                drag_t0 + Duration::from_millis(step * 60),
+            )
+            .expect("coalesced param commit");
+        }
+        assert_eq!(
+            ws.list_revisions().unwrap().len(),
+            revs_before_drag + 1,
+            "rapid slider updates within 350ms must coalesce into a single undo step"
+        );
+
+        // Waiting > 350ms creates a fresh distinct undo snapshot
+        doc_at_2.title = "Slider post-pause".into();
+        commit_workspace_revision(
+            &ws,
+            &doc_at_2,
+            "Adjust exposure after pause",
+            &mut cursor,
+            &mut last_param_edit,
+            Some(("shot-a", "exposure")),
+            drag_t0 + Duration::from_millis(4 * 60 + PARAM_COALESCE_WINDOW_MS + 50),
+        )
+        .expect("post-debounce param commit");
+        assert_eq!(ws.list_revisions().unwrap().len(), revs_before_drag + 2);
+
+        // Switching to a different parameter within 350ms also creates a fresh snapshot
+        doc_at_2.title = "Contrast edit".into();
+        commit_workspace_revision(
+            &ws,
+            &doc_at_2,
+            "Adjust contrast",
+            &mut cursor,
+            &mut last_param_edit,
+            Some(("shot-a", "contrast")),
+            drag_t0 + Duration::from_millis(4 * 60 + PARAM_COALESCE_WINDOW_MS + 80),
+        )
+        .expect("different param commit");
+        assert_eq!(ws.list_revisions().unwrap().len(), revs_before_drag + 3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue25_absolute_timeline_coordinates_and_non_overlapping_trim_clamp() {
+        let pps = 56.0_f32;
+        // Short 0.2s clip at t=0 has visual min-width 12px (0.2*56=11.2 -> 12.0),
+        // yet the next clip at t=0.5s MUST still sit at exact 0.5 * pps = 28.0px!
+        let short_left = clip_timeline_left_px(0.0, pps);
+        let short_w = clip_timeline_width_px(0.2, pps);
+        let next_left = clip_timeline_left_px(0.5, pps);
+        assert!((short_left - 0.0).abs() < 1e-5);
+        assert!((short_w - MIN_CLIP_WIDTH_PX).abs() < 1e-5);
+        assert!(
+            (next_left - 0.5 * pps).abs() < 1e-5,
+            "subsequent clip at t=0.5s must stay pixel-exact at 0.5 * pps (28.0), got {next_left}"
+        );
+
+        // Even a 0.05s ultra-short clip at t=0.0 does NOT drift a clip at t=0.1s away from 0.1 * pps
+        let ultra_short_w = clip_timeline_width_px(0.05, pps);
+        assert_eq!(ultra_short_w, MIN_CLIP_WIDTH_PX);
+        assert!((clip_timeline_left_px(0.1, pps) - 5.6).abs() < 1e-4);
+
+        // Non-overlapping trim collision clamping prevents FC1108 on non-magnet tracks
+        let mut doc = TimelineDocument::default_demo("Clamp Test");
+        let track_idx = doc
+            .tracks
+            .iter()
+            .position(|t| t.id == "titles")
+            .expect("non-magnet titles track");
+        doc.tracks[track_idx].clips = vec![
+            Clip {
+                id: "t-left".into(),
+                label: Some("Left".into()),
+                start: 0.0,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: "@project/media/a.png".into(),
+                },
+            },
+            Clip {
+                id: "t-mid".into(),
+                label: Some("Mid".into()),
+                start: 3.0,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: "@project/media/b.png".into(),
+                },
+            },
+            Clip {
+                id: "t-right".into(),
+                label: Some("Right".into()),
+                start: 6.0,
+                duration: 2.0,
+                playback_rate: None,
+                volume: None,
+                fade_in: None,
+                fade_out: None,
+                disabled: false,
+                link_group: None,
+                anchor_start: None,
+                anchor_end: None,
+                speed_curve: None,
+                volume_envelope: None,
+                effects: vec![],
+                style: None,
+                kind: ClipKind::Image {
+                    src: "@project/media/c.png".into(),
+                },
+            },
+        ];
+
+        let (min_s, max_e) =
+            compute_neighbor_clamp_bounds(&doc.tracks[track_idx].clips, "t-mid", 3.0, 5.0);
+        assert!((min_s - 2.0).abs() < 1e-6);
+        assert_eq!(max_e, Some(6.0));
+
+        // Extending right edge by +5.0s clamps cleanly at neighbor's start (6.0s -> dur 3.0s)
+        let (ns_r, nd_r, _) =
+            compute_clamped_trimmed_clip_bounds(TrimEdge::Right, 3.0, 2.0, 5.0, min_s, max_e);
+        assert!((ns_r - 3.0).abs() < 1e-6);
+        assert!((nd_r - 3.0).abs() < 1e-6);
+
+        // Extending left edge by -5.0s clamps cleanly at previous neighbor's end (2.0s -> dur 3.0s)
+        let (ns_l, nd_l, media_delta) =
+            compute_clamped_trimmed_clip_bounds(TrimEdge::Left, 3.0, 2.0, -5.0, min_s, max_e);
+        assert!((ns_l - 2.0).abs() < 1e-6);
+        assert!((nd_l - 3.0).abs() < 1e-6);
+        assert!((media_delta - (-1.0)).abs() < 1e-6);
+
+        doc.tracks[track_idx].clips[1].start = ns_l;
+        doc.tracks[track_idx].clips[1].duration = nd_l;
+        let cat = global_catalog();
+        let fc1108_count = doc
+            .validate(|id| cat.contains(id))
+            .iter()
+            .filter(|d| d.code == "FC1108")
+            .count();
+        assert_eq!(fc1108_count, 0, "clamped trim must never trigger FC1108");
+    }
+
+    #[test]
+    fn issue25_sliders_effect_search_coreai_grouping_menus_and_viva_cli_probe() {
+        // Draggable slider mapping for Float and Int parameters
+        let f_mid = slider_x_to_param_value(240.0, 100.0, 280.0, -1.0, 1.0, false);
+        assert!((f_mid.as_f64().unwrap() - 0.0).abs() < 1e-3);
+        let f_lo = slider_x_to_param_value(50.0, 100.0, 280.0, -1.0, 1.0, false);
+        assert_eq!(f_lo.as_f64(), Some(-1.0));
+        let f_hi = slider_x_to_param_value(999.0, 100.0, 280.0, -1.0, 1.0, false);
+        assert_eq!(f_hi.as_f64(), Some(1.0));
+        let i_val = slider_x_to_param_value(240.0, 100.0, 280.0, 0.0, 10.0, true);
+        assert_eq!(i_val.as_i64(), Some(5));
+
+        // Effect search filter narrows 328 catalog accurately
+        let cat = global_catalog();
+        let blur_hits: Vec<_> = cat
+            .all()
+            .iter()
+            .filter(|m| effect_matches_search(m, EffectFilter::All, "gaussian"))
+            .collect();
+        assert!(!blur_hits.is_empty());
+        assert!(blur_hits.len() < 20);
+
+        // CoreAI grouping collapses legacy ONNX/MLX aliases cleanly when show_legacy_aliases=false
+        let models = global_model_catalog().all();
+        let collapsed = group_coreai_models_by_capability(models, CoreAiGroupFilter::All, false);
+        let expanded = group_coreai_models_by_capability(models, CoreAiGroupFilter::All, true);
+        let collapsed_total: usize = collapsed.iter().map(|g| g.models.len()).sum();
+        let expanded_total: usize = expanded.iter().map(|g| g.models.len()).sum();
+        assert_eq!(expanded_total, 46);
+        assert!(
+            collapsed_total < expanded_total,
+            "alias collapse should reduce duplicate legacy entries ({collapsed_total} < {expanded_total})"
+        );
+
+        // Native macOS application menus contain all 4 required top-level menus
+        let menus = build_macos_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, vec!["Viva", "文件", "编辑", "视图"]);
+        assert!(!build_macos_keybindings().is_empty());
+
+        // `resolve_viva_cli_binary_with_env` probes sibling -> target -> PATH cleanly
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-cli-probe-{nanos}"));
+        let bin_dir = tmp.join("custom-path-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_viva = bin_dir.join("viva");
+        std::fs::write(&fake_viva, b"#!/bin/sh\n").unwrap();
+
+        let found_in_path = resolve_viva_cli_binary_with_env(
+            Some(&tmp.join("elsewhere/viva-app")),
+            Some(&tmp),
+            Some(bin_dir.as_os_str()),
+            None,
+        );
+        assert_eq!(found_in_path.as_deref(), Some(fake_viva.as_path()));
+
+        let missing = resolve_viva_cli_binary_with_env(
+            Some(&tmp.join("elsewhere/viva-app")),
+            Some(&tmp),
+            Some(std::ffi::OsStr::new("/nonexistent-viva-dir")),
+            None,
+        );
+        assert!(missing.is_none());
+
+        // Waveform fallback returns 24 normalized peaks in (0, 1]
+        let peaks =
+            extract_or_fallback_waveform_peaks("@project/media/missing.wav", Some(&tmp), 24);
+        assert_eq!(peaks.len(), 24);
+        assert!(peaks.iter().all(|&p| (0.05..=1.0).contains(&p)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue26_windowed_audio_preview_slice_and_frame_aligned_tick_interval() {
+        // Frame-aligned nyquist-oversampled tick interval for 24/30/60fps
+        let tick24 = frame_aligned_tick_interval(24);
+        let tick30 = frame_aligned_tick_interval(30);
+        let tick60 = frame_aligned_tick_interval(60);
+        assert!((tick24.as_secs_f64() - 1.0 / 48.0).abs() < 1e-4);
+        assert!((tick30.as_secs_f64() - 1.0 / 60.0).abs() < 1e-4);
+        assert!((tick60.as_secs_f64() - 1.0 / 120.0).abs() < 1e-4);
+
+        // Build a 10-minute (600s) multi-track timeline and slice a <= 15s audio preview window at t=120s
+        let long_doc = TimelineDocument {
+            id: "long-project".into(),
+            composition_id: "main".into(),
+            title: "10-Min Feature".into(),
+            format_version: 2,
+            fps: 60,
+            width: 1920,
+            height: 1080,
+            duration: 600.0,
+            main_magnet_track_id: Some("video-1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "video-1".into(),
+                    name: "V1".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![
+                        // Outside window [0..60]
+                        Clip {
+                            id: "early-clip".into(),
+                            label: None,
+                            start: 0.0,
+                            duration: 60.0,
+                            playback_rate: Some(1.0),
+                            volume: Some(1.0),
+                            fade_in: None,
+                            fade_out: None,
+                            disabled: false,
+                            link_group: None,
+                            anchor_start: None,
+                            anchor_end: None,
+                            speed_curve: None,
+                            volume_envelope: None,
+                            effects: vec![],
+                            style: None,
+                            kind: ClipKind::Video {
+                                src: "@project/media/early.mp4".into(),
+                                media_start: 0.0,
+                                muted: false,
+                            },
+                        },
+                        // Straddles window [100..200] at 1.5x speed -> at t=120s, media_start advances by 20*1.5=30s
+                        Clip {
+                            id: "main-long".into(),
+                            label: None,
+                            start: 100.0,
+                            duration: 100.0,
+                            playback_rate: Some(1.5),
+                            volume: Some(0.9),
+                            fade_in: Some(2.0),
+                            fade_out: Some(3.0),
+                            disabled: false,
+                            link_group: None,
+                            anchor_start: None,
+                            anchor_end: None,
+                            speed_curve: None,
+                            volume_envelope: None,
+                            effects: vec![],
+                            style: None,
+                            kind: ClipKind::Video {
+                                src: "@project/media/long.mp4".into(),
+                                media_start: 5.0,
+                                muted: false,
+                            },
+                        },
+                    ],
+                },
+                Track {
+                    id: "bgm-1".into(),
+                    name: "BGM".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![viva_timeline::VoiceDuckSpan {
+                        start: 118.0,
+                        end: 126.0,
+                        gain: 0.3,
+                    }],
+                    clips: vec![Clip {
+                        id: "bgm-mid".into(),
+                        label: None,
+                        start: 125.0,
+                        duration: 5.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(0.8),
+                        fade_in: Some(0.5),
+                        fade_out: Some(0.5),
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/bgm.wav".into(),
+                            media_start: 2.0,
+                        },
+                    }],
+                },
+                Track {
+                    id: "muted-sfx".into(),
+                    name: "Muted SFX".into(),
+                    hidden: false,
+                    muted: true,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "sfx-1".into(),
+                        label: None,
+                        start: 121.0,
+                        duration: 3.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(1.0),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/sfx.wav".into(),
+                            media_start: 0.0,
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let win = build_audio_preview_window_doc(&long_doc, 120.0, AUDIO_PREVIEW_WINDOW_SEC);
+        assert!(
+            (win.duration - 15.0).abs() < 1e-6,
+            "window duration should be 15.0s, got {}",
+            win.duration
+        );
+        // Muted track excluded; early clip excluded
+        assert_eq!(win.tracks.len(), 2);
+
+        let v1 = win.tracks.iter().find(|t| t.id == "video-1").unwrap();
+        assert_eq!(v1.clips.len(), 1);
+        let c_long = &v1.clips[0];
+        assert_eq!(c_long.id, "main-long");
+        assert!((c_long.start - 0.0).abs() < 1e-6);
+        assert!((c_long.duration - 15.0).abs() < 1e-6);
+        assert_eq!(
+            c_long.fade_in, None,
+            "fade_in already finished before window"
+        );
+        assert_eq!(c_long.fade_out, None, "fade_out occurs after window");
+        match &c_long.kind {
+            ClipKind::Video { media_start, .. } => {
+                // orig media_start 5.0 + 20.0s head trim * 1.5 rate = 35.0
+                assert!((*media_start - 35.0).abs() < 1e-6, "got {media_start}");
+            }
+            other => panic!("expected Video clip, got {other:?}"),
+        }
+
+        let bgm = win.tracks.iter().find(|t| t.id == "bgm-1").unwrap();
+        assert_eq!(bgm.clips.len(), 1);
+        assert!((bgm.clips[0].start - 5.0).abs() < 1e-6);
+        assert!((bgm.clips[0].duration - 5.0).abs() < 1e-6);
+        assert_eq!(bgm.duck_spans.len(), 1);
+        assert!((bgm.duck_spans[0].start - 0.0).abs() < 1e-6);
+        assert!((bgm.duck_spans[0].end - 6.0).abs() < 1e-6);
+
+        // Near end of timeline (592s..600s), window clamps cleanly to remaining 8.0s
+        let tail_win = build_audio_preview_window_doc(&long_doc, 592.0, AUDIO_PREVIEW_WINDOW_SEC);
+        assert!((tail_win.duration - 8.0).abs() < 1e-6);
     }
 }

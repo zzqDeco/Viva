@@ -5,11 +5,89 @@ mod inspector_view;
 mod timeline_view;
 mod workbench;
 
-use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Focusable, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, WindowBounds,
+    WindowOptions, actions, prelude::*, px, size,
+};
 use gpui_platform::application;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use workbench::{VivaWorkbench, run_smoke_test};
+
+actions!(
+    viva_app,
+    [
+        QuitApp,
+        UndoEdit,
+        RedoEdit,
+        TogglePlay,
+        SplitClip,
+        DeleteClip,
+        ToggleSafeZones,
+        ExportMp4,
+    ]
+);
+
+pub(crate) fn build_macos_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "Viva".into(),
+            items: vec![
+                MenuItem::os_submenu("服务", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("退出 Viva", QuitApp),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "文件".into(),
+            items: vec![MenuItem::action("导出 MP4 (硬件加速)", ExportMp4)],
+            disabled: false,
+        },
+        Menu {
+            name: "编辑".into(),
+            items: vec![
+                MenuItem::os_action("撤销", UndoEdit, OsAction::Undo),
+                MenuItem::os_action("重做", RedoEdit, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::action("分割选中片段", SplitClip),
+                MenuItem::action("波纹删除选中片段", DeleteClip),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "视图".into(),
+            items: vec![
+                MenuItem::action("播放 / 暂停", TogglePlay),
+                MenuItem::separator(),
+                MenuItem::action("切换安全区参考线", ToggleSafeZones),
+            ],
+            disabled: false,
+        },
+    ]
+}
+
+pub(crate) fn build_macos_keybindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-z", UndoEdit, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new(
+            "cmd-shift-z",
+            RedoEdit,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new("cmd-y", RedoEdit, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new("cmd-e", ExportMp4, None),
+        KeyBinding::new("cmd-b", SplitClip, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new(
+            "cmd-backspace",
+            DeleteClip,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new("cmd-p", TogglePlay, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new("cmd-shift-s", ToggleSafeZones, None),
+    ]
+}
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -87,6 +165,13 @@ fn main() -> ExitCode {
         },
         CliAction::LaunchGui { project_dir } => {
             application().run(move |cx: &mut App| {
+                cx.on_action(|_: &QuitApp, cx| {
+                    let _ = viva_apple_sys::audio_player_stop();
+                    cx.quit();
+                });
+                cx.bind_keys(build_macos_keybindings());
+                cx.set_menus(build_macos_menus());
+
                 let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
                 let proj = project_dir.clone();
                 cx.open_window(
