@@ -1,4 +1,4 @@
-//! Expanded Flova-parity editorial & workflow MCP tools (20 tools alongside 14 core tools = 34 total)
+//! Expanded Flova-parity editorial & workflow MCP tools (21 tools alongside 14 core tools = 35 total)
 //! plus cross-process persistence for `.viva/media-map.json` and `.viva/artifacts.json`.
 
 use crate::mcp_server::{McpToolSpec, VivaMcpDispatcher};
@@ -16,7 +16,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use viva_apple_sys::probe_media_file;
 use viva_coreai::{
-    AnalyzedSpan, MediaAssetEntry, MediaMap, MediaMapQuery, MediaObservation, image as viva_image,
+    AnalyzedSpan, MediaAssetEntry, MediaMap, MediaMapQuery, MediaObservation, compute_asset_sha256,
+    image as viva_image,
 };
 use viva_effects::{RgbaFrame, global_catalog};
 use viva_render::contact_sheet::{PlatformSafeZone, make_contact_sheet_with_root};
@@ -98,7 +99,7 @@ fn save_artifacts(project_root: &Path, registry: &ArtifactRegistry) -> Result<Pa
     Ok(path)
 }
 
-/// Returns the 20 Flova-parity editorial & workflow MCP tool specifications added alongside the core 14 tools (34 total).
+/// Returns the 21 Flova-parity editorial & workflow MCP tool specifications added alongside the core 14 tools (35 total).
 pub fn editorial_tool_specs() -> Vec<McpToolSpec> {
     let mut specs = vec![
         McpToolSpec {
@@ -346,7 +347,7 @@ pub fn editorial_tool_specs() -> Vec<McpToolSpec> {
     specs
 }
 
-/// Dispatches any of the 20 editorial & workflow MCP tools. Returns `None` if `name` is not handled here.
+/// Dispatches any of the 21 editorial & workflow MCP tools. Returns `None` if `name` is not handled here.
 pub fn dispatch_editorial_tool(
     dispatcher: &mut VivaMcpDispatcher,
     name: &str,
@@ -1704,7 +1705,7 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
         }
     }
 
-    let diags = doc.validate(|id| fx_cat.contains(id));
+    let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
     let errors: Vec<_> = diags
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -1871,7 +1872,7 @@ fn tool_apply_voice_ducking(dispatcher: &mut VivaMcpDispatcher, args: &Value) ->
 
     doc.tracks[bgm_idx].duck_spans = spans.clone();
 
-    let diags = doc.validate(|id| fx_cat.contains(id));
+    let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
     let errors: Vec<_> = diags
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -1934,12 +1935,14 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         first_id.clone()
     } else {
         let synthetic_id = "timeline-active".to_string();
+        let active_rel =
+            crate::acp_host::resolve_active_timeline_relative_path(&dispatcher.workspace.root);
         dispatcher.media_map.assets.insert(
             synthetic_id.clone(),
             MediaAssetEntry {
                 asset_id: synthetic_id.clone(),
                 display_name: active_doc.title.clone(),
-                media_path: "@project/source/timelines/landscape-main.html".to_string(),
+                media_path: format!("@project/{active_rel}"),
                 duration_sec: active_doc.duration,
                 width: Some(active_doc.width),
                 height: Some(active_doc.height),
@@ -1967,11 +1970,71 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
                 .unwrap_or(false)
         })
     });
-    let render_doc = if asset_on_timeline || args.get("asset_id").is_none() {
+    let base_doc = if asset_on_timeline || args.get("asset_id").is_none() {
         active_doc
     } else {
         build_single_asset_preview_doc(&asset)
     };
+
+    // Honor optional `start_sec` and `end_sec` sub-range by constructing a range-windowed clone.
+    let raw_start = args.get("start_sec").and_then(Value::as_f64);
+    let raw_end = args.get("end_sec").and_then(Value::as_f64);
+    if let Some(s) = raw_start
+        && (!s.is_finite() || s < 0.0)
+    {
+        bail!("Invalid start_sec {s}: must be finite and >= 0.0");
+    }
+    if let Some(e) = raw_end
+        && (!e.is_finite() || e < 0.0)
+    {
+        bail!("Invalid end_sec {e}: must be finite and >= 0.0");
+    }
+    let doc_dur = base_doc.duration.max(0.001);
+    let range_start = raw_start.unwrap_or(0.0);
+    let range_end_raw = raw_end.unwrap_or(doc_dur);
+    if range_start >= doc_dur {
+        bail!(
+            "Invalid contact sheet range: start_sec ({range_start:.3}s) must be less than timeline duration ({doc_dur:.3}s)"
+        );
+    }
+    if range_end_raw <= range_start {
+        bail!(
+            "Invalid contact sheet range [{range_start}, {range_end_raw}]: end_sec must be > start_sec"
+        );
+    }
+    let effective_end = range_end_raw.min(doc_dur);
+    if effective_end <= range_start {
+        bail!(
+            "Invalid contact sheet range [{range_start}, {effective_end}]: end_sec must be > start_sec"
+        );
+    }
+
+    let render_doc = if raw_start.is_some() || raw_end.is_some() {
+        let mut windowed = base_doc.clone();
+        windowed.duration = (effective_end - range_start).max(0.1);
+        if range_start > 0.0 {
+            for track in &mut windowed.tracks {
+                for clip in &mut track.clips {
+                    clip.start -= range_start;
+                }
+            }
+            for tr in &mut windowed.transitions {
+                tr.start -= range_start;
+            }
+        }
+        windowed
+    } else {
+        base_doc
+    };
+
+    let req_tile_w = args
+        .get("tile_width")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(64, 960) as u32);
+    let req_tile_h = args
+        .get("tile_height")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(36, 540) as u32);
 
     let out_dir = dispatcher.workspace.root.join("outputs/contact-sheets");
     fs::create_dir_all(&out_dir)?;
@@ -2010,6 +2073,67 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         Some(&dispatcher.workspace.root),
     )?;
 
+    // Honor explicit `tile_width` / `tile_height` overrides by resizing the contact sheet PNG
+    // and recomputing its cryptographic SHA-256 digest so on-disk bytes match reported dimensions.
+    let aspect = render_doc.height.max(1) as f64 / render_doc.width.max(1) as f64;
+    let default_tile_w = 320_u32;
+    let default_tile_h =
+        (((default_tile_w as f64 * aspect).round() as u32).clamp(120, 568) / 2) * 2;
+    let (final_tile_w, final_tile_h) = match (req_tile_w, req_tile_h) {
+        (Some(tw), Some(th)) => (tw, th),
+        (Some(tw), None) => {
+            let th = (((tw as f64 * aspect).round() as u32).clamp(36, 540) / 2).max(18) * 2;
+            (tw, th)
+        }
+        (None, Some(th)) => {
+            let tw =
+                (((th as f64 / aspect.max(1e-6)).round() as u32).clamp(64, 960) / 2).max(32) * 2;
+            (tw, th)
+        }
+        (None, None) => (default_tile_w, default_tile_h),
+    };
+
+    let mut final_width = report.width;
+    let mut final_height = report.height;
+    let mut final_sha256 = report.sha256;
+    if req_tile_w.is_some() || req_tile_h.is_some() {
+        let pad = 4_u32;
+        let target_w = columns * final_tile_w + (columns + 1) * pad;
+        let target_h = rows * final_tile_h + (rows + 1) * pad;
+        if target_w != final_width || target_h != final_height {
+            let img = viva_image::open(&output_path).with_context(|| {
+                format!(
+                    "Failed to open generated contact sheet '{}' for tile resize",
+                    output_path.display()
+                )
+            })?;
+            let resized = img.resize_exact(
+                target_w,
+                target_h,
+                viva_image::imageops::FilterType::Lanczos3,
+            );
+            resized.save(&output_path).with_context(|| {
+                format!(
+                    "Failed to save resized contact sheet '{}'",
+                    output_path.display()
+                )
+            })?;
+            final_width = target_w;
+            final_height = target_h;
+            final_sha256 = compute_asset_sha256(&output_path)?;
+        }
+    }
+
+    let final_timestamps: Vec<f64> = if range_start > 0.0 {
+        report
+            .timestamps
+            .iter()
+            .map(|&t| round3(t + range_start))
+            .collect()
+    } else {
+        report.timestamps
+    };
+
     let context_tag = format!(
         "contact_sheet:{}:{columns}x{rows}:{}:{}",
         output_path
@@ -2017,7 +2141,7 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
             .and_then(|n| n.to_str())
             .unwrap_or("sheet.png"),
         safe_zone.label(),
-        &report.sha256[..12.min(report.sha256.len())]
+        &final_sha256[..12.min(final_sha256.len())]
     );
     let receipt_id = dispatcher
         .media_map
@@ -2041,14 +2165,18 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         "receipt_id": receipt_id,
         "output_path": report.output_path,
         "contact_sheet_png": report.output_path,
-        "sha256": report.sha256,
+        "sha256": final_sha256,
         "platform": platform_name,
         "columns": report.cols,
         "rows": report.rows,
-        "width": report.width,
-        "height": report.height,
-        "timestamps": report.timestamps,
-        "frame_timestamps": report.timestamps,
+        "tile_width": final_tile_w,
+        "tile_height": final_tile_h,
+        "start_sec": round3(range_start),
+        "end_sec": round3(effective_end),
+        "width": final_width,
+        "height": final_height,
+        "timestamps": final_timestamps,
+        "frame_timestamps": final_timestamps,
         "persisted_to": persisted
     }))
 }
@@ -2457,7 +2585,7 @@ fn tool_set_speed_curve(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Res
         bail!("Video clip '{clip_id}' not found in active timeline");
     }
 
-    let diags = doc.validate(|id| fx_cat.contains(id));
+    let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
     let errors: Vec<_> = diags
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -2738,7 +2866,7 @@ fn tool_freeze_frame(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result
     );
     let _ = save_media_map(&dispatcher.workspace.root, &dispatcher.media_map)?;
 
-    let diags = doc.validate(|id| fx_cat.contains(id));
+    let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
     let errors: Vec<_> = diags
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -2859,7 +2987,7 @@ fn tool_restore_revision(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Re
 
     let doc = dispatcher.workspace.restore_revision(revision_id)?;
     let fx_cat = global_catalog();
-    let diags = doc.validate(|id| fx_cat.contains(id));
+    let diags = doc.validate_in_workspace(&dispatcher.workspace.root, |id| fx_cat.contains(id));
 
     let restore_rev_id = if save_snapshot {
         let rec = dispatcher
@@ -3363,18 +3491,18 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_server_exposes_all_34_tools_and_jsonrpc_framing() {
+    fn test_mcp_server_exposes_all_35_tools_and_jsonrpc_framing() {
         let root = unique_project_dir("jsonrpc");
         let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
 
         let tools = VivaMcpDispatcher::list_tools();
         assert_eq!(
             tools.len(),
-            34,
-            "Expected 14 core + 12 editorial + 8 Flova-parity workflow = 34 tools"
+            35,
+            "Expected 14 core + 12 editorial + 9 Flova-parity workflow = 35 tools"
         );
         let names: HashSet<&str> = tools.iter().map(|t| t.name).collect();
-        assert_eq!(names.len(), 34, "All 34 MCP tool names must be unique");
+        assert_eq!(names.len(), 35, "All 35 MCP tool names must be unique");
         for required in [
             "get_project_context",
             "import_local_media",
@@ -3397,6 +3525,7 @@ mod tests {
             "manage_sequences",
             "write_project_information",
             "set_clip_overrides",
+            "git_pack",
         ] {
             assert!(names.contains(required), "Missing expected tool {required}");
         }
@@ -3422,7 +3551,7 @@ mod tests {
             &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         )
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 34);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 35);
 
         let call = handle_mcp_jsonrpc_message(
             &mut mcp,
@@ -3924,5 +4053,197 @@ mod tests {
         let mut mp4 = iso_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
         mp4.extend_from_slice(&moov);
         fs::write(path, mp4).expect("write minimal mp4");
+    }
+
+    #[test]
+    fn test_make_contact_sheet_honors_subrange_and_tile_dimensions() {
+        let root = unique_project_dir("contact-sheet-range-tile");
+        let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
+
+        // Create two visually distinct PNGs: red (0..3s) and blue (3..6s)
+        let red_png = root.join("media/red-half.png");
+        let blue_png = root.join("media/blue-half.png");
+        fs::create_dir_all(red_png.parent().unwrap()).unwrap();
+        save_frame_png(
+            &RgbaFrame::new_solid(320, 180, [225, 25, 25, 255]),
+            &red_png,
+        )
+        .unwrap();
+        save_frame_png(
+            &RgbaFrame::new_solid(320, 180, [25, 70, 230, 255]),
+            &blue_png,
+        )
+        .unwrap();
+
+        let doc = TimelineDocument {
+            id: "range-sheet-doc".to_string(),
+            composition_id: "main".to_string(),
+            title: "Sub-Range Contact Sheet Test".to_string(),
+            format_version: 2,
+            fps: 30,
+            width: 640,
+            height: 360,
+            duration: 6.0,
+            main_magnet_track_id: Some("video-1".to_string()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "video-1".to_string(),
+                name: "Main".to_string(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![
+                    Clip {
+                        id: "red-clip".to_string(),
+                        label: Some("Red".to_string()),
+                        start: 0.0,
+                        duration: 3.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Image {
+                            src: "@project/media/red-half.png".to_string(),
+                        },
+                    },
+                    Clip {
+                        id: "blue-clip".to_string(),
+                        label: Some("Blue".to_string()),
+                        start: 3.0,
+                        duration: 3.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Image {
+                            src: "@project/media/blue-half.png".to_string(),
+                        },
+                    },
+                ],
+            }],
+        };
+        mcp.workspace
+            .write_active_timeline(&doc, "Two-color 6s timeline")
+            .unwrap();
+
+        // 1. Sub-range [3.5, 5.5] (blue half) with custom tile_width=160, tile_height=90
+        let blue_sheet = mcp
+            .call_tool(
+                "make_contact_sheet",
+                &json!({
+                    "platform": "youtube",
+                    "columns": 2,
+                    "rows": 2,
+                    "start_sec": 3.5,
+                    "end_sec": 5.5,
+                    "tile_width": 160,
+                    "tile_height": 90,
+                    "output_name": "blue-subrange"
+                }),
+            )
+            .expect("make_contact_sheet sub-range failed");
+
+        assert_eq!(blue_sheet["ok"], true);
+        assert_eq!(blue_sheet["tile_width"], 160);
+        assert_eq!(blue_sheet["tile_height"], 90);
+        assert_eq!(blue_sheet["start_sec"], 3.5);
+        assert_eq!(blue_sheet["end_sec"], 5.5);
+        // 2 * 160 + 3 * 4 = 332, 2 * 90 + 3 * 4 = 192
+        assert_eq!(blue_sheet["width"], 332);
+        assert_eq!(blue_sheet["height"], 192);
+
+        let blue_ts: Vec<f64> = blue_sheet["timestamps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(blue_ts, vec![3.5, 4.0, 4.5, 5.0]);
+        assert_eq!(blue_sheet["frame_timestamps"], blue_sheet["timestamps"]);
+
+        let blue_png_out = PathBuf::from(blue_sheet["output_path"].as_str().unwrap());
+        assert_eq!(
+            viva_image::image_dimensions(&blue_png_out).unwrap(),
+            (332, 192)
+        );
+        assert_eq!(
+            blue_sheet["sha256"].as_str().unwrap(),
+            compute_asset_sha256(&blue_png_out).unwrap()
+        );
+
+        // Sample center pixel of tile (0, 0) in blue sub-range sheet -> must be blue-dominant
+        let blue_img = viva_image::open(&blue_png_out).unwrap().to_rgba8();
+        let bp = blue_img.get_pixel(4 + 80, 4 + 45).0;
+        assert!(
+            bp[2] > bp[0].saturating_add(80),
+            "Expected blue-dominant tile in [3.5, 5.5] sub-range sheet, got RGBA {bp:?}"
+        );
+
+        // 2. Sub-range [0.0, 2.0] (red half) -> tile center must be red-dominant
+        let red_sheet = mcp
+            .call_tool(
+                "make_contact_sheet",
+                &json!({
+                    "platform": "youtube",
+                    "columns": 2,
+                    "rows": 2,
+                    "start_sec": 0.0,
+                    "end_sec": 2.0,
+                    "tile_width": 160,
+                    "tile_height": 90,
+                    "output_name": "red-subrange"
+                }),
+            )
+            .expect("make_contact_sheet red sub-range failed");
+        let red_ts: Vec<f64> = red_sheet["timestamps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(red_ts, vec![0.0, 0.5, 1.0, 1.5]);
+        let red_png_out = PathBuf::from(red_sheet["output_path"].as_str().unwrap());
+        let red_img = viva_image::open(&red_png_out).unwrap().to_rgba8();
+        let rp = red_img.get_pixel(4 + 80, 4 + 45).0;
+        assert!(
+            rp[0] > rp[2].saturating_add(80),
+            "Expected red-dominant tile in [0.0, 2.0] sub-range sheet, got RGBA {rp:?}"
+        );
+
+        // 3. Reject invalid bounds (end_sec <= start_sec, start_sec >= duration)
+        assert!(
+            mcp.call_tool(
+                "make_contact_sheet",
+                &json!({ "start_sec": 4.0, "end_sec": 3.0 })
+            )
+            .is_err()
+        );
+        assert!(
+            mcp.call_tool(
+                "make_contact_sheet",
+                &json!({ "start_sec": 9.0, "end_sec": 10.0 })
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

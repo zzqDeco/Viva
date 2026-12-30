@@ -1,5 +1,5 @@
 //! `viva-acp` — Pure ACP (Agent Client Protocol) v1 Host, Persistent Multi-Turn Session Pool,
-//! & Embedded 34-Tool Viva MCP Stdio Server (`2025-11-25`).
+//! & Embedded 35-Tool Viva MCP Stdio Server (`2025-11-25`).
 //!
 //! Architecture:
 //! - `acp_host`: Pure ACP v1 JSON-RPC 2.0 stdio host. Discovers and launches any ACP-compliant
@@ -10,11 +10,11 @@
 //!   live agent process and `sessionId` across turns with live cancellation/steering, configurable
 //!   `PermissionMode` (`AutoApproveWorkspace` vs `ReadOnly`), and structured `ToolCallTrace`.
 //! - `mcp_server` + `editorial_tools` + `workflow_tools`: Embedded Model Context Protocol
-//!   (`2025-11-25`) 34-tool stdio server exposing Viva's Timeline-as-HTML v2 engine, 328 AE-grade
+//!   (`2025-11-25`) 35-tool stdio server exposing Viva's Timeline-as-HTML v2 engine, 328 AE-grade
 //!   effects, 46 Apple CoreAI models, persistent 3-Valued Media Map (`.viva/media-map.json`),
 //!   contact-sheet & frame-capture viewing receipts, speech cut planning & canonical speech editing,
 //!   retake detection, local media processing, multi-sequence lifecycle, canvas overrides, voice
-//!   ducking, speed curves, freeze frames, determinism QA, and NLE exports.
+//!   ducking, speed curves, freeze frames, determinism QA, Git PACK snapshots, and NLE exports.
 
 pub mod acp_host;
 pub mod editorial_tools;
