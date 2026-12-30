@@ -39,7 +39,7 @@ const WEBKIT_LRU_CAPACITY: usize = 128;
 const IMAGE_LRU_CAPACITY: usize = 64;
 
 /// Maximum recursive nesting depth for `ComponentBackend::Timeline` sub-compositions.
-const MAX_SUBTIMELINE_DEPTH: usize = 4;
+pub(crate) const MAX_SUBTIMELINE_DEPTH: usize = 4;
 
 /// Bounded LRU capacity for parsed `ComponentBackend::Timeline` sub-documents.
 const SUBTIMELINE_CACHE_CAPACITY: usize = 64;
@@ -79,6 +79,15 @@ struct WebKitCacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImageCacheKey {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SubtimelineCacheKey {
     canonical_path: PathBuf,
     len: u64,
@@ -90,6 +99,7 @@ struct AudioMixCacheKey {
     bundle_hash: String,
     track_count: usize,
     project_root: Option<PathBuf>,
+    media_fingerprint: [u8; 32],
 }
 
 struct LruEntry<V> {
@@ -148,11 +158,13 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
     }
 }
 
+type CachedAudioMix = Option<Arc<Vec<[f32; 2]>>>;
+
 pub struct RouteCCompositor {
     webkit_cache: Mutex<BoundedLru<WebKitCacheKey, RgbaFrame>>,
-    image_cache: Mutex<BoundedLru<String, RgbaFrame>>,
+    image_cache: Mutex<BoundedLru<ImageCacheKey, RgbaFrame>>,
     subtimeline_cache: Mutex<BoundedLru<SubtimelineCacheKey, Arc<TimelineDocument>>>,
-    audio_mix_cache: Mutex<BoundedLru<AudioMixCacheKey, Arc<Vec<[f32; 2]>>>>,
+    audio_mix_cache: Mutex<BoundedLru<AudioMixCacheKey, CachedAudioMix>>,
     video_decoder: VideoFrameDecoder,
 }
 
@@ -582,10 +594,17 @@ impl RouteCCompositor {
                                 return RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
                             }
                             if let Some(sub_doc) = self.load_subtimeline_doc(&canonical) {
+                                let templated_sub = if variables.is_empty() {
+                                    None
+                                } else {
+                                    Some(apply_parent_variables_to_subtimeline(&sub_doc, variables))
+                                };
+                                let effective_sub_doc =
+                                    templated_sub.as_ref().unwrap_or(sub_doc.as_ref());
                                 let source_t =
                                     compute_video_source_time(clip, *playback_start, local_t);
-                                let max_t = if sub_doc.duration.is_finite() {
-                                    sub_doc.duration.max(0.0)
+                                let max_t = if effective_sub_doc.duration.is_finite() {
+                                    effective_sub_doc.duration.max(0.0)
                                 } else {
                                     0.0
                                 };
@@ -599,7 +618,7 @@ impl RouteCCompositor {
                                     project_root: opts.project_root.clone(),
                                 };
                                 return self.render_frame_inner(
-                                    &sub_doc,
+                                    effective_sub_doc,
                                     sub_time,
                                     &sub_opts,
                                     burn_subtitles,
@@ -660,16 +679,10 @@ impl RouteCCompositor {
     }
 
     fn load_subtimeline_doc(&self, canonical_path: &Path) -> Option<Arc<TimelineDocument>> {
-        let meta = std::fs::metadata(canonical_path).ok()?;
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let (len, mtime_nanos) = file_len_and_mtime_nanos(canonical_path)?;
         let cache_key = SubtimelineCacheKey {
             canonical_path: canonical_path.to_path_buf(),
-            len: meta.len(),
+            len,
             mtime_nanos,
         };
         if let Some(hit) = self.subtimeline_cache.lock().get(&cache_key) {
@@ -683,6 +696,104 @@ impl RouteCCompositor {
         Some(parsed)
     }
 
+    fn compute_audio_sources_fingerprint(
+        &self,
+        doc: &TimelineDocument,
+        project_root: Option<&Path>,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        let visited = HashSet::new();
+        self.hash_audio_sources_into(doc, project_root, 0, &visited, &mut hasher);
+        hasher.finalize().into()
+    }
+
+    fn hash_audio_sources_into(
+        &self,
+        doc: &TimelineDocument,
+        project_root: Option<&Path>,
+        depth: usize,
+        visited: &HashSet<PathBuf>,
+        hasher: &mut Sha256,
+    ) {
+        for track in &doc.tracks {
+            if track.muted {
+                continue;
+            }
+            for clip in &track.clips {
+                if clip.disabled || clip.duration <= 0.0 {
+                    continue;
+                }
+                match &clip.kind {
+                    ClipKind::Audio { src, .. }
+                    | ClipKind::Video {
+                        src, muted: false, ..
+                    } => {
+                        hasher.update(b"media:");
+                        hasher.update(src.as_bytes());
+                        hasher.update([0]);
+                        if let Some(resolved) = resolve_media_path(src, project_root) {
+                            hasher.update(resolved.to_string_lossy().as_bytes());
+                            hasher.update([0]);
+                            if let Some((len, mtime_nanos)) = file_len_and_mtime_nanos(&resolved) {
+                                hasher.update([1]);
+                                hasher.update(len.to_le_bytes());
+                                hasher.update(mtime_nanos.to_le_bytes());
+                            } else {
+                                hasher.update([0]);
+                            }
+                        } else {
+                            hasher.update([0]);
+                        }
+                    }
+                    ClipKind::Component {
+                        composition_src,
+                        backend: ComponentBackend::Timeline,
+                        ..
+                    } => {
+                        hasher.update(b"sub:");
+                        hasher.update(composition_src.as_bytes());
+                        hasher.update([0]);
+                        if depth >= MAX_SUBTIMELINE_DEPTH {
+                            continue;
+                        }
+                        let Some(root) = project_root else {
+                            continue;
+                        };
+                        let Some(sub_path) = resolve_subtimeline_path(root, composition_src) else {
+                            continue;
+                        };
+                        let canonical = std::fs::canonicalize(&sub_path).unwrap_or(sub_path);
+                        hasher.update(canonical.to_string_lossy().as_bytes());
+                        hasher.update([0]);
+                        if let Some((len, mtime_nanos)) = file_len_and_mtime_nanos(&canonical) {
+                            hasher.update([1]);
+                            hasher.update(len.to_le_bytes());
+                            hasher.update(mtime_nanos.to_le_bytes());
+                        } else {
+                            hasher.update([0]);
+                            continue;
+                        }
+                        if visited.contains(&canonical) {
+                            continue;
+                        }
+                        if let Some(sub_doc) = self.load_subtimeline_doc(&canonical) {
+                            let mut next_visited = visited.clone();
+                            next_visited.insert(canonical);
+                            self.hash_audio_sources_into(
+                                &sub_doc,
+                                project_root,
+                                depth + 1,
+                                &next_visited,
+                                hasher,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn extract_timeline_audio_window(
         &self,
         doc: &TimelineDocument,
@@ -694,18 +805,25 @@ impl RouteCCompositor {
             bundle_hash: doc.seal_bundle_hash(),
             track_count: doc.tracks.len(),
             project_root: project_root.map(Path::to_path_buf),
+            media_fingerprint: self.compute_audio_sources_fingerprint(doc, project_root),
         };
-        let mixed = if let Some(hit) = self.audio_mix_cache.lock().get(&cache_key) {
+        let cached = if let Some(hit) = self.audio_mix_cache.lock().get(&cache_key) {
             hit
         } else {
             let Ok(mix_res) = mix_timeline_audio(doc, project_root) else {
                 return false;
             };
-            let arc = Arc::new(mix_res.samples);
-            self.audio_mix_cache
-                .lock()
-                .insert(cache_key, Arc::clone(&arc));
-            arc
+            let entry = if mix_res.active_clips_mixed == 0 {
+                None
+            } else {
+                Some(Arc::new(mix_res.samples))
+            };
+            self.audio_mix_cache.lock().insert(cache_key, entry.clone());
+            entry
+        };
+
+        let Some(mixed) = cached else {
+            return false;
         };
 
         out_buf.fill([0.0, 0.0]);
@@ -730,10 +848,14 @@ impl RouteCCompositor {
         opts: &CompositorOptions,
     ) -> Option<RgbaFrame> {
         let resolved = resolve_media_path(src, opts.project_root.as_deref())?;
-        if !resolved.exists() {
-            return None;
-        }
-        let key = format!("{}:{w}x{h}", resolved.display());
+        let (len, mtime_nanos) = file_len_and_mtime_nanos(&resolved)?;
+        let key = ImageCacheKey {
+            path: resolved.clone(),
+            width: w,
+            height: h,
+            len,
+            mtime_nanos,
+        };
         if let Some(cached) = self.image_cache.lock().get(&key) {
             return Some(cached);
         }
@@ -1282,10 +1404,119 @@ fn is_audio_reactive_effect(effect_type: &str) -> bool {
     matches!(slug, "audio-spectrum" | "audio-waveform")
 }
 
+fn file_len_and_mtime_nanos(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
+/// Applies parent `ComponentBackend::Timeline` clip `variables` into a parsed sub-timeline:
+/// replaces `"{{key}}"` placeholders inside child component string variables using scalar
+/// string/number/bool values from `parent_vars`, and overrides matching keys (or injects
+/// `"text"` / `"title"` / `"subtitle"` onto caption/title components when not already substituted
+/// via `{{...}}`).
+pub(crate) fn apply_parent_variables_to_subtimeline(
+    sub_doc: &TimelineDocument,
+    parent_vars: &BTreeMap<String, Value>,
+) -> TimelineDocument {
+    if parent_vars.is_empty() {
+        return sub_doc.clone();
+    }
+
+    let scalar_replacements: Vec<(String, String, &str)> = parent_vars
+        .iter()
+        .filter_map(|(k, v)| {
+            let rendered = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => return None,
+            };
+            Some((format!("{{{{{k}}}}}"), rendered, k.as_str()))
+        })
+        .collect();
+
+    let mut templated = sub_doc.clone();
+    for track in &mut templated.tracks {
+        let on_caption_track = is_caption_track(track);
+        for clip in &mut track.clips {
+            let is_cap_clip = is_caption_clip(clip, on_caption_track);
+            if let ClipKind::Component {
+                composition_src,
+                backend,
+                variables: child_vars,
+                ..
+            } = &mut clip.kind
+            {
+                let mut replaced_child_keys: HashSet<String> = HashSet::new();
+                let mut replaced_parent_keys: HashSet<&str> = HashSet::new();
+
+                if !scalar_replacements.is_empty() {
+                    for (ck, cv) in child_vars.iter_mut() {
+                        if let Value::String(s) = cv {
+                            let mut updated = s.clone();
+                            let mut changed = false;
+                            for (needle, repl, pk) in &scalar_replacements {
+                                if updated.contains(needle.as_str()) {
+                                    updated = updated.replace(needle.as_str(), repl);
+                                    changed = true;
+                                    replaced_parent_keys.insert(*pk);
+                                }
+                            }
+                            if changed {
+                                *s = updated;
+                                replaced_child_keys.insert(ck.clone());
+                            }
+                        }
+                    }
+                }
+
+                let src_lower = composition_src.to_ascii_lowercase();
+                let is_caption_or_title = is_cap_clip
+                    || (*backend != ComponentBackend::Timeline
+                        && (src_lower.contains("caption")
+                            || src_lower.contains("subtitle")
+                            || src_lower.contains("title")
+                            || src_lower.contains("lower-third")
+                            || src_lower.contains("lower_third")
+                            || src_lower.contains("lowerthird")
+                            || src_lower.contains("headline")
+                            || src_lower.contains("chapter")
+                            || src_lower.contains("card")
+                            || child_vars.contains_key("text")
+                            || child_vars.contains_key("title")
+                            || child_vars.contains_key("subtitle")));
+
+                for (k, v) in parent_vars {
+                    if replaced_child_keys.contains(k.as_str()) {
+                        continue;
+                    }
+                    if child_vars.contains_key(k)
+                        || (is_caption_or_title
+                            && matches!(k.as_str(), "text" | "title" | "subtitle")
+                            && !replaced_parent_keys.contains(k.as_str()))
+                    {
+                        child_vars.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    templated
+}
+
 /// Resolves a `ComponentBackend::Timeline` `composition_src` under `project_root/source/`
 /// (supporting `"components/..."`, `"compositions/..."`, `"source/..."`, and leading `"./"` or
 /// `"@project/"`) while rejecting absolute or parent-traversing paths.
-fn resolve_subtimeline_path(root: &Path, composition_src: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_subtimeline_path(root: &Path, composition_src: &str) -> Option<PathBuf> {
     let mut trimmed = composition_src.trim().replace('\\', "/");
     while let Some(rest) = trimmed.strip_prefix("./") {
         trimmed = rest.to_string();
@@ -2251,9 +2482,9 @@ mod tests {
             lit_silent, 0,
             "audio-spectrum with silent WAV must render flat zero bars (lit={lit_silent})"
         );
-        assert_eq!(
-            lit_no_audio, 0,
-            "audio-spectrum with no audio track must render flat zero bars (lit={lit_no_audio})"
+        assert!(
+            lit_no_audio > 50,
+            "audio-spectrum with no audio track must fall back to deterministic preview animation bars (lit={lit_no_audio})"
         );
         assert_ne!(spec_440.data, spec_silent.data);
 
@@ -2347,6 +2578,259 @@ mod tests {
             &opts,
         );
         assert_eq!(sh_frame.data.len(), (w * h * 4) as usize);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_audio_spectrum_procedural_fallback_and_mtime_cache_invalidation() {
+        let root = unique_compositor_test_dir("mtime-and-spectrum");
+        let w = 160u32;
+        let h = 90u32;
+        let media_dir = root.join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: Some(root.clone()),
+        };
+
+        // 1. Replacing an on-disk PNG invalidates `image_cache` immediately without clear_caches()
+        let img_path = media_dir.join("dynamic_card.png");
+        save_frame_png(&RgbaFrame::new_solid(w, h, [220, 30, 40, 255]), &img_path).unwrap();
+
+        let img_doc = make_doc(
+            "img-cache-test",
+            w,
+            h,
+            1.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "card",
+                    0.0,
+                    1.0,
+                    ClipKind::Image {
+                        src: "@project/media/dynamic_card.png".into(),
+                    },
+                )],
+            )],
+        );
+        let first_frame = comp.render_frame(&img_doc, 0.2, &opts);
+        assert_eq!(
+            first_frame.get_pixel(80, 45),
+            [220, 30, 40, 255],
+            "initial PNG load must render crimson"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        save_frame_png(&RgbaFrame::new_solid(w, h, [25, 210, 75, 255]), &img_path).unwrap();
+
+        let updated_frame = comp.render_frame(&img_doc, 0.2, &opts);
+        assert_eq!(
+            updated_frame.get_pixel(80, 45),
+            [25, 210, 75, 255],
+            "replacing on-disk PNG must invalidate image_cache via mtime/size and render green"
+        );
+
+        // 2. `builtin.audio-spectrum@1` on a procedural timeline with no on-disk audio files
+        //    renders non-blank preview spectrum bars (audio_pcm_window stays None)
+        let black_png = media_dir.join("solid_black.png");
+        save_frame_png(&RgbaFrame::new_solid(w, h, [0, 0, 0, 255]), &black_png).unwrap();
+
+        let mut proc_clip = make_clip(
+            "proc-spec",
+            0.0,
+            1.0,
+            ClipKind::Image {
+                src: "@project/media/solid_black.png".into(),
+            },
+        );
+        proc_clip.effects = vec![EffectInstance {
+            id: "spec-fx".into(),
+            effect_type: "builtin.audio-spectrum@1".into(),
+            enabled: true,
+            params: BTreeMap::from([
+                ("primary_color".into(), serde_json::json!("#38BDF8")),
+                ("secondary_color".into(), serde_json::json!("#A855F7")),
+                ("intensity".into(), serde_json::json!(1.0)),
+            ]),
+        }];
+        let proc_doc = make_doc(
+            "proc-spec-doc",
+            w,
+            h,
+            1.0,
+            vec![make_track("v1", vec![proc_clip.clone()])],
+        );
+        let proc_frame = comp.render_frame(&proc_doc, 0.5, &opts);
+        let count_lit = |f: &RgbaFrame| -> usize {
+            f.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 20 || px[1] > 20 || px[2] > 20)
+                .count()
+        };
+        let proc_lit = count_lit(&proc_frame);
+        assert!(
+            proc_lit > 100,
+            "procedural timeline with no audio files must render non-blank audio-spectrum preview bars (lit={proc_lit})"
+        );
+
+        // 3. Replacing an on-disk WAV invalidates `audio_mix_cache` via mtime/size fingerprint
+        let sr = MIX_SAMPLE_RATE as usize;
+        let dyn_wav = media_dir.join("dynamic_audio.wav");
+        let silent_pcm = vec![[0.0_f32; 2]; sr];
+        write_wav_pcm16_stereo(&dyn_wav, &silent_pcm, MIX_SAMPLE_RATE).unwrap();
+
+        let wav_doc = make_doc(
+            "wav-cache-test",
+            w,
+            h,
+            1.0,
+            vec![
+                make_track("v1", vec![proc_clip]),
+                make_track(
+                    "a1",
+                    vec![make_clip(
+                        "dyn-a",
+                        0.0,
+                        1.0,
+                        ClipKind::Audio {
+                            src: "@project/media/dynamic_audio.wav".into(),
+                            media_start: 0.0,
+                        },
+                    )],
+                ),
+            ],
+        );
+        let silent_frame = comp.render_frame(&wav_doc, 0.5, &opts);
+        assert_eq!(
+            count_lit(&silent_frame),
+            0,
+            "real silent WAV must still render true 0-bar silence"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let tone_pcm: Vec<[f32; 2]> = (0..sr)
+            .map(|i| {
+                let s = (2.0 * PI * 440.0 * i as f64 / sr as f64).sin() as f32 * 0.8;
+                [s, s]
+            })
+            .collect();
+        write_wav_pcm16_stereo(&dyn_wav, &tone_pcm, MIX_SAMPLE_RATE).unwrap();
+
+        let tone_frame = comp.render_frame(&wav_doc, 0.5, &opts);
+        let tone_lit = count_lit(&tone_frame);
+        assert!(
+            tone_lit > 50,
+            "replacing on-disk silent WAV with 440 Hz tone must invalidate audio_mix_cache (lit={tone_lit})"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_subtimeline_parent_variables_templating_renders_distinct_frames() {
+        let root = unique_compositor_test_dir("subcomp-vars");
+        let w = 320u32;
+        let h = 180u32;
+        let comp_dir = root.join("source/compositions");
+        fs::create_dir_all(&comp_dir).unwrap();
+
+        // Unit check on apply_parent_variables_to_subtimeline directly
+        let sub_doc = make_doc(
+            "templated-card",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "captions",
+                vec![make_clip(
+                    "cap-1",
+                    0.0,
+                    2.0,
+                    ClipKind::Component {
+                        composition_src: "components/viva-caption/index.html".into(),
+                        backend: ComponentBackend::Native,
+                        playback_start: 0.0,
+                        variables: BTreeMap::from([
+                            (
+                                "text".into(),
+                                serde_json::json!("Host: {{speaker}} #{{num}}"),
+                            ),
+                            ("color".into(), serde_json::json!("#FFFFFF")),
+                        ]),
+                    },
+                )],
+            )],
+        );
+        let applied = apply_parent_variables_to_subtimeline(
+            &sub_doc,
+            &BTreeMap::from([
+                ("speaker".into(), serde_json::json!("ALICE")),
+                ("num".into(), serde_json::json!(7)),
+                ("color".into(), serde_json::json!("#FFFF00")),
+            ]),
+        );
+        if let ClipKind::Component { ref variables, .. } = applied.tracks[0].clips[0].kind {
+            assert_eq!(
+                variables.get("text").and_then(Value::as_str),
+                Some("Host: ALICE #7")
+            );
+            assert_eq!(
+                variables.get("color").and_then(Value::as_str),
+                Some("#FFFF00")
+            );
+        } else {
+            panic!("expected component clip");
+        }
+
+        // Write sub-timeline once on disk and render with two different parent variable bindings
+        fs::write(comp_dir.join("templated_card.html"), sub_doc.to_html()).unwrap();
+        let make_parent = |speaker: &str, num: u32| {
+            make_doc(
+                "parent-vars",
+                w,
+                h,
+                2.0,
+                vec![make_track(
+                    "v1",
+                    vec![make_clip(
+                        "call-card",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/templated_card.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([
+                                ("speaker".into(), serde_json::json!(speaker)),
+                                ("num".into(), serde_json::json!(num)),
+                            ]),
+                        },
+                    )],
+                )],
+            )
+        };
+
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: Some(root.clone()),
+        };
+        let frame_a = comp.render_frame(&make_parent("ALICE", 7), 0.8, &opts);
+        let frame_b = comp.render_frame(&make_parent("WWWWW_LONG_TITLE", 99), 0.8, &opts);
+        assert_ne!(
+            frame_a.data, frame_b.data,
+            "parent variables templated into ComponentBackend::Timeline must change rendered visual output"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

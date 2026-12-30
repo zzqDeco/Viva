@@ -2,13 +2,15 @@
 //! and 32×18 Tile Visual Regression Diff.
 
 use crate::audio_mixer::{AudioQaMetrics, SILENCE_FLOOR_DB, measure_audio_qa, mix_timeline_audio};
-use crate::compositor::{CompositorOptions, RouteCCompositor};
+use crate::compositor::{
+    CompositorOptions, MAX_SUBTIMELINE_DEPTH, RouteCCompositor, resolve_subtimeline_path,
+};
 use crate::video_decoder::resolve_media_path;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use viva_effects::RgbaFrame;
-use viva_timeline::{ClipKind, TimelineDocument};
+use viva_timeline::{ClipKind, ComponentBackend, TimelineDocument};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaIssue {
@@ -158,27 +160,9 @@ pub fn review_timeline_output_with_root(
         Err(_) => None,
     };
 
-    // Gate 2: Check referenced on-disk video/image media files (in addition to audio clips)
-    for track in &doc.tracks {
-        if track.hidden {
-            continue;
-        }
-        for clip in &track.clips {
-            if clip.disabled || clip.duration <= 0.0 {
-                continue;
-            }
-            let media_src = match &clip.kind {
-                ClipKind::Video { src, .. } | ClipKind::Image { src } => Some(src.as_str()),
-                ClipKind::Audio { .. } | ClipKind::Component { .. } => None,
-            };
-            if let Some(src) = media_src {
-                let exists = resolve_media_path(src, project_root).is_some_and(|p| p.exists());
-                if !exists {
-                    missing_sources.insert(src.to_string());
-                }
-            }
-        }
-    }
+    // Gate 2: Check referenced on-disk video/image media files (including recursive Timeline sub-comps)
+    let visited = HashSet::new();
+    collect_missing_visual_sources(doc, project_root, 0, &visited, &mut missing_sources);
 
     for src in missing_sources {
         // Explicit filesystem paths (or any `@project/...` URI when `project_root` is provided)
@@ -201,6 +185,66 @@ pub fn review_timeline_output_with_root(
         mean_luma,
         issues,
         audio,
+    }
+}
+
+fn collect_missing_visual_sources(
+    doc: &TimelineDocument,
+    project_root: Option<&Path>,
+    depth: usize,
+    visited: &HashSet<PathBuf>,
+    missing_sources: &mut BTreeSet<String>,
+) {
+    for track in &doc.tracks {
+        if track.hidden {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip.disabled || clip.duration <= 0.0 {
+                continue;
+            }
+            match &clip.kind {
+                ClipKind::Video { src, .. } | ClipKind::Image { src } => {
+                    let exists = resolve_media_path(src, project_root).is_some_and(|p| p.exists());
+                    if !exists {
+                        missing_sources.insert(src.to_string());
+                    }
+                }
+                ClipKind::Component {
+                    composition_src,
+                    backend: ComponentBackend::Timeline,
+                    ..
+                } => {
+                    if depth >= MAX_SUBTIMELINE_DEPTH {
+                        continue;
+                    }
+                    let Some(root) = project_root else {
+                        continue;
+                    };
+                    let Some(sub_path) = resolve_subtimeline_path(root, composition_src) else {
+                        continue;
+                    };
+                    let canonical = std::fs::canonicalize(&sub_path).unwrap_or(sub_path);
+                    if visited.contains(&canonical) {
+                        continue;
+                    }
+                    if let Ok(html) = std::fs::read_to_string(&canonical)
+                        && let Ok(sub_doc) = TimelineDocument::from_html(&html)
+                    {
+                        let mut next_visited = visited.clone();
+                        next_visited.insert(canonical);
+                        collect_missing_visual_sources(
+                            &sub_doc,
+                            project_root,
+                            depth + 1,
+                            &next_visited,
+                            missing_sources,
+                        );
+                    }
+                }
+                ClipKind::Audio { .. } | ClipKind::Component { .. } => {}
+            }
+        }
     }
 }
 

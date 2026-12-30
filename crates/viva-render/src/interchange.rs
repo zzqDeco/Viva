@@ -3,15 +3,18 @@
 //! `Adobe Premiere Pro / FCP7 xmeml v5`, `DaVinci Resolve OpenTimelineIO`, `Jianying Pro Draft`).
 
 use crate::audio_mixer::{mix_timeline_audio, render_timeline_audio_wav};
-use crate::compositor::{CompositorOptions, RouteCCompositor, save_frame_png};
+use crate::compositor::{
+    CompositorOptions, MAX_SUBTIMELINE_DEPTH, RouteCCompositor,
+    apply_parent_variables_to_subtimeline, resolve_subtimeline_path, save_frame_png,
+};
 use crate::video_decoder::{integrate_speed_curve, resolve_media_path};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use viva_apple_sys::{NativeVideoCodec, encode_video_avassetwriter, probe_media_file};
-use viva_timeline::{Clip, ClipKind, TimelineDocument, TransitionItem};
+use viva_timeline::{Clip, ClipKind, ComponentBackend, TimelineDocument, Track, TransitionItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,7 +124,7 @@ pub fn export_sequence_with_options(
             }
         }
         ExportFormat::Srt | ExportFormat::Vtt => {
-            return export_subtitles(doc, format, destination);
+            return export_subtitles_with_root(doc, format, destination, project_root);
         }
         ExportFormat::Fcpxml => {
             fs::write(
@@ -196,16 +199,27 @@ pub fn export_subtitles(
     format: ExportFormat,
     destination: &Path,
 ) -> Result<ExportOutcome> {
+    export_subtitles_with_root(doc, format, destination, None)
+}
+
+/// Like [`export_subtitles`], expanding nested `ComponentBackend::Timeline` sub-compositions
+/// resolved under `project_root` (applying parent `variables` templating) before extracting cues.
+pub fn export_subtitles_with_root(
+    doc: &TimelineDocument,
+    format: ExportFormat,
+    destination: &Path,
+    project_root: Option<&Path>,
+) -> Result<ExportOutcome> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
     let bundle_hash = doc.seal_bundle_hash();
     match format {
         ExportFormat::Srt => {
-            fs::write(destination, render_subtitles_srt(doc)?)?;
+            fs::write(destination, render_subtitles_srt(doc, project_root)?)?;
         }
         ExportFormat::Vtt => {
-            fs::write(destination, render_subtitles_vtt(doc))?;
+            fs::write(destination, render_subtitles_vtt(doc, project_root))?;
         }
         other => {
             bail!(
@@ -416,9 +430,333 @@ fn encode_video_videotoolbox(
     )
 }
 
-fn extract_caption_entries(doc: &TimelineDocument) -> Vec<(f64, f64, String)> {
-    let mut rows = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpandedLaneKind {
+    Visual,
+    Component,
+    Audio,
+}
+
+fn clips_overlap(a: &Clip, b: &Clip) -> bool {
+    a.start < b.end() - 1e-6 && b.start < a.end() - 1e-6
+}
+
+fn child_consumed_source_duration_for_trim(child: &Clip, trim_sub_sec: f64) -> f64 {
+    let dt = trim_sub_sec.max(0.0);
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    if let Some(ref curve) = child.speed_curve {
+        integrate_speed_curve(curve, dt)
+    } else {
+        dt * child.playback_rate.unwrap_or(1.0).abs().max(0.01)
+    }
+}
+
+/// Recursively expands enabled `ComponentBackend::Timeline` sub-compositions resolved under
+/// `project_root` into flattened, trimmed, parent-variable-templated clips placed on dedicated
+/// non-overlapping lanes for editable NLE interchange (FCPXML, Premiere xmeml, OTIO, Jianying)
+/// and subtitle extraction (SRT/VTT).
+pub(crate) fn expand_timeline_subcompositions_for_interchange(
+    doc: &TimelineDocument,
+    project_root: Option<&Path>,
+) -> TimelineDocument {
+    let Some(root) = project_root else {
+        return doc.clone();
+    };
+    let visited = HashSet::new();
+    expand_timeline_subcompositions_inner(doc, root, 0, &visited)
+}
+
+fn expand_timeline_subcompositions_inner(
+    doc: &TimelineDocument,
+    root: &Path,
+    depth: usize,
+    visited: &HashSet<PathBuf>,
+) -> TimelineDocument {
+    if depth >= MAX_SUBTIMELINE_DEPTH {
+        return doc.clone();
+    }
+    let has_timeline_subcomp = doc.tracks.iter().any(|t| {
+        !t.hidden
+            && t.clips.iter().any(|c| {
+                !c.disabled
+                    && c.duration > 0.0
+                    && matches!(
+                        c.kind,
+                        ClipKind::Component {
+                            backend: ComponentBackend::Timeline,
+                            ..
+                        }
+                    )
+            })
+    });
+    if !has_timeline_subcomp {
+        return doc.clone();
+    }
+
+    struct ExpandedLane {
+        key: (String, ExpandedLaneKind, bool),
+        track: Track,
+    }
+
+    let push_into_lane = |lanes: &mut Vec<ExpandedLane>,
+                          parent_track: &Track,
+                          sub_track: &Track,
+                          kind: ExpandedLaneKind,
+                          muted: bool,
+                          mapped_clip: Clip| {
+        let key = (sub_track.id.clone(), kind, muted);
+        for lane in lanes.iter_mut() {
+            if lane.key == key
+                && !lane
+                    .track
+                    .clips
+                    .iter()
+                    .any(|existing| clips_overlap(existing, &mapped_clip))
+            {
+                lane.track.clips.push(mapped_clip);
+                return;
+            }
+        }
+        let lane_seq = lanes.len() + 1;
+        let kind_tag = match kind {
+            ExpandedLaneKind::Visual => "v",
+            ExpandedLaneKind::Component => "c",
+            ExpandedLaneKind::Audio => "a",
+        };
+        lanes.push(ExpandedLane {
+            key,
+            track: Track {
+                id: format!(
+                    "{}__sub__{}__{kind_tag}{lane_seq}",
+                    parent_track.id, sub_track.id
+                ),
+                name: format!("{} / {}", parent_track.name, sub_track.name),
+                hidden: false,
+                muted,
+                locked: parent_track.locked,
+                duck_spans: Vec::new(),
+                clips: vec![mapped_clip],
+            },
+        });
+    };
+
+    let mut out_visual_tracks: Vec<Track> = Vec::new();
+    let mut out_audio_tracks: Vec<Track> = Vec::new();
+    let mut any_expanded = false;
+
     for track in &doc.tracks {
+        if track.hidden {
+            out_visual_tracks.push(track.clone());
+            continue;
+        }
+
+        let mut remaining_clips: Vec<Clip> = Vec::new();
+        let mut visual_lanes: Vec<ExpandedLane> = Vec::new();
+        let mut audio_lanes: Vec<ExpandedLane> = Vec::new();
+        let mut track_had_expansion = false;
+
+        for clip in &track.clips {
+            if !clip.disabled
+                && clip.duration > 0.0
+                && let ClipKind::Component {
+                    ref composition_src,
+                    backend: ComponentBackend::Timeline,
+                    playback_start,
+                    ref variables,
+                } = clip.kind
+                && let Some(sub_path) = resolve_subtimeline_path(root, composition_src)
+            {
+                let canonical = fs::canonicalize(&sub_path).unwrap_or(sub_path);
+                if !visited.contains(&canonical)
+                    && let Ok(html_text) = fs::read_to_string(&canonical)
+                    && let Ok(parsed_sub) = TimelineDocument::from_html(&html_text)
+                {
+                    let templated_sub =
+                        apply_parent_variables_to_subtimeline(&parsed_sub, variables);
+                    let mut next_visited = visited.clone();
+                    next_visited.insert(canonical);
+                    let expanded_sub = expand_timeline_subcompositions_inner(
+                        &templated_sub,
+                        root,
+                        depth + 1,
+                        &next_visited,
+                    );
+
+                    track_had_expansion = true;
+                    any_expanded = true;
+
+                    let consumed_dur = clip_consumed_source_duration(clip);
+                    let win_start = playback_start.max(0.0);
+                    let win_end = win_start + consumed_dur;
+                    let parent_start = clip.start;
+                    let parent_dur = clip.duration.max(0.0);
+                    let parent_end = clip.end();
+                    let time_scale = if consumed_dur > 1e-9 {
+                        parent_dur / consumed_dur
+                    } else {
+                        1.0
+                    };
+                    let parent_rate = if time_scale > 1e-9 {
+                        1.0 / time_scale
+                    } else {
+                        1.0
+                    };
+
+                    for sub_track in &expanded_sub.tracks {
+                        if sub_track.hidden {
+                            continue;
+                        }
+                        let eff_muted = track.muted || sub_track.muted;
+                        for child in &sub_track.clips {
+                            if child.disabled || child.duration <= 0.0 {
+                                continue;
+                            }
+                            let trim_start = child.start.max(win_start);
+                            let trim_end = child.end().min(win_end);
+                            if trim_end <= trim_start + 1e-6 {
+                                continue;
+                            }
+                            let head_trim_sub_sec = (trim_start - child.start).max(0.0);
+                            let kept_sub_dur = (trim_end - trim_start).max(0.0);
+                            let mapped_start = parent_start + (trim_start - win_start) * time_scale;
+                            let mapped_dur = (kept_sub_dur * time_scale)
+                                .min((parent_end - mapped_start).max(0.0));
+                            if mapped_dur <= 1e-6 {
+                                continue;
+                            }
+
+                            let mut mapped_clip = child.clone();
+                            mapped_clip.id = format!("{}__sub__{}", clip.id, child.id);
+                            mapped_clip.start = mapped_start;
+                            mapped_clip.duration = mapped_dur;
+                            mapped_clip.anchor_start = None;
+                            mapped_clip.anchor_end = None;
+
+                            if (time_scale - 1.0).abs() > 1e-4 {
+                                let child_rate = mapped_clip.playback_rate.unwrap_or(1.0);
+                                mapped_clip.playback_rate = Some(child_rate * parent_rate);
+                            }
+
+                            if let Some(p_vol) = clip.volume {
+                                let c_vol = mapped_clip.volume.unwrap_or(1.0);
+                                mapped_clip.volume = Some((c_vol * p_vol).max(0.0));
+                            }
+
+                            let skipped_src_sec =
+                                child_consumed_source_duration_for_trim(child, head_trim_sub_sec);
+                            let lane_kind = match &mut mapped_clip.kind {
+                                ClipKind::Video {
+                                    media_start, muted, ..
+                                } => {
+                                    if skipped_src_sec > 0.0 {
+                                        *media_start = (*media_start + skipped_src_sec).max(0.0);
+                                    }
+                                    if eff_muted {
+                                        *muted = true;
+                                    }
+                                    ExpandedLaneKind::Visual
+                                }
+                                ClipKind::Image { .. } => ExpandedLaneKind::Visual,
+                                ClipKind::Audio { media_start, .. } => {
+                                    if skipped_src_sec > 0.0 {
+                                        *media_start = (*media_start + skipped_src_sec).max(0.0);
+                                    }
+                                    ExpandedLaneKind::Audio
+                                }
+                                ClipKind::Component { playback_start, .. } => {
+                                    if skipped_src_sec > 0.0 {
+                                        *playback_start =
+                                            (*playback_start + skipped_src_sec).max(0.0);
+                                    }
+                                    ExpandedLaneKind::Component
+                                }
+                            };
+
+                            if lane_kind == ExpandedLaneKind::Audio {
+                                push_into_lane(
+                                    &mut audio_lanes,
+                                    track,
+                                    sub_track,
+                                    lane_kind,
+                                    eff_muted,
+                                    mapped_clip,
+                                );
+                            } else {
+                                push_into_lane(
+                                    &mut visual_lanes,
+                                    track,
+                                    sub_track,
+                                    lane_kind,
+                                    eff_muted,
+                                    mapped_clip,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            remaining_clips.push(clip.clone());
+        }
+
+        for mut lane in visual_lanes {
+            lane.track.clips.sort_by(|a, b| {
+                a.start
+                    .partial_cmp(&b.start)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out_visual_tracks.push(lane.track);
+        }
+        if !track_had_expansion || !remaining_clips.is_empty() {
+            let mut kept = track.clone();
+            kept.clips = remaining_clips;
+            out_visual_tracks.push(kept);
+        }
+        for mut lane in audio_lanes {
+            lane.track.clips.sort_by(|a, b| {
+                a.start
+                    .partial_cmp(&b.start)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out_audio_tracks.push(lane.track);
+        }
+    }
+
+    if !any_expanded {
+        return doc.clone();
+    }
+
+    let mut expanded_doc = doc.clone();
+    out_visual_tracks.extend(out_audio_tracks);
+    expanded_doc.tracks = out_visual_tracks;
+
+    if let Some(ref mid) = expanded_doc.main_magnet_track_id
+        && !expanded_doc.tracks.iter().any(|t| &t.id == mid)
+    {
+        expanded_doc.main_magnet_track_id = expanded_doc
+            .tracks
+            .iter()
+            .rev()
+            .find(|t| {
+                t.clips.iter().any(|c| {
+                    !c.disabled && matches!(c.kind, ClipKind::Video { .. } | ClipKind::Image { .. })
+                })
+            })
+            .map(|t| t.id.clone());
+    }
+
+    expanded_doc
+}
+
+fn extract_caption_entries(
+    doc: &TimelineDocument,
+    project_root: Option<&Path>,
+) -> Vec<(f64, f64, String)> {
+    let expanded = expand_timeline_subcompositions_for_interchange(doc, project_root);
+    let mut rows = Vec::new();
+    for track in &expanded.tracks {
         if track.hidden {
             continue;
         }
@@ -451,8 +789,8 @@ fn escape_vtt_cue_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn render_subtitles_srt(doc: &TimelineDocument) -> Result<String> {
-    let rows = extract_caption_entries(doc);
+fn render_subtitles_srt(doc: &TimelineDocument, project_root: Option<&Path>) -> Result<String> {
+    let rows = extract_caption_entries(doc, project_root);
     let mut out = String::new();
     for (idx, (st, en, text)) in rows.iter().enumerate() {
         if has_paired_angle_brackets(text) {
@@ -472,8 +810,8 @@ fn render_subtitles_srt(doc: &TimelineDocument) -> Result<String> {
     Ok(out)
 }
 
-fn render_subtitles_vtt(doc: &TimelineDocument) -> String {
-    let rows = extract_caption_entries(doc);
+fn render_subtitles_vtt(doc: &TimelineDocument, project_root: Option<&Path>) -> String {
+    let rows = extract_caption_entries(doc, project_root);
     let mut out = String::from("WEBVTT\n\n");
     for (st, en, text) in rows {
         out.push_str(&format!(
@@ -572,6 +910,8 @@ fn render_fcpxml_1_11(
     project_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> String {
+    let expanded = expand_timeline_subcompositions_for_interchange(doc, project_root);
+    let doc = &expanded;
     let fps = doc.fps.max(1);
     let fps_f = fps as f64;
     let seq_dur_frames = (doc.duration * fps_f).round().max(1.0) as i64;
@@ -1086,6 +1426,8 @@ pub fn render_premiere_xmeml(
     project_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> String {
+    let expanded = expand_timeline_subcompositions_for_interchange(doc, project_root);
+    let doc = &expanded;
     let fps = doc.fps.max(1);
     let fps_f = fps as f64;
     let seq_dur_frames = (doc.duration * fps_f).round() as i64;
@@ -1424,6 +1766,8 @@ fn render_otio_json(
     project_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<String> {
+    let expanded = expand_timeline_subcompositions_for_interchange(doc, project_root);
+    let doc = &expanded;
     let fps = doc.fps.max(1) as f64;
     let mut otio_tracks = Vec::new();
 
@@ -1649,6 +1993,8 @@ fn render_jianying_draft_json(
     project_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<String> {
+    let expanded = expand_timeline_subcompositions_for_interchange(doc, project_root);
+    let doc = &expanded;
     if !doc.markers.is_empty() {
         warnings.push(
             "markers omitted: Jianying draft format does not store timeline chapter markers".into(),
@@ -4849,6 +5195,440 @@ mod tests {
                 && (i32::from(ds[2]) - 50).abs() <= 16
                 && (i32::from(ds[3]) - 128).abs() <= 6,
             "decode_video_frame_rgba on Straight MOV must preserve straight ~[200,100,50,128], got {ds:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_nested_subtimeline_audio_visual_qa_and_interchange_exports() {
+        let tmp = unique_test_dir("subcomp-full-stack");
+        let comp_dir = tmp.join("source/compositions");
+        let media_dir = tmp.join("media");
+        fs::create_dir_all(&comp_dir).unwrap();
+        fs::create_dir_all(&media_dir).unwrap();
+
+        let w = 320u32;
+        let h = 180u32;
+
+        let main_bg_png = media_dir.join("main_bg.png");
+        let sub_badge_png = media_dir.join("sub_badge.png");
+        let sub_tone_wav = media_dir.join("sub_tone.wav");
+
+        save_frame_png(
+            &viva_effects::RgbaFrame::new_solid(w, h, [16, 32, 96, 255]),
+            &main_bg_png,
+        )
+        .unwrap();
+        let mut badge_frame = viva_effects::RgbaFrame::new_solid(w, h, [0, 0, 0, 0]);
+        for y in 10..42 {
+            for x in 10..90 {
+                badge_frame.set_pixel(x, y, [240, 120, 20, 255]);
+            }
+        }
+        save_frame_png(&badge_frame, &sub_badge_png).unwrap();
+        generate_tone_wav(&sub_tone_wav, 2.5, 440.0, 0.5);
+
+        // Nested sub-composition containing:
+        // - templated caption (`Guest: {{guest}} #{{ep}}`)
+        // - image badge (`@project/media/sub_badge.png`)
+        // - real 440 Hz WAV (`@project/media/sub_tone.wav`, media_start=0.1, volume=0.8)
+        let sub_doc = TimelineDocument {
+            id: "nested-card".into(),
+            composition_id: "nested-card".into(),
+            title: "Nested Card".into(),
+            format_version: 2,
+            fps: 30,
+            width: w,
+            height: h,
+            duration: 2.0,
+            main_magnet_track_id: Some("sub_v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "sub_caps".into(),
+                    name: "Sub Captions".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "sub-cap-1".into(),
+                        label: Some("Templated Caption".into()),
+                        start: 0.0,
+                        duration: 2.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-caption/index.html".into(),
+                            backend: ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([(
+                                "text".into(),
+                                serde_json::json!("Guest: {{guest}} #{{ep}}"),
+                            )]),
+                        },
+                    }],
+                },
+                Track {
+                    id: "sub_v1".into(),
+                    name: "Sub Visual".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "sub-img-1".into(),
+                        label: Some("Corner Badge".into()),
+                        start: 0.0,
+                        duration: 2.0,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Image {
+                            src: "@project/media/sub_badge.png".into(),
+                        },
+                    }],
+                },
+                Track {
+                    id: "sub_a1".into(),
+                    name: "Sub Music".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "sub-aud-1".into(),
+                        label: Some("Sub Tone".into()),
+                        start: 0.0,
+                        duration: 2.0,
+                        playback_rate: Some(1.0),
+                        volume: Some(0.8),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Audio {
+                            src: "@project/media/sub_tone.wav".into(),
+                            media_start: 0.1,
+                        },
+                    }],
+                },
+            ],
+        };
+        fs::write(comp_dir.join("nested_card.html"), sub_doc.to_html()).unwrap();
+
+        let make_parent_doc = |guest: &str, ep: u32| TimelineDocument {
+            id: "parent-seq".into(),
+            composition_id: "main".into(),
+            title: "Parent With Nested Subcomp".into(),
+            format_version: 2,
+            fps: 30,
+            width: w,
+            height: h,
+            duration: 2.5,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "v2".into(),
+                    name: "Subcomp Overlay".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "nested-1".into(),
+                        label: Some("Guest Card".into()),
+                        start: 0.5,
+                        duration: 1.5,
+                        playback_rate: Some(1.0),
+                        volume: Some(0.5),
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "compositions/nested_card.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.25,
+                            variables: BTreeMap::from([
+                                ("guest".into(), serde_json::json!(guest)),
+                                ("ep".into(), serde_json::json!(ep)),
+                            ]),
+                        },
+                    }],
+                },
+                Track {
+                    id: "v1".into(),
+                    name: "Main Background".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "bg-1".into(),
+                        label: Some("Main BG".into()),
+                        start: 0.0,
+                        duration: 2.5,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Image {
+                            src: "@project/media/main_bg.png".into(),
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let parent_doc = make_parent_doc("Nova", 42);
+
+        // 1. Recursive audio mixing from nested ComponentBackend::Timeline
+        let audio_mix = mix_timeline_audio(&parent_doc, Some(&tmp)).unwrap();
+        assert!(
+            audio_mix.active_clips_mixed >= 1,
+            "nested Timeline sub-comp audio must be mixed (active_clips_mixed={})",
+            audio_mix.active_clips_mixed
+        );
+        assert!(audio_mix.missing_media_sources.is_empty());
+
+        let rms_window = |start_s: f64, end_s: f64| -> f64 {
+            let i0 = (start_s * MIX_SAMPLE_RATE as f64) as usize;
+            let i1 = ((end_s * MIX_SAMPLE_RATE as f64) as usize).min(audio_mix.samples.len());
+            let sum_sq: f64 = audio_mix.samples[i0..i1]
+                .iter()
+                .map(|s| 0.5 * ((s[0] as f64).powi(2) + (s[1] as f64).powi(2)))
+                .sum();
+            (sum_sq / (i1 - i0).max(1) as f64).sqrt()
+        };
+        let pre_rms = rms_window(0.05, 0.45);
+        let active_rms = rms_window(0.65, 1.85);
+        let post_rms = rms_window(2.05, 2.45);
+        assert!(
+            pre_rms < 1e-5 && post_rms < 1e-5,
+            "audio outside parent sub-comp span [0.5..2.0] must remain silent (pre={pre_rms}, post={post_rms})"
+        );
+        // Source amp=0.5 * sub vol=0.8 * parent vol=0.5 = peak 0.2 -> sine RMS ≈ 0.1414
+        assert!(
+            active_rms > 0.10 && active_rms < 0.20,
+            "nested sub-comp audio RMS must reflect sub*parent volume scaling (~0.141), got {active_rms:.4}"
+        );
+
+        // 2. Visual frame renders nested badge + reflects parent `variables` templating
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: Some(tmp.clone()),
+        };
+        let frame_nova = comp.render_frame(&parent_doc, 1.0, &opts);
+        assert_eq!(
+            frame_nova.get_pixel(50, 26),
+            [240, 120, 20, 255],
+            "nested sub-comp orange badge must composite over background"
+        );
+        let frame_other = comp.render_frame(&make_parent_doc("MMMMMMMMMM_ZED", 999), 1.0, &opts);
+        assert_ne!(
+            frame_nova.data, frame_other.data,
+            "changing parent variables must update rendered templated caption inside nested sub-comp"
+        );
+
+        // 3. FCPXML 1.11 export includes expanded sub-timeline image, WAV & templated caption
+        let fcpxml_path = tmp.join("nested.fcpxml");
+        export_sequence(
+            &comp,
+            &parent_doc,
+            ExportFormat::Fcpxml,
+            &fcpxml_path,
+            Some(&tmp),
+        )
+        .unwrap();
+        let fcpxml = fs::read_to_string(&fcpxml_path).unwrap();
+        assert!(
+            fcpxml.contains("sub_badge.png") && fcpxml.contains("sub_tone.wav"),
+            "FCPXML must include expanded sub-timeline media assets:\n{fcpxml}"
+        );
+        assert!(
+            fcpxml.contains("Guest: Nova #42") && !fcpxml.contains("{{guest}}"),
+            "FCPXML must include templated caption text from nested sub-timeline:\n{fcpxml}"
+        );
+
+        // 4. Premiere xmeml v5 export includes expanded sub-timeline media & trimmed media_start
+        let xml_path = tmp.join("nested.xml");
+        export_sequence(
+            &comp,
+            &parent_doc,
+            ExportFormat::PremiereXml,
+            &xml_path,
+            Some(&tmp),
+        )
+        .unwrap();
+        let xml = fs::read_to_string(&xml_path).unwrap();
+        assert!(
+            xml.contains("sub_badge.png")
+                && xml.contains("sub_tone.wav")
+                && xml.contains("nested-1__sub__sub-img-1")
+                && xml.contains("nested-1__sub__sub-aud-1"),
+            "Premiere xmeml must include expanded sub-timeline clips with unique IDs:\n{xml}"
+        );
+        // media_start = 0.1 + playback_start trim 0.25 = 0.35s @ 30fps = 11 frames (rounded from 10.5)
+        assert!(
+            xml.contains("<in>11</in>"),
+            "Premiere xmeml must advance trimmed child media_start (0.35s @ 30fps = 11):\n{xml}"
+        );
+
+        // 5. OTIO export includes expanded sub-timeline image, Audio track WAV & templated marker
+        let otio_path = tmp.join("nested.otio");
+        export_sequence(
+            &comp,
+            &parent_doc,
+            ExportFormat::Otio,
+            &otio_path,
+            Some(&tmp),
+        )
+        .unwrap();
+        let otio_text = fs::read_to_string(&otio_path).unwrap();
+        let otio_val: serde_json::Value = serde_json::from_str(&otio_text).unwrap();
+        assert!(
+            otio_text.contains("sub_badge.png")
+                && otio_text.contains("sub_tone.wav")
+                && otio_text.contains("Guest: Nova #42")
+                && !otio_text.contains("{{guest}}"),
+            "OTIO must include expanded sub-timeline media and templated caption:\n{otio_text}"
+        );
+        assert!(
+            otio_val["tracks"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["kind"] == "Audio"),
+            "OTIO must place expanded sub-timeline audio on a dedicated Audio track"
+        );
+
+        // 6. Jianying Pro draft export includes expanded sub-timeline video/audio/text materials
+        let jy_dir = tmp.join("nested_jy");
+        export_sequence(
+            &comp,
+            &parent_doc,
+            ExportFormat::Jianying,
+            &jy_dir,
+            Some(&tmp),
+        )
+        .unwrap();
+        let jy_text = fs::read_to_string(jy_dir.join("draft_content.json")).unwrap();
+        let jy: serde_json::Value = serde_json::from_str(&jy_text).unwrap();
+        assert!(
+            jy["materials"]["videos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["path"].as_str().unwrap().ends_with("sub_badge.png")),
+            "Jianying must include expanded sub-timeline image material"
+        );
+        assert!(
+            jy["materials"]["audios"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["path"].as_str().unwrap().ends_with("sub_tone.wav")),
+            "Jianying must include expanded sub-timeline audio material"
+        );
+        assert!(
+            jy["materials"]["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["content"] == "Guest: Nova #42"),
+            "Jianying must include templated caption text material"
+        );
+
+        // 7. VTT & SRT subtitle exports include templated caption with mapped parent timing [0.5..2.0]
+        let vtt_path = tmp.join("nested.vtt");
+        export_sequence(&comp, &parent_doc, ExportFormat::Vtt, &vtt_path, Some(&tmp)).unwrap();
+        let vtt = fs::read_to_string(&vtt_path).unwrap();
+        assert!(
+            vtt.contains("00:00:00.500 --> 00:00:02.000") && vtt.contains("Guest: Nova #42"),
+            "VTT export must include templated caption from nested sub-timeline at mapped timing:\n{vtt}"
+        );
+
+        let srt_path = tmp.join("nested.srt");
+        export_sequence(&comp, &parent_doc, ExportFormat::Srt, &srt_path, Some(&tmp)).unwrap();
+        let srt = fs::read_to_string(&srt_path).unwrap();
+        assert!(
+            srt.contains("00:00:00,500 --> 00:00:02,000") && srt.contains("Guest: Nova #42"),
+            "SRT export must include templated caption from nested sub-timeline at mapped timing:\n{srt}"
+        );
+
+        // 8. Recursive QA check detects missing media referenced inside nested sub-timeline
+        let qa_ok =
+            crate::qa::review_timeline_output_with_root(&comp, &parent_doc, 2.0, Some(&tmp));
+        assert!(
+            qa_ok.passed,
+            "valid nested sub-comp timeline should pass QA: {:?}",
+            qa_ok.issues
+        );
+        assert!(qa_ok.audio.is_some());
+
+        let mut broken_sub = sub_doc.clone();
+        broken_sub.tracks[1].clips[0].kind = ClipKind::Image {
+            src: "@project/media/missing_nested_badge.png".into(),
+        };
+        fs::write(comp_dir.join("nested_card.html"), broken_sub.to_html()).unwrap();
+        let qa_missing =
+            crate::qa::review_timeline_output_with_root(&comp, &parent_doc, 2.0, Some(&tmp));
+        assert!(
+            !qa_missing.passed
+                && qa_missing.issues.iter().any(|i| {
+                    i.check == "missing_media"
+                        && i.severity == "error"
+                        && i.detail.contains("missing_nested_badge.png")
+                }),
+            "recursive QA must report missing image inside nested Timeline sub-comp: {:?}",
+            qa_missing.issues
         );
 
         let _ = fs::remove_dir_all(&tmp);
