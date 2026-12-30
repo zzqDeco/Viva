@@ -1,6 +1,105 @@
 _version: 2
 
 palette:
-  placeholder:
+  title:
     en: "Command Palette"
     zh-CN: "命令面板"
+  placeholder:
+    en: "Search actions, effects, AI tools, clips, or type / commands…"
+    zh-CN: "搜索操作、特效、AI 工具、片段，或输入 / 命令…"
+  empty:
+    title:
+      en: "No matching items"
+      zh-CN: "未找到匹配项"
+    hint:
+      en: "Try a different keyword or switch category filter."
+      zh-CN: "请尝试其他关键词或切换分类筛选。"
+  filter:
+    all:
+      en: "All"
+      zh-CN: "全部"
+    actions:
+      en: "Actions"
+      zh-CN: "操作"
+    effects:
+      en: "Effects"
+      zh-CN: "特效"
+    ai:
+      en: "AI Tools"
+      zh-CN: "AI 工具"
+    project:
+      en: "Project"
+      zh-CN: "项目"
+    commands:
+      en: "Commands"
+      zh-CN: "命令"
+  kind:
+    action:
+      en: "Action"
+      zh-CN: "操作"
+    effect:
+      en: "Effect"
+      zh-CN: "特效"
+    transition:
+      en: "Transition"
+      zh-CN: "转场"
+    ai:
+      en: "AI"
+      zh-CN: "AI"
+    command:
+      en: "Command"
+      zh-CN: "命令"
+    clip:
+      en: "Clip"
+      zh-CN: "片段"
+    asset:
+      en: "Media"
+      zh-CN: "素材"
+    marker:
+      en: "Marker"
+      zh-CN: "标记"
+    time:
+      en: "Time"
+      zh-CN: "时间"
+  action:
+    run:
+      en: "Run"
+      zh-CN: "执行"
+    apply:
+      en: "Apply"
+      zh-CN: "应用"
+    send_to_agent:
+      en: "Send to Assistant"
+      zh-CN: "发送给 AI 助手"
+    navigate:
+      en: "Navigate"
+      zh-CN: "选择"
+    switch_filter:
+      en: "Filter"
+      zh-CN: "筛选"
+    close:
+      en: "Close"
+      zh-CN: "关闭"
+  result_count:
+    one:
+      en: "%{count} result"
+      zh-CN: "共 %{count} 项"
+    other:
+      en: "%{count} results"
+      zh-CN: "共 %{count} 项"
+  shortcut:
+    navigate:
+      en: "↑↓"
+      zh-CN: "↑↓"
+    run:
+      en: "↵"
+      zh-CN: "↵"
+    send_to_agent:
+      en: "⇧↵"
+      zh-CN: "⇧↵"
+    tab:
+      en: "Tab"
+      zh-CN: "Tab"
+    esc:
+      en: "Esc"
+      zh-CN: "Esc"
