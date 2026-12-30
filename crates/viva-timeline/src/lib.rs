@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 pub use flate2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1087,7 +1087,7 @@ impl TimelineDocument {
         project_root: &Path,
         effect_exists: F,
     ) -> Vec<TimelineDiagnostic> {
-        self.validate_in_workspace_inner(project_root, None, &effect_exists)
+        self.validate_in_workspace_inner(project_root, None, &effect_exists, true)
     }
 
     /// Runs all workspace checks from [`Self::validate_in_workspace`] PLUS source media overrun
@@ -1098,7 +1098,36 @@ impl TimelineDocument {
         asset_durations: &HashMap<String, f64>,
         effect_exists: F,
     ) -> Vec<TimelineDiagnostic> {
-        self.validate_in_workspace_inner(project_root, Some(asset_durations), &effect_exists)
+        self.validate_in_workspace_inner(project_root, Some(asset_durations), &effect_exists, true)
+    }
+
+    /// Validates raw Timeline-as-HTML markup directly against `project_root` (including unsaved
+    /// HTML edits): runs [`validate_raw_timeline_html`], parses [`Self::from_html`], runs
+    /// workspace-aware validation, and merges/deduplicates diagnostics preserving order.
+    pub fn validate_html_in_workspace<F: Fn(&str) -> bool>(
+        raw_html: &str,
+        project_root: &Path,
+        asset_durations: Option<&HashMap<String, f64>>,
+        effect_exists: F,
+    ) -> Result<(TimelineDocument, Vec<TimelineDiagnostic>)> {
+        let raw_diags = protocol_diagnostics::validate_raw_timeline_html(raw_html);
+        let doc = Self::from_html(raw_html)?;
+        let ws_diags =
+            doc.validate_in_workspace_inner(project_root, asset_durations, &effect_exists, false);
+
+        let mut merged = Vec::with_capacity(raw_diags.len() + ws_diags.len());
+        let mut seen = HashSet::new();
+        for diag in raw_diags.into_iter().chain(ws_diags) {
+            let key = (
+                diag.code.clone(),
+                diag.target_id.clone(),
+                diag.message.clone(),
+            );
+            if seen.insert(key) {
+                merged.push(diag);
+            }
+        }
+        Ok((doc, merged))
     }
 
     fn validate_in_workspace_inner<F: Fn(&str) -> bool>(
@@ -1106,6 +1135,7 @@ impl TimelineDocument {
         project_root: &Path,
         asset_durations: Option<&HashMap<String, f64>>,
         effect_exists: &F,
+        check_disk_raw_html: bool,
     ) -> Vec<TimelineDiagnostic> {
         let flova_html = fs::read_to_string(project_root.join("source/flova.html")).ok();
         let project_manifest = flova_html
@@ -1230,6 +1260,7 @@ impl TimelineDocument {
             project_root,
             asset_durations,
             &parsed_manifests,
+            check_disk_raw_html,
         ));
 
         diags
@@ -1576,21 +1607,7 @@ impl TimelineDocument {
     /// hand-edited / Agent-edited HTML `<main><section><video|audio|img|div>` elements.
     pub fn from_html(html: &str) -> Result<Self> {
         // Check for self-closed non-void tags per FC1008 / FC1120 first
-        for tag in ["<video ", "<audio ", "<div "] {
-            let mut search_from = 0;
-            while let Some(pos) = html[search_from..].find(tag) {
-                let start = search_from + pos;
-                if let Some(end_angle) = html[start..].find('>') {
-                    let open_tag = &html[start..start + end_angle + 1];
-                    if open_tag.ends_with("/>") {
-                        bail!("FC1008: Self-closed non-void tag in timeline HTML: {open_tag}");
-                    }
-                    search_from = start + end_angle + 1;
-                } else {
-                    break;
-                }
-            }
-        }
+        check_self_closed_non_void_tags_fc1008(html)?;
 
         // Parse DOM directly so external Agent HTML edits always take authority over cached IR
         if let Some(parsed) = parse_dom_timeline(html)? {
@@ -1614,6 +1631,69 @@ impl TimelineDocument {
         hasher.update(self.to_html().as_bytes());
         format!("bnd_{}", hex::encode(hasher.finalize()))
     }
+}
+
+fn is_tag_name_delimiter(byte: Option<u8>) -> bool {
+    matches!(byte, Some(b'/' | b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+fn check_self_closed_non_void_tags_fc1008(html: &str) -> Result<()> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut idx = 0;
+
+    while let Some(lt_rel) = lower[idx..].find('<') {
+        let lt = idx + lt_rel;
+        if lower[lt..].starts_with("<!--") {
+            if let Some(end_c) = lower[lt + 4..].find("-->") {
+                idx = lt + 4 + end_c + 3;
+                continue;
+            }
+            break;
+        }
+
+        let Some(tag_len) = find_tag_close(&html[lt..]) else {
+            break;
+        };
+        let open_tag = &html[lt..lt + tag_len + 1];
+        idx = lt + tag_len + 1;
+
+        if lower[lt..].starts_with("<script")
+            && is_tag_name_delimiter(bytes.get(lt + "<script".len()).copied())
+        {
+            if !open_tag.ends_with("/>") {
+                if let Some(end_s) = lower[idx..].find("</script>") {
+                    idx += end_s + "</script>".len();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if lower[lt..].starts_with("<style")
+            && is_tag_name_delimiter(bytes.get(lt + "<style".len()).copied())
+        {
+            if !open_tag.ends_with("/>") {
+                if let Some(end_s) = lower[idx..].find("</style>") {
+                    idx += end_s + "</style>".len();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        for prefix in ["<video", "<audio", "<div"] {
+            if lower[lt..].starts_with(prefix)
+                && is_tag_name_delimiter(bytes.get(lt + prefix.len()).copied())
+                && open_tag.ends_with("/>")
+            {
+                bail!("FC1008: Self-closed non-void tag in timeline HTML: {open_tag}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn format_common_clip_attrs(clip: &Clip) -> String {
@@ -2930,6 +3010,134 @@ mod tests {
         assert!(
             diags_c.iter().any(|d| d.code == "FC2016"),
             "Expected FC2016 when referencing archived sequence href, got: {diags_c:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fc1008_self_closed_non_void_tags_and_boundary_cases() {
+        for bad_tag in [
+            "<div/>",
+            "<DIV/>",
+            "<video/>",
+            "<VIDEO/>",
+            "<audio/>",
+            "<Audio\t/>",
+            "<video\nid=\"v1\" src=\"a.mp4\"/>",
+            "<div\r\nid=\"d1\" data-composition-src=\"components/card/index.html\"/>",
+        ] {
+            let html = format!(
+                "<main data-composition-id=\"main\"><section id=\"t1\">{bad_tag}</section></main>"
+            );
+            let err = TimelineDocument::from_html(&html)
+                .expect_err(&format!("Expected FC1008 for {bad_tag}"))
+                .to_string();
+            assert!(
+                err.contains("FC1008"),
+                "Expected FC1008 for {bad_tag}, got: {err}"
+            );
+        }
+
+        // Valid tags and tags sharing a prefix (`<divider>`, `<audio-track>`) must NOT fail FC1008.
+        let valid_html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="fc-format-version" content="2">
+  <meta name="fc-fps" content="30">
+  <script type="application/json" id="viva-ir">{"note":"<div/> inside script json"}</script>
+</head>
+<body>
+  <main id="film" data-composition-id="main" data-width="1920" data-height="1080" data-start="0" data-duration="4">
+    <section id="t1">
+      <divider></divider>
+      <divider/>
+      <audio-track></audio-track>
+      <audio-track/>
+      <div id="c1" data-composition-src="components/flova-caption/index.html" data-fc-backend="web" data-start="0" data-duration="2" data-variable-values='{"text":"literal <div/> in attr"}'></div>
+      <div></div>
+    </section>
+  </main>
+</body>
+</html>"#;
+        let parsed = TimelineDocument::from_html(valid_html)
+            .expect("Valid HTML with <divider>, <audio-track>, and <div></div> must parse");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].clips.len(), 2);
+    }
+
+    #[test]
+    fn test_validate_html_in_workspace_unsaved_and_deduplicated() {
+        let dir = unique_temp_dir("validate-html-ws");
+        let ws = ProjectWorkspace::init_or_open(&dir, "Raw HTML Workspace").unwrap();
+
+        let unsaved_html = r##"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="fc-format-version" content="2">
+  <meta name="fc-fps" content="30">
+  <meta name="fc-output-color" content="bogus-space">
+  <title>Unsaved Draft</title>
+</head>
+<body>
+  <main id="draft" data-composition-id="draft" data-width="1920" data-height="1080" data-start="0" data-duration="5" data-fc-unknown-ext="1">
+    <section id="v1" data-fc-track-name="V1">
+      <video id="clip-1" class="clip" src="@project/media/unsaved.mp4" data-media-start="0" data-start="0" data-duration="3" data-fc-effects='{"version":1,"nodes":[],"bogusKey":true}' data-fc-volume-envelope='{"version":2,"points":[{"t":0,"gain":1}]}' playsinline></video>
+    </section>
+  </main>
+</body>
+</html>"##;
+
+        let (doc, diags) =
+            TimelineDocument::validate_html_in_workspace(unsaved_html, &dir, None, |_| true)
+                .expect("validate_html_in_workspace should parse valid DOM");
+        assert_eq!(doc.id, "draft");
+
+        let codes: HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        for expected in ["FC1009", "FC1118", "FC1122", "FC1602"] {
+            assert!(
+                codes.contains(expected),
+                "Expected {expected} from validate_html_in_workspace, got: {diags:?}"
+            );
+        }
+
+        let unique_keys: HashSet<(&str, Option<&str>, &str)> = diags
+            .iter()
+            .map(|d| (d.code.as_str(), d.target_id.as_deref(), d.message.as_str()))
+            .collect();
+        assert_eq!(
+            unique_keys.len(),
+            diags.len(),
+            "validate_html_in_workspace must deduplicate diagnostics: {diags:?}"
+        );
+
+        // Even when identical raw HTML is also saved on disk, there must be zero duplicates.
+        fs::write(ws.active_timeline_path(), unsaved_html).unwrap();
+        let (_, saved_diags) =
+            TimelineDocument::validate_html_in_workspace(unsaved_html, &dir, None, |_| true)
+                .unwrap();
+        let saved_unique: HashSet<(&str, Option<&str>, &str)> = saved_diags
+            .iter()
+            .map(|d| (d.code.as_str(), d.target_id.as_deref(), d.message.as_str()))
+            .collect();
+        assert_eq!(saved_unique.len(), saved_diags.len());
+
+        // Fixing the unsaved HTML clears FC1009 even while stale disk HTML still has the bad meta.
+        let fixed_html = unsaved_html
+            .replace("bogus-space", "srgb-to-bt709")
+            .replace(" data-fc-unknown-ext=\"1\"", "")
+            .replace(",\"bogusKey\":true", "")
+            .replace("{\"version\":2,", "{\"version\":1,");
+        let (_, fixed_diags) =
+            TimelineDocument::validate_html_in_workspace(&fixed_html, &dir, None, |_| true)
+                .unwrap();
+        assert!(
+            fixed_diags
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error),
+            "Expected fixed unsaved HTML to have 0 errors even when disk is stale, got: {fixed_diags:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

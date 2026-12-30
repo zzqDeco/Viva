@@ -1126,14 +1126,23 @@ pub(crate) fn validate_workspace_protocol_rules(
     project_root: &Path,
     asset_durations: Option<&HashMap<String, f64>>,
     parsed_manifests: &HashMap<PathBuf, Option<ComponentManifest>>,
+    check_disk_raw_html: bool,
 ) -> Vec<TimelineDiagnostic> {
     let mut diags = Vec::new();
     let source_dir = project_root.join("source");
 
-    // 1. Validate source/flova.html active sequence files exist (FC2001) and run raw HTML rules
-    //    on the active timeline file when its parsed IR matches `doc`.
+    // 1. Validate source/flova.html active sequence files exist (FC2001) and collect candidate
+    //    timeline files across ALL manifest sequences (plus fallback `timeline.html`) to run raw
+    //    HTML rules on whichever on-disk sequence matches `doc`.
     let flova_path = source_dir.join("flova.html");
-    let mut active_tl_path = source_dir.join("timelines/landscape-main.html");
+    let mut candidate_tl_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_tl_paths: HashSet<PathBuf> = HashSet::new();
+    let mut push_candidate = |p: PathBuf| {
+        if seen_tl_paths.insert(p.clone()) {
+            candidate_tl_paths.push(p);
+        }
+    };
+
     if let Ok(flova_html) = fs::read_to_string(&flova_path)
         && let Ok(manifest) = overrides_and_manifests::parse_project_manifest_html(&flova_html)
     {
@@ -1151,27 +1160,33 @@ pub(crate) fn validate_workspace_protocol_rules(
                         ),
                         target_id: Some(seq.id.clone()),
                     });
+                } else {
+                    push_candidate(seq_file);
                 }
             }
         }
-        if let Some(def_seq) = manifest
-            .sequences
-            .iter()
-            .find(|s| s.is_default)
-            .or_else(|| manifest.sequences.first())
-        {
-            active_tl_path = source_dir.join(&def_seq.href);
+    }
+    push_candidate(source_dir.join("timelines/landscape-main.html"));
+    push_candidate(source_dir.join("timeline.html"));
+
+    if check_disk_raw_html {
+        for candidate_path in &candidate_tl_paths {
+            if let Ok(disk_html) = fs::read_to_string(candidate_path)
+                && let Ok(disk_doc) = TimelineDocument::from_html(&disk_html)
+                && disk_doc == *doc
+            {
+                diags.extend(validate_raw_timeline_html(&disk_html));
+                break;
+            }
         }
     }
 
-    if let Ok(disk_html) = fs::read_to_string(&active_tl_path)
-        && let Ok(disk_doc) = TimelineDocument::from_html(&disk_html)
-        && disk_doc == *doc
-    {
-        diags.extend(validate_raw_timeline_html(&disk_html));
-    }
+    // 2. Auto-load `.viva/media-map.json` (when present) for automatic FC2003 duration checks and
+    //    registered-asset FC2001 disk existence checks; caller-supplied `asset_durations` take
+    //    precedence over media-map durations.
+    let media_map_index = load_workspace_media_map_index(project_root);
 
-    // 2. Media duration overrun (FC2003) & missing media (FC2001)
+    // Media duration overrun (FC2003) & missing media (FC2001)
     for track in &doc.tracks {
         for clip in &track.clips {
             match &clip.kind {
@@ -1179,9 +1194,12 @@ pub(crate) fn validate_workspace_protocol_rules(
                     src, media_start, ..
                 }
                 | ClipKind::Audio { src, media_start } => {
-                    if let Some(durations) = asset_durations
-                        && let Some(asset_dur) = lookup_asset_duration(durations, src)
-                    {
+                    let mut emitted_missing_fc2001 = false;
+                    let resolved_dur = asset_durations
+                        .and_then(|durations| lookup_asset_duration(durations, src))
+                        .or_else(|| lookup_asset_duration(&media_map_index.durations, src));
+
+                    if let Some(asset_dur) = resolved_dur {
                         if !asset_dur.is_finite() || asset_dur < 0.0 {
                             diags.push(TimelineDiagnostic {
                                 code: "FC2001".to_string(),
@@ -1192,6 +1210,7 @@ pub(crate) fn validate_workspace_protocol_rules(
                                 ),
                                 target_id: Some(clip.id.clone()),
                             });
+                            emitted_missing_fc2001 = true;
                         } else {
                             let consumed = if let Some(ref curve) = clip.speed_curve {
                                 curve.consumed_source_duration(clip.duration)
@@ -1221,53 +1240,28 @@ pub(crate) fn validate_workspace_protocol_rules(
                         }
                     }
 
-                    // Check explicit source-relative media paths (not synthetic @project/media/ placeholders)
-                    if !src.is_empty()
-                        && !src.starts_with("@project/")
-                        && !src.starts_with("@external/")
-                        && !src.starts_with("http://")
-                        && !src.starts_with("https://")
-                        && !src.starts_with("asset:")
-                        && overrides_and_manifests::is_safe_relative_path(src)
-                    {
-                        let p_src = source_dir.join(src);
-                        let p_root = project_root.join(src);
-                        if !p_src.is_file() && !p_root.is_file() {
-                            diags.push(TimelineDiagnostic {
-                                code: "FC2001".to_string(),
-                                severity: DiagnosticSeverity::Error,
-                                message: format!(
-                                    "FC2001: clip '{}' references missing media file '{}'",
-                                    clip.id, src
-                                ),
-                                target_id: Some(clip.id.clone()),
-                            });
-                        }
+                    if !emitted_missing_fc2001 {
+                        check_clip_media_exists_fc2001(
+                            &clip.id,
+                            src,
+                            false,
+                            project_root,
+                            &source_dir,
+                            &media_map_index,
+                            &mut diags,
+                        );
                     }
                 }
                 ClipKind::Image { src } => {
-                    if !src.is_empty()
-                        && !src.starts_with("@project/")
-                        && !src.starts_with("@external/")
-                        && !src.starts_with("http://")
-                        && !src.starts_with("https://")
-                        && !src.starts_with("asset:")
-                        && overrides_and_manifests::is_safe_relative_path(src)
-                    {
-                        let p_src = source_dir.join(src);
-                        let p_root = project_root.join(src);
-                        if !p_src.is_file() && !p_root.is_file() {
-                            diags.push(TimelineDiagnostic {
-                                code: "FC2001".to_string(),
-                                severity: DiagnosticSeverity::Error,
-                                message: format!(
-                                    "FC2001: image clip '{}' references missing file '{}'",
-                                    clip.id, src
-                                ),
-                                target_id: Some(clip.id.clone()),
-                            });
-                        }
-                    }
+                    check_clip_media_exists_fc2001(
+                        &clip.id,
+                        src,
+                        true,
+                        project_root,
+                        &source_dir,
+                        &media_map_index,
+                        &mut diags,
+                    );
                 }
                 ClipKind::Component {
                     composition_src,
@@ -3115,12 +3109,238 @@ fn normalize_comp_key(comp_src: &str) -> String {
     norm.strip_prefix("source/").unwrap_or(&norm).to_string()
 }
 
+#[derive(Default)]
+struct WorkspaceMediaMapIndex {
+    durations: HashMap<String, f64>,
+    registered_paths: HashMap<String, Option<PathBuf>>,
+}
+
+fn resolve_external_disk_path(src: &str) -> Option<PathBuf> {
+    let ext = src.strip_prefix("@external/")?;
+    let clean = ext.trim_start_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(format!("/{clean}")))
+}
+
+fn resolve_registered_media_disk_path(project_root: &Path, media_path: &str) -> Option<PathBuf> {
+    if let Some(rel) = media_path.strip_prefix("@project/") {
+        let norm_rel = overrides_and_manifests::normalize_rel_path(rel.trim_start_matches('/'));
+        if overrides_and_manifests::is_safe_relative_path(&norm_rel) {
+            return Some(project_root.join(&norm_rel));
+        }
+        return None;
+    }
+    if media_path.starts_with("@external/") {
+        return resolve_external_disk_path(media_path);
+    }
+    None
+}
+
+fn load_workspace_media_map_index(project_root: &Path) -> WorkspaceMediaMapIndex {
+    let mut index = WorkspaceMediaMapIndex::default();
+    let map_path = project_root.join(".viva/media-map.json");
+    let Ok(raw) = fs::read_to_string(&map_path) else {
+        return index;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return index;
+    };
+    let Some(assets) = root.get("assets") else {
+        return index;
+    };
+
+    let mut ingest_entry = |map_key: Option<&str>, entry: &Value| {
+        let Some(obj) = entry.as_object() else {
+            return;
+        };
+        let entry_asset_id = obj
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let map_key_clean = map_key.map(str::trim).filter(|s| !s.is_empty());
+        let media_path = obj
+            .get("media_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let duration_sec = obj
+            .get("duration_sec")
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite() && *d > 0.0);
+
+        if let Some(dur) = duration_sec {
+            if let Some(mp) = media_path {
+                index.durations.insert(mp.to_string(), dur);
+                if let Some(rel) = mp.strip_prefix("@project/") {
+                    let norm_rel =
+                        overrides_and_manifests::normalize_rel_path(rel.trim_start_matches('/'));
+                    if !norm_rel.is_empty() {
+                        index.durations.insert(norm_rel, dur);
+                    }
+                }
+            }
+            if let Some(id) = entry_asset_id {
+                index.durations.insert(format!("asset:{id}"), dur);
+            }
+            if let Some(key) = map_key_clean
+                && Some(key) != entry_asset_id
+            {
+                index.durations.insert(format!("asset:{key}"), dur);
+            }
+        }
+
+        if let Some(mp) = media_path
+            && (mp.starts_with("@project/") || mp.starts_with("@external/"))
+        {
+            let resolved = resolve_registered_media_disk_path(project_root, mp);
+            index
+                .registered_paths
+                .insert(mp.to_string(), resolved.clone());
+            if let Some(rel) = mp.strip_prefix("@project/") {
+                let norm_rel =
+                    overrides_and_manifests::normalize_rel_path(rel.trim_start_matches('/'));
+                if !norm_rel.is_empty() {
+                    index.registered_paths.insert(norm_rel, resolved.clone());
+                }
+            }
+            if let Some(id) = entry_asset_id {
+                index
+                    .registered_paths
+                    .insert(format!("asset:{id}"), resolved.clone());
+            }
+            if let Some(key) = map_key_clean
+                && Some(key) != entry_asset_id
+            {
+                index
+                    .registered_paths
+                    .insert(format!("asset:{key}"), resolved);
+            }
+        }
+    };
+
+    match assets {
+        Value::Object(map) => {
+            for (k, v) in map {
+                ingest_entry(Some(k.as_str()), v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                ingest_entry(None, v);
+            }
+        }
+        _ => {}
+    }
+
+    index
+}
+
+fn lookup_registered_disk_path<'a>(
+    registered_paths: &'a HashMap<String, Option<PathBuf>>,
+    src: &str,
+) -> Option<&'a Option<PathBuf>> {
+    if let Some(entry) = registered_paths.get(src) {
+        return Some(entry);
+    }
+    if let Some(rel) = src.strip_prefix("@project/") {
+        let norm_rel = overrides_and_manifests::normalize_rel_path(rel.trim_start_matches('/'));
+        if let Some(entry) = registered_paths.get(&norm_rel) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+fn check_clip_media_exists_fc2001(
+    clip_id: &str,
+    src: &str,
+    is_image: bool,
+    project_root: &Path,
+    source_dir: &Path,
+    media_map: &WorkspaceMediaMapIndex,
+    diags: &mut Vec<TimelineDiagnostic>,
+) {
+    let trimmed = src.trim();
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return;
+    }
+
+    let label = if is_image { "image clip" } else { "clip" };
+
+    // 1. Registered media paths from `.viva/media-map.json` (`@project/<rel>`, `@external/<path>`,
+    //    or `asset:<asset_id>`) must exist on disk.
+    if (trimmed.starts_with("@project/")
+        || trimmed.starts_with("@external/")
+        || trimmed.starts_with("asset:"))
+        && let Some(resolved_opt) =
+            lookup_registered_disk_path(&media_map.registered_paths, trimmed)
+    {
+        if !resolved_opt.as_ref().is_some_and(|p| p.is_file()) {
+            diags.push(TimelineDiagnostic {
+                code: "FC2001".to_string(),
+                severity: DiagnosticSeverity::Error,
+                message: format!(
+                    "FC2001: {label} '{clip_id}' references registered media '{src}' whose backing file does not exist on disk"
+                ),
+                target_id: Some(clip_id.to_string()),
+            });
+        }
+        return;
+    }
+
+    // 2. Any `@external/<path>` reference must point to an existing backing file on disk.
+    if trimmed.starts_with("@external/") {
+        if !resolve_external_disk_path(trimmed).is_some_and(|p| p.is_file()) {
+            diags.push(TimelineDiagnostic {
+                code: "FC2001".to_string(),
+                severity: DiagnosticSeverity::Error,
+                message: format!(
+                    "FC2001: {label} '{clip_id}' references missing external media file '{src}'"
+                ),
+                target_id: Some(clip_id.to_string()),
+            });
+        }
+        return;
+    }
+
+    // 3. Unregistered synthetic `@project/...` placeholders and `asset:...` URIs are allowed so
+    //    fresh `TimelineDocument::default_demo` workspaces remain error-free.
+    if trimmed.starts_with("@project/") || trimmed.starts_with("asset:") {
+        return;
+    }
+
+    // 4. Explicit source-relative / workspace-relative media paths.
+    if overrides_and_manifests::is_safe_relative_path(trimmed) {
+        let p_src = source_dir.join(trimmed);
+        let p_root = project_root.join(trimmed);
+        if !p_src.is_file() && !p_root.is_file() {
+            let noun = if is_image { "file" } else { "media file" };
+            diags.push(TimelineDiagnostic {
+                code: "FC2001".to_string(),
+                severity: DiagnosticSeverity::Error,
+                message: format!("FC2001: {label} '{clip_id}' references missing {noun} '{src}'"),
+                target_id: Some(clip_id.to_string()),
+            });
+        }
+    }
+}
+
 fn lookup_asset_duration(asset_durations: &HashMap<String, f64>, src: &str) -> Option<f64> {
     if let Some(&d) = asset_durations.get(src) {
         return Some(d);
     }
     let norm_src = overrides_and_manifests::normalize_rel_path(src);
     if let Some(&d) = asset_durations.get(&norm_src) {
+        return Some(d);
+    }
+    if !src.starts_with("@project/")
+        && !src.starts_with("@external/")
+        && !src.starts_with("asset:")
+        && let Some(&d) = asset_durations.get(&format!("@project/{norm_src}"))
+    {
         return Some(d);
     }
     if let Some(stripped) = norm_src.strip_prefix("@project/")
@@ -3709,6 +3929,234 @@ mod tests {
                 "Expected {expected} in workspace diagnostics, got: {diags:?}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workspace_auto_loads_media_map_fc2003_and_fc2001_while_default_demo_clean() {
+        let dir = unique_diag_dir("ws-media-map");
+        let ws = ProjectWorkspace::init_or_open(&dir, "MediaMap Auto-Load").unwrap();
+
+        // 1. Fresh default_demo workspace without `.viva/media-map.json` must remain 0 errors.
+        let demo_doc = ws.load_active_timeline().unwrap();
+        let demo_diags = demo_doc.validate_in_workspace(&dir, |_| true);
+        assert!(
+            demo_diags
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error),
+            "Fresh default_demo workspace must have 0 errors, got: {demo_diags:?}"
+        );
+
+        // 2. Write `.viva/media-map.json` with:
+        //    - `real-01`: file exists on disk, duration_sec = 3.0 (clip consumes 4.0s -> FC2003 only)
+        //    - `missing-01`: registered @project path whose backing file is missing -> FC2001 only
+        fs::create_dir_all(dir.join("media")).unwrap();
+        fs::write(dir.join("media/real-shot.mp4"), b"dummy-mp4-bytes").unwrap();
+        fs::create_dir_all(dir.join(".viva")).unwrap();
+        fs::write(
+            dir.join(".viva/media-map.json"),
+            r#"{
+                "assets": {
+                    "real-01": {
+                        "asset_id": "real-01",
+                        "display_name": "real-shot.mp4",
+                        "media_path": "@project/media/real-shot.mp4",
+                        "duration_sec": 3.0
+                    },
+                    "missing-01": {
+                        "asset_id": "missing-01",
+                        "display_name": "deleted-shot.mp4",
+                        "media_path": "@project/media/deleted-shot.mp4",
+                        "duration_sec": 10.0
+                    }
+                },
+                "observations": []
+            }"#,
+        )
+        .unwrap();
+
+        let doc = TimelineDocument {
+            id: "mm-test".into(),
+            composition_id: "main".into(),
+            title: "MediaMap Test".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 12.0,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "v1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![
+                    // Exists on disk, but media_start=1.0 + duration=3.0 = 4.0s > 3.0s -> FC2003 only
+                    base_clip(
+                        "real-overrun",
+                        0.0,
+                        3.0,
+                        ClipKind::Video {
+                            src: "@project/media/real-shot.mp4".into(),
+                            media_start: 1.0,
+                            muted: false,
+                        },
+                    ),
+                    // Registered in media-map.json, within duration, but file missing -> FC2001 only
+                    base_clip(
+                        "registered-missing",
+                        3.0,
+                        2.0,
+                        ClipKind::Video {
+                            src: "@project/media/deleted-shot.mp4".into(),
+                            media_start: 0.0,
+                            muted: false,
+                        },
+                    ),
+                    // Unregistered @external/ missing file -> FC2001
+                    base_clip(
+                        "external-missing",
+                        5.0,
+                        2.0,
+                        ClipKind::Audio {
+                            src: "@external/nonexistent/viva_test_missing_clip_64.wav".into(),
+                            media_start: 0.0,
+                        },
+                    ),
+                    // Unregistered synthetic @project/media/... placeholder -> 0 errors
+                    base_clip(
+                        "synthetic-placeholder",
+                        7.0,
+                        2.0,
+                        ClipKind::Video {
+                            src: "@project/media/unregistered-demo.mp4".into(),
+                            media_start: 0.0,
+                            muted: false,
+                        },
+                    ),
+                ],
+            }],
+        };
+
+        // Call `validate_in_workspace` WITHOUT explicit `asset_durations`.
+        let diags = doc.validate_in_workspace(&dir, |_| true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "FC2003" && d.target_id.as_deref() == Some("real-overrun")),
+            "Expected auto-loaded FC2003 on real-overrun, got: {diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == "FC2001" && d.target_id.as_deref() == Some("real-overrun")),
+            "Existing backing file must not trigger FC2001, got: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "FC2001" && d.target_id.as_deref() == Some("registered-missing")),
+            "Missing registered media-map file must trigger FC2001, got: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "FC2001" && d.target_id.as_deref() == Some("external-missing")),
+            "Missing @external/ file must trigger FC2001, got: {diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.target_id.as_deref() == Some("synthetic-placeholder")),
+            "Unregistered synthetic @project/media placeholder must not error, got: {diags:?}"
+        );
+
+        // Caller-supplied asset_durations take precedence over `.viva/media-map.json`.
+        let override_durations = HashMap::from([("media/real-shot.mp4".to_string(), 10.0)]);
+        let override_diags =
+            doc.validate_in_workspace_with_media_durations(&dir, &override_durations, |_| true);
+        assert!(
+            !override_diags
+                .iter()
+                .any(|d| d.code == "FC2003" && d.target_id.as_deref() == Some("real-overrun")),
+            "Caller-supplied asset_durations must override media-map.json duration, got: {override_diags:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workspace_multi_sequence_non_default_raw_html_diagnostics() {
+        let dir = unique_diag_dir("ws-multi-seq");
+        let _ws = ProjectWorkspace::init_or_open(&dir, "Multi Sequence").unwrap();
+
+        // Register a non-default second sequence in source/flova.html while keeping seq_main default.
+        fs::write(
+            dir.join("source/flova.html"),
+            r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="fc-format-version" content="2">
+  <title>Multi Sequence</title>
+</head>
+<body>
+  <main data-fc-project="proj_multi">
+    <a data-fc-timeline id="seq_main" href="timelines/landscape-main.html" data-fc-default>Main 16:9</a>
+    <a data-fc-timeline id="seq_vertical" href="timelines/vertical-alt.html">Vertical 9:16</a>
+  </main>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        let non_default_html = r##"<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="fc-format-version" content="2">
+  <meta name="fc-fps" content="30">
+  <meta name="fc-output-color" content="invalid-color-space">
+  <title>Vertical Cut</title>
+</head>
+<body>
+  <main id="vertical-film" data-composition-id="vertical-alt" data-width="1080" data-height="1920" data-start="0" data-duration="5" data-fc-mystery="true" data-fc-markers='{"version":1,"items":[],"extraKey":1}'>
+    <section id="v1" data-fc-track-name="V1">
+      <video id="vert-1" class="clip" src="@project/media/vert-shot.mp4" data-media-start="0" data-start="0" data-duration="3" playsinline></video>
+    </section>
+  </main>
+</body>
+</html>"##;
+        fs::write(
+            dir.join("source/timelines/vertical-alt.html"),
+            non_default_html,
+        )
+        .unwrap();
+
+        let alt_doc = TimelineDocument::from_html(non_default_html).unwrap();
+        let diags = alt_doc.validate_in_workspace(&dir, |_| true);
+        let codes: HashSet<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        for expected in ["FC1009", "FC1118", "FC1122"] {
+            assert!(
+                codes.contains(expected),
+                "Expected non-default sequence raw HTML diagnostic {expected}, got: {diags:?}"
+            );
+        }
+
+        let unique_keys: HashSet<(&str, Option<&str>, &str)> = diags
+            .iter()
+            .map(|d| (d.code.as_str(), d.target_id.as_deref(), d.message.as_str()))
+            .collect();
+        assert_eq!(
+            unique_keys.len(),
+            diags.len(),
+            "Non-default sequence diagnostics must not contain duplicates: {diags:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
