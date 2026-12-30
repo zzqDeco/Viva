@@ -18,7 +18,8 @@ use viva_coreai::{
 use viva_effects::{EffectManifest, EffectParamKind, global_catalog};
 use viva_render::resolve_media_path;
 use viva_timeline::{
-    Clip, ClipKind, SpeechEditReport, TimelineDocument, TranscriptWord, apply_speech_word_deletions,
+    Clip, ClipKind, SpeechEditReport, TimelineDocument, TranscriptWord,
+    apply_speech_word_deletions, slice_clip_curves_for_subspan,
 };
 
 use crate::chat_composer::{
@@ -176,13 +177,16 @@ pub fn group_coreai_panel_operators<'a>(
 ) -> Vec<CoreAiCapabilityGroup<'a>> {
     let mut order: Vec<CoreAiCapability> = Vec::new();
     let mut buckets: Vec<Vec<(&'a CoreAiModelSpec, usize)>> = Vec::new();
+    let mut primary_ids: HashSet<&'a str> = HashSet::new();
+    let mut seen_ids: HashSet<&'a str> = HashSet::new();
 
     for spec in catalog
         .primary_operators()
         .iter()
         .filter(|spec| !spec.is_legacy_alias)
     {
-        if !group_filter.matches(spec.capability) {
+        primary_ids.insert(spec.id.as_str());
+        if !group_filter.matches(spec.capability) || !seen_ids.insert(spec.id.as_str()) {
             continue;
         }
         let grp_idx = if let Some(pos) = order.iter().position(|c| *c == spec.capability) {
@@ -206,7 +210,10 @@ pub fn group_coreai_panel_operators<'a>(
 
     if show_legacy_aliases {
         for spec in catalog.all() {
-            if !group_filter.matches(spec.capability) {
+            if primary_ids.contains(spec.id.as_str())
+                || !group_filter.matches(spec.capability)
+                || !seen_ids.insert(spec.id.as_str())
+            {
                 continue;
             }
             let grp_idx = if let Some(pos) = order.iter().position(|c| *c == spec.capability) {
@@ -392,23 +399,10 @@ fn allocate_unique_clip_id(used_ids: &mut HashSet<String>, base_id: &str, suffix
     }
 }
 
-fn advance_clip_source_offset(clip: &mut Clip, timeline_delta: f64) {
-    let delta = timeline_delta.max(0.0);
-    match &mut clip.kind {
-        ClipKind::Video { media_start, .. } | ClipKind::Audio { media_start, .. } => {
-            let rate = clip.playback_rate.unwrap_or(1.0);
-            *media_start += delta * rate;
-        }
-        ClipKind::Component { playback_start, .. } => {
-            *playback_start += delta;
-        }
-        ClipKind::Image { .. } => {}
-    }
-}
-
 /// Excises the time interval `[cut_start, cut_end]` from the main video track (`main_magnet_track_id`
-/// or `"video-1"`) by splitting/trimming/removing overlapping clips, cleaning orphaned transitions,
-/// and running Main-Track Magnet ripple compaction.
+/// or `"video-1"`) by splitting/trimming/removing overlapping clips while preserving non-linear
+/// `SpeedCurve` and `VolumeEnvelope` via [`slice_clip_curves_for_subspan`], cleaning orphaned
+/// transitions, and running Main-Track Magnet ripple compaction.
 pub fn excise_time_span_on_main_track(
     doc: &mut TimelineDocument,
     cut_start: f64,
@@ -464,19 +458,26 @@ pub fn excise_time_span_on_main_track(
 
         // Case 3: Clip strictly straddles [cut_start, cut_end] -> split into left + right
         if c_start < cut_start && c_end > cut_end {
+            let orig = clip;
             let left_dur = cut_start - c_start;
             let right_dur = c_end - cut_end;
 
-            let mut right = clip.clone();
             if left_dur >= MIN_RETAINED_SLICE_SEC {
-                clip.duration = left_dur;
-                updated_clips.push(clip);
+                let mut left = orig.clone();
+                left.duration = left_dur;
+                slice_clip_curves_for_subspan(&orig, &mut left, 0.0, left_dur);
+                left.fade_in = left.fade_in.map(|f| f.min(left_dur));
+                left.fade_out = None;
+                updated_clips.push(left);
             }
             if right_dur >= MIN_RETAINED_SLICE_SEC {
-                right.id = allocate_unique_clip_id(&mut used_ids, &right.id, "cut");
+                let mut right = orig.clone();
+                right.id = allocate_unique_clip_id(&mut used_ids, &orig.id, "cut");
                 right.start = cut_end;
                 right.duration = right_dur;
-                advance_clip_source_offset(&mut right, cut_end - c_start);
+                slice_clip_curves_for_subspan(&orig, &mut right, cut_end - c_start, right_dur);
+                right.fade_in = None;
+                right.fade_out = right.fade_out.map(|f| f.min(right_dur));
                 updated_clips.push(right);
             }
             outcome.split_clips += 1;
@@ -487,7 +488,19 @@ pub fn excise_time_span_on_main_track(
         if c_start < cut_start && c_end > cut_start {
             let new_dur = cut_start - c_start;
             if new_dur >= MIN_RETAINED_SLICE_SEC {
+                let orig = clip.clone();
+                let trim_tail = (c_end - cut_start).max(0.0);
                 clip.duration = new_dur;
+                slice_clip_curves_for_subspan(&orig, &mut clip, 0.0, new_dur);
+                clip.fade_in = clip.fade_in.map(|f| f.min(new_dur));
+                clip.fade_out = clip.fade_out.and_then(|f| {
+                    let rem = f - trim_tail;
+                    if rem > 1e-4 {
+                        Some(rem.min(new_dur))
+                    } else {
+                        None
+                    }
+                });
                 updated_clips.push(clip);
                 outcome.trimmed_clips += 1;
             } else {
@@ -499,10 +512,20 @@ pub fn excise_time_span_on_main_track(
         // Case 5: Overlap trims the left head of `clip`
         let new_dur = c_end - cut_end;
         if new_dur >= MIN_RETAINED_SLICE_SEC {
+            let orig = clip.clone();
             let trim_delta = cut_end - c_start;
             clip.start = cut_end;
             clip.duration = new_dur;
-            advance_clip_source_offset(&mut clip, trim_delta);
+            slice_clip_curves_for_subspan(&orig, &mut clip, trim_delta, new_dur);
+            clip.fade_in = clip.fade_in.and_then(|f| {
+                let rem = f - trim_delta;
+                if rem > 1e-4 {
+                    Some(rem.min(new_dur))
+                } else {
+                    None
+                }
+            });
+            clip.fade_out = clip.fade_out.map(|f| f.min(new_dur));
             updated_clips.push(clip);
             outcome.trimmed_clips += 1;
         } else {
@@ -2405,6 +2428,22 @@ impl VivaWorkbench {
                     self.show_legacy_coreai_aliases,
                 );
                 let visible_count: usize = grouped.iter().map(|g| g.models.len()).sum();
+                let primary_ids: HashSet<&str> = models_cat
+                    .primary_operators()
+                    .iter()
+                    .filter(|s| !s.is_legacy_alias)
+                    .map(|s| s.id.as_str())
+                    .collect();
+                let extra_legacy_count = models_cat
+                    .all()
+                    .iter()
+                    .filter(|s| !primary_ids.contains(s.id.as_str()))
+                    .count();
+                let toggle_label = if self.show_legacy_coreai_aliases {
+                    "仅显示 10 大原生算子".to_string()
+                } else {
+                    format!("显示历史兼容别名 ({extra_legacy_count})")
+                };
 
                 let mut rows = div().flex().flex_col().gap_2().p_3().child(
                     div()
@@ -2412,23 +2451,27 @@ impl VivaWorkbench {
                         .items_center()
                         .justify_between()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x7DD3FC)).child(
-                            if self.show_legacy_coreai_aliases {
-                                format!(
-                                    "Apple CoreAI / ANE · {} 项 (含历史兼容别名)",
-                                    visible_count
-                                )
-                            } else {
-                                format!("Apple CoreAI / ANE · {} 大原生算子", visible_count)
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0x7DD3FC))
+                                .child(if self.show_legacy_coreai_aliases {
+                                    format!(
+                                        "Apple CoreAI / ANE · {} 项 (含历史兼容别名)",
+                                        visible_count
+                                    )
+                                } else {
+                                    format!("Apple CoreAI / ANE · {} 大原生算子", visible_count)
+                                }),
+                        )
                         .child(mini_btn(
                             "btn-coreai-aliases".to_string(),
-                            if self.show_legacy_coreai_aliases {
-                                "仅显示 10 大原生算子"
-                            } else {
-                                "显示历史兼容别名 (36)"
-                            },
+                            toggle_label,
                             0x1E293B,
                             cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                 this.show_legacy_coreai_aliases = !this.show_legacy_coreai_aliases;
@@ -2443,18 +2486,34 @@ impl VivaWorkbench {
                     ));
                     for (m, alias_count) in group.models {
                         let mid = m.id.clone();
+                        let is_running = self.active_coreai_model.as_deref() == Some(m.id.as_str());
                         let mut title_row =
                             div().flex().items_center().justify_between().gap_1().child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(rgb(0xF1F5F9))
                                     .child(SharedString::from(m.display_name.clone())),
                             );
-                        if m.is_legacy_alias {
+                        if is_running {
                             title_row = title_row.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x0284C7))
+                                    .text_xs()
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child("⏳ 运行中"),
+                            );
+                        } else if m.is_legacy_alias {
+                            title_row = title_row.child(
+                                div()
+                                    .flex_shrink_0()
                                     .px_1()
                                     .rounded_sm()
                                     .bg(rgb(0x334155))
@@ -2465,6 +2524,7 @@ impl VivaWorkbench {
                         } else if alias_count > 0 {
                             title_row = title_row.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1()
                                     .rounded_sm()
                                     .bg(rgb(0x1E293B))
@@ -2479,10 +2539,10 @@ impl VivaWorkbench {
                                 .p_2()
                                 .rounded_md()
                                 .cursor_pointer()
-                                .bg(rgb(0x121723))
+                                .bg(rgb(if is_running { 0x0F2942 } else { 0x121723 }))
                                 .hover(|s| s.bg(rgb(0x1B2436)))
                                 .border_1()
-                                .border_color(rgb(0x1E293B))
+                                .border_color(rgb(if is_running { 0x38BDF8 } else { 0x1E293B }))
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
@@ -2490,6 +2550,7 @@ impl VivaWorkbench {
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                         this.run_coreai_demo(mid.clone(), cx);
+                                        cx.stop_propagation();
                                     }),
                                 )
                                 .child(title_row)
@@ -2583,6 +2644,168 @@ impl VivaWorkbench {
 
         let mut content = div().p_3().flex().flex_col().gap_2();
 
+        // Dismissible QA Review Result Card (`self.last_qa`)
+        if let Some(ref qa) = self.last_qa {
+            let mut qa_card = div()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(if qa.passed { 0x0B1E1B } else { 0x241217 }))
+                .border_1()
+                .border_color(rgb(if qa.passed { 0x059669 } else { 0xDC2626 }))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(if qa.passed { 0x065F46 } else { 0x991B1B }))
+                                        .text_xs()
+                                        .text_color(rgb(if qa.passed {
+                                            0xECFDF5
+                                        } else {
+                                            0xFEE2E2
+                                        }))
+                                        .child(if qa.passed {
+                                            "✓ 质检通过"
+                                        } else {
+                                            "✗ 存在错误"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(0xE2E8F0))
+                                        .child("成片质检报告"),
+                                ),
+                        )
+                        .child(mini_btn(
+                            "btn-qa-dismiss".to_string(),
+                            "✕ 收起",
+                            0x334155,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.last_qa = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(div().text_xs().text_color(rgb(0xCBD5E1)).child(format!(
+                    "抽样 {} 帧 · 平均亮度 {:.1}/255 · 告警 {} 项",
+                    qa.frames_sampled,
+                    qa.mean_luma,
+                    qa.issues.len()
+                )));
+
+            if let Some(ref audio) = qa.audio {
+                qa_card = qa_card.child(div().text_xs().text_color(rgb(0x7DD3FC)).child(format!(
+                    "🔊 {:.1} LUFS · True Peak {:.1} dBFS · 削波 {} 样本",
+                    audio.integrated_lufs, audio.true_peak_dbfs, audio.clipping_sample_count
+                )));
+            }
+
+            if qa.issues.is_empty() {
+                qa_card = qa_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x6EE7B7))
+                        .child("未检测到黑帧、冻结、频闪或音频异常"),
+                );
+            } else {
+                for (iidx, issue) in qa.issues.iter().enumerate() {
+                    let jump_t = issue.start_sec;
+                    let check_tag = issue.check.clone();
+                    let sev_bg = match issue.severity.as_str() {
+                        "error" => 0x991B1B,
+                        "warning" => 0x92400E,
+                        _ => 0x1E293B,
+                    };
+                    qa_card = qa_card.child(
+                        div()
+                            .id(SharedString::from(format!("qa-issue-{iidx}")))
+                            .p_1p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(0x111622))
+                            .hover(|s| s.bg(rgb(0x1B2436)))
+                            .border_1()
+                            .border_color(rgb(0x1E293B))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    this.stop_playback();
+                                    this.playhead_sec = jump_t.clamp(0.0, this.doc.duration);
+                                    this.status_banner =
+                                        format!("跳转至质检告警 [{check_tag}] ({jump_t:.2}s)");
+                                    this.refresh_preview();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(rgb(sev_bg))
+                                            .text_xs()
+                                            .text_color(rgb(0xF8FAFC))
+                                            .child(SharedString::from(format!(
+                                                "{} · {}",
+                                                issue.severity, issue.check
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(rgb(0x38BDF8))
+                                            .child(SharedString::from(format!(
+                                                "{:.2}s ↗",
+                                                issue.start_sec
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xCBD5E1))
+                                    .child(SharedString::from(issue.detail.clone())),
+                            ),
+                    );
+                }
+            }
+
+            content = content.child(qa_card);
+        }
+
         if let Some(clip) = selected_clip {
             let clip_id = clip.id.clone();
             content = content
@@ -2660,10 +2883,21 @@ impl VivaWorkbench {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .text_xs()
-                                .child(div().text_color(rgb(0x94A3B8)).child("🔊 片段音量"))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_color(rgb(0x94A3B8))
+                                        .child("🔊 片段音量"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap_1()
@@ -2738,13 +2972,17 @@ impl VivaWorkbench {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(rgb(if fx.enabled { 0xF1F5F9 } else { 0x64748B }))
                                     .child(SharedString::from(fx_title)),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -2801,7 +3039,8 @@ impl VivaWorkbench {
 
         div()
             .id("inspector-scroll")
-            .h(px(350.0))
+            .flex_1()
+            .min_h(px(200.0))
             .overflow_scroll()
             .border_b_1()
             .border_color(rgb(0x1E293B))
@@ -2846,14 +3085,21 @@ impl VivaWorkbench {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_color(rgb(0x94A3B8))
                                     .child(SharedString::from(param_label.to_string())),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -2931,14 +3177,21 @@ impl VivaWorkbench {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_color(rgb(0x94A3B8))
                                     .child(SharedString::from(param_label.to_string())),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -2999,9 +3252,15 @@ impl VivaWorkbench {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
                             .text_color(rgb(0x94A3B8))
                             .child(SharedString::from(param_label.to_string())),
                     )
@@ -3029,14 +3288,21 @@ impl VivaWorkbench {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .text_xs()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
                                 .text_color(rgb(0x94A3B8))
                                 .child(SharedString::from(param_label.to_string())),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -3050,6 +3316,10 @@ impl VivaWorkbench {
                                 ))
                                 .child(
                                     div()
+                                        .max_w(px(120.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
                                         .text_color(rgb(0x38BDF8))
                                         .child(SharedString::from(val.clone())),
                                 )
@@ -3093,6 +3363,7 @@ impl VivaWorkbench {
                                             opt_val.clone(),
                                             cx,
                                         );
+                                        cx.stop_propagation();
                                     }),
                                 )
                                 .child(SharedString::from(opt.clone())),
@@ -3136,6 +3407,7 @@ impl VivaWorkbench {
                                         c_val.clone(),
                                         cx,
                                     );
+                                    cx.stop_propagation();
                                 }),
                             ),
                     );
@@ -3150,14 +3422,21 @@ impl VivaWorkbench {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_color(rgb(0x94A3B8))
                                     .child(SharedString::from(param_label.to_string())),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -3192,19 +3471,30 @@ impl VivaWorkbench {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
                             .text_color(rgb(0x94A3B8))
                             .child(SharedString::from(param_label.to_string())),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
                             .child(
                                 div()
+                                    .max_w(px(140.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_color(rgb(0xCBD5E1))
                                     .child(SharedString::from(val)),
                             )
@@ -3239,7 +3529,7 @@ impl VivaWorkbench {
         is_int: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        const SLIDER_W: f32 = 280.0;
+        const SLIDER_W: f32 = 312.0;
         let clamped_ratio = ratio.clamp(0.0, 1.0);
         let fill_w = (clamped_ratio * SLIDER_W).clamp(2.0, SLIDER_W);
         let thumb_left = (clamped_ratio * SLIDER_W - 5.0).clamp(0.0, SLIDER_W - 10.0);
@@ -3338,12 +3628,19 @@ impl VivaWorkbench {
     }
 }
 
-fn mini_btn<F>(id: String, label: &'static str, bg_hex: u32, handler: F) -> impl IntoElement
+fn mini_btn<F>(
+    id: String,
+    label: impl Into<SharedString>,
+    bg_hex: u32,
+    handler: F,
+) -> impl IntoElement
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
     div()
         .id(SharedString::from(id))
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_1p5()
         .py_0p5()
         .rounded_sm()
@@ -3352,6 +3649,9 @@ where
         .hover(|s| s.opacity(0.85))
         .text_xs()
         .text_color(rgb(0xF8FAFC))
-        .on_mouse_down(MouseButton::Left, handler)
-        .child(label)
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            handler(event, window, cx);
+            cx.stop_propagation();
+        })
+        .child(label.into())
 }

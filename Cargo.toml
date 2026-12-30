@@ -43,7 +43,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "fs"] }
 clap = { version = "4.5", features = ["derive"] }
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+gpui_platform_apple = { version = "0.3.0", features = ["font-kit"] }
 
 viva-apple-sys = { path = "crates/viva-apple-sys" }
 viva-timeline = { path = "crates/viva-timeline" }

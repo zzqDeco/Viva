@@ -19,6 +19,7 @@ parking_lot.workspace = true
 tokio.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+gpui_platform_apple.workspace = true
 viva-apple-sys.workspace = true
 viva-timeline.workspace = true
 viva-effects.workspace = true
