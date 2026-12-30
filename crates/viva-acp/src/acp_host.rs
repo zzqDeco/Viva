@@ -135,7 +135,7 @@ impl AcpStudioClient {
                 "clientCapabilities": {
                     "fs": { "readTextFile": true, "writeTextFile": true }
                 },
-                "clientInfo": { "name": "Viva", "version": "0.1.0" }
+                "clientInfo": { "name": "Viva", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         stdin
@@ -201,7 +201,7 @@ impl AcpStudioClient {
                     "clientCapabilities": {
                         "fs": { "readTextFile": true, "writeTextFile": true }
                     },
-                    "clientInfo": { "name": "Viva", "version": "0.1.0" }
+                    "clientInfo": { "name": "Viva", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
         )
