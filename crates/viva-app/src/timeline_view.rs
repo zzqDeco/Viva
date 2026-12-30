@@ -11,10 +11,13 @@ use gpui::{
     Window, div, prelude::*, px, rgb, rgba,
 };
 use std::collections::HashSet;
-use viva_timeline::{Clip, ClipKind};
+use viva_timeline::{Clip, ClipKind, MarkerItem, TimelineDocument};
 
 use crate::inspector_view::slider_x_to_param_value;
-use crate::workbench::{VivaWorkbench, action_btn, procedural_waveform_peaks};
+use crate::workbench::{
+    VivaWorkbench, WAVEFORM_DISPLAY_BARS, action_btn, procedural_waveform_peaks,
+    slice_waveform_bars_for_clip,
+};
 
 pub const MIN_CLIP_DURATION_SEC: f64 = 0.2;
 pub const MIN_CLIP_WIDTH_PX: f32 = 12.0;
@@ -31,15 +34,32 @@ pub enum TrimEdge {
 pub struct TrimDragState {
     pub clip_id: String,
     pub edge: TrimEdge,
-    pub start_mouse_x: f32,
     pub orig_start: f64,
     pub orig_duration: f64,
     pub orig_media_start: f64,
-    pub is_main_track: bool,
     pub min_start: f64,
     pub max_end: Option<f64>,
     pub shift_held: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum TimelineDragKind {
+    TrimClip(TrimDragState),
+    MoveClip {
+        track_idx: usize,
+        clip_id: String,
+        grab_offset_sec: f64,
+        orig_start_sec: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TimelineDragState {
+    pub kind: TimelineDragKind,
+    pub start_mouse_x: f32,
     pub moved: bool,
+    pub is_main_track: bool,
+    pub jump_start: f64,
 }
 
 /// Computes the exact pixel X offset of a clip on the timeline ruler (`start_sec * px_per_sec`).
@@ -88,6 +108,116 @@ pub fn compute_neighbor_clamp_bounds(
     }
 
     (min_start.max(0.0), max_end)
+}
+
+/// Computes non-overlapping horizontal move bounds `(min_start, max_start)` for dragging `clip_id`
+/// (with original span `[orig_start, orig_start + clip_duration]`) along a non-magnet track so
+/// dragging never creates an `FC1108` overlap error (Issue #48).
+pub fn compute_neighbor_move_clamp_bounds(
+    clips: &[Clip],
+    clip_id: &str,
+    orig_start: f64,
+    clip_duration: f64,
+) -> (f64, Option<f64>) {
+    let dur = if clip_duration.is_finite() {
+        clip_duration.max(0.0)
+    } else {
+        0.0
+    };
+    let orig_end = orig_start + dur;
+    let (min_start, max_end) = compute_neighbor_clamp_bounds(clips, clip_id, orig_start, orig_end);
+    let max_start = max_end.map(|end_lim| (end_lim - dur).max(min_start));
+    (min_start, max_start)
+}
+
+/// Computes the clamped start timestamp when horizontally dragging `clip_id` to `raw_new_start`.
+pub fn compute_clamped_move_start(
+    clips: &[Clip],
+    clip_id: &str,
+    orig_start: f64,
+    clip_duration: f64,
+    raw_new_start: f64,
+    is_main_track: bool,
+) -> f64 {
+    let candidate = if raw_new_start.is_finite() {
+        raw_new_start.max(0.0)
+    } else {
+        orig_start.max(0.0)
+    };
+    if is_main_track {
+        candidate
+    } else {
+        let (min_start, max_start) =
+            compute_neighbor_move_clamp_bounds(clips, clip_id, orig_start, clip_duration);
+        let hi = max_start.unwrap_or(f64::INFINITY);
+        candidate.clamp(min_start, hi)
+    }
+}
+
+/// Maps a marker's semantic `kind` (`"chapter"`, `"beat"`, `"todo"`, `"note"`, `"marker"`) to an
+/// accent RGB color for the timecode ruler flag.
+pub fn marker_kind_color_hex(kind: &str) -> u32 {
+    match kind.to_ascii_lowercase().as_str() {
+        "chapter" => 0xF59E0B,
+        "beat" => 0xEC4899,
+        "todo" | "issue" => 0xEF4444,
+        "note" | "cue" => 0x10B981,
+        _ => 0x38BDF8,
+    }
+}
+
+/// Drops a new [`MarkerItem`] at `time_sec` in `doc.markers`, generating a unique `mk-N` ID and
+/// keeping `doc.markers` sorted chronologically by `t` (Issue #48).
+pub fn insert_marker_at_time(
+    doc: &mut TimelineDocument,
+    time_sec: f64,
+    label: Option<String>,
+    kind: &str,
+) -> MarkerItem {
+    let clamped_t = if time_sec.is_finite() {
+        time_sec.clamp(0.0, doc.duration.max(0.0))
+    } else {
+        0.0
+    };
+    let rounded_t = (clamped_t * 1000.0).round() / 1000.0;
+    let existing_ids: HashSet<&str> = doc.markers.iter().map(|m| m.id.as_str()).collect();
+    let mut idx = doc.markers.len() + 1;
+    let id = loop {
+        let cand = format!("mk-{idx}");
+        if !existing_ids.contains(cand.as_str()) {
+            break cand;
+        }
+        idx += 1;
+    };
+    let label_str = label.unwrap_or_else(|| format!("章节 #{idx} ({:.1}s)", rounded_t));
+    let item = MarkerItem {
+        id,
+        t: rounded_t,
+        label: label_str,
+        kind: kind.to_string(),
+    };
+    doc.markers.push(item.clone());
+    doc.markers.sort_by(|a, b| {
+        a.t.partial_cmp(&b.t)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    item
+}
+
+/// Resolves a marker's jump timestamp clamped to `[0.0, doc.duration]`.
+pub fn resolve_marker_jump_time(doc: &TimelineDocument, marker_id: &str) -> Option<f64> {
+    doc.markers
+        .iter()
+        .find(|m| m.id == marker_id)
+        .map(|m| m.t.clamp(0.0, doc.duration.max(0.0)))
+}
+
+/// Maps a window-space X coordinate onto an unclamped non-negative timeline timestamp in seconds.
+pub fn window_x_to_timeline_sec(mouse_x: f32, ruler_origin_x: f32, px_per_sec: f32) -> f64 {
+    let pps = px_per_sec.max(1.0) as f64;
+    let rel_px = (mouse_x - ruler_origin_x).max(0.0) as f64;
+    rel_px / pps
 }
 
 /// Formats seconds into `HH:MM:SS:FF` SMPTE timecode.
@@ -180,12 +310,15 @@ fn set_clip_media_start(kind: &mut ClipKind, new_val: f64) {
 }
 
 impl VivaWorkbench {
-    fn scrub_to_window_x(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
-        let origin_x = self
-            .ruler_bounds
+    fn ruler_origin_x(&self) -> f32 {
+        self.ruler_bounds
             .lock()
             .map(|b| f32::from(b.origin.x))
-            .unwrap_or(340.0 + TRACK_HEADER_WIDTH);
+            .unwrap_or(340.0 + TRACK_HEADER_WIDTH)
+    }
+
+    fn scrub_to_window_x(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let origin_x = self.ruler_origin_x();
         let new_t = scrub_x_to_time(
             mouse_x,
             origin_x,
@@ -197,6 +330,83 @@ impl VivaWorkbench {
             self.refresh_preview();
             cx.notify();
         }
+    }
+
+    pub(crate) fn add_marker_at_playhead(&mut self, cx: &mut Context<Self>) {
+        let mk = insert_marker_at_time(&mut self.doc, self.playhead_sec, None, "chapter");
+        self.commit_doc(&format!("在 {:.2}s 添加章节标记 '{}'", mk.t, mk.label));
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_marker(&mut self, marker_id: &str, cx: &mut Context<Self>) {
+        self.stop_playback();
+        let Some(target_t) = resolve_marker_jump_time(&self.doc, marker_id) else {
+            return;
+        };
+        let label = self
+            .doc
+            .markers
+            .iter()
+            .find(|m| m.id == marker_id)
+            .map(|m| m.label.clone())
+            .unwrap_or_else(|| marker_id.to_string());
+        self.playhead_sec = target_t;
+        self.status_banner = format!("跳转至标记点 '{label}' ({target_t:.2}s)");
+        self.refresh_preview();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_clip_move_drag(
+        &mut self,
+        track_idx: usize,
+        clip_id: String,
+        jump_start: f64,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.stop_playback();
+        self.selected_clip_id = Some(clip_id.clone());
+
+        let Some(track) = self.doc.tracks.get(track_idx) else {
+            cx.notify();
+            return;
+        };
+        let Some(clip) = track.clips.iter().find(|c| c.id == clip_id) else {
+            cx.notify();
+            return;
+        };
+        if track.locked {
+            self.playhead_sec = jump_start.clamp(0.0, self.doc.duration);
+            self.status_banner = format!("轨道 '{}' 已锁定，解锁后才可拖拽移动片段", track.name);
+            self.refresh_preview();
+            cx.notify();
+            return;
+        }
+
+        let origin_x = self.ruler_origin_x();
+        let mouse_sec = window_x_to_timeline_sec(
+            f32::from(event.position.x),
+            origin_x,
+            self.timeline_px_per_sec,
+        );
+        let grab_offset_sec = mouse_sec - clip.start;
+        let is_main_track = self.doc.main_magnet_track_id.as_deref() == Some(track.id.as_str());
+
+        self.timeline_drag = Some(TimelineDragState {
+            kind: TimelineDragKind::MoveClip {
+                track_idx,
+                clip_id,
+                grab_offset_sec,
+                orig_start_sec: clip.start,
+            },
+            start_mouse_x: f32::from(event.position.x),
+            moved: false,
+            is_main_track,
+            jump_start,
+        });
+        cx.notify();
     }
 
     pub(crate) fn begin_clip_trim_drag(
@@ -234,18 +444,21 @@ impl VivaWorkbench {
                 } else {
                     compute_neighbor_clamp_bounds(&track.clips, &clip.id, clip.start, clip.end())
                 };
-                self.trim_drag = Some(TrimDragState {
-                    clip_id,
-                    edge,
+                self.timeline_drag = Some(TimelineDragState {
+                    kind: TimelineDragKind::TrimClip(TrimDragState {
+                        clip_id,
+                        edge,
+                        orig_start: clip.start,
+                        orig_duration: clip.duration,
+                        orig_media_start: clip_media_start(&clip.kind),
+                        min_start,
+                        max_end,
+                        shift_held: event.modifiers.shift,
+                    }),
                     start_mouse_x: f32::from(event.position.x),
-                    orig_start: clip.start,
-                    orig_duration: clip.duration,
-                    orig_media_start: clip_media_start(&clip.kind),
-                    is_main_track,
-                    min_start,
-                    max_end,
-                    shift_held: event.modifiers.shift,
                     moved: false,
+                    is_main_track,
+                    jump_start: clip.start,
                 });
                 cx.notify();
                 return;
@@ -296,45 +509,90 @@ impl VivaWorkbench {
             return;
         }
 
-        if let Some(ref mut drag) = self.trim_drag {
+        let origin_x = self.ruler_origin_x();
+        let pps = self.timeline_px_per_sec.max(1.0);
+        if let Some(ref mut drag_state) = self.timeline_drag {
             if !event.dragging() {
                 return;
             }
-            let dx_px = f32::from(event.position.x) - drag.start_mouse_x;
+            let mouse_x = f32::from(event.position.x);
+            let dx_px = mouse_x - drag_state.start_mouse_x;
             if dx_px.abs() >= 3.0 {
-                drag.moved = true;
+                drag_state.moved = true;
             }
-            if !drag.moved {
+            if !drag_state.moved {
                 return;
             }
-            let delta_sec = dx_px as f64 / self.timeline_px_per_sec.max(1.0) as f64;
-            let (new_start, new_duration, media_delta) = compute_clamped_trimmed_clip_bounds(
-                drag.edge,
-                drag.orig_start,
-                drag.orig_duration,
-                delta_sec,
-                drag.min_start,
-                drag.max_end,
-            );
-            let target_id = drag.clip_id.clone();
-            let orig_media_start = drag.orig_media_start;
 
+            let is_main_track = drag_state.is_main_track;
             let mut updated = false;
-            for track in &mut self.doc.tracks {
-                if track.locked {
-                    continue;
-                }
-                if let Some(clip) = track.clips.iter_mut().find(|c| c.id == target_id) {
-                    let rate = clip.playback_rate.unwrap_or(1.0);
-                    clip.start = new_start;
-                    clip.duration = new_duration;
-                    if media_delta.abs() > 1e-6 {
-                        set_clip_media_start(&mut clip.kind, orig_media_start + media_delta * rate);
+            match &drag_state.kind {
+                TimelineDragKind::TrimClip(drag) => {
+                    let delta_sec = dx_px as f64 / pps as f64;
+                    let (new_start, new_duration, media_delta) =
+                        compute_clamped_trimmed_clip_bounds(
+                            drag.edge,
+                            drag.orig_start,
+                            drag.orig_duration,
+                            delta_sec,
+                            drag.min_start,
+                            drag.max_end,
+                        );
+                    let target_id = drag.clip_id.clone();
+                    let orig_media_start = drag.orig_media_start;
+
+                    for track in &mut self.doc.tracks {
+                        if track.locked {
+                            continue;
+                        }
+                        if let Some(clip) = track.clips.iter_mut().find(|c| c.id == target_id) {
+                            let rate = clip.playback_rate.unwrap_or(1.0);
+                            clip.start = new_start;
+                            clip.duration = new_duration;
+                            if media_delta.abs() > 1e-6 {
+                                set_clip_media_start(
+                                    &mut clip.kind,
+                                    orig_media_start + media_delta * rate,
+                                );
+                            }
+                            updated = true;
+                            break;
+                        }
                     }
-                    updated = true;
-                    break;
+                }
+                TimelineDragKind::MoveClip {
+                    track_idx,
+                    clip_id,
+                    grab_offset_sec,
+                    orig_start_sec,
+                } => {
+                    let mouse_sec = window_x_to_timeline_sec(mouse_x, origin_x, pps);
+                    let raw_new_start = (mouse_sec - *grab_offset_sec).max(0.0);
+                    let target_track_idx = *track_idx;
+                    let target_clip_id = clip_id.clone();
+                    let orig_start = *orig_start_sec;
+
+                    if let Some(track) = self.doc.tracks.get_mut(target_track_idx)
+                        && !track.locked
+                        && let Some(pos) = track.clips.iter().position(|c| c.id == target_clip_id)
+                    {
+                        let clip_dur = track.clips[pos].duration;
+                        let clamped_start = compute_clamped_move_start(
+                            &track.clips,
+                            &target_clip_id,
+                            orig_start,
+                            clip_dur,
+                            raw_new_start,
+                            is_main_track,
+                        );
+                        if (track.clips[pos].start - clamped_start).abs() > 1e-5 {
+                            track.clips[pos].start = clamped_start;
+                            updated = true;
+                        }
+                    }
                 }
             }
+
             if updated {
                 self.doc.recompute_duration();
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
@@ -357,29 +615,68 @@ impl VivaWorkbench {
             cx.notify();
         }
 
-        if let Some(drag) = self.trim_drag.take() {
-            if drag.moved {
-                if drag.is_main_track {
-                    self.doc.apply_main_track_magnet();
-                } else {
-                    self.doc.recompute_duration();
+        if let Some(drag_state) = self.timeline_drag.take() {
+            match drag_state.kind {
+                TimelineDragKind::TrimClip(drag) => {
+                    if drag_state.moved {
+                        if drag_state.is_main_track {
+                            self.doc.apply_main_track_magnet();
+                        } else {
+                            self.doc.recompute_duration();
+                        }
+                        self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
+                        let edge_label = match drag.edge {
+                            TrimEdge::Left => "入点",
+                            TrimEdge::Right => "出点",
+                        };
+                        self.commit_doc(&format!("拖拽裁切片段 {} {}", drag.clip_id, edge_label));
+                        cx.notify();
+                    } else {
+                        // Single click on `[` or `]` trims inward by 0.25s (Shift+Click extends outward)
+                        let delta = match (drag.edge, drag.shift_held) {
+                            (TrimEdge::Left, false) => TRIM_CLICK_NUDGE_SEC,
+                            (TrimEdge::Left, true) => -TRIM_CLICK_NUDGE_SEC,
+                            (TrimEdge::Right, false) => -TRIM_CLICK_NUDGE_SEC,
+                            (TrimEdge::Right, true) => TRIM_CLICK_NUDGE_SEC,
+                        };
+                        self.trim_clip_edge(&drag.clip_id, drag.edge, delta, cx);
+                    }
                 }
-                self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-                let edge_label = match drag.edge {
-                    TrimEdge::Left => "入点",
-                    TrimEdge::Right => "出点",
-                };
-                self.commit_doc(&format!("拖拽裁切片段 {} {}", drag.clip_id, edge_label));
-                cx.notify();
-            } else {
-                // Single click on `[` or `]` trims inward by 0.25s (Shift+Click extends outward)
-                let delta = match (drag.edge, drag.shift_held) {
-                    (TrimEdge::Left, false) => TRIM_CLICK_NUDGE_SEC,
-                    (TrimEdge::Left, true) => -TRIM_CLICK_NUDGE_SEC,
-                    (TrimEdge::Right, false) => -TRIM_CLICK_NUDGE_SEC,
-                    (TrimEdge::Right, true) => TRIM_CLICK_NUDGE_SEC,
-                };
-                self.trim_clip_edge(&drag.clip_id, drag.edge, delta, cx);
+                TimelineDragKind::MoveClip {
+                    track_idx,
+                    clip_id,
+                    orig_start_sec,
+                    ..
+                } => {
+                    if drag_state.moved {
+                        if drag_state.is_main_track {
+                            self.doc.apply_main_track_magnet();
+                        } else {
+                            self.doc.recompute_duration();
+                        }
+                        self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
+                        let final_start = self
+                            .doc
+                            .tracks
+                            .get(track_idx)
+                            .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
+                            .map(|c| c.start)
+                            .unwrap_or(orig_start_sec);
+                        if (final_start - orig_start_sec).abs() > 1e-4 {
+                            self.commit_doc(&format!(
+                                "拖拽移动片段 {clip_id} 至 {:.2}s",
+                                final_start
+                            ));
+                        } else {
+                            self.refresh_preview();
+                        }
+                        cx.notify();
+                    } else {
+                        self.playhead_sec = drag_state.jump_start.clamp(0.0, self.doc.duration);
+                        self.refresh_preview();
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -640,6 +937,52 @@ impl VivaWorkbench {
             );
         }
 
+        // Clickable Chapter / Cue Markers (`doc.markers`) rendered on the timecode ruler (Issue #48)
+        for marker in &self.doc.markers {
+            let marker_x = clip_timeline_left_px(marker.t, pps);
+            let marker_color = marker_kind_color_hex(&marker.kind);
+            let marker_bg = (marker_color << 8) | 0x2E;
+            let marker_id = marker.id.clone();
+            let marker_label = marker.label.clone();
+
+            ruler_ticks = ruler_ticks.child(
+                div()
+                    .id(SharedString::from(format!("ruler-marker-{}", marker.id)))
+                    .absolute()
+                    .top(px(1.0))
+                    .bottom(px(1.0))
+                    .left(px(marker_x))
+                    .flex()
+                    .items_start()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.jump_to_marker(&marker_id, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(div().w(px(2.0)).h_full().bg(rgb(marker_color)))
+                    .child(
+                        div()
+                            .px_1()
+                            .h(px(16.0))
+                            .max_w(px(118.0))
+                            .overflow_hidden()
+                            .rounded_r_sm()
+                            .bg(rgba(marker_bg))
+                            .border_1()
+                            .border_color(rgb(marker_color))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(rgb(0xFEF3C7))
+                            .child(SharedString::from(format!("⚑ {marker_label}"))),
+                    ),
+            );
+        }
+
         // Crisp red playhead handle marker on the ruler
         ruler_ticks = ruler_ticks.child(
             div()
@@ -662,7 +1005,7 @@ impl VivaWorkbench {
 
         // Track Rows
         let mut tracks_col = div().flex().flex_col().gap_1p5().p_2();
-        for track in &self.doc.tracks {
+        for (track_idx, track) in self.doc.tracks.iter().enumerate() {
             let is_main_magnet =
                 self.doc.main_magnet_track_id.as_deref() == Some(track.id.as_str());
             let mut sorted_clips = track.clips.clone();
@@ -712,19 +1055,55 @@ impl VivaWorkbench {
                     title
                 };
 
-                // Real 24-bucket normalized peak waveform bars for `<audio>` and unmuted `<video>` clips
-                let audio_wave_info: Option<(&str, u32)> = match &clip.kind {
-                    ClipKind::Audio { src, .. } => Some((
-                        src.as_str(),
-                        if track.muted { 0x64748B44 } else { 0xFBBF2466 },
-                    )),
+                // Real sub-range `[media_start..media_end]` resampled 24-bar audio waveform (Issue #48)
+                let audio_wave_info: Option<(&str, f64, f64, u32)> = match &clip.kind {
+                    ClipKind::Audio {
+                        src, media_start, ..
+                    } => {
+                        let consumed = if let Some(ref curve) = clip.speed_curve {
+                            curve.consumed_source_duration(clip.duration)
+                        } else {
+                            clip.duration
+                                * clip.playback_rate.unwrap_or(1.0).abs().clamp(0.125, 16.0)
+                        };
+                        Some((
+                            src.as_str(),
+                            *media_start,
+                            consumed,
+                            if track.muted { 0x64748B44 } else { 0xFBBF2466 },
+                        ))
+                    }
                     ClipKind::Video {
-                        src, muted: false, ..
-                    } => Some((
-                        src.as_str(),
-                        if track.muted { 0x64748B44 } else { 0x34D39955 },
-                    )),
+                        src,
+                        media_start,
+                        muted: false,
+                    } => {
+                        let consumed = if let Some(ref curve) = clip.speed_curve {
+                            curve.consumed_source_duration(clip.duration)
+                        } else {
+                            clip.duration
+                                * clip.playback_rate.unwrap_or(1.0).abs().clamp(0.125, 16.0)
+                        };
+                        Some((
+                            src.as_str(),
+                            *media_start,
+                            consumed,
+                            if track.muted { 0x64748B44 } else { 0x34D39955 },
+                        ))
+                    }
                     _ => None,
+                };
+
+                let is_dragging_this_clip = matches!(
+                    self.timeline_drag.as_ref().map(|d| &d.kind),
+                    Some(TimelineDragKind::MoveClip { clip_id, .. }) if clip_id == &clip.id
+                );
+                let body_cursor = if track.locked {
+                    CursorStyle::PointingHand
+                } else if is_dragging_this_clip {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
                 };
 
                 let mut clip_body = div()
@@ -736,27 +1115,37 @@ impl VivaWorkbench {
                     .overflow_hidden()
                     .flex()
                     .items_center()
-                    .cursor_pointer()
+                    .cursor(body_cursor)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            this.stop_playback();
-                            this.selected_clip_id = Some(cid.clone());
-                            this.playhead_sec = jump_start.clamp(0.0, this.doc.duration);
-                            this.refresh_preview();
-                            cx.notify();
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.begin_clip_move_drag(
+                                track_idx,
+                                cid.clone(),
+                                jump_start,
+                                event,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
                         }),
                     );
 
-                if let Some((media_src, bar_color)) = audio_wave_info
+                if let Some((media_src, media_start, consumed_dur, bar_color)) = audio_wave_info
                     && clip_w >= 24.0
                 {
-                    let peaks: Vec<f32> = self
-                        .waveform_cache
-                        .get(media_src)
-                        .cloned()
-                        .unwrap_or_else(|| procedural_waveform_peaks(media_src, 24));
+                    let peaks: Vec<f32> =
+                        if let Some((total_dur, raw_peaks)) = self.waveform_cache.get(media_src) {
+                            slice_waveform_bars_for_clip(
+                                *total_dur,
+                                raw_peaks,
+                                media_start,
+                                consumed_dur,
+                                WAVEFORM_DISPLAY_BARS,
+                            )
+                        } else {
+                            procedural_waveform_peaks(media_src, WAVEFORM_DISPLAY_BARS)
+                        };
                     let bar_count = ((clip_w - 14.0) / 3.0).floor().clamp(4.0, 24.0) as usize;
                     let mut wave_row = div()
                         .absolute()
@@ -1090,7 +1479,7 @@ impl VivaWorkbench {
                     .border_b_1()
                     .border_color(rgb(0x1E293B))
                     .child(div().text_xs().text_color(rgb(0x94A3B8)).child(format!(
-                        "多轨磁性时间线 · 播放头 {:.2}s · 选中: {} · 拖拽刻度尺搓洗 / 拖拽 [ ] 裁切边缘",
+                        "多轨磁性时间线 · 播放头 {:.2}s · 选中: {} · 拖拽刻度尺搓洗 / 拖拽片段移动 / 拖拽 [ ] 裁切边缘",
                         self.playhead_sec, sel_label
                     )))
                     .child(
@@ -1098,6 +1487,15 @@ impl VivaWorkbench {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(action_btn(
+                                "btn-add-marker",
+                                "＋ 标记",
+                                0x92400E,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.add_marker_at_playhead(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
                             .child(action_btn(
                                 "nudge-start-l",
                                 "起点-0.2s",

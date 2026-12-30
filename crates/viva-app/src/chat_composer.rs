@@ -880,15 +880,225 @@ impl Drop for PersistentAcpBridge {
     }
 }
 
+pub fn effect_search_clamp_char_boundary(text: &str, byte_offset: usize) -> usize {
+    let mut idx = byte_offset.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn effect_search_prev_char_boundary(text: &str, byte_offset: usize) -> usize {
+    let clamped = effect_search_clamp_char_boundary(text, byte_offset);
+    text[..clamped]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn effect_search_next_char_boundary(text: &str, byte_offset: usize) -> usize {
+    let clamped = effect_search_clamp_char_boundary(text, byte_offset);
+    text[clamped..]
+        .chars()
+        .next()
+        .map(|ch| clamped + ch.len_utf8())
+        .unwrap_or(text.len())
+}
+
+pub fn effect_search_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
+    let mut utf16_offset = 0;
+    let mut utf8_count = 0;
+    for ch in text.chars() {
+        if utf8_count >= byte_offset {
+            break;
+        }
+        utf8_count += ch.len_utf8();
+        utf16_offset += ch.len_utf16();
+    }
+    utf16_offset
+}
+
+pub fn effect_search_offset_from_utf16(text: &str, utf16_offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in text.chars() {
+        if utf16_count >= utf16_offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+pub fn effect_search_range_to_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
+    effect_search_offset_to_utf16(text, range.start)..effect_search_offset_to_utf16(text, range.end)
+}
+
+pub fn effect_search_range_from_utf16(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    effect_search_offset_from_utf16(text, range_utf16.start)
+        ..effect_search_offset_from_utf16(text, range_utf16.end)
+}
+
+pub fn effect_search_text_for_utf16_range(
+    query: &str,
+    range_utf16: Range<usize>,
+) -> (Range<usize>, String) {
+    let range = effect_search_range_from_utf16(query, &range_utf16);
+    let adjusted = effect_search_range_to_utf16(query, &range);
+    (adjusted, query[range].to_string())
+}
+
+pub fn effect_search_replace_text_in_utf16_range(
+    query: &mut String,
+    cursor: &mut usize,
+    marked_range: &mut Option<Range<usize>>,
+    range_utf16: Option<Range<usize>>,
+    new_text: &str,
+) {
+    let clean = sanitize_single_line(new_text);
+    let caret_clamped = effect_search_clamp_char_boundary(query, *cursor);
+    let range = range_utf16
+        .as_ref()
+        .map(|r| effect_search_range_from_utf16(query, r))
+        .or_else(|| marked_range.clone())
+        .unwrap_or(caret_clamped..caret_clamped);
+
+    let start = effect_search_clamp_char_boundary(query, range.start);
+    let end = effect_search_clamp_char_boundary(query, range.end).max(start);
+
+    query.replace_range(start..end, &clean);
+    *cursor = start + clean.len();
+    *marked_range = None;
+}
+
+pub fn effect_search_replace_and_mark_text_in_utf16_range(
+    query: &mut String,
+    cursor: &mut usize,
+    marked_range: &mut Option<Range<usize>>,
+    range_utf16: Option<Range<usize>>,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) {
+    let clean = sanitize_single_line(new_text);
+    let caret_clamped = effect_search_clamp_char_boundary(query, *cursor);
+    let range = range_utf16
+        .as_ref()
+        .map(|r| effect_search_range_from_utf16(query, r))
+        .or_else(|| marked_range.clone())
+        .unwrap_or(caret_clamped..caret_clamped);
+
+    let start = effect_search_clamp_char_boundary(query, range.start);
+    let end = effect_search_clamp_char_boundary(query, range.end).max(start);
+
+    query.replace_range(start..end, &clean);
+    if !clean.is_empty() {
+        *marked_range = Some(start..start + clean.len());
+    } else {
+        *marked_range = None;
+    }
+
+    let insertion_start_utf16 = effect_search_offset_to_utf16(query, start);
+    let inserted_len_utf16 = clean.encode_utf16().count();
+    *cursor = new_selected_range_utf16
+        .map(|sel| {
+            let e = insertion_start_utf16 + sel.end.min(inserted_len_utf16);
+            effect_search_offset_from_utf16(query, e)
+        })
+        .unwrap_or(start + clean.len());
+}
+
+pub fn effect_search_unmark_text(marked_range: &mut Option<Range<usize>>) {
+    *marked_range = None;
+}
+
+pub fn effect_search_backspace(
+    query: &mut String,
+    cursor: &mut usize,
+    marked_range: &mut Option<Range<usize>>,
+) {
+    let c = effect_search_clamp_char_boundary(query, *cursor);
+    if c == 0 {
+        *cursor = 0;
+        return;
+    }
+    let prev = effect_search_prev_char_boundary(query, c);
+    query.replace_range(prev..c, "");
+    *cursor = prev;
+    *marked_range = None;
+}
+
+pub fn effect_search_delete_forward(
+    query: &mut String,
+    cursor: &mut usize,
+    marked_range: &mut Option<Range<usize>>,
+) {
+    let c = effect_search_clamp_char_boundary(query, *cursor);
+    if c >= query.len() {
+        *cursor = query.len();
+        return;
+    }
+    let next = effect_search_next_char_boundary(query, c);
+    query.replace_range(c..next, "");
+    *cursor = c;
+    *marked_range = None;
+}
+
+pub fn effect_search_move_left(query: &str, cursor: &mut usize) {
+    *cursor = effect_search_prev_char_boundary(query, *cursor);
+}
+
+pub fn effect_search_move_right(query: &str, cursor: &mut usize) {
+    *cursor = effect_search_next_char_boundary(query, *cursor);
+}
+
+pub fn effect_search_clear(
+    query: &mut String,
+    cursor: &mut usize,
+    marked_range: &mut Option<Range<usize>>,
+) {
+    query.clear();
+    *cursor = 0;
+    *marked_range = None;
+}
+
+pub fn effect_search_index_for_mouse_position(
+    query: &str,
+    last_bounds: Option<Bounds<Pixels>>,
+    last_layout: Option<&ShapedLine>,
+    last_scroll_x: Pixels,
+    position: Point<Pixels>,
+) -> usize {
+    if query.is_empty() {
+        return 0;
+    }
+    let (Some(bounds), Some(line)) = (last_bounds, last_layout) else {
+        return query.len();
+    };
+    if line.text.as_ref() != query {
+        return query.len();
+    }
+    if position.x <= bounds.left() {
+        return 0;
+    }
+    let rel_x = (position.x - bounds.left() + last_scroll_x).max(px(0.0));
+    effect_search_clamp_char_boundary(query, line.closest_index_for_x(rel_x))
+}
+
 impl EntityInputHandler for VivaWorkbench {
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
         adjusted_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let (adjusted, text) = self.chat.text_for_utf16_range(range_utf16);
+        let (adjusted, text) = if self.effect_search_focus_handle.is_focused(window) {
+            effect_search_text_for_utf16_range(&self.effect_search_query, range_utf16)
+        } else {
+            self.chat.text_for_utf16_range(range_utf16)
+        };
         adjusted_range.replace(adjusted);
         Some(text)
     }
@@ -896,9 +1106,20 @@ impl EntityInputHandler for VivaWorkbench {
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.effect_search_focus_handle.is_focused(window) {
+            let clamped = effect_search_clamp_char_boundary(
+                &self.effect_search_query,
+                self.effect_search_cursor,
+            );
+            let utf16_caret = effect_search_offset_to_utf16(&self.effect_search_query, clamped);
+            return Some(UTF16Selection {
+                range: utf16_caret..utf16_caret,
+                reversed: false,
+            });
+        }
         Some(UTF16Selection {
             range: self.chat.selected_utf16_range(),
             reversed: self.chat.selection_reversed,
@@ -911,28 +1132,46 @@ impl EntityInputHandler for VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.effect_search_focus_handle.is_focused(window) {
+            self.effect_search_cursor =
+                effect_search_offset_from_utf16(&self.effect_search_query, range_utf16.end);
+            window.notify_text_selection_changed(&self.effect_search_focus_handle);
+            cx.notify();
+            return;
+        }
         self.chat.set_selected_utf16_range(range_utf16);
         window.notify_text_selection_changed(&self.chat_focus_handle);
         cx.notify();
     }
 
-    fn text_length_utf16(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
+    fn text_length_utf16(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        if self.effect_search_focus_handle.is_focused(window) {
+            return Some(self.effect_search_query.encode_utf16().count());
+        }
         Some(self.chat.text_length_utf16())
     }
 
     fn marked_text_range(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.effect_search_focus_handle.is_focused(window) {
+            return self
+                .effect_search_marked_range
+                .as_ref()
+                .map(|r| effect_search_range_to_utf16(&self.effect_search_query, r));
+        }
         self.chat.marked_utf16_range()
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.effect_search_focus_handle.is_focused(window) {
+            effect_search_unmark_text(&mut self.effect_search_marked_range);
+            window.notify_text_input_changed(&self.effect_search_focus_handle);
+            cx.notify();
+            return;
+        }
         self.chat.unmark_text();
         window.notify_text_input_changed(&self.chat_focus_handle);
         cx.notify();
@@ -945,6 +1184,18 @@ impl EntityInputHandler for VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.effect_search_focus_handle.is_focused(window) {
+            effect_search_replace_text_in_utf16_range(
+                &mut self.effect_search_query,
+                &mut self.effect_search_cursor,
+                &mut self.effect_search_marked_range,
+                range_utf16,
+                text,
+            );
+            window.notify_text_input_changed(&self.effect_search_focus_handle);
+            cx.notify();
+            return;
+        }
         self.chat.replace_text_in_utf16_range(range_utf16, text);
         window.notify_text_input_changed(&self.chat_focus_handle);
         cx.notify();
@@ -958,6 +1209,19 @@ impl EntityInputHandler for VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.effect_search_focus_handle.is_focused(window) {
+            effect_search_replace_and_mark_text_in_utf16_range(
+                &mut self.effect_search_query,
+                &mut self.effect_search_cursor,
+                &mut self.effect_search_marked_range,
+                range_utf16,
+                new_text,
+                new_selected_range,
+            );
+            window.notify_text_input_changed(&self.effect_search_focus_handle);
+            cx.notify();
+            return;
+        }
         self.chat
             .replace_and_mark_text_in_utf16_range(range_utf16, new_text, new_selected_range);
         window.notify_text_input_changed(&self.chat_focus_handle);
@@ -968,11 +1232,45 @@ impl EntityInputHandler for VivaWorkbench {
         &mut self,
         range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let range = self.chat.range_from_utf16(&range_utf16);
         let max_w = element_bounds.size.width.max(px(1.0));
+        if self.effect_search_focus_handle.is_focused(window) {
+            let range = effect_search_range_from_utf16(&self.effect_search_query, &range_utf16);
+            if let Some(last_layout) = self.effect_search_last_layout.as_ref()
+                && last_layout.text.as_ref() == self.effect_search_query.as_str()
+            {
+                let x0 = (last_layout.x_for_index(range.start) - self.effect_search_last_scroll_x)
+                    .clamp(px(0.0), max_w);
+                let x1 = (last_layout.x_for_index(range.end) - self.effect_search_last_scroll_x)
+                    .clamp(x0, max_w);
+                return Some(Bounds::from_corners(
+                    point(element_bounds.left() + x0, element_bounds.top()),
+                    point(
+                        (element_bounds.left() + x1.max(x0 + px(1.0))).min(element_bounds.right()),
+                        element_bounds.bottom(),
+                    ),
+                ));
+            }
+            let prefix_end =
+                effect_search_clamp_char_boundary(&self.effect_search_query, range.start);
+            let approx_px: f32 = self.effect_search_query[..prefix_end]
+                .chars()
+                .map(|c| if c.is_ascii() { 7.0_f32 } else { 13.0_f32 })
+                .sum();
+            let x0 = px((approx_px - f32::from(self.effect_search_last_scroll_x))
+                .clamp(0.0, f32::from(max_w)));
+            return Some(Bounds::from_corners(
+                point(element_bounds.left() + x0, element_bounds.top()),
+                point(
+                    (element_bounds.left() + x0 + px(1.0)).min(element_bounds.right()),
+                    element_bounds.bottom(),
+                ),
+            ));
+        }
+
+        let range = self.chat.range_from_utf16(&range_utf16);
 
         if let Some(last_layout) = self.chat.last_layout.as_ref()
             && last_layout.text.as_ref() == self.chat.input_text.as_str()
@@ -1022,9 +1320,22 @@ impl EntityInputHandler for VivaWorkbench {
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.effect_search_focus_handle.is_focused(window) {
+            let line_point = self.effect_search_last_bounds?.localize(&point)?;
+            let last_layout = self.effect_search_last_layout.as_ref()?;
+            if last_layout.text.as_ref() != self.effect_search_query.as_str() {
+                return None;
+            }
+            let utf8_index =
+                last_layout.closest_index_for_x(line_point.x + self.effect_search_last_scroll_x);
+            return Some(effect_search_offset_to_utf16(
+                &self.effect_search_query,
+                utf8_index,
+            ));
+        }
         let line_point = self.chat.last_input_bounds?.localize(&point)?;
         let last_layout = self.chat.last_layout.as_ref()?;
         if last_layout.text.as_ref() != self.chat.input_text.as_str() {
@@ -1622,6 +1933,7 @@ impl VivaWorkbench {
                             .and_then(|r| r.len().checked_sub(1));
                         view.last_param_edit = None;
                         view.media_map = load_media_map(&view.workspace.root);
+                        view.sync_current_revision_media_map_snapshot();
                         view.refresh_missing_waveforms(cx);
                         view.chat.finish_assistant_turn(&rep);
                         view.status_banner = if rep.cancelled {
