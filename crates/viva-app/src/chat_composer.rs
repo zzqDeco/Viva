@@ -1,24 +1,25 @@
-//! Focusable ACP Chat Composer with Native macOS CJK IME (`EntityInputHandler` +
-//! `ElementInputHandler`), Persistent Multi-Turn `AcpPersistentSession` Worker Bridge,
-//! Live Cancellation (`⏹ 停止`), and Real-Time Streaming Turn View.
+//! ACP Persistent Multi-Turn Session Bridge, `ChatComposerState`, and `effect_search` IME
+//! helpers (`EntityInputHandler` for `VivaWorkbench`).
 
 use anyhow::{Result, anyhow};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    Bounds, Context, EntityInputHandler, Pixels, Point, ShapedLine, UTF16Selection, Window, point,
+    px,
 };
+use rust_i18n::t;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use viva_acp::{
     AcpAgentDescriptor, AcpCancelHandle, AcpPersistentSession, AcpPromptResult, AcpSessionConfig,
-    AcpStreamEvent, AcpStudioClient, AcpTurnResult, PermissionMode, load_media_map,
+    AcpStreamEvent, AcpStudioClient, AcpTurnResult, PermissionMode,
 };
 
-use crate::workbench::{VivaWorkbench, action_btn};
+use crate::workbench::VivaWorkbench;
+
+/// Coordinate math constants for `EntityInputHandler` caret bounds.
+const ZERO_PX: f32 = 0.0;
+const MIN_CARET_PX: f32 = 1.0;
 
 /// Resolves the `viva` CLI binary used to inject Viva's embedded `viva mcp` tool server into
 /// external ACP agents.
@@ -156,7 +157,7 @@ impl ChatComposerState {
             marked_range: None,
             last_input_bounds: None,
             last_layout: None,
-            last_scroll_x: px(0.0),
+            last_scroll_x: px(ZERO_PX),
             messages: Vec::new(),
             active_stream_msg_id: None,
             live_tool_activities: Vec::new(),
@@ -192,6 +193,7 @@ impl ChatComposerState {
         idx
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn prev_char_boundary(&self, byte_offset: usize) -> usize {
         let clamped = self.clamp_char_boundary(byte_offset);
         self.input_text[..clamped]
@@ -199,15 +201,6 @@ impl ChatComposerState {
             .next_back()
             .map(|(i, _)| i)
             .unwrap_or(0)
-    }
-
-    fn next_char_boundary(&self, byte_offset: usize) -> usize {
-        let clamped = self.clamp_char_boundary(byte_offset);
-        self.input_text[clamped..]
-            .chars()
-            .next()
-            .map(|ch| clamped + ch.len_utf8())
-            .unwrap_or(self.input_text.len())
     }
 
     /// Converts a UTF-8 byte offset in `input_text` to a UTF-16 code-unit offset.
@@ -349,29 +342,12 @@ impl ChatComposerState {
     }
 
     /// Returns `true` only when Enter should submit the chat prompt (never during active IME composition).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn should_submit_on_enter(&self) -> bool {
         self.marked_range.is_none()
     }
 
-    pub fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.input_text.is_empty() {
-            return 0;
-        }
-        let (Some(bounds), Some(line)) =
-            (self.last_input_bounds.as_ref(), self.last_layout.as_ref())
-        else {
-            return self.input_text.len();
-        };
-        if line.text.as_ref() != self.input_text.as_str() {
-            return self.input_text.len();
-        }
-        if position.x <= bounds.left() {
-            return 0;
-        }
-        let rel_x = (position.x - bounds.left() + self.last_scroll_x).max(px(0.0));
-        self.clamp_char_boundary(line.closest_index_for_x(rel_x))
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_to_byte(&mut self, byte_offset: usize) {
         let clamped = self.clamp_char_boundary(byte_offset);
         self.selected_range = clamped..clamped;
@@ -387,6 +363,7 @@ impl ChatComposerState {
         self.replace_text_in_utf16_range(None, &clean);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backspace(&mut self) {
         if !self.selected_range.is_empty() {
             self.replace_text_in_utf16_range(None, "");
@@ -402,21 +379,7 @@ impl ChatComposerState {
         self.replace_text_in_utf16_range(None, "");
     }
 
-    pub fn delete_forward(&mut self) {
-        if !self.selected_range.is_empty() {
-            self.replace_text_in_utf16_range(None, "");
-            return;
-        }
-        let cursor = self.cursor_offset();
-        if cursor >= self.input_text.len() {
-            return;
-        }
-        let next = self.next_char_boundary(cursor);
-        self.selected_range = cursor..next;
-        self.selection_reversed = false;
-        self.replace_text_in_utf16_range(None, "");
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_left(&mut self) {
         if !self.selected_range.is_empty() {
             let start = self.clamp_char_boundary(self.selected_range.start);
@@ -427,48 +390,22 @@ impl ChatComposerState {
         }
     }
 
-    pub fn move_right(&mut self) {
-        if !self.selected_range.is_empty() {
-            let end = self.clamp_char_boundary(self.selected_range.end);
-            self.move_to_byte(end);
-        } else {
-            let next = self.next_char_boundary(self.cursor_offset());
-            self.move_to_byte(next);
-        }
-    }
-
-    pub fn move_home(&mut self) {
-        self.move_to_byte(0);
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn move_end(&mut self) {
         let len = self.input_text.len();
         self.move_to_byte(len);
     }
 
-    pub fn select_all(&mut self) {
-        self.selected_range = 0..self.input_text.len();
-        self.selection_reversed = false;
-    }
-
-    pub fn selected_or_all_text(&self) -> String {
-        if !self.selected_range.is_empty() {
-            let s = self.clamp_char_boundary(self.selected_range.start);
-            let e = self.clamp_char_boundary(self.selected_range.end).max(s);
-            self.input_text[s..e].to_string()
-        } else {
-            self.input_text.clone()
-        }
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_input(&mut self) {
         self.input_text.clear();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
-        self.last_scroll_x = px(0.0);
+        self.last_scroll_x = px(ZERO_PX);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_prompt(&mut self) -> Option<String> {
         let trimmed = self.input_text.trim().to_string();
         if trimmed.is_empty() {
@@ -555,7 +492,7 @@ impl ChatComposerState {
                 }
             }
             AcpStreamEvent::ToolActivity(activity) => {
-                let entry = format!("🔧 {activity}");
+                let entry = activity.clone();
                 if self.live_tool_activities.last() != Some(&entry) {
                     self.live_tool_activities.push(entry);
                 }
@@ -897,24 +834,6 @@ pub fn effect_search_clamp_char_boundary(text: &str, byte_offset: usize) -> usiz
     idx
 }
 
-fn effect_search_prev_char_boundary(text: &str, byte_offset: usize) -> usize {
-    let clamped = effect_search_clamp_char_boundary(text, byte_offset);
-    text[..clamped]
-        .char_indices()
-        .next_back()
-        .map(|(i, _)| i)
-        .unwrap_or(0)
-}
-
-fn effect_search_next_char_boundary(text: &str, byte_offset: usize) -> usize {
-    let clamped = effect_search_clamp_char_boundary(text, byte_offset);
-    text[clamped..]
-        .chars()
-        .next()
-        .map(|ch| clamped + ch.len_utf8())
-        .unwrap_or(text.len())
-}
-
 pub fn effect_search_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
     let mut utf16_offset = 0;
     let mut utf8_count = 0;
@@ -1020,79 +939,6 @@ pub fn effect_search_replace_and_mark_text_in_utf16_range(
 
 pub fn effect_search_unmark_text(marked_range: &mut Option<Range<usize>>) {
     *marked_range = None;
-}
-
-pub fn effect_search_backspace(
-    query: &mut String,
-    cursor: &mut usize,
-    marked_range: &mut Option<Range<usize>>,
-) {
-    let c = effect_search_clamp_char_boundary(query, *cursor);
-    if c == 0 {
-        *cursor = 0;
-        return;
-    }
-    let prev = effect_search_prev_char_boundary(query, c);
-    query.replace_range(prev..c, "");
-    *cursor = prev;
-    *marked_range = None;
-}
-
-pub fn effect_search_delete_forward(
-    query: &mut String,
-    cursor: &mut usize,
-    marked_range: &mut Option<Range<usize>>,
-) {
-    let c = effect_search_clamp_char_boundary(query, *cursor);
-    if c >= query.len() {
-        *cursor = query.len();
-        return;
-    }
-    let next = effect_search_next_char_boundary(query, c);
-    query.replace_range(c..next, "");
-    *cursor = c;
-    *marked_range = None;
-}
-
-pub fn effect_search_move_left(query: &str, cursor: &mut usize) {
-    *cursor = effect_search_prev_char_boundary(query, *cursor);
-}
-
-pub fn effect_search_move_right(query: &str, cursor: &mut usize) {
-    *cursor = effect_search_next_char_boundary(query, *cursor);
-}
-
-pub fn effect_search_clear(
-    query: &mut String,
-    cursor: &mut usize,
-    marked_range: &mut Option<Range<usize>>,
-) {
-    query.clear();
-    *cursor = 0;
-    *marked_range = None;
-}
-
-pub fn effect_search_index_for_mouse_position(
-    query: &str,
-    last_bounds: Option<Bounds<Pixels>>,
-    last_layout: Option<&ShapedLine>,
-    last_scroll_x: Pixels,
-    position: Point<Pixels>,
-) -> usize {
-    if query.is_empty() {
-        return 0;
-    }
-    let (Some(bounds), Some(line)) = (last_bounds, last_layout) else {
-        return query.len();
-    };
-    if line.text.as_ref() != query {
-        return query.len();
-    }
-    if position.x <= bounds.left() {
-        return 0;
-    }
-    let rel_x = (position.x - bounds.left() + last_scroll_x).max(px(0.0));
-    effect_search_clamp_char_boundary(query, line.closest_index_for_x(rel_x))
 }
 
 impl EntityInputHandler for VivaWorkbench {
@@ -1244,20 +1090,21 @@ impl EntityInputHandler for VivaWorkbench {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let max_w = element_bounds.size.width.max(px(1.0));
+        let max_w = element_bounds.size.width.max(px(MIN_CARET_PX));
         if self.effect_search_focus_handle.is_focused(window) {
             let range = effect_search_range_from_utf16(&self.effect_search_query, &range_utf16);
             if let Some(last_layout) = self.effect_search_last_layout.as_ref()
                 && last_layout.text.as_ref() == self.effect_search_query.as_str()
             {
                 let x0 = (last_layout.x_for_index(range.start) - self.effect_search_last_scroll_x)
-                    .clamp(px(0.0), max_w);
+                    .clamp(px(ZERO_PX), max_w);
                 let x1 = (last_layout.x_for_index(range.end) - self.effect_search_last_scroll_x)
                     .clamp(x0, max_w);
                 return Some(Bounds::from_corners(
                     point(element_bounds.left() + x0, element_bounds.top()),
                     point(
-                        (element_bounds.left() + x1.max(x0 + px(1.0))).min(element_bounds.right()),
+                        (element_bounds.left() + x1.max(x0 + px(MIN_CARET_PX)))
+                            .min(element_bounds.right()),
                         element_bounds.bottom(),
                     ),
                 ));
@@ -1273,7 +1120,7 @@ impl EntityInputHandler for VivaWorkbench {
             return Some(Bounds::from_corners(
                 point(element_bounds.left() + x0, element_bounds.top()),
                 point(
-                    (element_bounds.left() + x0 + px(1.0)).min(element_bounds.right()),
+                    (element_bounds.left() + x0 + px(MIN_CARET_PX)).min(element_bounds.right()),
                     element_bounds.bottom(),
                 ),
             ));
@@ -1285,13 +1132,14 @@ impl EntityInputHandler for VivaWorkbench {
             && last_layout.text.as_ref() == self.chat.input_text.as_str()
         {
             let x0 = (last_layout.x_for_index(range.start) - self.chat.last_scroll_x)
-                .clamp(px(0.0), max_w);
+                .clamp(px(ZERO_PX), max_w);
             let x1 =
                 (last_layout.x_for_index(range.end) - self.chat.last_scroll_x).clamp(x0, max_w);
             return Some(Bounds::from_corners(
                 point(element_bounds.left() + x0, element_bounds.top()),
                 point(
-                    (element_bounds.left() + x1.max(x0 + px(1.0))).min(element_bounds.right()),
+                    (element_bounds.left() + x1.max(x0 + px(MIN_CARET_PX)))
+                        .min(element_bounds.right()),
                     element_bounds.bottom(),
                 ),
             ));
@@ -1308,7 +1156,7 @@ impl EntityInputHandler for VivaWorkbench {
         Some(Bounds::from_corners(
             point(element_bounds.left() + x0, element_bounds.top()),
             point(
-                (element_bounds.left() + x0 + px(1.0)).min(element_bounds.right()),
+                (element_bounds.left() + x0 + px(MIN_CARET_PX)).min(element_bounds.right()),
                 element_bounds.bottom(),
             ),
         ))
@@ -1355,404 +1203,20 @@ impl EntityInputHandler for VivaWorkbench {
     }
 }
 
-struct ChatInputElement {
-    workbench: Entity<VivaWorkbench>,
-}
-
-struct ChatInputPrepaintState {
-    line: Option<ShapedLine>,
-    cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
-    scroll_x: Pixels,
-    is_placeholder: bool,
-}
-
-impl Element for ChatInputElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ChatInputPrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        style.size.height = window.line_height().max(px(20.0)).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let view = self.workbench.read(cx);
-        let chat_focused = view.chat_focus_handle.is_focused(window);
-        let content = view.chat.input_text.clone();
-        let selected_range = view.chat.selected_range.clone();
-        let marked_range = view.chat.marked_range.clone();
-        let cursor_idx = view.chat.cursor_offset();
-        let prev_scroll_x = view.chat.last_scroll_x;
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-
-        let is_placeholder = content.is_empty();
-        let (display_text, text_color) = if is_placeholder {
-            let ph = if chat_focused {
-                "输入剪辑指令 (支持中文拼音 IME · Enter 发送 · Esc 返回)"
-            } else {
-                "点击此处输入剪辑指令 (支持中文 IME / ⌘V / Enter 发送)"
-            };
-            (SharedString::from(ph), rgb(0x64748B).into())
-        } else {
-            (SharedString::from(content), rgb(0xF8FAFC).into())
-        };
-
-        let base_run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-
-        let runs = if !is_placeholder
-            && let Some(mr) = marked_range
-            && mr.start < mr.end
-            && mr.end <= display_text.len()
-        {
-            vec![
-                TextRun {
-                    len: mr.start,
-                    ..base_run.clone()
-                },
-                TextRun {
-                    len: mr.end - mr.start,
-                    background_color: Some(rgba(0x38BDF824).into()),
-                    underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x38BDF8).into()),
-                        thickness: px(1.5),
-                        wavy: false,
-                    }),
-                    ..base_run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - mr.end,
-                    ..base_run
-                },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect()
-        } else {
-            vec![base_run]
-        };
-
-        let line = window
-            .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-
-        let cursor_raw_x = if is_placeholder {
-            px(0.0)
-        } else {
-            line.x_for_index(cursor_idx)
-        };
-
-        let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
-        let mut scroll_x = if is_placeholder {
-            px(0.0)
-        } else {
-            prev_scroll_x.max(px(0.0))
-        };
-        if !is_placeholder {
-            if cursor_raw_x - scroll_x > visible_w {
-                scroll_x = cursor_raw_x - visible_w;
-            } else if cursor_raw_x < scroll_x {
-                scroll_x = cursor_raw_x;
-            }
-            let max_scroll = (line.width - visible_w).max(px(0.0));
-            scroll_x = scroll_x.clamp(px(0.0), max_scroll);
-        }
-
-        let (selection, cursor) = if !is_placeholder && !selected_range.is_empty() {
-            let sel_start_x = (line.x_for_index(selected_range.start) - scroll_x)
-                .clamp(px(0.0), bounds.size.width);
-            let sel_end_x = (line.x_for_index(selected_range.end) - scroll_x)
-                .clamp(sel_start_x, bounds.size.width);
-            (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(bounds.left() + sel_start_x, bounds.top()),
-                        point(bounds.left() + sel_end_x, bounds.bottom()),
-                    ),
-                    rgba(0x38BDF844),
-                )),
-                None,
-            )
-        } else {
-            let caret_x = (cursor_raw_x - scroll_x).clamp(px(0.0), bounds.size.width);
-            (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + caret_x, bounds.top() + px(1.0)),
-                        size(px(1.5), (bounds.size.height - px(2.0)).max(px(12.0))),
-                    ),
-                    rgb(0x38BDF8),
-                )),
-            )
-        };
-
-        ChatInputPrepaintState {
-            line: Some(line),
-            cursor,
-            selection,
-            scroll_x,
-            is_placeholder,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let chat_focus_handle = self.workbench.read(cx).chat_focus_handle.clone();
-        window.handle_input(
-            &chat_focus_handle,
-            ElementInputHandler::new(bounds, self.workbench.clone()),
-            cx,
-        );
-
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection);
-        }
-
-        if let Some(line) = prepaint.line.take() {
-            let text_origin = point(bounds.origin.x - prepaint.scroll_x, bounds.origin.y);
-            let line_height = bounds.size.height.max(window.line_height());
-            let _ =
-                line.paint_background(text_origin, line_height, TextAlign::Left, None, window, cx);
-            let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
-
-            if chat_focus_handle.is_focused(window)
-                && let Some(cursor) = prepaint.cursor.take()
-            {
-                window.paint_quad(cursor);
-            }
-
-            let is_placeholder = prepaint.is_placeholder;
-            let scroll_x = prepaint.scroll_x;
-            self.workbench.update(cx, |view, _cx| {
-                view.chat.last_input_bounds = Some(bounds);
-                view.chat.last_scroll_x = scroll_x;
-                view.chat.last_layout = if is_placeholder { None } else { Some(line) };
-            });
-        } else {
-            self.workbench.update(cx, |view, _cx| {
-                view.chat.last_input_bounds = Some(bounds);
-            });
-        }
-    }
-}
-
 impl VivaWorkbench {
-    pub(crate) fn handle_chat_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let ks = &event.keystroke;
-        let mods = ks.modifiers;
-        let key = ks.key.as_str();
-        let composing = self.chat.marked_range.is_some();
-
-        // Escape blurs the chat input back to NLE shortcuts only when not composing CJK IME preedit
-        if key == "escape" && !composing {
-            window.focus(&self.focus_handle, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        // Cmd+V paste from macOS clipboard via EntityInputHandler
-        if mods.platform && key == "v" {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                self.replace_text_in_range(None, &text, window, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        // Cmd+C copy selection (or full draft when selection is empty)
-        if mods.platform && key == "c" {
-            let copied = self.chat.selected_or_all_text();
-            if !copied.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied));
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        // Cmd+X cut selection (or full draft when selection is empty)
-        if mods.platform && key == "x" {
-            let copied = self.chat.selected_or_all_text();
-            if !copied.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied));
-                if self.chat.selected_range.is_empty() {
-                    self.chat.clear_input();
-                    window.notify_text_input_changed(&self.chat_focus_handle);
-                    cx.notify();
-                } else {
-                    self.replace_text_in_range(None, "", window, cx);
-                }
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        // Cmd+A select all
-        if mods.platform && key == "a" && !composing {
-            self.chat.select_all();
-            window.notify_text_selection_changed(&self.chat_focus_handle);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        // Cmd+Backspace clears the composer buffer
-        if mods.platform && key == "backspace" {
-            self.chat.clear_input();
-            window.notify_text_input_changed(&self.chat_focus_handle);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        // Cmd+Left / Cmd+Right jump to start/end when not composing
-        if mods.platform && key == "left" && !composing {
-            self.chat.move_home();
-            window.notify_text_selection_changed(&self.chat_focus_handle);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if mods.platform && key == "right" && !composing {
-            self.chat.move_end();
-            window.notify_text_selection_changed(&self.chat_focus_handle);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        // Enter submits ONLY when marked_range is None so IME preedit commits instead of submitting
-        if key == "enter" && !mods.platform && !mods.control && self.chat.should_submit_on_enter() {
-            self.submit_chat_input(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        // Navigation & deletion keys ONLY when no IME composition is active
-        if !composing && !mods.platform && !mods.control && !mods.alt {
-            match key {
-                "backspace" => {
-                    self.chat.backspace();
-                    window.notify_text_input_changed(&self.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "delete" => {
-                    self.chat.delete_forward();
-                    window.notify_text_input_changed(&self.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "left" => {
-                    self.chat.move_left();
-                    window.notify_text_selection_changed(&self.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "right" => {
-                    self.chat.move_right();
-                    window.notify_text_selection_changed(&self.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "home" => {
-                    self.chat.move_home();
-                    window.notify_text_selection_changed(&self.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "end" => {
-                    self.chat.move_end();
-                    window.notify_text_selection_changed(&self.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                _ => {}
-            }
-        }
-
-        // Deliberately do NOT call cx.stop_propagation() for regular printable or IME keys:
-        // `handle_stage_key_down` ignores all keys while `chat_focus_handle` is focused, so GPUI
-        // routes these keystrokes directly to macOS `NSTextInputClient` -> `EntityInputHandler`
-        // (`replace_text_in_range` / `replace_and_mark_text_in_range`) with zero double-insertion.
-    }
-
-    pub(crate) fn submit_chat_input(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.chat.unmark_text();
-        let Some(prompt) = self.chat.take_prompt() else {
-            return;
-        };
-        window.notify_text_input_changed(&self.chat_focus_handle);
-        if self.acp_agents.is_empty() {
-            self.chat.push_user("local", &prompt);
-            self.chat.push_system(
-                "未在本机 PATH 检测到外部 ACP Agent（如 fx / opencode / cursor-agent），无法派发远程会话。",
-            );
-            self.status_banner = "未检测到可用 ACP Agent".into();
-            cx.notify();
-            return;
-        }
-        self.dispatch_acp_prompt(prompt, cx);
-    }
-
     pub(crate) fn probe_selected_acp_agent(&mut self, cx: &mut Context<Self>) {
         if self.acp_busy || self.acp_agents.is_empty() {
             return;
         }
         let agent = self.acp_agents[self.selected_acp_idx].clone();
         self.acp_busy = true;
-        self.chat.push_system(format!(
-            "正在通过 ACP v1 握手连接 {} ...",
-            agent.display_name
-        ));
+        self.chat.push_system(
+            t!(
+                "chat.status.handshake_started",
+                name = agent.display_name.as_str()
+            )
+            .into_owned(),
+        );
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1773,12 +1237,19 @@ impl VivaWorkbench {
                 view.acp_busy = false;
                 match res {
                     Ok((name, ver)) => {
-                        let msg = format!("ACP 握手成功: {name} v{ver} (protocolVersion=1)");
+                        let msg = t!(
+                            "chat.status.handshake_ok",
+                            name = name.as_str(),
+                            version = ver.as_str()
+                        )
+                        .into_owned();
                         view.status_banner = msg.clone();
                         view.chat.push_system(msg);
                     }
                     Err(e) => {
-                        view.chat.push_system(format!("ACP 握手失败: {e}"));
+                        view.chat.push_system(
+                            t!("chat.status.handshake_failed", error = e.to_string()).into_owned(),
+                        );
                     }
                 }
                 cx.notify();
@@ -1793,11 +1264,11 @@ impl VivaWorkbench {
         }
         if let Some(handle) = self.active_cancel_handle.clone() {
             self.acp_bridge.cancel_with_handle(handle);
-            self.status_banner = "已发送 ACP session/cancel，正在停止当前回合...".into();
-            self.chat
-                .push_system("已请求停止当前 ACP 生成回合 (session/cancel)");
+            let msg = t!("chat.status.cancel_requested").into_owned();
+            self.status_banner = msg.clone();
+            self.chat.push_system(msg);
         } else {
-            self.status_banner = "正在等待会话建立以便取消...".into();
+            self.status_banner = t!("chat.status.cancel_waiting").into_owned();
         }
         cx.notify();
     }
@@ -1809,9 +1280,9 @@ impl VivaWorkbench {
         drop(self.acp_bridge.reset_session());
         self.active_acp_session_id = None;
         self.acp_busy = false;
-        self.chat
-            .push_system("已重置 ACP 持久会话，下次发送指令将开启全新 sessionId。");
-        self.status_banner = "已重置 ACP 持久会话".into();
+        let msg = t!("chat.status.session_reset").into_owned();
+        self.chat.push_system(msg.clone());
+        self.status_banner = msg;
         cx.notify();
     }
 
@@ -1821,492 +1292,12 @@ impl VivaWorkbench {
             PermissionMode::ReadOnly => PermissionMode::AutoApproveWorkspace,
         };
         let label = match self.acp_permission_mode {
-            PermissionMode::AutoApproveWorkspace => "🔓 工作区读写 (允许 ACP 编辑当前项目)",
-            PermissionMode::ReadOnly => "🔒 只读审片 (禁止 ACP 写入项目文件)",
+            PermissionMode::AutoApproveWorkspace => t!("chat.header.allow_editing").into_owned(),
+            PermissionMode::ReadOnly => t!("chat.header.read_only_review").into_owned(),
         };
-        self.status_banner = format!("ACP 权限模式已切换为: {label}");
-        self.chat
-            .push_system(format!("已切换 ACP 权限模式：{label}"));
+        let msg = t!("chat.status.permission_changed", mode = label.as_str()).into_owned();
+        self.status_banner = msg.clone();
+        self.chat.push_system(msg);
         cx.notify();
-    }
-
-    pub(crate) fn dispatch_acp_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if self.acp_busy || self.acp_agents.is_empty() {
-            return;
-        }
-        let agent = self.acp_agents[self.selected_acp_idx].clone();
-        let project_root = self.workspace.root.clone();
-        let viva_cli = self
-            .resolved_viva_cli
-            .clone()
-            .filter(|p| p.is_file())
-            .or_else(resolve_viva_cli_binary);
-        self.resolved_viva_cli = viva_cli.clone();
-
-        let dispatched = match self.acp_bridge.send_prompt(
-            agent.clone(),
-            project_root,
-            viva_cli,
-            prompt.clone(),
-            self.acp_permission_mode,
-        ) {
-            Ok(channels) => channels,
-            Err(err) => {
-                self.chat
-                    .push_system(format!("派发持久 ACP 会话失败: {err}"));
-                self.status_banner = format!("ACP 派发失败: {err}");
-                cx.notify();
-                return;
-            }
-        };
-
-        let AcpTurnChannels {
-            mut event_rx,
-            cancel_handle_rx,
-            result_rx,
-        } = dispatched;
-
-        self.acp_busy = true;
-        self.active_cancel_handle = None;
-        self.chat.push_user(&agent.id, &prompt);
-        self.chat.begin_assistant_stream(&agent.display_name);
-        self.status_banner = format!("ACP [{}] 正在流式处理指令...", agent.display_name);
-        cx.notify();
-
-        // Capture the live AcpCancelHandle as soon as the session is ready for this turn
-        cx.spawn(async move |this, cx| {
-            if let Ok(handle) = cancel_handle_rx.await {
-                let sid = handle.session_id().to_string();
-                let _ = this.update(cx, |view, cx| {
-                    if view.acp_busy {
-                        view.active_cancel_handle = Some(handle);
-                        view.active_acp_session_id = Some(sid);
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-
-        // Real-time UI stream consumer: wakes immediately on each TextDelta / ToolActivity
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = event_rx.recv().await {
-                let keep_going = this
-                    .update(cx, |view, cx| {
-                        match &ev {
-                            AcpStreamEvent::ToolActivity(act) => {
-                                view.status_banner = format!("ACP 工具调用: {act}");
-                            }
-                            AcpStreamEvent::SessionStarted { session_id } => {
-                                view.active_acp_session_id = Some(session_id.clone());
-                            }
-                            _ => {}
-                        }
-                        view.chat.apply_stream_event(ev);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        // Completion consumer: syncs both Timeline HTML and `.viva/media-map.json`
-        cx.spawn(async move |this, cx| {
-            let outcome = match result_rx.await {
-                Ok(res) => res,
-                Err(_) => Err(anyhow!("ACP 持久会话通道已断开")),
-            };
-
-            let _ = this.update(cx, |view, cx| {
-                view.acp_busy = false;
-                view.active_cancel_handle = None;
-                match outcome {
-                    Ok(rep) => {
-                        view.active_acp_session_id = Some(rep.session_id.clone());
-                        if let Ok(manifest) = view.workspace.load_manifest() {
-                            view.sequences = manifest.sequences;
-                        }
-                        if let Ok(reloaded) = view.workspace.load_active_timeline() {
-                            view.doc = reloaded;
-                            view.playhead_sec = view.playhead_sec.clamp(0.0, view.doc.duration);
-                            view.refresh_preview();
-                        }
-                        view.revision_cursor = view
-                            .workspace
-                            .list_revisions()
-                            .ok()
-                            .and_then(|r| r.len().checked_sub(1));
-                        view.last_param_edit = None;
-                        view.media_map = load_media_map(&view.workspace.root);
-                        view.sync_current_revision_media_map_snapshot();
-                        view.refresh_missing_waveforms(cx);
-                        view.chat.finish_assistant_turn(&rep);
-                        view.status_banner = if rep.cancelled {
-                            format!(
-                                "ACP 回合 #{} 已停止 · 持久会话 {} 保持活跃",
-                                rep.turn_index + 1,
-                                rep.session_id
-                            )
-                        } else {
-                            format!(
-                                "ACP 回合 #{} 完成 ({}) · 时间线与 MediaMap 已同步",
-                                rep.turn_index + 1,
-                                rep.stop_reason
-                            )
-                        };
-                    }
-                    Err(e) => {
-                        view.chat.fail_assistant_stream(&e.to_string());
-                        view.status_banner = format!("ACP 执行异常: {e}");
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn render_acp_chat_panel(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let chat_focused = self.chat_focus_handle.is_focused(window);
-        let composing = self.chat.marked_range.is_some();
-
-        let mut agent_pills = div().flex().flex_wrap().gap_1();
-        for (idx, a) in self.acp_agents.iter().enumerate() {
-            let active = idx == self.selected_acp_idx;
-            agent_pills = agent_pills.child(
-                div()
-                    .id(SharedString::from(format!("acp-agent-{idx}")))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
-                    .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
-                    .text_xs()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            if this.acp_busy {
-                                this.status_banner =
-                                    "⏳ 当前 ACP 回合正在生成中，请先停止后再切换 Agent".into();
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
-                            }
-                            if this.selected_acp_idx != idx {
-                                this.selected_acp_idx = idx;
-                                this.reset_acp_session(cx);
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .child(SharedString::from(a.display_name.clone())),
-            );
-        }
-
-        let mut message_list = div().flex().flex_col().gap_1p5();
-        for msg in self.chat.messages.iter().rev().take(200).rev() {
-            let (bg_hex, border_hex, header_color) = match msg.role {
-                ChatMessageRole::User => (0x0F2942, 0x0369A1, 0x7DD3FC),
-                ChatMessageRole::Assistant => (
-                    0x121928,
-                    if msg.streaming { 0x38BDF8 } else { 0x1E293B },
-                    0x34D399,
-                ),
-                ChatMessageRole::Tool => (0x1C1917, 0x78350F, 0xFBBF24),
-                ChatMessageRole::System => (0x121723, 0x1E293B, 0x94A3B8),
-            };
-            let display_body = if msg.body.is_empty() && msg.streaming {
-                "正在等待 ACP 流式输出...".to_string()
-            } else {
-                msg.body.clone()
-            };
-            message_list = message_list.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(bg_hex))
-                    .border_1()
-                    .border_color(rgb(border_hex))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(header_color))
-                            .child(SharedString::from(msg.header.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0xE2E8F0))
-                            .child(SharedString::from(display_body)),
-                    ),
-            );
-        }
-
-        // Native macOS IME-enabled single-line composer backed by EntityInputHandler + ChatInputElement
-        let composer_box = div()
-            .id("acp-chat-input")
-            .key_context("ChatComposer")
-            .track_focus(&self.chat_focus_handle)
-            .flex_1()
-            .min_h(px(34.0))
-            .px_2p5()
-            .py_1p5()
-            .overflow_hidden()
-            .rounded_md()
-            .cursor(CursorStyle::IBeam)
-            .text_xs()
-            .line_height(px(20.0))
-            .bg(rgb(if chat_focused { 0x0B1526 } else { 0x111827 }))
-            .border_1()
-            .border_color(rgb(if composing {
-                0xF59E0B
-            } else if chat_focused {
-                0x38BDF8
-            } else {
-                0x334155
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.chat_focus_handle, cx);
-                    window.request_virtual_keyboard();
-                    let clicked_offset = this.chat.index_for_mouse_position(event.position);
-                    this.chat.move_to_byte(clicked_offset);
-                    window.notify_text_selection_changed(&this.chat_focus_handle);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_chat_key_down(event, window, cx);
-            }))
-            .child(ChatInputElement {
-                workbench: cx.entity(),
-            });
-
-        let send_btn = div()
-            .id("btn-acp-send")
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(rgb(if self.acp_busy { 0x334155 } else { 0x0284C7 }))
-            .hover(|s| s.opacity(0.88))
-            .text_xs()
-            .text_color(rgb(0xFFFFFF))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    window.focus(&this.chat_focus_handle, cx);
-                    this.submit_chat_input(window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(if self.acp_busy { "…" } else { "发送 ↵" });
-
-        let mut composer_row = div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(composer_box)
-            .child(send_btn);
-
-        if self.acp_busy {
-            composer_row = composer_row.child(
-                div()
-                    .id("btn-acp-stop")
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(0xB91C1C))
-                    .hover(|s| s.bg(rgb(0xDC2626)))
-                    .text_xs()
-                    .text_color(rgb(0xFFFFFF))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.cancel_active_acp_turn(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child("⏹ 停止"),
-            );
-        }
-
-        let header_title = if composing {
-            "ACP AI 剪辑师 · IME 组词中 (Enter 上屏)".to_string()
-        } else if let Some(ref sid) = self.active_acp_session_id {
-            let short: String = sid.chars().take(12).collect();
-            format!("ACP 持久会话 · {short}")
-        } else if chat_focused {
-            "ACP AI 剪辑师 · 输入已聚焦 (Esc 返回)".to_string()
-        } else {
-            "ACP AI 剪辑师 (多轮持久会话)".to_string()
-        };
-
-        let (perm_label, perm_bg, perm_fg) = match self.acp_permission_mode {
-            PermissionMode::AutoApproveWorkspace => ("🔓 工作区读写", 0x065F46, 0xECFDF5),
-            PermissionMode::ReadOnly => ("🔒 只读审片", 0x92400E, 0xFEF3C7),
-        };
-
-        let perm_badge = div()
-            .id("btn-acp-perm-mode")
-            .px_2()
-            .py_0p5()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(rgb(perm_bg))
-            .hover(|s| s.opacity(0.88))
-            .text_xs()
-            .text_color(rgb(perm_fg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.toggle_acp_permission_mode(cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .child(perm_label);
-
-        let mut panel = div()
-            .flex_1()
-            .min_h(px(220.0))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(0x38BDF8))
-                            .child(SharedString::from(header_title)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(action_btn(
-                                "btn-acp-clear",
-                                "清空",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.chat.clear_messages();
-                                    this.status_banner = "已清空 ACP 对话记录".into();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_btn(
-                                "btn-acp-reset",
-                                "↻ 新会话",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.reset_acp_session(cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "btn-acp-probe",
-                                if self.acp_busy {
-                                    "通信中..."
-                                } else {
-                                    "测试握手"
-                                },
-                                0x0369A1,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.probe_selected_acp_agent(cx);
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(agent_pills)
-                    .child(perm_badge),
-            );
-
-        if self.resolved_viva_cli.is_none() {
-            panel = panel.child(
-                div()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(rgb(0x422006))
-                    .border_1()
-                    .border_color(rgb(0xCA8A04))
-                    .text_xs()
-                    .text_color(rgb(0xFDE047))
-                    .child(
-                        "⚠ 未找到 viva CLI（已探测 viva-app 同级目录、target/{release,debug}/viva 与 PATH）：外部 ACP Agent 暂无法自动注入 viva mcp 工具服务，请先构建 viva-cli 或将其加入 PATH。",
-                    ),
-            );
-        }
-
-        panel
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(action_btn(
-                        "btn-acp-task1",
-                        "▶ 审查时间线",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.dispatch_acp_prompt(
-                                "请阅读当前项目的 active HTML timeline，用中文简短总结轨道结构并给出 2 条节奏或视觉包装优化建议（先不改动文件）。".into(),
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-acp-task2",
-                        "▶ 胶片颗粒特效",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.dispatch_acp_prompt(
-                                "请调用 Viva MCP 的 apply_clip_effect（或编辑时间线 HTML）为 shot-a 增加 builtin.add-grain@1 特效并验证无错误。".into(),
-                                cx,
-                            );
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .id("acp-log-scroll")
-                    .flex_1()
-                    .overflow_scroll()
-                    .child(message_list),
-            )
-            .child(composer_row)
     }
 }

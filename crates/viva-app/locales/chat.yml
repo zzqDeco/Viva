@@ -1,0 +1,377 @@
+_version: 2
+
+chat:
+  header:
+    title:
+      en: "AI Assistant"
+      zh-CN: "AI 助手"
+    session_badge:
+      en: "Editing session · %{id}"
+      zh-CN: "对话会话 · %{id}"
+    new_conversation:
+      en: "New conversation"
+      zh-CN: "新对话"
+    clear_chat:
+      en: "Clear chat"
+      zh-CN: "清空对话"
+    test_connection:
+      en: "Test connection"
+      zh-CN: "测试连接"
+    testing_connection:
+      en: "Connecting…"
+      zh-CN: "连接中…"
+    allow_editing:
+      en: "Allow editing"
+      zh-CN: "允许编辑"
+    read_only_review:
+      en: "Read-only review"
+      zh-CN: "只读审阅"
+    agent_picker:
+      en: "Assistant"
+      zh-CN: "助手"
+    no_agent_detected:
+      en: "No editing assistant found on PATH"
+      zh-CN: "未检测到可用的 AI 助手"
+    switch_agent_busy:
+      en: "Stop the current response before switching assistants."
+      zh-CN: "请先停止当前回复后再切换助手。"
+    cli_missing_title:
+      en: "Assistant tools unavailable"
+      zh-CN: "助手工具暂不可用"
+    cli_missing_body:
+      en: "Could not locate the viva CLI binary. Build viva-cli or add it to PATH so assistants can edit your timeline."
+      zh-CN: "未找到 viva CLI 可执行文件。请先构建 viva-cli 或将其加入 PATH，以便 AI 助手编辑时间线。"
+  thread:
+    you:
+      en: "You"
+      zh-CN: "你"
+    system:
+      en: "Notice"
+      zh-CN: "提示"
+    stopped:
+      en: "Stopped"
+      zh-CN: "已停止"
+    error_prefix:
+      en: "Something went wrong: %{error}"
+      zh-CN: "出错了：%{error}"
+    waiting_stream:
+      en: "Waiting for response…"
+      zh-CN: "正在等待回复…"
+    thinking_stage:
+      en: "Thinking…"
+      zh-CN: "思考中…"
+    connecting_stage:
+      en: "Connecting to assistant…"
+      zh-CN: "正在连接助手…"
+    tool_stage:
+      en: "Running: %{name}"
+      zh-CN: "正在执行：%{name}"
+    applying_stage:
+      en: "Updating timeline…"
+      zh-CN: "正在更新时间线…"
+    steps_one:
+      en: "%{count} step"
+      zh-CN: "%{count} 个步骤"
+    steps_other:
+      en: "%{count} steps"
+      zh-CN: "%{count} 个步骤"
+    show_steps:
+      en: "Show steps"
+      zh-CN: "展开步骤"
+    hide_steps:
+      en: "Hide steps"
+      zh-CN: "收起步骤"
+    empty_title:
+      en: "Start a conversation"
+      zh-CN: "开始对话"
+    empty_description:
+      en: "Describe the edit you want, or type / for commands and @ to reference clips."
+      zh-CN: "描述你想做的剪辑修改，输入 / 调用命令，输入 @ 引用片段或素材。"
+    details_title:
+      en: "Details"
+      zh-CN: "详细信息"
+    details_one:
+      en: "%{count} note"
+      zh-CN: "%{count} 条记录"
+    details_other:
+      en: "%{count} notes"
+      zh-CN: "%{count} 条记录"
+  welcome:
+    title:
+      en: "What would you like to edit?"
+      zh-CN: "想怎么调整这条视频？"
+    subtitle:
+      en: "Describe changes in plain words. Every edit saves a checkpoint you can restore in one click."
+      zh-CN: "直接用自然语言描述剪辑需求，每一步修改都支持一键还原。"
+    try_label:
+      en: "Try asking"
+      zh-CN: "试试这样说"
+    example_1_title:
+      en: "Remove long pauses"
+      zh-CN: "智能去停顿"
+    example_1_prompt:
+      en: "Find long pauses on the main track and trim them smoothly while keeping natural pacing."
+      zh-CN: "请检测主轨道上的长停顿并平滑剪除，保持自然节奏。"
+    example_2_title:
+      en: "Add synced captions"
+      zh-CN: "添加对齐字幕"
+    example_2_prompt:
+      en: "Transcribe speech on the active timeline and add clean synced captions."
+      zh-CN: "请转写当前时间线的人声并添加清晰对齐的字幕。"
+    example_3_title:
+      en: "Add subtle film grain"
+      zh-CN: "增加柔和胶片颗粒"
+    example_3_prompt:
+      en: "Add subtle film grain to the opening clip and verify there are no timeline errors."
+      zh-CN: "请为开场片段添加柔和的胶片颗粒特效并确认时间线无错误。"
+    example_4_title:
+      en: "Review pacing & suggest edits"
+      zh-CN: "检查节奏并给建议"
+    example_4_prompt:
+      en: "Review the active timeline and suggest 2 pacing or visual improvements without editing files yet."
+      zh-CN: "请阅读当前项目的活动时间线，给出 2 条节奏或视觉优化建议（先不改动文件）。"
+  change:
+    title:
+      en: "Change summary"
+      zh-CN: "修改摘要"
+    restore_to_before:
+      en: "Restore to before"
+      zh-CN: "还原至此修改前"
+    restored:
+      en: "Restored"
+      zh-CN: "已还原"
+    restored_banner:
+      en: "Restored timeline to revision %{id}"
+      zh-CN: "已将时间线还原至版本 %{id}"
+    restore_failed:
+      en: "Could not restore revision: %{error}"
+      zh-CN: "无法还原版本：%{error}"
+    count_added:
+      en: "+%{count} added"
+      zh-CN: "+%{count} 新增"
+    count_removed:
+      en: "-%{count} removed"
+      zh-CN: "-%{count} 移除"
+    count_changed:
+      en: "~%{count} changed"
+      zh-CN: "~%{count} 修改"
+    added_captions_one:
+      en: "Added %{count} caption"
+      zh-CN: "添加了 %{count} 条字幕"
+    added_captions_other:
+      en: "Added %{count} captions"
+      zh-CN: "添加了 %{count} 条字幕"
+    added_clips_one:
+      en: "Added %{count} clip"
+      zh-CN: "新增了 %{count} 个片段"
+    added_clips_other:
+      en: "Added %{count} clips"
+      zh-CN: "新增了 %{count} 个片段"
+    removed_clips_one:
+      en: "Removed %{count} clip"
+      zh-CN: "移除了 %{count} 个片段"
+    removed_clips_other:
+      en: "Removed %{count} clips"
+      zh-CN: "移除了 %{count} 个片段"
+    modified_clips_one:
+      en: "Updated %{count} clip"
+      zh-CN: "调整了 %{count} 个片段"
+    modified_clips_other:
+      en: "Updated %{count} clips"
+      zh-CN: "调整了 %{count} 个片段"
+    effects_added_one:
+      en: "added %{count} effect"
+      zh-CN: "添加 %{count} 个特效"
+    effects_added_other:
+      en: "added %{count} effects"
+      zh-CN: "添加 %{count} 个特效"
+    effects_removed_one:
+      en: "removed %{count} effect"
+      zh-CN: "移除 %{count} 个特效"
+    effects_removed_other:
+      en: "removed %{count} effects"
+      zh-CN: "移除 %{count} 个特效"
+    transitions_changed_one:
+      en: "%{count} transition updated"
+      zh-CN: "更新了 %{count} 个转场"
+    transitions_changed_other:
+      en: "%{count} transitions updated"
+      zh-CN: "更新了 %{count} 个转场"
+    markers_changed_one:
+      en: "%{count} marker updated"
+      zh-CN: "更新了 %{count} 个标记"
+    markers_changed_other:
+      en: "%{count} markers updated"
+      zh-CN: "更新了 %{count} 个标记"
+    updated_timeline:
+      en: "Updated timeline"
+      zh-CN: "已更新时间线"
+    no_pre_revision:
+      en: "No earlier version to restore."
+      zh-CN: "没有更早的版本可还原。"
+  composer:
+    placeholder:
+      en: "Ask anything or type / for commands, @ to reference"
+      zh-CN: "输入剪辑指令，/ 调用命令，@ 引用素材"
+    placeholder_centered:
+      en: "Drop media here or describe your edit…"
+      zh-CN: "拖入素材，或直接告诉 Viva 你想怎么剪…"
+    send:
+      en: "Send"
+      zh-CN: "发送"
+    stop:
+      en: "Stop"
+      zh-CN: "停止"
+    hint_multiline:
+      en: "Enter to send · Shift+Enter for new line"
+      zh-CN: "Enter 发送 · Shift+Enter 换行"
+    add_mention:
+      en: "Reference (@)"
+      zh-CN: "引用 (@)"
+    add_command:
+      en: "Commands (/)"
+      zh-CN: "命令 (/)"
+    remove_chip:
+      en: "Remove context"
+      zh-CN: "移除上下文标签"
+    popup_commands_title:
+      en: "Commands"
+      zh-CN: "命令"
+    popup_mentions_title:
+      en: "References"
+      zh-CN: "引用"
+    popup_empty:
+      en: "No matches"
+      zh-CN: "没有匹配项"
+    quick_review_label:
+      en: "Review timeline"
+      zh-CN: "审查时间线"
+    quick_review_prompt:
+      en: "Review the active timeline and suggest 2 pacing or visual improvements without editing files yet."
+      zh-CN: "请阅读当前项目的活动时间线，总结轨道结构并给出 2 条节奏或视觉优化建议（先不改动文件）。"
+    quick_captions_label:
+      en: "Add captions"
+      zh-CN: "添加字幕"
+    quick_captions_prompt:
+      en: "Generate clean captions synced to the speech track on the current timeline."
+      zh-CN: "请为当前时间线的人声轨道生成并对齐清晰字幕。"
+    quick_pauses_label:
+      en: "Remove pauses"
+      zh-CN: "智能去停顿"
+    quick_pauses_prompt:
+      en: "Find long silences on the main track and trim them smoothly while keeping natural pacing."
+      zh-CN: "请检测主轨道上的长停顿并平滑剪除，保持自然节奏。"
+    quick_grain_label:
+      en: "Film grain"
+      zh-CN: "胶片颗粒"
+    quick_grain_prompt:
+      en: "Add subtle film grain to the selected clip (or the first video clip) and verify there are no timeline errors."
+      zh-CN: "请为当前选中片段（或第一个视频片段）添加柔和胶片颗粒特效并确认时间线无错误。"
+  empty:
+    title:
+      en: "What are we editing today?"
+      zh-CN: "今天想剪什么视频？"
+    subtitle:
+      en: "Drop media here or describe your edit. Viva turns your instructions into reversible timeline changes."
+      zh-CN: "拖入素材，或直接告诉 Viva 你想怎么剪。每一步修改都支持一键还原。"
+    drop_hint:
+      en: "Import media…"
+      zh-CN: "导入素材…"
+  catalog:
+    cmd_remove_pauses:
+      en: "Remove pauses"
+      zh-CN: "智能去停顿"
+    cmd_remove_pauses_desc:
+      en: "Trim long silences on the main track"
+      zh-CN: "检测并剪除主轨道上的长停顿"
+    cmd_add_captions:
+      en: "Add captions"
+      zh-CN: "添加字幕"
+    cmd_add_captions_desc:
+      en: "Transcribe speech and add synced captions"
+      zh-CN: "转写语音并添加对齐字幕"
+    cmd_export:
+      en: "Export MP4"
+      zh-CN: "导出 MP4"
+    cmd_export_desc:
+      en: "Export the active sequence to MP4"
+      zh-CN: "将当前序列导出为 MP4"
+    cmd_review:
+      en: "Review video"
+      zh-CN: "检查成片"
+    cmd_review_desc:
+      en: "Check pacing, loudness, and frame issues"
+      zh-CN: "检查节奏、响度和画面问题"
+    cmd_color_match:
+      en: "Balance color"
+      zh-CN: "自动调色"
+    cmd_color_match_desc:
+      en: "Balance exposure and color across clips"
+      zh-CN: "统一片段曝光与色彩平衡"
+    cmd_music_duck:
+      en: "Auto-duck music"
+      zh-CN: "自动压低背景音"
+    cmd_music_duck_desc:
+      en: "Lower background music during speech"
+      zh-CN: "有人声时自动降低背景音乐音量"
+    mention_clip:
+      en: "Clip"
+      zh-CN: "片段"
+    mention_asset:
+      en: "Media"
+      zh-CN: "素材"
+    mention_effect:
+      en: "Effect"
+      zh-CN: "特效"
+    mention_time:
+      en: "Playhead time"
+      zh-CN: "当前播放头时间"
+  status:
+    ready_models:
+      en: "Ready · 328 effects · 46 AI tools (%{device})"
+      zh-CN: "就绪 · 328 个特效 · 46 项 AI 工具（%{device}）"
+    no_agent_notice:
+      en: "No external editing assistant found on PATH."
+      zh-CN: "未在本机 PATH 检测到可用的 AI 助手。"
+    agents_discovered:
+      en: "Found %{count} assistant(s) · Selected: %{name}"
+      zh-CN: "已发现 %{count} 个 AI 助手 · 当前：%{name}"
+    cli_ready:
+      en: "Timeline tools ready: %{path}"
+      zh-CN: "时间线工具就绪：%{path}"
+    handshake_started:
+      en: "Connecting to %{name}…"
+      zh-CN: "正在连接 %{name}…"
+    handshake_ok:
+      en: "Connected to %{name} v%{version}"
+      zh-CN: "已连接 %{name} v%{version}"
+    handshake_failed:
+      en: "Connection failed: %{error}"
+      zh-CN: "连接失败：%{error}"
+    cancel_requested:
+      en: "Stopping current response…"
+      zh-CN: "正在停止当前回复…"
+    cancel_waiting:
+      en: "Waiting for session to start before stopping…"
+      zh-CN: "正在等待会话建立以便停止…"
+    session_reset:
+      en: "Started a new conversation."
+      zh-CN: "已开始新对话。"
+    permission_changed:
+      en: "Mode changed: %{mode}"
+      zh-CN: "权限模式已切换为：%{mode}"
+    chat_cleared:
+      en: "Conversation cleared."
+      zh-CN: "已清空对话。"
+    dispatch_failed:
+      en: "Could not send message: %{error}"
+      zh-CN: "发送消息失败：%{error}"
+    turn_streaming:
+      en: "%{name} is responding…"
+      zh-CN: "%{name} 正在回复…"
+    turn_stopped:
+      en: "Response stopped"
+      zh-CN: "回复已停止"
+    turn_completed:
+      en: "Response complete · timeline synced"
+      zh-CN: "回复完成 · 时间线已同步"
