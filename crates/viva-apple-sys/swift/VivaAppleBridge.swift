@@ -12,6 +12,7 @@ import MetalFX
 import AVFoundation
 import AVFAudio
 import AudioToolbox
+import VideoToolbox
 import Accelerate
 import Vision
 import Speech
@@ -446,22 +447,50 @@ public func vivaAppleVisionPersonMaskPng(
     }
 }
 
-@_cdecl("viva_apple_vision_ocr_json")
-public func vivaAppleVisionOcrJson(
-    _ pathPtr: UnsafePointer<UInt8>?,
-    _ pathLen: Int,
-    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
-    _ outLen: UnsafeMutablePointer<Int>
+private func vivaVisionOcrImpl(
+    path: String,
+    languages: [String],
+    fastMode: Bool,
+    languageCorrection: Bool,
+    filterSupported: Bool,
+    outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    outLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
-    let path = sliceToString(pathPtr, pathLen)
     guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
         return writeJsonOut(["error": "file_not_found: \(path)", "items": []], code: -1, outPtr, outLen)
     }
     let url = URL(fileURLWithPath: path)
     let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    request.usesLanguageCorrection = true
-    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+    request.recognitionLevel = fastMode ? .fast : .accurate
+    request.usesLanguageCorrection = languageCorrection
+
+    // Pin `.main` compute stage to Apple Silicon CPU/AMX (`MLCPUComputeDevice`) to avoid a
+    // macOS 27.2 ANE cold-compilation stall (~33s per language set) while delivering ~140-180ms
+    // steady-state 1080p CJK+Latin OCR accuracy (~38ms in `.fast` mode).
+    if let stageDevs = (try? request.supportedComputeStageDevices)?[.main],
+       let cpuDev = stageDevs.first(where: {
+           if case .cpu = $0 { return true }
+           return false
+       }) {
+        request.setComputeDevice(cpuDev, for: .main)
+    }
+
+    let requestedLangs = languages.isEmpty ? ["zh-Hans", "en-US"] : languages
+    if filterSupported,
+       let supported = try? request.supportedRecognitionLanguages(),
+       !supported.isEmpty {
+        let supportedSet = Set(supported)
+        let filtered = requestedLangs.filter { supportedSet.contains($0) }
+        if !filtered.isEmpty {
+            request.recognitionLanguages = filtered
+        } else if supportedSet.contains("en-US") {
+            request.recognitionLanguages = ["en-US"]
+        } else {
+            request.recognitionLanguages = [supported[0]]
+        }
+    } else {
+        request.recognitionLanguages = requestedLangs
+    }
 
     let handler = VNImageRequestHandler(url: url, options: [:])
     do {
@@ -484,6 +513,54 @@ public func vivaAppleVisionOcrJson(
     } catch {
         return writeJsonOut(["error": error.localizedDescription, "items": []], code: -1, outPtr, outLen)
     }
+}
+
+@_cdecl("viva_apple_vision_ocr_json")
+public func vivaAppleVisionOcrJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    // Default to ["zh-Hans", "en-US"] without multi-dictionary LM post-pass (~140-180ms on 1080p vs 36.7s).
+    return vivaVisionOcrImpl(
+        path: path,
+        languages: ["zh-Hans", "en-US"],
+        fastMode: false,
+        languageCorrection: false,
+        filterSupported: false,
+        outPtr: outPtr,
+        outLen: outLen
+    )
+}
+
+@_cdecl("viva_apple_vision_ocr_ext_json")
+public func vivaAppleVisionOcrExtJson(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ langsPtr: UnsafePointer<UInt8>?,
+    _ langsLen: Int,
+    _ fastMode: Int32,
+    _ languageCorrection: Int32,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let path = sliceToString(pathPtr, pathLen)
+    let langsRaw = sliceToString(langsPtr, langsLen)
+    let languages = langsRaw
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    return vivaVisionOcrImpl(
+        path: path,
+        languages: languages,
+        fastMode: fastMode != 0,
+        languageCorrection: languageCorrection != 0,
+        filterSupported: true,
+        outPtr: outPtr,
+        outLen: outLen
+    )
 }
 
 @_cdecl("viva_apple_vision_faces_json")
@@ -946,16 +1023,16 @@ private let deterministicClockBootstrapJS = """
 
 private final class NavigationWaiter: NSObject, WKNavigationDelegate {
     var done = false
-    var navError: String? = nil
+    var navError: Error? = nil
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         done = true
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        navError = error.localizedDescription
+        navError = error
         done = true
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        navError = error.localizedDescription
+        navError = error
         done = true
     }
 }
@@ -964,34 +1041,69 @@ private final class VivaWebViewPool: @unchecked Sendable {
     // Accessed strictly on the main thread inside WebKit offscreen capture.
     static let mainThreadShared = VivaWebViewPool()
 
-    private struct Key: Hashable {
+    struct Key: Hashable {
         let width: Int
         let height: Int
     }
-    private struct Entry {
+    final class Entry {
         let key: Key
         let webView: WKWebView
         var lastUsedTick: UInt64
+        var loadedHtmlSha256: String?
+        var loadedBaseDir: String?
+
+        init(key: Key, webView: WKWebView, lastUsedTick: UInt64) {
+            self.key = key
+            self.webView = webView
+            self.lastUsedTick = lastUsedTick
+            self.loadedHtmlSha256 = nil
+            self.loadedBaseDir = nil
+        }
     }
 
     private static let maxEntries = 4
     private var entries: [Entry] = []
     private var tick: UInt64 = 0
 
-    func acquire(width: Int, height: Int) -> WKWebView {
+    func acquire(width: Int, height: Int, htmlSha256: String, baseDir: String) -> Entry {
         tick &+= 1
         let key = Key(width: width, height: height)
-        if let idx = entries.firstIndex(where: { $0.key == key }) {
-            entries[idx].lastUsedTick = tick
-            let wv = entries[idx].webView
-            wv.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
-            return wv
+        let frameRect = NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+
+        // 1. Prefer an exact DOM cache hit: same viewport dimensions + same (htmlSha256, baseDir).
+        if let exact = entries.first(where: {
+            $0.key == key && $0.loadedHtmlSha256 == htmlSha256 && $0.loadedBaseDir == baseDir
+        }) {
+            exact.lastUsedTick = tick
+            exact.webView.frame = frameRect
+            return exact
         }
-        if entries.count >= Self.maxEntries,
-           let lruIdx = entries.indices.min(by: { entries[$0].lastUsedTick < entries[$1].lastUsedTick }) {
-            let evicted = entries.remove(at: lruIdx)
-            evicted.webView.stopLoading()
-            evicted.webView.navigationDelegate = nil
+
+        // 2. Reuse an invalidated/empty entry with matching dimensions if available.
+        if let emptySameSize = entries.first(where: { $0.key == key && $0.loadedHtmlSha256 == nil }) {
+            emptySameSize.lastUsedTick = tick
+            emptySameSize.webView.frame = frameRect
+            return emptySameSize
+        }
+
+        // 3. When pool is full, reuse LRU entry of the same size if present (avoids spawning new WKWebView),
+        //    otherwise evict global LRU entry and create a fresh WKWebView.
+        if entries.count >= Self.maxEntries {
+            if let sameSizeLru = entries
+                .filter({ $0.key == key })
+                .min(by: { $0.lastUsedTick < $1.lastUsedTick }) {
+                sameSizeLru.lastUsedTick = tick
+                sameSizeLru.loadedHtmlSha256 = nil
+                sameSizeLru.loadedBaseDir = nil
+                sameSizeLru.webView.stopLoading()
+                sameSizeLru.webView.frame = frameRect
+                return sameSizeLru
+            }
+            if let lruIdx = entries.indices.min(by: { entries[$0].lastUsedTick < entries[$1].lastUsedTick }) {
+                let evicted = entries.remove(at: lruIdx)
+                evicted.webView.stopLoading()
+                evicted.webView.navigationDelegate = nil
+            }
         }
 
         let config = WKWebViewConfiguration()
@@ -1004,11 +1116,11 @@ private final class VivaWebViewPool: @unchecked Sendable {
         controller.addUserScript(script)
         config.userContentController = controller
 
-        let frameRect = NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
         let wv = WKWebView(frame: frameRect, configuration: config)
         wv.setValue(false, forKey: "drawsBackground")
-        entries.append(Entry(key: key, webView: wv, lastUsedTick: tick))
-        return wv
+        let entry = Entry(key: key, webView: wv, lastUsedTick: tick)
+        entries.append(entry)
+        return entry
     }
 }
 
@@ -1044,6 +1156,9 @@ private func vivaWebkitRenderRgbaImpl(
         }
     }
     let propsB64 = canonicalPropsData.base64EncodedString()
+    let htmlSha256 = SHA256.hash(data: Data(html.utf8))
+        .map { String(format: "%02x", $0) }
+        .joined()
     let safeTime = timeSec.isFinite ? timeSec : 0.0
     let w = max(16, Int(width))
     let h = max(16, Int(height))
@@ -1054,22 +1169,51 @@ private func vivaWebkitRenderRgbaImpl(
 
     let work = {
         let frameRect = NSRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h))
-        let webView = VivaWebViewPool.mainThreadShared.acquire(width: w, height: h)
-        let waiter = NavigationWaiter()
-        webView.navigationDelegate = waiter
-        defer {
-            webView.navigationDelegate = nil
-        }
+        let entry = VivaWebViewPool.mainThreadShared.acquire(
+            width: w,
+            height: h,
+            htmlSha256: htmlSha256,
+            baseDir: baseDir
+        )
+        let webView = entry.webView
 
-        webView.loadHTMLString(html, baseURL: baseURL)
-        let deadline = Date().addingTimeInterval(5.0)
-        while !waiter.done && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-        }
-        if !waiter.done {
-            output = Data("webkit_navigation_timeout".utf8)
-            statusCode = -13
-            return
+        // Reuse the live DOM when the pooled WKWebView already loaded the exact same (htmlSha256, baseDir).
+        let needsReload = !(entry.loadedHtmlSha256 == htmlSha256 && entry.loadedBaseDir == baseDir)
+        if needsReload {
+            let waiter = NavigationWaiter()
+            webView.navigationDelegate = waiter
+            defer {
+                webView.navigationDelegate = nil
+            }
+
+            webView.loadHTMLString(html, baseURL: baseURL)
+            let deadline = Date().addingTimeInterval(5.0)
+            while !waiter.done && Date() < deadline {
+                if let navErr = waiter.navError {
+                    entry.loadedHtmlSha256 = nil
+                    entry.loadedBaseDir = nil
+                    output = Data("webkit_navigation_error: \(navErr.localizedDescription)".utf8)
+                    statusCode = -12
+                    return
+                }
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            if let navErr = waiter.navError {
+                entry.loadedHtmlSha256 = nil
+                entry.loadedBaseDir = nil
+                output = Data("webkit_navigation_error: \(navErr.localizedDescription)".utf8)
+                statusCode = -12
+                return
+            }
+            if !waiter.done {
+                entry.loadedHtmlSha256 = nil
+                entry.loadedBaseDir = nil
+                output = Data("webkit_navigation_timeout".utf8)
+                statusCode = -13
+                return
+            }
+            entry.loadedHtmlSha256 = htmlSha256
+            entry.loadedBaseDir = baseDir
         }
 
         let evalJS = """
@@ -1101,11 +1245,15 @@ private func vivaWebkitRenderRgbaImpl(
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.005))
         }
         if !evalDone {
+            entry.loadedHtmlSha256 = nil
+            entry.loadedBaseDir = nil
             output = Data("webkit_evaluate_js_timeout".utf8)
             statusCode = -11
             return
         }
         if let err = evalError {
+            entry.loadedHtmlSha256 = nil
+            entry.loadedBaseDir = nil
             output = Data("webkit_evaluate_js_error: \(err)".utf8)
             statusCode = -11
             return
@@ -1160,6 +1308,8 @@ private func vivaWebkitRenderRgbaImpl(
                 statusCode = -3
             }
         } else {
+            entry.loadedHtmlSha256 = nil
+            entry.loadedBaseDir = nil
             let reason = snapError ?? (snapDone ? "webkit_snapshot_nil" : "webkit_snapshot_timeout")
             output = Data(reason.utf8)
             statusCode = -2
@@ -1437,29 +1587,620 @@ public func vivaAppleProbeMediaJson(
     return writeJsonOut(payload, code: 0, outPtr, outLen)
 }
 
-// MARK: - 10. Real Hardware Video Frame Decoding (`AVAssetImageGenerator`)
+// MARK: - 10. Real Hardware Video Frame Decoding (`VivaVideoStreamPool` + `AVAssetReader` + `AVAssetImageGenerator` fallback)
 
-@_cdecl("viva_apple_decode_video_frame_rgba")
-public func vivaAppleDecodeVideoFrameRgba(
-    _ pathPtr: UnsafePointer<UInt8>?,
-    _ pathLen: Int,
-    _ timeSec: Double,
-    _ maxWidth: Int32,
-    _ maxHeight: Int32,
-    _ outWidth: UnsafeMutablePointer<UInt32>,
-    _ outHeight: UnsafeMutablePointer<UInt32>,
-    _ outActualTime: UnsafeMutablePointer<Double>,
-    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
-    _ outLen: UnsafeMutablePointer<Int>
-) -> Int32 {
-    outWidth.pointee = 0
-    outHeight.pointee = 0
-    outActualTime.pointee = 0.0
-
-    let path = sliceToString(pathPtr, pathLen)
-    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
-        return writeStringOut("file_not_found: \(path)", code: -1, outPtr, outLen)
+private func fileStatSignature(_ path: String) -> (size: Int64, mtimeSec: Int, mtimeNsec: Int)? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
+        return nil
     }
+    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+    let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0.0
+    let wholeSec = Int(mtime.rounded(.towardZero))
+    let nsec = Int(((mtime - Double(wholeSec)) * 1_000_000_000.0).rounded())
+    return (size, wholeSec, nsec)
+}
+
+private func detectFormatDescriptionsAlphaMode(_ formatDescriptions: [Any]) -> (hasAlpha: Bool, isPremultiplied: Bool?) {
+    var hasAlpha = false
+    var premul: Bool? = nil
+    for rawDesc in formatDescriptions {
+        let fd = rawDesc as! CMFormatDescription
+        if let contains = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_ContainsAlphaChannel) as? Bool,
+           contains {
+            hasAlpha = true
+        }
+        if let mode = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_AlphaChannelMode) as? String {
+            hasAlpha = true
+            if mode == (kCMFormatDescriptionAlphaChannelMode_StraightAlpha as String) {
+                premul = false
+            } else if mode == (kCMFormatDescriptionAlphaChannelMode_PremultipliedAlpha as String) {
+                premul = true
+            }
+        }
+        let subType = CMFormatDescriptionGetMediaSubType(fd)
+        if subType == kCMVideoCodecType_AppleProRes4444 || subType == kCMVideoCodecType_AppleProRes4444XQ {
+            hasAlpha = true
+        }
+    }
+    return (hasAlpha, premul)
+}
+
+private func detectPixelBufferIsPremultiplied(
+    _ pb: CVPixelBuffer,
+    sampleBuffer: CMSampleBuffer?,
+    trackFallbackPremultiplied: Bool
+) -> Bool {
+    if let att = CVBufferCopyAttachment(pb, kCVImageBufferAlphaChannelModeKey, nil),
+       let modeStr = att as? String {
+        if modeStr == (kCVImageBufferAlphaChannelMode_StraightAlpha as String) {
+            return false
+        }
+        if modeStr == (kCVImageBufferAlphaChannelMode_PremultipliedAlpha as String) {
+            return true
+        }
+    }
+    if let sb = sampleBuffer,
+       let fd = CMSampleBufferGetFormatDescription(sb),
+       let modeStr = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_AlphaChannelMode) as? String {
+        if modeStr == (kCMFormatDescriptionAlphaChannelMode_StraightAlpha as String) {
+            return false
+        }
+        if modeStr == (kCMFormatDescriptionAlphaChannelMode_PremultipliedAlpha as String) {
+            return true
+        }
+    }
+    return trackFallbackPremultiplied
+}
+
+private func bgraPixelBufferToRgbaInto(
+    _ pb: CVPixelBuffer,
+    unpremultiply: Bool,
+    into rgba: inout Data
+) -> (width: Int, height: Int)? {
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+    let w = CVPixelBufferGetWidth(pb)
+    let h = CVPixelBufferGetHeight(pb)
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    guard w > 0, h > 0 else { return nil }
+
+    let dstRowBytes = w * 4
+    let needed = dstRowBytes * h
+    if rgba.count != needed {
+        rgba = Data(count: needed)
+    }
+    var ok = false
+    rgba.withUnsafeMutableBytes { dstRaw in
+        guard let dstBase = dstRaw.baseAddress else { return }
+        var srcBuf = vImage_Buffer(
+            data: base,
+            height: vImagePixelCount(h),
+            width: vImagePixelCount(w),
+            rowBytes: bpr
+        )
+        var dstBuf = vImage_Buffer(
+            data: dstBase,
+            height: vImagePixelCount(h),
+            width: vImagePixelCount(w),
+            rowBytes: dstRowBytes
+        )
+        var permuteMap: [UInt8] = [2, 1, 0, 3] // BGRA -> RGBA
+        let err = vImagePermuteChannels_ARGB8888(
+            &srcBuf,
+            &dstBuf,
+            &permuteMap,
+            vImage_Flags(kvImageDoNotTile)
+        )
+        if err == kvImageNoError {
+            if unpremultiply {
+                let uErr = vImageUnpremultiplyData_RGBA8888(
+                    &dstBuf,
+                    &dstBuf,
+                    vImage_Flags(kvImageDoNotTile)
+                )
+                ok = (uErr == kvImageNoError)
+            } else {
+                ok = true
+            }
+        }
+    }
+    if !ok {
+        rgba.withUnsafeMutableBytes { dstRaw in
+            guard let dstPtr = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<h {
+                let srcRow = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+                let dstRow = dstPtr.advanced(by: y * dstRowBytes)
+                for x in 0..<w {
+                    let off = x * 4
+                    dstRow[off + 0] = srcRow[off + 2]
+                    dstRow[off + 1] = srcRow[off + 1]
+                    dstRow[off + 2] = srcRow[off + 0]
+                    dstRow[off + 3] = srcRow[off + 3]
+                }
+            }
+        }
+        if unpremultiply {
+            unpremultiplyRgbaInPlace(&rgba)
+        }
+    }
+    return (w, h)
+}
+
+private func bgraPixelBufferToRgbaData(
+    _ pb: CVPixelBuffer,
+    unpremultiply: Bool
+) -> (width: Int, height: Int, data: Data)? {
+    var rgba = Data()
+    guard let dims = bgraPixelBufferToRgbaInto(pb, unpremultiply: unpremultiply, into: &rgba) else {
+        return nil
+    }
+    return (dims.width, dims.height, rgba)
+}
+
+private func computeScaledOutputDimensions(
+    natW: Int,
+    natH: Int,
+    maxWidth: Int32,
+    maxHeight: Int32
+) -> (outW: Int, outH: Int, needsScale: Bool) {
+    guard natW > 0, natH > 0 else { return (0, 0, false) }
+    if maxWidth <= 0 && maxHeight <= 0 {
+        return (natW, natH, false)
+    }
+    let scale: Double
+    if maxWidth > 0 && maxHeight > 0 {
+        scale = min(1.0, min(Double(maxWidth) / Double(natW), Double(maxHeight) / Double(natH)))
+    } else if maxWidth > 0 {
+        scale = min(1.0, Double(maxWidth) / Double(natW))
+    } else {
+        scale = min(1.0, Double(maxHeight) / Double(natH))
+    }
+    let outW = max(1, Int((Double(natW) * scale).rounded()))
+    let outH = max(1, Int((Double(natH) * scale).rounded()))
+    return (outW, outH, outW != natW || outH != natH)
+}
+
+private final class VivaVideoStreamSlot: @unchecked Sendable {
+    let path: String
+    let fileSize: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let maxWidth: Int32
+    let maxHeight: Int32
+
+    let asset: AVURLAsset
+    let videoTrack: AVAssetTrack
+    let durationSec: Double
+    let nominalFps: Double
+    let outWidth: Int
+    let outHeight: Int
+    let needsScale: Bool
+    let trackHasAlpha: Bool
+    let trackIsPremultiplied: Bool
+
+    var reader: AVAssetReader? = nil
+    var trackOutput: AVAssetReaderTrackOutput? = nil
+    var lastPts: Double = -Double.greatestFiniteMagnitude
+    var lastFrameRgba: Data = Data()
+    var lastWidth: Int = 0
+    var lastHeight: Int = 0
+    var hasLastFrame: Bool = false
+    var readerExhausted: Bool = false
+
+    var inUse: Bool = false
+    var lastUsedTick: UInt64 = 0
+
+    init(
+        path: String,
+        fileSize: Int64,
+        mtimeSec: Int,
+        mtimeNsec: Int,
+        maxWidth: Int32,
+        maxHeight: Int32,
+        asset: AVURLAsset,
+        videoTrack: AVAssetTrack,
+        durationSec: Double,
+        nominalFps: Double,
+        outWidth: Int,
+        outHeight: Int,
+        needsScale: Bool,
+        trackHasAlpha: Bool,
+        trackIsPremultiplied: Bool
+    ) {
+        self.path = path
+        self.fileSize = fileSize
+        self.mtimeSec = mtimeSec
+        self.mtimeNsec = mtimeNsec
+        self.maxWidth = maxWidth
+        self.maxHeight = maxHeight
+        self.asset = asset
+        self.videoTrack = videoTrack
+        self.durationSec = durationSec
+        self.nominalFps = nominalFps
+        self.outWidth = outWidth
+        self.outHeight = outHeight
+        self.needsScale = needsScale
+        self.trackHasAlpha = trackHasAlpha
+        self.trackIsPremultiplied = trackIsPremultiplied
+    }
+
+    func close() {
+        reader?.cancelReading()
+        reader = nil
+        trackOutput = nil
+        readerExhausted = false
+    }
+
+    private func openReader(startSec: Double) -> Bool {
+        close()
+        guard let newReader = try? AVAssetReader(asset: asset) else {
+            return false
+        }
+        let safeStart = max(0.0, startSec)
+        if safeStart > 0.0 {
+            newReader.timeRange = CMTimeRange(
+                start: CMTime(seconds: safeStart, preferredTimescale: 600),
+                duration: .positiveInfinity
+            )
+        }
+        var settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ]
+        if needsScale && outWidth > 0 && outHeight > 0 {
+            settings[kCVPixelBufferWidthKey as String] = outWidth
+            settings[kCVPixelBufferHeightKey as String] = outHeight
+        }
+        let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        guard newReader.canAdd(output) else {
+            return false
+        }
+        newReader.add(output)
+        guard newReader.startReading() else {
+            return false
+        }
+        self.reader = newReader
+        self.trackOutput = output
+        return true
+    }
+
+    /// Decodes the frame at `timeSec` directly into `self.lastFrameRgba` (zero 8MB reallocation per frame).
+    func decodeFrameInPlace(at timeSec: Double) -> (width: Int, height: Int, actualSec: Double)? {
+        var reqSec = max(0.0, timeSec.isFinite ? timeSec : 0.0)
+        if durationSec.isFinite && durationSec > 0.0 && reqSec >= durationSec {
+            reqSec = max(0.0, durationSec - 0.001)
+        }
+        let halfFrame = 0.5 / nominalFps
+
+        // 1. Exact/near-PTS cache hit (< 0.1 ms)
+        if hasLastFrame && abs(reqSec - lastPts) <= halfFrame {
+            return (lastWidth, lastHeight, lastPts)
+        }
+
+        // 2. Decide sequential advance vs fresh AVAssetReader seek
+        var freshSeekStart: Double? = nil
+        let canStepSequentially = hasLastFrame
+            && reader != nil
+            && trackOutput != nil
+            && !readerExhausted
+            && reqSec >= lastPts
+            && reqSec <= lastPts + 1.5
+
+        if !canStepSequentially {
+            if hasLastFrame && readerExhausted && reqSec >= lastPts
+                && durationSec > 0.0 && reqSec >= durationSec - max(0.15, 2.0 / nominalFps) {
+                return (lastWidth, lastHeight, lastPts)
+            }
+            let seekStart = max(0.0, reqSec - 0.05)
+            guard openReader(startSec: seekStart) else {
+                return nil
+            }
+            freshSeekStart = seekStart
+        }
+
+        guard let output = trackOutput else { return nil }
+        var bestSample: CMSampleBuffer? = nil
+        var bestPts: Double = -Double.greatestFiniteMagnitude
+        var hitTarget = false
+
+        while let sb = output.copyNextSampleBuffer() {
+            let ptsCM = CMSampleBufferGetPresentationTimeStamp(sb)
+            let pts = safeDouble(CMTimeGetSeconds(ptsCM), fallback: reqSec)
+            bestSample = sb
+            bestPts = pts
+            if pts >= reqSec - halfFrame {
+                hitTarget = true
+                break
+            }
+        }
+        if !hitTarget {
+            readerExhausted = true
+        }
+
+        if let sb = bestSample, let pb = CMSampleBufferGetImageBuffer(sb) {
+            if let seekStart = freshSeekStart, seekStart > 0.0,
+               bestPts > reqSec + max(0.1, 2.0 / nominalFps) {
+                // Unexpected PTS overshoot on seek; let AVAssetImageGenerator fallback handle exact frame.
+                return nil
+            }
+            let isPremul = trackHasAlpha && detectPixelBufferIsPremultiplied(
+                pb,
+                sampleBuffer: sb,
+                trackFallbackPremultiplied: trackIsPremultiplied
+            )
+            guard let dims = bgraPixelBufferToRgbaInto(pb, unpremultiply: isPremul, into: &lastFrameRgba) else {
+                return nil
+            }
+            lastPts = bestPts
+            lastWidth = dims.width
+            lastHeight = dims.height
+            hasLastFrame = true
+            return (dims.width, dims.height, bestPts)
+        }
+
+        // EOF edge case: if already holding the final decoded frame near EOF, return it.
+        if hasLastFrame && reqSec >= lastPts
+            && durationSec > 0.0 && reqSec >= durationSec - max(0.15, 2.0 / nominalFps) {
+            return (lastWidth, lastHeight, lastPts)
+        }
+        return nil
+    }
+}
+
+private final class VivaVideoStreamPool: @unchecked Sendable {
+    static let shared = VivaVideoStreamPool()
+    private static let maxSlots = 4
+
+    private let lock = NSLock()
+    private var slots: [VivaVideoStreamSlot] = []
+    private var tick: UInt64 = 0
+
+    enum AcquireResult {
+        case slot(VivaVideoStreamSlot)
+        case useImageGeneratorFallback
+        case error(String)
+    }
+
+    func checkout(
+        path: String,
+        maxWidth: Int32,
+        maxHeight: Int32
+    ) -> AcquireResult {
+        guard let sig = fileStatSignature(path) else {
+            return .error("file_not_found: \(path)")
+        }
+
+        lock.lock()
+        tick &+= 1
+        // Evict stale slots for the same path whose file mtime/size changed on disk.
+        for idx in stride(from: slots.count - 1, through: 0, by: -1) {
+            let s = slots[idx]
+            if !s.inUse && s.path == path && (s.fileSize != sig.size || s.mtimeSec != sig.mtimeSec || s.mtimeNsec != sig.mtimeNsec) {
+                s.close()
+                slots.remove(at: idx)
+            }
+        }
+        if let existing = slots.first(where: {
+            !$0.inUse
+                && $0.path == path
+                && $0.fileSize == sig.size
+                && $0.mtimeSec == sig.mtimeSec
+                && $0.mtimeNsec == sig.mtimeNsec
+                && $0.maxWidth == maxWidth
+                && $0.maxHeight == maxHeight
+        }) {
+            existing.inUse = true
+            existing.lastUsedTick = tick
+            lock.unlock()
+            return .slot(existing)
+        }
+        lock.unlock()
+
+        // Inspect asset & video track metadata outside the pool lock.
+        let url = URL(fileURLWithPath: path)
+        let asset = AVURLAsset(url: url)
+
+        final class MetaBox: @unchecked Sendable {
+            private let boxLock = NSLock()
+            private var done = false
+            var track: AVAssetTrack? = nil
+            var durationSec: Double = 0.0
+            var nominalFps: Double = 30.0
+            var naturalSize: CGSize = .zero
+            var preferredTransform: CGAffineTransform = .identity
+            var trackHasAlpha: Bool = false
+            var trackIsPremultiplied: Bool = true
+            var errText: String? = nil
+
+            func finish(
+                track: AVAssetTrack?,
+                durationSec: Double,
+                nominalFps: Double,
+                naturalSize: CGSize,
+                preferredTransform: CGAffineTransform,
+                trackHasAlpha: Bool,
+                trackIsPremultiplied: Bool,
+                errText: String?
+            ) {
+                boxLock.lock()
+                defer { boxLock.unlock() }
+                guard !done else { return }
+                self.track = track
+                self.durationSec = durationSec
+                self.nominalFps = nominalFps
+                self.naturalSize = naturalSize
+                self.preferredTransform = preferredTransform
+                self.trackHasAlpha = trackHasAlpha
+                self.trackIsPremultiplied = trackIsPremultiplied
+                self.errText = errText
+                self.done = true
+            }
+
+            func snapshotOrTimeout() -> (
+                timedOut: Bool,
+                track: AVAssetTrack?,
+                durationSec: Double,
+                nominalFps: Double,
+                naturalSize: CGSize,
+                preferredTransform: CGAffineTransform,
+                trackHasAlpha: Bool,
+                trackIsPremultiplied: Bool,
+                errText: String?
+            ) {
+                boxLock.lock()
+                defer { boxLock.unlock() }
+                if !done {
+                    done = true
+                    return (true, nil, 0.0, 30.0, .zero, .identity, false, true, "video_metadata_timeout")
+                }
+                return (false, track, durationSec, nominalFps, naturalSize, preferredTransform, trackHasAlpha, trackIsPremultiplied, errText)
+            }
+        }
+
+        let box = MetaBox()
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            do {
+                let videoTracks = try await asset.loadTracks(withMediaType: .video)
+                guard let vTrack = videoTracks.first else {
+                    box.finish(
+                        track: nil, durationSec: 0.0, nominalFps: 30.0, naturalSize: .zero,
+                        preferredTransform: .identity, trackHasAlpha: false, trackIsPremultiplied: true,
+                        errText: "no_video_track"
+                    )
+                    sem.signal()
+                    return
+                }
+                let dur = try await asset.load(.duration)
+                let durSec = safeDouble(CMTimeGetSeconds(dur), fallback: 0.0)
+                let (natSize, transform, nomFpsFloat, fmts, mediaChars) = try await vTrack.load(
+                    .naturalSize,
+                    .preferredTransform,
+                    .nominalFrameRate,
+                    .formatDescriptions,
+                    .mediaCharacteristics
+                )
+                let nomFpsRaw = Double(nomFpsFloat)
+                let fps = (nomFpsRaw.isFinite && nomFpsRaw >= 1.0 && nomFpsRaw <= 240.0) ? nomFpsRaw : 30.0
+                let fmtInfo = detectFormatDescriptionsAlphaMode(fmts)
+                let hasAlpha = mediaChars.contains(.containsAlphaChannel) || fmtInfo.hasAlpha
+                let isPremul = fmtInfo.isPremultiplied ?? true
+
+                box.finish(
+                    track: vTrack,
+                    durationSec: durSec,
+                    nominalFps: fps,
+                    naturalSize: natSize,
+                    preferredTransform: transform,
+                    trackHasAlpha: hasAlpha,
+                    trackIsPremultiplied: isPremul,
+                    errText: nil
+                )
+            } catch {
+                box.finish(
+                    track: nil, durationSec: 0.0, nominalFps: 30.0, naturalSize: .zero,
+                    preferredTransform: .identity, trackHasAlpha: false, trackIsPremultiplied: true,
+                    errText: error.localizedDescription
+                )
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 15.0)
+        let meta = box.snapshotOrTimeout()
+        if meta.timedOut {
+            return .error("video_decode_timeout")
+        }
+        if let err = meta.errText {
+            return .error(err)
+        }
+        guard let vTrack = meta.track else {
+            return .error("no_video_track")
+        }
+        // Fallback to AVAssetImageGenerator for rotated/mirrored mobile footage.
+        if !meta.preferredTransform.isIdentity {
+            return .useImageGeneratorFallback
+        }
+
+        let natW = Int(abs(meta.naturalSize.width).rounded())
+        let natH = Int(abs(meta.naturalSize.height).rounded())
+        guard natW > 0, natH > 0 else {
+            return .useImageGeneratorFallback
+        }
+        let (outW, outH, needsScale) = computeScaledOutputDimensions(
+            natW: natW,
+            natH: natH,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight
+        )
+        let slot = VivaVideoStreamSlot(
+            path: path,
+            fileSize: sig.size,
+            mtimeSec: sig.mtimeSec,
+            mtimeNsec: sig.mtimeNsec,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            asset: asset,
+            videoTrack: vTrack,
+            durationSec: meta.durationSec,
+            nominalFps: meta.nominalFps,
+            outWidth: outW,
+            outHeight: outH,
+            needsScale: needsScale,
+            trackHasAlpha: meta.trackHasAlpha,
+            trackIsPremultiplied: meta.trackIsPremultiplied
+        )
+
+        lock.lock()
+        tick &+= 1
+        slot.inUse = true
+        slot.lastUsedTick = tick
+        if slots.count >= Self.maxSlots,
+           let lruIdx = slots.indices
+            .filter({ !slots[$0].inUse })
+            .min(by: { slots[$0].lastUsedTick < slots[$1].lastUsedTick }) {
+            let evicted = slots.remove(at: lruIdx)
+            evicted.close()
+        }
+        slots.append(slot)
+        lock.unlock()
+        return .slot(slot)
+    }
+
+    func checkin(_ slot: VivaVideoStreamSlot, discard: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        if discard {
+            slot.close()
+            slots.removeAll { $0 === slot }
+            return
+        }
+        slot.inUse = false
+        tick &+= 1
+        slot.lastUsedTick = tick
+        while slots.count > Self.maxSlots {
+            guard let lruIdx = slots.indices
+                .filter({ !slots[$0].inUse && slots[$0] !== slot })
+                .min(by: { slots[$0].lastUsedTick < slots[$1].lastUsedTick }) else {
+                break
+            }
+            let evicted = slots.remove(at: lruIdx)
+            evicted.close()
+        }
+    }
+}
+
+private func decodeVideoFrameImageGeneratorFallback(
+    path: String,
+    timeSec: Double,
+    maxWidth: Int32,
+    maxHeight: Int32,
+    outWidth: UnsafeMutablePointer<UInt32>,
+    outHeight: UnsafeMutablePointer<UInt32>,
+    outActualTime: UnsafeMutablePointer<Double>,
+    outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
     let url = URL(fileURLWithPath: path)
     let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
 
@@ -1596,6 +2337,292 @@ public func vivaAppleDecodeVideoFrameRgba(
     outHeight.pointee = UInt32(h)
     outActualTime.pointee = safeDouble(snap.actualSec)
     return writeOut(rgba, code: 0, outPtr, outLen)
+}
+
+@_cdecl("viva_apple_decode_video_frame_rgba")
+public func vivaAppleDecodeVideoFrameRgba(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ timeSec: Double,
+    _ maxWidth: Int32,
+    _ maxHeight: Int32,
+    _ outWidth: UnsafeMutablePointer<UInt32>,
+    _ outHeight: UnsafeMutablePointer<UInt32>,
+    _ outActualTime: UnsafeMutablePointer<Double>,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    outWidth.pointee = 0
+    outHeight.pointee = 0
+    outActualTime.pointee = 0.0
+
+    let path = sliceToString(pathPtr, pathLen)
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        return writeStringOut("file_not_found: \(path)", code: -1, outPtr, outLen)
+    }
+
+    switch VivaVideoStreamPool.shared.checkout(path: path, maxWidth: maxWidth, maxHeight: maxHeight) {
+    case .slot(let slot):
+        if let frame = slot.decodeFrameInPlace(at: timeSec) {
+            outWidth.pointee = UInt32(frame.width)
+            outHeight.pointee = UInt32(frame.height)
+            outActualTime.pointee = safeDouble(frame.actualSec)
+            let code = writeOut(slot.lastFrameRgba, code: 0, outPtr, outLen)
+            VivaVideoStreamPool.shared.checkin(slot, discard: false)
+            return code
+        }
+        VivaVideoStreamPool.shared.checkin(slot, discard: true)
+        // Fallback to AVAssetImageGenerator on EOF / seek edge case.
+        return decodeVideoFrameImageGeneratorFallback(
+            path: path,
+            timeSec: timeSec,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            outWidth: outWidth,
+            outHeight: outHeight,
+            outActualTime: outActualTime,
+            outPtr: outPtr,
+            outLen: outLen
+        )
+    case .useImageGeneratorFallback:
+        return decodeVideoFrameImageGeneratorFallback(
+            path: path,
+            timeSec: timeSec,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            outWidth: outWidth,
+            outHeight: outHeight,
+            outActualTime: outActualTime,
+            outPtr: outPtr,
+            outLen: outLen
+        )
+    case .error(let msg):
+        let code: Int32 = msg.hasPrefix("file_not_found") ? -1 : (msg == "video_decode_timeout" ? -2 : -3)
+        return writeStringOut(msg, code: code, outPtr, outLen)
+    }
+}
+
+public typealias VivaBytesCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int) -> Void
+
+@_cdecl("viva_apple_decode_video_frame_rgba_cb")
+public func vivaAppleDecodeVideoFrameRgbaCb(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ timeSec: Double,
+    _ maxWidth: Int32,
+    _ maxHeight: Int32,
+    _ outWidth: UnsafeMutablePointer<UInt32>,
+    _ outHeight: UnsafeMutablePointer<UInt32>,
+    _ outActualTime: UnsafeMutablePointer<Double>,
+    _ cbCtx: UnsafeMutableRawPointer?,
+    _ onBytes: VivaBytesCallback?
+) -> Int32 {
+    outWidth.pointee = 0
+    outHeight.pointee = 0
+    outActualTime.pointee = 0.0
+
+    let path = sliceToString(pathPtr, pathLen)
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        let msg = Data("file_not_found: \(path)".utf8)
+        msg.withUnsafeBytes { raw in
+            onBytes?(cbCtx, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), msg.count)
+        }
+        return -1
+    }
+
+    switch VivaVideoStreamPool.shared.checkout(path: path, maxWidth: maxWidth, maxHeight: maxHeight) {
+    case .slot(let slot):
+        if let frame = slot.decodeFrameInPlace(at: timeSec) {
+            outWidth.pointee = UInt32(frame.width)
+            outHeight.pointee = UInt32(frame.height)
+            outActualTime.pointee = safeDouble(frame.actualSec)
+            slot.lastFrameRgba.withUnsafeBytes { raw in
+                onBytes?(cbCtx, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), slot.lastFrameRgba.count)
+            }
+            VivaVideoStreamPool.shared.checkin(slot, discard: false)
+            return 0
+        }
+        VivaVideoStreamPool.shared.checkin(slot, discard: true)
+    case .useImageGeneratorFallback:
+        break
+    case .error(let msg):
+        let data = Data(msg.utf8)
+        data.withUnsafeBytes { raw in
+            onBytes?(cbCtx, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), data.count)
+        }
+        return msg.hasPrefix("file_not_found") ? -1 : (msg == "video_decode_timeout" ? -2 : -3)
+    }
+
+    // Fallback to AVAssetImageGenerator for rotated mobile footage / EOF edge cases.
+    var fallbackPtr: UnsafeMutablePointer<UInt8>? = nil
+    var fallbackLen: Int = 0
+    let code = decodeVideoFrameImageGeneratorFallback(
+        path: path,
+        timeSec: timeSec,
+        maxWidth: maxWidth,
+        maxHeight: maxHeight,
+        outWidth: outWidth,
+        outHeight: outHeight,
+        outActualTime: outActualTime,
+        outPtr: &fallbackPtr,
+        outLen: &fallbackLen
+    )
+    if let p = fallbackPtr, fallbackLen > 0 {
+        onBytes?(cbCtx, p, fallbackLen)
+        p.deallocate()
+    }
+    return code
+}
+
+@_cdecl("viva_apple_read_raw_video_frame_bgra_attachment")
+public func vivaAppleReadRawVideoFrameBgraAttachment(
+    _ pathPtr: UnsafePointer<UInt8>?,
+    _ pathLen: Int,
+    _ timeSec: Double,
+    _ outWidth: UnsafeMutablePointer<UInt32>,
+    _ outHeight: UnsafeMutablePointer<UInt32>,
+    _ outIsPremultiplied: UnsafeMutablePointer<Int32>,
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    outWidth.pointee = 0
+    outHeight.pointee = 0
+    outIsPremultiplied.pointee = 0
+
+    let path = sliceToString(pathPtr, pathLen)
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        return writeStringOut("file_not_found: \(path)", code: -1, outPtr, outLen)
+    }
+    let url = URL(fileURLWithPath: path)
+    let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+
+    final class RawBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        var width: Int = 0
+        var height: Int = 0
+        var isPremultiplied: Bool = true
+        var rgba: Data = Data()
+        var errText: String? = nil
+
+        func finish(width: Int, height: Int, isPremultiplied: Bool, rgba: Data, errText: String?) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !done else { return }
+            self.width = width
+            self.height = height
+            self.isPremultiplied = isPremultiplied
+            self.rgba = rgba
+            self.errText = errText
+            self.done = true
+        }
+
+        func snapshotOrTimeout() -> (timedOut: Bool, width: Int, height: Int, isPremultiplied: Bool, rgba: Data, errText: String?) {
+            lock.lock()
+            defer { lock.unlock() }
+            if !done {
+                done = true
+                return (true, 0, 0, true, Data(), "raw_video_read_timeout")
+            }
+            return (false, width, height, isPremultiplied, rgba, errText)
+        }
+    }
+
+    let box = RawBox()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        do {
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            guard let vTrack = videoTracks.first else {
+                box.finish(width: 0, height: 0, isPremultiplied: true, rgba: Data(), errText: "no_video_track")
+                sem.signal()
+                return
+            }
+            let dur = try await asset.load(.duration)
+            let durSec = safeDouble(CMTimeGetSeconds(dur), fallback: 0.0)
+            let nomFpsRaw = Double(try await vTrack.load(.nominalFrameRate))
+            let fps = (nomFpsRaw.isFinite && nomFpsRaw >= 1.0 && nomFpsRaw <= 240.0) ? nomFpsRaw : 30.0
+            let halfFrame = 0.5 / fps
+            let fmts = try await vTrack.load(.formatDescriptions)
+            let fmtInfo = detectFormatDescriptionsAlphaMode(fmts)
+            let trackFallbackPremul = fmtInfo.isPremultiplied ?? true
+
+            var reqSec = max(0.0, timeSec.isFinite ? timeSec : 0.0)
+            if durSec > 0.0 && reqSec >= durSec {
+                reqSec = max(0.0, durSec - 0.001)
+            }
+
+            let reader = try AVAssetReader(asset: asset)
+            let seekStart = max(0.0, reqSec - 0.05)
+            if seekStart > 0.0 {
+                reader.timeRange = CMTimeRange(
+                    start: CMTime(seconds: seekStart, preferredTimescale: 600),
+                    duration: .positiveInfinity
+                )
+            }
+            let output = AVAssetReaderTrackOutput(
+                track: vTrack,
+                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            )
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else {
+                box.finish(width: 0, height: 0, isPremultiplied: true, rgba: Data(), errText: "cannot_add_raw_video_output")
+                sem.signal()
+                return
+            }
+            reader.add(output)
+            guard reader.startReading() else {
+                box.finish(
+                    width: 0, height: 0, isPremultiplied: true, rgba: Data(),
+                    errText: reader.error?.localizedDescription ?? "raw_reader_start_failed"
+                )
+                sem.signal()
+                return
+            }
+            defer { reader.cancelReading() }
+
+            var selectedSample: CMSampleBuffer? = nil
+            while let sb = output.copyNextSampleBuffer() {
+                let pts = safeDouble(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)), fallback: reqSec)
+                selectedSample = sb
+                if pts >= reqSec - halfFrame {
+                    break
+                }
+            }
+            guard let sb = selectedSample, let pb = CMSampleBufferGetImageBuffer(sb) else {
+                box.finish(width: 0, height: 0, isPremultiplied: true, rgba: Data(), errText: "no_sample_buffer_at_time")
+                sem.signal()
+                return
+            }
+            let isPremul = detectPixelBufferIsPremultiplied(
+                pb,
+                sampleBuffer: sb,
+                trackFallbackPremultiplied: trackFallbackPremul
+            )
+            guard let raw = bgraPixelBufferToRgbaData(pb, unpremultiply: false) else {
+                box.finish(width: 0, height: 0, isPremultiplied: isPremul, rgba: Data(), errText: "raw_bgra_read_failed")
+                sem.signal()
+                return
+            }
+            box.finish(width: raw.width, height: raw.height, isPremultiplied: isPremul, rgba: raw.data, errText: nil)
+        } catch {
+            box.finish(width: 0, height: 0, isPremultiplied: true, rgba: Data(), errText: error.localizedDescription)
+        }
+        sem.signal()
+    }
+
+    _ = sem.wait(timeout: .now() + 20.0)
+    let snap = box.snapshotOrTimeout()
+    if snap.timedOut {
+        return writeStringOut("raw_video_read_timeout", code: -2, outPtr, outLen)
+    }
+    if let err = snap.errText {
+        return writeStringOut(err, code: -3, outPtr, outLen)
+    }
+    outWidth.pointee = UInt32(snap.width)
+    outHeight.pointee = UInt32(snap.height)
+    outIsPremultiplied.pointee = snap.isPremultiplied ? 1 : 0
+    return writeOut(snap.rgba, code: 0, outPtr, outLen)
 }
 
 // MARK: - 11. Real Audio Waveform, BS.1770 Loudness & True Peak (`AVAssetReader` + `Accelerate`)
@@ -3335,10 +4362,15 @@ public func vivaAppleWriteTestMp4Json(
 
 private final class VivaMetalPipelineCache: @unchecked Sendable {
     static let shared = VivaMetalPipelineCache()
+    private static let maxPooledPairs = 8
+
     let lock = NSLock()
     let device: MTLDevice?
     let commandQueue: MTLCommandQueue?
     var pipelines: [String: MTLComputePipelineState] = [:]
+    private var texturePairs: [String: [(MTLTexture, MTLTexture)]] = [:]
+    private var texturePairKeyOrder: [String] = []
+    private var totalPooledPairs: Int = 0
 
     private init() {
         let dev = MTLCreateSystemDefaultDevice()
@@ -3376,6 +4408,65 @@ private final class VivaMetalPipelineCache: @unchecked Sendable {
         lock.unlock()
         return (dev, queue, pso)
     }
+
+    func checkoutTexturePair(width: Int, height: Int) -> (MTLTexture, MTLTexture)? {
+        let key = "\(width)x\(height)"
+        lock.lock()
+        if var list = texturePairs[key], let pair = list.popLast() {
+            if list.isEmpty {
+                texturePairs.removeValue(forKey: key)
+                texturePairKeyOrder.removeAll { $0 == key }
+            } else {
+                texturePairs[key] = list
+            }
+            totalPooledPairs = max(0, totalPooledPairs - 1)
+            lock.unlock()
+            return pair
+        }
+        lock.unlock()
+
+        guard let dev = device else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .shared
+        guard let texA = dev.makeTexture(descriptor: desc),
+              let texB = dev.makeTexture(descriptor: desc) else {
+            return nil
+        }
+        return (texA, texB)
+    }
+
+    func checkinTexturePair(_ pair: (MTLTexture, MTLTexture), width: Int, height: Int) {
+        let key = "\(width)x\(height)"
+        lock.lock()
+        defer { lock.unlock() }
+        if totalPooledPairs >= Self.maxPooledPairs {
+            if let evictKey = texturePairKeyOrder.first(where: { $0 != key && !(texturePairs[$0]?.isEmpty ?? true) }),
+               var list = texturePairs[evictKey],
+               !list.isEmpty {
+                list.removeFirst()
+                if list.isEmpty {
+                    texturePairs.removeValue(forKey: evictKey)
+                    texturePairKeyOrder.removeAll { $0 == evictKey }
+                } else {
+                    texturePairs[evictKey] = list
+                }
+                totalPooledPairs = max(0, totalPooledPairs - 1)
+            } else {
+                // Pool already holds maxPooledPairs entries for this resolution; let ARC release excess.
+                return
+            }
+        }
+        texturePairs[key, default: []].append(pair)
+        texturePairKeyOrder.removeAll { $0 == key }
+        texturePairKeyOrder.append(key)
+        totalPooledPairs += 1
+    }
 }
 
 @_cdecl("viva_apple_metal_compute_rgba")
@@ -3403,28 +4494,16 @@ public func vivaAppleMetalComputeRgba(
     let entry = sliceToString(entryPtr, entryLen)
 
     do {
-        let (dev, queue, pso) = try VivaMetalPipelineCache.shared.pipeline(mslSource: msl, entryPoint: entry)
-        let inDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: w,
-            height: h,
-            mipmapped: false
-        )
-        inDesc.usage = [.shaderRead]
-        inDesc.storageMode = .shared
+        let (_, queue, pso) = try VivaMetalPipelineCache.shared.pipeline(mslSource: msl, entryPoint: entry)
+        guard let pair = VivaMetalPipelineCache.shared.checkoutTexturePair(width: w, height: h) else {
+            return writeStringOut("metal_texture_or_encoder_alloc_failed", code: -2, outPtr, outLen)
+        }
+        defer {
+            VivaMetalPipelineCache.shared.checkinTexturePair(pair, width: w, height: h)
+        }
+        let (inTex, outTex) = pair
 
-        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: w,
-            height: h,
-            mipmapped: false
-        )
-        outDesc.usage = [.shaderWrite, .shaderRead]
-        outDesc.storageMode = .shared
-
-        guard let inTex = dev.makeTexture(descriptor: inDesc),
-              let outTex = dev.makeTexture(descriptor: outDesc),
-              let cmdBuf = queue.makeCommandBuffer(),
+        guard let cmdBuf = queue.makeCommandBuffer(),
               let enc = cmdBuf.makeComputeCommandEncoder() else {
             return writeStringOut("metal_texture_or_encoder_alloc_failed", code: -2, outPtr, outLen)
         }
@@ -3496,29 +4575,19 @@ public func vivaAppleMetalTransitionRgba(
     let entry = sliceToString(entryPtr, entryLen)
 
     do {
-        let (dev, queue, pso) = try VivaMetalPipelineCache.shared.pipeline(mslSource: msl, entryPoint: entry)
-        let inDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: w,
-            height: h,
-            mipmapped: false
-        )
-        inDesc.usage = [.shaderRead]
-        inDesc.storageMode = .shared
+        let (_, queue, pso) = try VivaMetalPipelineCache.shared.pipeline(mslSource: msl, entryPoint: entry)
+        guard let pair1 = VivaMetalPipelineCache.shared.checkoutTexturePair(width: w, height: h),
+              let pair2 = VivaMetalPipelineCache.shared.checkoutTexturePair(width: w, height: h) else {
+            return writeStringOut("metal_transition_alloc_failed", code: -2, outPtr, outLen)
+        }
+        defer {
+            VivaMetalPipelineCache.shared.checkinTexturePair(pair1, width: w, height: h)
+            VivaMetalPipelineCache.shared.checkinTexturePair(pair2, width: w, height: h)
+        }
+        let (texA, texB) = pair1
+        let outTex = pair2.0
 
-        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: w,
-            height: h,
-            mipmapped: false
-        )
-        outDesc.usage = [.shaderWrite, .shaderRead]
-        outDesc.storageMode = .shared
-
-        guard let texA = dev.makeTexture(descriptor: inDesc),
-              let texB = dev.makeTexture(descriptor: inDesc),
-              let outTex = dev.makeTexture(descriptor: outDesc),
-              let cmdBuf = queue.makeCommandBuffer(),
+        guard let cmdBuf = queue.makeCommandBuffer(),
               let enc = cmdBuf.makeComputeCommandEncoder() else {
             return writeStringOut("metal_transition_alloc_failed", code: -2, outPtr, outLen)
         }
@@ -3620,18 +4689,15 @@ public func vivaAppleMetalComputeChainRgba(
             return writeStringOut("metal_device_unavailable", code: -2, outPtr, outLen)
         }
 
-        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: w,
-            height: h,
-            mipmapped: false
-        )
-        texDesc.usage = [.shaderRead, .shaderWrite]
-        texDesc.storageMode = .shared
+        guard let pair = VivaMetalPipelineCache.shared.checkoutTexturePair(width: w, height: h) else {
+            return writeStringOut("metal_chain_alloc_failed", code: -2, outPtr, outLen)
+        }
+        defer {
+            VivaMetalPipelineCache.shared.checkinTexturePair(pair, width: w, height: h)
+        }
+        let (texA, texB) = pair
 
-        guard let texA = dev.makeTexture(descriptor: texDesc),
-              let texB = dev.makeTexture(descriptor: texDesc),
-              let cmdBuf = queue.makeCommandBuffer() else {
+        guard let cmdBuf = queue.makeCommandBuffer() else {
             return writeStringOut("metal_chain_alloc_failed", code: -2, outPtr, outLen)
         }
 
@@ -3643,7 +4709,7 @@ public func vivaAppleMetalComputeChainRgba(
         var dstTex = texB
         let threadsPerGrid = MTLSize(width: w, height: h, depth: 1)
 
-        // Encode all passes sequentially into ONE MTLCommandBuffer, ping-ponging texA <-> texB
+        // Encode all passes sequentially into ONE MTLCommandBuffer, ping-ponging pooled texA <-> texB
         for i in 0..<passCount {
             guard let enc = cmdBuf.makeComputeCommandEncoder() else {
                 return writeStringOut("metal_chain_encoder_failed_pass_\(i)", code: -2, outPtr, outLen)
@@ -4209,6 +5275,12 @@ public func vivaAppleCoreTextCaptionExRgba(
 // MARK: - 17. Zero-FFmpeg Native `AVAssetWriter` Session, Direct `AVAssetReader` Float PCM & Lossless Trimmer
 
 private final class VivaAssetWriterSession: @unchecked Sendable {
+    enum AlphaWriteMode {
+        case opaque
+        case premultiplied
+        case straight
+    }
+
     let writer: AVAssetWriter
     let videoInput: AVAssetWriterInput
     let adaptor: AVAssetWriterInputPixelBufferAdaptor
@@ -4217,7 +5289,7 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
     let width: Int
     let height: Int
     let fps: Int32
-    let preserveAlpha: Bool
+    let alphaMode: AlphaWriteMode
     let pixelAttrs: [String: Any]
 
     private let stateLock = NSLock()
@@ -4243,10 +5315,17 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
         self.width = width
         self.height = height
         self.fps = fps
-        self.preserveAlpha = (codecId == 3)
+        switch codecId {
+        case 3:
+            self.alphaMode = .premultiplied
+        case 4:
+            self.alphaMode = .straight
+        default:
+            self.alphaMode = .opaque
+        }
 
         let ext = outputUrl.pathExtension.lowercased()
-        let isProRes = (codecId == 2 || codecId == 3)
+        let isProRes = (codecId == 2 || codecId == 3 || codecId == 4)
         let fileType: AVFileType = (isProRes || ext == "mov") ? .mov : .mp4
 
         let videoCodec: AVVideoCodecType
@@ -4267,6 +5346,15 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
         case 3:
             videoCodec = .proRes4444
             videoSettings[AVVideoCodecKey] = videoCodec
+            videoSettings[AVVideoCompressionPropertiesKey] = [
+                kVTCompressionPropertyKey_AlphaChannelMode as String: kVTAlphaChannelMode_PremultipliedAlpha
+            ]
+        case 4:
+            videoCodec = .proRes4444
+            videoSettings[AVVideoCodecKey] = videoCodec
+            videoSettings[AVVideoCompressionPropertiesKey] = [
+                kVTCompressionPropertyKey_AlphaChannelMode as String: kVTAlphaChannelMode_StraightAlpha
+            ]
         default:
             videoCodec = .h264
             videoSettings[AVVideoCodecKey] = videoCodec
@@ -4421,13 +5509,23 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
             ])
         }
 
-        if preserveAlpha {
+        switch alphaMode {
+        case .premultiplied:
             CVBufferSetAttachment(
                 pb,
                 kCVImageBufferAlphaChannelModeKey,
                 kCVImageBufferAlphaChannelMode_PremultipliedAlpha,
                 .shouldPropagate
             )
+        case .straight:
+            CVBufferSetAttachment(
+                pb,
+                kCVImageBufferAlphaChannelModeKey,
+                kCVImageBufferAlphaChannelMode_StraightAlpha,
+                .shouldPropagate
+            )
+        case .opaque:
+            break
         }
 
         CVPixelBufferLockBaseAddress(pb, [])
@@ -4443,14 +5541,15 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
         for y in 0..<height {
             let srcRow = rgbaPtr.advanced(by: y * rowBytesSrc)
             let dstRow = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
-            if preserveAlpha {
+            switch alphaMode {
+            case .premultiplied:
                 for x in 0..<width {
                     let off = x * 4
                     let r = Int(srcRow[off + 0])
                     let g = Int(srcRow[off + 1])
                     let b = Int(srcRow[off + 2])
                     let a = Int(srcRow[off + 3])
-                    // Premultiply straight RGBA8 -> premultiplied BGRA8 for ProRes 4444 alpha fidelity
+                    // Premultiply straight RGBA8 -> premultiplied BGRA8 ONCE for ProRes 4444 Premultiplied Alpha
                     if a == 255 {
                         dstRow[off + 0] = UInt8(b)
                         dstRow[off + 1] = UInt8(g)
@@ -4468,7 +5567,16 @@ private final class VivaAssetWriterSession: @unchecked Sendable {
                         dstRow[off + 3] = UInt8(a)
                     }
                 }
-            } else {
+            case .straight:
+                for x in 0..<width {
+                    let off = x * 4
+                    // Write un-premultiplied straight BGRA8 directly without multiplying by a/255
+                    dstRow[off + 0] = srcRow[off + 2] // B
+                    dstRow[off + 1] = srcRow[off + 1] // G
+                    dstRow[off + 2] = srcRow[off + 0] // R
+                    dstRow[off + 3] = srcRow[off + 3] // A
+                }
+            case .opaque:
                 for x in 0..<width {
                     let off = x * 4
                     dstRow[off + 0] = srcRow[off + 2] // B
