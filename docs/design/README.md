@@ -38,19 +38,21 @@ flowchart LR
 
 All colors, typography, spacing, radii, icon sizes, and motion durations come strictly from `crate::ui::theme`. Never write `rgb(0x...)`, `rgba(0x...)`, `hsla(...)`, or bare `px(<number>)` outside `src/ui/theme/`.
 
+Access in views via `use crate::ui::theme::ActiveVivaTheme; let theme = cx.viva_theme();`.
+
 ### Color Tokens (semantic, Light & Dark)
 
 | Group | Tokens | Usage |
 |---|---|---|
-| Surfaces | `bg.window`, `bg.sidebar`, `bg.canvas`, `bg.panel`, `bg.elevated`, `bg.hover`, `bg.selected` | Neutral grays; `bg.sidebar` uses macOS vibrancy where supported |
-| Borders | `border.subtle`, `border.strong` | Hairlines and active dividers |
-| Text | `text.primary`, `text.secondary`, `text.tertiary`, `text.on_accent` | Verify WCAG AA against paired backgrounds (unit-tested in `ui::theme`) |
-| Accent | `accent`, `accent.muted` | Synced live to `NSColor.controlAccentColor` via `viva-apple-sys` |
-| Status | `danger`, `warning`, `success`, `info` | Validation, QA alerts, confirmations, hints |
-| Timeline domain | `track.video`, `track.audio`, `track.text` | Track & clip semantic color families |
-| Revision diff | `diff.added`, `diff.removed`, `diff.changed` | Timeline change highlights and `ChangeCard` counts |
+| Surfaces | `colors.bg.{window, sidebar, canvas, panel, elevated, hover, selected}` | Neutral grays (`s = 0`); `bg.sidebar` uses macOS vibrancy where supported |
+| Borders | `colors.border.{subtle, strong, focus}` | Hairlines, active dividers, and keyboard focus rings |
+| Text | `colors.text.{primary, secondary, tertiary, on_accent, on_fill}` | Verify WCAG AA against paired backgrounds (unit-tested in `ui::theme`); `on_fill` is pure white (`#FFFFFF`) for filled buttons |
+| Accent | `colors.{accent, accent_hover, accent_muted, accent_text, accent_fill, accent_fill_hover}` | Synced live to `NSColor.controlAccentColor` via `viva-apple-sys`; use `accent_text` for text/icons on surfaces and `accent_fill` / `accent_fill_hover` with `text.on_fill` for filled primary buttons |
+| Status | `colors.{danger, danger_muted, danger_fill, danger_fill_hover, warning, warning_muted, success, success_muted, info, info_muted}` | Validation, QA alerts, confirmations, hints; use `danger_fill` / `danger_fill_hover` with `text.on_fill` for filled danger buttons |
+| Timeline domain | `colors.track.{video, audio, text}` | Track & clip semantic color families |
+| Revision diff | `colors.diff.{added, removed, changed, added_muted, removed_muted, changed_muted}` | Timeline change highlights and `ChangeCard` counts |
 
-### Typography Scale (SF System Font)
+### Typography Scale (`theme.typography`, SF System Font)
 
 | Token | Size | Typical Usage |
 |---|---|---|
@@ -60,32 +62,33 @@ All colors, typography, spacing, radii, icon sizes, and motion durations come st
 | `title` | `15px` | Panel headers, section titles, card titles |
 | `headline` | `20px` | Empty-state greeting, modal headers |
 
-### Spacing Scale
+### Spacing Scale (`theme.spacing`)
 
-`4px` · `8px` · `12px` · `16px` · `24px` · `32px`
+`xs` (`4px`) · `sm` (`8px`) · `md` (`12px`) · `lg` (`16px`) · `xl` (`24px`) · `xxl` (`32px`)
 
-### Radii
+### Radii (`theme.radii`)
 
 - `sm`: `4px` (chips, badges, inline highlights, `Kbd`)
 - `md`: `6px` (buttons, inputs, clips, list items)
 - `lg`: `10px` (cards, popovers, drawers, command palette, modals)
+- `full`: `9999px` (pills, circular icon badges, avatars)
 
-### Icon Sizes (Lucide Only)
+### Icon Sizes (`theme.icons`, Lucide Only)
 
-- `14px` — inline labels, badges, compact toolbar buttons
-- `16px` — standard buttons, list rows, panel actions
-- `20px` — icon rail items, empty-state/modal icons
+- `sm`: `14px` — inline labels, badges, compact toolbar buttons
+- `md`: `16px` — standard buttons, list rows, panel actions
+- `lg`: `20px` — icon rail items, empty-state/modal icons
 
 > **No emoji as icons.** All icons come from Lucide via `gpui-component`.
 
-### Motion
+### Motion (`theme.motion`)
 
 | Token | Duration | Usage |
 |---|---|---|
-| `fast` | `120ms` | Hover, press, focus ring, chip add/remove, tooltips |
-| `normal` | `240ms` | Drawer slide, inspector enter/exit, timeline collapse/expand, modal fade |
+| `fast` | `120ms` (`0ms` if `reduce_motion`) | Hover, press, focus ring, chip add/remove, tooltips |
+| `normal` | `240ms` (`0ms` if `reduce_motion`) | Drawer slide, inspector enter/exit, timeline collapse/expand, modal fade |
 
-- Always honor macOS **Reduce Motion** (collapse transitions to instant state changes when enabled).
+- Always honor macOS **Reduce Motion** (`theme.motion.reduce_motion`).
 
 ## 4. Component Usage Rules
 
@@ -135,10 +138,11 @@ Every interactive control must explicitly handle:
 - Interpolation: `%{name}` in YAML, `t!("area.section.key", name = val)` in Rust.
 - Plurals: explicit `.one` / `.other` keys.
 - Never cache translated strings in structs; evaluate `t!` in `render` so runtime switching updates instantly.
+- When passing a translation to a `&str` parameter, borrow `&t!("...")` directly rather than `&t!("...").into_owned()` (avoids span-less `clippy::unnecessary_to_owned` inside the `t!` macro expansion).
 - Use creator-friendly terminology from [glossary.md](glossary.md).
 
 ## 9. Regression Prevention
 
-1. **Static lint**: `scripts/ui-lint.sh` flags raw color literals, bare `px(<digits>)`, emoji in strings, and hardcoded UI labels outside `src/ui/theme/` (allowlist in `scripts/ui-lint.allow`).
+1. **Static lint**: `scripts/ui-lint.sh` enforces zero raw color literals, bare `px(<digits>)`, emoji in strings, and hardcoded UI labels outside `src/ui/theme/` (allowlist in `scripts/ui-lint.allow`). CI runs with `UI_LINT_ENFORCE=1`.
 2. **Gallery snapshots**: Visual regression in Light/Dark × `en`/`zh-CN`.
 3. **Engineering rules**: Enforced via `AGENTS.md` and code review.

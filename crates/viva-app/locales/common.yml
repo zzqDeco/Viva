@@ -1,6 +1,204 @@
 _version: 2
 
 common:
-  placeholder:
-    en: "Common"
-    zh-CN: "通用"
+  action:
+    ok:
+      en: "OK"
+      zh-CN: "确定"
+    cancel:
+      en: "Cancel"
+      zh-CN: "取消"
+    retry:
+      en: "Retry"
+      zh-CN: "重试"
+    undo:
+      en: "Undo"
+      zh-CN: "撤销"
+    redo:
+      en: "Redo"
+      zh-CN: "重做"
+    restore:
+      en: "Restore"
+      zh-CN: "还原"
+    restore_before:
+      en: "Restore to before"
+      zh-CN: "还原至此修改前"
+    close:
+      en: "Close"
+      zh-CN: "关闭"
+    search:
+      en: "Search"
+      zh-CN: "搜索"
+    apply:
+      en: "Apply"
+      zh-CN: "应用"
+    add:
+      en: "Add"
+      zh-CN: "添加"
+    remove:
+      en: "Remove"
+      zh-CN: "移除"
+    delete:
+      en: "Delete"
+      zh-CN: "删除"
+    reset:
+      en: "Reset"
+      zh-CN: "重置"
+    reset_default:
+      en: "Reset to default"
+      zh-CN: "重置为默认"
+    save:
+      en: "Save"
+      zh-CN: "保存"
+    import:
+      en: "Import"
+      zh-CN: "导入"
+    import_media:
+      en: "Import media…"
+      zh-CN: "导入素材…"
+    export:
+      en: "Export"
+      zh-CN: "导出"
+    done:
+      en: "Done"
+      zh-CN: "完成"
+    copy:
+      en: "Copy"
+      zh-CN: "复制"
+    clear:
+      en: "Clear"
+      zh-CN: "清空"
+    dismiss:
+      en: "Dismiss"
+      zh-CN: "收起"
+    stop:
+      en: "Stop"
+      zh-CN: "停止"
+    play:
+      en: "Play"
+      zh-CN: "播放"
+    pause:
+      en: "Pause"
+      zh-CN: "暂停"
+    continue:
+      en: "Continue"
+      zh-CN: "继续"
+    expand:
+      en: "Expand"
+      zh-CN: "展开"
+    collapse:
+      en: "Collapse"
+      zh-CN: "折叠"
+    send:
+      en: "Send"
+      zh-CN: "发送"
+
+  state:
+    loading:
+      en: "Loading…"
+      zh-CN: "加载中…"
+    working:
+      en: "Working…"
+      zh-CN: "处理中…"
+    empty:
+      en: "Nothing here yet"
+      zh-CN: "暂无内容"
+    no_results:
+      en: "No matching results"
+      zh-CN: "没有匹配结果"
+    error:
+      en: "Something went wrong"
+      zh-CN: "出错了"
+    saved:
+      en: "Saved"
+      zh-CN: "已保存"
+    ready:
+      en: "Ready"
+      zh-CN: "就绪"
+    stopped:
+      en: "Stopped"
+      zh-CN: "已停止"
+    passed:
+      en: "Passed"
+      zh-CN: "通过"
+    issues_found:
+      en: "Issues found"
+      zh-CN: "发现问题"
+
+  label:
+    on:
+      en: "On"
+      zh-CN: "开启"
+    off:
+      en: "Off"
+      zh-CN: "关闭"
+    enabled:
+      en: "Enabled"
+      zh-CN: "已启用"
+    disabled:
+      en: "Disabled"
+      zh-CN: "已禁用"
+    all:
+      en: "All"
+      zh-CN: "全部"
+    none:
+      en: "None"
+      zh-CN: "无"
+    optional:
+      en: "Optional"
+      zh-CN: "可选"
+    details:
+      en: "Details"
+      zh-CN: "详情"
+    language:
+      en: "Language"
+      zh-CN: "语言"
+    theme:
+      en: "Appearance"
+      zh-CN: "外观"
+    light:
+      en: "Light"
+      zh-CN: "浅色"
+    dark:
+      en: "Dark"
+      zh-CN: "深色"
+    system:
+      en: "System"
+      zh-CN: "跟随系统"
+
+  error:
+    generic:
+      en: "Something went wrong. Please try again."
+      zh-CN: "出错了，请重试。"
+    with_detail:
+      en: "Something went wrong: %{detail}"
+      zh-CN: "出错了：%{detail}"
+    not_found:
+      en: "The requested item could not be found."
+      zh-CN: "找不到所选内容。"
+    locked_track:
+      en: "This track is locked. Unlock it to make changes."
+      zh-CN: "轨道已锁定，解锁后再编辑。"
+    select_clip_first:
+      en: "Select a clip first."
+      zh-CN: "请先选择一个片段。"
+    file_missing:
+      en: "File not found: %{path}"
+      zh-CN: "找不到文件：%{path}"
+    permission_denied:
+      en: "Permission denied."
+      zh-CN: "没有权限执行此操作。"
+    task_busy:
+      en: "Another task is still running. Please wait or cancel it."
+      zh-CN: "后台任务正在执行，请等待完成或先取消。"
+    cancelled:
+      en: "Cancelled."
+      zh-CN: "已取消。"
+
+  locale:
+    en:
+      en: "English"
+      zh-CN: "English"
+    zh_cn:
+      en: "简体中文"
+      zh-CN: "简体中文"
