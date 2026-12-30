@@ -1,0 +1,10 @@
+# Allowlist for scripts/ui-lint.sh
+# Format (one entry per line, # for comments):
+#   <repo-relative-path>:*                  # allow entire file
+#   <repo-relative-path>:<rule>             # allow rule across file
+#   <repo-relative-path>:<line>:<rule>      # allow rule on one line
+#   <repo-relative-path>:<rule>:<substring> # allow rule when line contains substring
+#
+# Rules: rgb_hex, rgba_hex, hsla, px_num, emoji, child_str, label_str
+#
+# You can also silence a specific justified line inline with: // ui-lint:allow
