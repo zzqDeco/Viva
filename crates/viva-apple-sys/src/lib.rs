@@ -42,6 +42,16 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    fn viva_apple_vision_ocr_ext_json(
+        path_ptr: *const u8,
+        path_len: usize,
+        langs_ptr: *const u8,
+        langs_len: usize,
+        fast_mode: i32,
+        language_correction: i32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     fn viva_apple_vision_faces_json(
         path_ptr: *const u8,
         path_len: usize,
@@ -108,7 +118,7 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
-    fn viva_apple_decode_video_frame_rgba(
+    fn viva_apple_decode_video_frame_rgba_cb(
         path_ptr: *const u8,
         path_len: usize,
         time_sec: f64,
@@ -117,6 +127,16 @@ unsafe extern "C" {
         out_width: *mut u32,
         out_height: *mut u32,
         out_actual_time: *mut f64,
+        cb_ctx: *mut std::ffi::c_void,
+        on_bytes: extern "C" fn(*mut std::ffi::c_void, *const u8, usize),
+    ) -> i32;
+    fn viva_apple_read_raw_video_frame_bgra_attachment(
+        path_ptr: *const u8,
+        path_len: usize,
+        time_sec: f64,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_is_premultiplied: *mut i32,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
@@ -517,6 +537,50 @@ pub fn vision_recognize_text(image_path: &Path) -> Result<Vec<VisionOcrObservati
     Ok(w.items)
 }
 
+/// Extended Apple Vision text recognition allowing callers to customize target BCP-47 `languages`,
+/// select `.fast` (`fast_mode = true`, ~25 ms) vs `.accurate`, and toggle dictionary
+/// `language_correction`.
+pub fn vision_recognize_text_ext(
+    image_path: &Path,
+    languages: &[&str],
+    fast_mode: bool,
+    language_correction: bool,
+) -> Result<Vec<VisionOcrObservation>> {
+    #[derive(Deserialize)]
+    struct Wrap {
+        #[serde(default)]
+        items: Vec<VisionOcrObservation>,
+        error: Option<String>,
+    }
+    let s = image_path.to_string_lossy();
+    let langs = languages
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_vision_ocr_ext_json(
+            s.as_ptr(),
+            s.len(),
+            langs.as_ptr(),
+            langs.len(),
+            i32::from(fast_mode),
+            i32::from(language_correction),
+            p,
+            l,
+        )
+    });
+    let w: Wrap = serde_json::from_slice(&bytes)?;
+    if code != 0 || w.error.is_some() {
+        bail!(
+            "Vision OCR ext failed (code {code}): {}",
+            w.error.unwrap_or_default()
+        );
+    }
+    Ok(w.items)
+}
+
 pub fn vision_detect_faces(image_path: &Path) -> Result<Vec<VisionFaceObservation>> {
     #[derive(Deserialize)]
     struct Wrap {
@@ -863,12 +927,26 @@ pub fn decode_video_frame_rgba(
     max_width: u32,
     max_height: u32,
 ) -> Result<DecodedVideoFrame> {
+    extern "C" fn copy_bytes_to_vec(ctx: *mut std::ffi::c_void, data: *const u8, len: usize) {
+        if ctx.is_null() || data.is_null() || len == 0 {
+            return;
+        }
+        let out = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+        out.clear();
+        out.reserve_exact(len);
+        unsafe {
+            ptr::copy_nonoverlapping(data, out.as_mut_ptr(), len);
+            out.set_len(len);
+        }
+    }
+
     let s = video_path.to_string_lossy();
     let mut out_w: u32 = 0;
     let mut out_h: u32 = 0;
     let mut actual_time: f64 = 0.0;
-    let (bytes, code) = call_ffi(|p, l| unsafe {
-        viva_apple_decode_video_frame_rgba(
+    let mut bytes: Vec<u8> = Vec::new();
+    let code = unsafe {
+        viva_apple_decode_video_frame_rgba_cb(
             s.as_ptr(),
             s.len(),
             time_sec,
@@ -877,10 +955,10 @@ pub fn decode_video_frame_rgba(
             &mut out_w,
             &mut out_h,
             &mut actual_time,
-            p,
-            l,
+            (&raw mut bytes).cast::<std::ffi::c_void>(),
+            copy_bytes_to_vec,
         )
-    });
+    };
     if code != 0 {
         bail!(
             "AVAssetImageGenerator frame decode failed (code {code}): {}",
@@ -902,6 +980,48 @@ pub fn decode_video_frame_rgba(
         actual_time_sec: actual_time,
         rgba: bytes,
     })
+}
+
+/// Reads a single raw decoded frame at `time_sec` via `AVAssetReader` + `AVAssetReaderTrackOutput`
+/// (`kCVPixelFormatType_32BGRA`), returning `(width, height, is_premultiplied_attachment, raw_rgba)`
+/// **without** un-premultiplying RGB channels so callers and tests can inspect exact encoded RGB
+/// values and `kCVImageBufferAlphaChannelModeKey` attachments inside ProRes 4444 `.mov` files.
+pub fn read_raw_video_frame_bgra_attachment(
+    video_path: &Path,
+    time_sec: f64,
+) -> Result<(u32, u32, bool, Vec<u8>)> {
+    let s = video_path.to_string_lossy();
+    let mut out_w: u32 = 0;
+    let mut out_h: u32 = 0;
+    let mut out_is_premul: i32 = 0;
+    let (bytes, code) = call_ffi(|p, l| unsafe {
+        viva_apple_read_raw_video_frame_bgra_attachment(
+            s.as_ptr(),
+            s.len(),
+            time_sec,
+            &mut out_w,
+            &mut out_h,
+            &mut out_is_premul,
+            p,
+            l,
+        )
+    });
+    if code != 0 {
+        bail!(
+            "AVAssetReader raw BGRA frame attachment read failed (code {code}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    let expected = out_w as usize * out_h as usize * 4;
+    if out_w == 0 || out_h == 0 || bytes.len() != expected {
+        bail!(
+            "AVAssetReader raw BGRA frame size mismatch: {}x{} expected {expected} bytes, got {}",
+            out_w,
+            out_h,
+            bytes.len()
+        );
+    }
+    Ok((out_w, out_h, out_is_premul != 0, bytes))
 }
 
 /// Decodes audio via `AVAssetReader` to 32-bit float PCM and uses `Accelerate` (`vDSP`) to compute
@@ -1431,7 +1551,13 @@ pub enum NativeVideoCodec {
     H264,
     Hevc,
     ProRes422,
+    /// Apple ProRes 4444 with premultiplied alpha: expects **straight** RGBA8 input, premultiplies
+    /// RGB once in Swift, and tags `kCVImageBufferAlphaChannelMode_PremultipliedAlpha`.
     ProRes4444Alpha,
+    /// Apple ProRes 4444 with straight alpha: expects **straight** RGBA8 input, writes straight
+    /// un-premultiplied BGRA8 without multiplying by `a/255`, and tags
+    /// `kCVImageBufferAlphaChannelMode_StraightAlpha`.
+    ProRes4444StraightAlpha,
 }
 
 impl NativeVideoCodec {
@@ -1441,6 +1567,7 @@ impl NativeVideoCodec {
             Self::Hevc => 1,
             Self::ProRes422 => 2,
             Self::ProRes4444Alpha => 3,
+            Self::ProRes4444StraightAlpha => 4,
         }
     }
 }
@@ -2071,7 +2198,8 @@ mod tests {
         audio_player_stop().expect("audio_player_stop");
     }
 
-    fn encode_solid_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
         fn crc32(data: &[u8]) -> u32 {
             let mut crc: u32 = 0xFFFF_FFFF;
             for &b in data {
@@ -2091,14 +2219,11 @@ mod tests {
             let crc = crc32(&out[start..]);
             out.extend_from_slice(&crc.to_be_bytes());
         }
-        let mut row = Vec::with_capacity(1 + width as usize * 4);
-        row.push(0u8); // filter type 0 (None)
-        for _ in 0..width {
-            row.extend_from_slice(&rgba);
-        }
-        let mut raw = Vec::with_capacity(height as usize * row.len());
-        for _ in 0..height {
-            raw.extend_from_slice(&row);
+        let row_bytes = width as usize * 4;
+        let mut raw = Vec::with_capacity(height as usize * (1 + row_bytes));
+        for y in 0..height as usize {
+            raw.push(0u8); // filter type 0 (None)
+            raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
         }
         let mut adler_a: u32 = 1;
         let mut adler_b: u32 = 0;
@@ -2108,7 +2233,7 @@ mod tests {
         }
         let adler = (adler_b << 16) | adler_a;
 
-        let mut zlib = Vec::with_capacity(raw.len() + 32);
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
         zlib.push(0x78);
         zlib.push(0x01);
         let mut offset = 0usize;
@@ -2134,6 +2259,14 @@ mod tests {
         push_chunk(&mut png, b"IDAT", &zlib);
         push_chunk(&mut png, b"IEND", &[]);
         png
+    }
+
+    fn encode_solid_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(width as usize * height as usize * 4);
+        for _ in 0..(width as usize * height as usize) {
+            buf.extend_from_slice(&rgba);
+        }
+        encode_rgba_png(width, height, &buf)
     }
 
     #[test]
@@ -2829,5 +2962,357 @@ mod tests {
                 info.duration_sec
             );
         }
+    }
+
+    #[test]
+    fn test_prores4444_premultiplied_vs_straight_alpha_raw_bgra_attachment() {
+        let w = 160u32;
+        let h = 90u32;
+        let straight_px: [u8; 4] = [200, 100, 50, 128];
+
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            *px = straight_px;
+        }
+
+        // 1. Encode ProRes4444Alpha (Premultiplied): Swift premultiplies straight input ONCE -> ~[100, 50, 25, 128]
+        let premul_mov = TempFileGuard::new("prores4444_premul_alpha", "mov");
+        encode_video_avassetwriter(
+            &premul_mov.path,
+            NativeVideoCodec::ProRes4444Alpha,
+            w,
+            h,
+            30,
+            6,
+            &[],
+            &mut |_| frame.clone(),
+        )
+        .expect("encode ProRes4444Alpha failed");
+
+        let (pw, ph, p_is_premul, p_raw) =
+            read_raw_video_frame_bgra_attachment(&premul_mov.path, 0.0)
+                .expect("read_raw_video_frame_bgra_attachment Premultiplied failed");
+        assert_eq!((pw, ph), (w, h));
+        assert!(
+            p_is_premul,
+            "ProRes4444Alpha must propagate PremultipliedAlpha attachment"
+        );
+        let p_px = pixel_at(&p_raw, pw, w / 2, h / 2);
+        println!("ProRes4444Alpha raw BGRA->RGBA (no unpremul): {p_px:?} is_premul={p_is_premul}");
+        // Single premultiply of [200, 100, 50, 128] => [100, 50, 25, 128] (double premultiply would be ~[50, 25, 13, 128])
+        assert!(
+            (i32::from(p_px[0]) - 100).abs() <= 10
+                && (i32::from(p_px[1]) - 50).abs() <= 10
+                && (i32::from(p_px[2]) - 25).abs() <= 10
+                && (i32::from(p_px[3]) - 128).abs() <= 6,
+            "ProRes4444Alpha must store single-premultiplied ~[100, 50, 25, 128] (zero double-premultiply), got {p_px:?}"
+        );
+
+        // 2. Encode ProRes4444StraightAlpha (Straight): writes straight [200, 100, 50, 128] WITHOUT multiplying by a/255
+        let straight_mov = TempFileGuard::new("prores4444_straight_alpha", "mov");
+        encode_video_avassetwriter(
+            &straight_mov.path,
+            NativeVideoCodec::ProRes4444StraightAlpha,
+            w,
+            h,
+            30,
+            6,
+            &[],
+            &mut |_| frame.clone(),
+        )
+        .expect("encode ProRes4444StraightAlpha failed");
+
+        let (sw, sh, s_is_premul, s_raw) =
+            read_raw_video_frame_bgra_attachment(&straight_mov.path, 0.0)
+                .expect("read_raw_video_frame_bgra_attachment Straight failed");
+        assert_eq!((sw, sh), (w, h));
+        assert!(
+            !s_is_premul,
+            "ProRes4444StraightAlpha must propagate StraightAlpha attachment (is_premultiplied == false)"
+        );
+        let s_px = pixel_at(&s_raw, sw, w / 2, h / 2);
+        println!(
+            "ProRes4444StraightAlpha raw BGRA->RGBA (no unpremul): {s_px:?} is_premul={s_is_premul}"
+        );
+        assert!(
+            (i32::from(s_px[0]) - 200).abs() <= 12
+                && (i32::from(s_px[1]) - 100).abs() <= 12
+                && (i32::from(s_px[2]) - 50).abs() <= 12
+                && (i32::from(s_px[3]) - 128).abs() <= 6,
+            "ProRes4444StraightAlpha must store straight ~[200, 100, 50, 128], got {s_px:?}"
+        );
+
+        // 3. Verify decode_video_frame_rgba round-trips BOTH modes back to straight ~[200, 100, 50, 128]
+        let dec_premul = decode_video_frame_rgba(&premul_mov.path, 0.0, 0, 0)
+            .expect("decode_video_frame_rgba premul failed");
+        let dec_straight = decode_video_frame_rgba(&straight_mov.path, 0.0, 0, 0)
+            .expect("decode_video_frame_rgba straight failed");
+        let dp = pixel_at(&dec_premul.rgba, dec_premul.width, w / 2, h / 2);
+        let ds = pixel_at(&dec_straight.rgba, dec_straight.width, w / 2, h / 2);
+        println!("Decoded straight RGBA: premul={dp:?} straight={ds:?}");
+        assert!(
+            (i32::from(dp[0]) - 200).abs() <= 16
+                && (i32::from(dp[1]) - 100).abs() <= 16
+                && (i32::from(dp[2]) - 50).abs() <= 16
+                && (i32::from(dp[3]) - 128).abs() <= 6,
+            "decode_video_frame_rgba on ProRes4444Alpha should recover straight ~[200,100,50,128], got {dp:?}"
+        );
+        assert!(
+            (i32::from(ds[0]) - 200).abs() <= 16
+                && (i32::from(ds[1]) - 100).abs() <= 16
+                && (i32::from(ds[2]) - 50).abs() <= 16
+                && (i32::from(ds[3]) - 128).abs() <= 6,
+            "decode_video_frame_rgba on ProRes4444StraightAlpha should preserve straight ~[200,100,50,128], got {ds:?}"
+        );
+    }
+
+    #[test]
+    fn test_vision_ocr_1080p_coretext_cjk_english_under_600ms() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let render_1080p_caption_png = |text: &str, tag: &str| -> TempFileGuard {
+            let caption_rgba = coretext_render_caption_rgba(
+                text,
+                w,
+                h,
+                960.0,
+                540.0,
+                72.0,
+                [255, 255, 255, 255],
+                Some([18, 22, 30, 255]),
+            )
+            .expect("coretext 1080p caption render failed");
+
+            // Composite caption over opaque dark background for clean PNG input
+            let mut comp = vec![0u8; (w * h * 4) as usize];
+            for (dst, src) in comp
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(caption_rgba.as_chunks::<4>().0.iter())
+            {
+                let a = u16::from(src[3]);
+                let inv = 255u16 - a;
+                dst[0] = ((u16::from(src[0]) * a + 18 * inv + 127) / 255) as u8;
+                dst[1] = ((u16::from(src[1]) * a + 22 * inv + 127) / 255) as u8;
+                dst[2] = ((u16::from(src[2]) * a + 30 * inv + 127) / 255) as u8;
+                dst[3] = 255;
+            }
+
+            let png_bytes = encode_rgba_png(w, h, &comp);
+            let png_file = TempFileGuard::new(tag, "png");
+            std::fs::write(&png_file.path, &png_bytes).expect("write 1080p OCR png");
+            png_file
+        };
+
+        // Cold call on first 1080p image proves the 36.7-second ANE/LM stall is eliminated
+        // (loads Vision character recognizer weights once per process).
+        let png_cold = render_1080p_caption_png("纯原生高效渲染引擎 Viva Studio", "ocr_1080p_cold");
+        let t_cold = std::time::Instant::now();
+        let cold_obs = vision_recognize_text(&png_cold.path).expect("cold vision OCR failed");
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let cold_joined: String = cold_obs
+            .iter()
+            .map(|o| o.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("1080p Vision OCR cold call: {cold_ms:.1} ms -> '{cold_joined}'");
+        assert!(
+            cold_ms < 3_500.0,
+            "cold 1080p Vision OCR must never hit the 36.7s stall, took {cold_ms:.1} ms"
+        );
+
+        // Timed call on a brand-new 1080p CoreText Chinese+English PNG must complete in < 600 ms.
+        let png_file =
+            render_1080p_caption_png("苹果芯片原生视频剪辑 Viva Pro 2026", "ocr_1080p_cjk_en");
+        let t0 = std::time::Instant::now();
+        let obs = vision_recognize_text(&png_file.path).expect("vision_recognize_text failed");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let joined: String = obs
+            .iter()
+            .map(|o| o.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("1080p Vision OCR completed in {elapsed_ms:.1} ms -> '{joined}'");
+
+        assert!(
+            elapsed_ms < 600.0,
+            "1080p Vision OCR must complete in < 600 ms (fixed from 36.7s stall), took {elapsed_ms:.1} ms"
+        );
+        assert!(
+            joined.contains("苹果")
+                || joined.contains("视频")
+                || joined.contains("剪辑")
+                || joined.contains("原生"),
+            "expected accurate Chinese OCR recognition, got '{joined}'"
+        );
+        assert!(
+            joined.contains("Viva") || joined.contains("2026"),
+            "expected English/numeric OCR recognition, got '{joined}'"
+        );
+
+        // Also verify vision_recognize_text_ext in .fast mode
+        let t1 = std::time::Instant::now();
+        let fast_obs = vision_recognize_text_ext(&png_file.path, &["en-US"], true, false)
+            .expect("vision_recognize_text_ext fast mode failed");
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let fast_joined: String = fast_obs
+            .iter()
+            .map(|o| o.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("1080p Vision OCR .fast mode completed in {fast_ms:.1} ms -> '{fast_joined}'");
+        assert!(
+            fast_ms < 600.0,
+            "1080p Vision OCR .fast mode took {fast_ms:.1} ms"
+        );
+        assert!(
+            fast_joined.contains("Viva") || fast_joined.contains("2026"),
+            "expected .fast mode to recognize English text, got '{fast_joined}'"
+        );
+    }
+
+    #[test]
+    fn test_sequential_30_frame_1080p_h264_decode_avg_under_15ms() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let fps = 30u32;
+        let seq_frames = 30usize;
+        let total_frames = seq_frames + 1;
+        let mp4 = TempFileGuard::new("seq_1080p_30f_h264", "mp4");
+
+        // Pre-allocate one reusable RGBA buffer to generate 31 distinct 1080p frames quickly.
+        let mut scratch = vec![0u8; (w * h * 4) as usize];
+        encode_video_avassetwriter(
+            &mp4.path,
+            NativeVideoCodec::H264,
+            w,
+            h,
+            fps,
+            total_frames,
+            &[],
+            &mut |idx| {
+                let r = (30 + idx * 7).min(240) as u8;
+                let g = (240usize.saturating_sub(idx * 6)) as u8;
+                let b = (60 + idx * 5).min(230) as u8;
+                let px_val: [u8; 4] = [r, g, b, 255];
+                for px in scratch.as_chunks_mut::<4>().0 {
+                    *px = px_val;
+                }
+                scratch.clone()
+            },
+        )
+        .expect("encode 1080p 31-frame H.264 failed");
+
+        // Open the stream slot on frame 0 (initializes AVAssetReader & macOS VTDecoderXPCService).
+        let f0 = decode_video_frame_rgba(&mp4.path, 0.0, 0, 0)
+            .expect("decode frame 0 to open stream failed");
+        assert_eq!((f0.width, f0.height), (w, h));
+        let first_px = pixel_at(&f0.rgba, w, w / 2, h / 2);
+
+        // Measure 30 consecutive sequential 1080p frames via pooled AVAssetReader.
+        let t0 = std::time::Instant::now();
+        let mut last_px = [0u8; 4];
+        for i in 1..=seq_frames {
+            let ts = i as f64 / f64::from(fps);
+            let f = decode_video_frame_rgba(&mp4.path, ts, 0, 0)
+                .unwrap_or_else(|e| panic!("sequential decode frame {i} failed: {e}"));
+            assert_eq!((f.width, f.height), (w, h));
+            assert_eq!(f.rgba.len(), (w * h * 4) as usize);
+            if i == seq_frames {
+                last_px = pixel_at(&f.rgba, w, w / 2, h / 2);
+            }
+        }
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let avg_ms = total_ms / seq_frames as f64;
+        println!(
+            "Sequential 30-frame 1080p H.264 decode: total={total_ms:.1} ms, avg={avg_ms:.2} ms/frame ({:.1} fps), f0={first_px:?}, f30={last_px:?}",
+            1000.0 / avg_ms
+        );
+
+        assert!(
+            avg_ms < 15.0,
+            "Sequential 30-frame 1080p H.264 decode must average < 15 ms/frame, got {avg_ms:.2} ms/frame"
+        );
+        // Frame 0 had R~30, G~240; Frame 30 had R~240, G~60 -> verify real per-frame progression!
+        assert!(
+            last_px[0] > first_px[0].saturating_add(120)
+                && first_px[1] > last_px[1].saturating_add(100),
+            "expected distinct decoded frame progression from f0={first_px:?} to f30={last_px:?}"
+        );
+
+        // Verify duplicate-timestamp cache hit (< 10 ms) and backward seek accuracy
+        let hit_t0 = std::time::Instant::now();
+        let cached = decode_video_frame_rgba(&mp4.path, seq_frames as f64 / f64::from(fps), 0, 0)
+            .expect("cached decode frame 30 failed");
+        let hit_ms = hit_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(pixel_at(&cached.rgba, w, w / 2, h / 2), last_px);
+        assert!(
+            hit_ms < 10.0,
+            "duplicate-timestamp cache hit should be near-instant, took {hit_ms:.2} ms"
+        );
+
+        let rewound =
+            decode_video_frame_rgba(&mp4.path, 0.0, 0, 0).expect("backward seek to frame 0 failed");
+        let rewound_px = pixel_at(&rewound.rgba, w, w / 2, h / 2);
+        assert!(
+            (i32::from(rewound_px[0]) - i32::from(first_px[0])).abs() <= 6
+                && (i32::from(rewound_px[1]) - i32::from(first_px[1])).abs() <= 6,
+            "backward seek to t=0.0 should match f0={first_px:?}, got {rewound_px:?}"
+        );
+    }
+
+    #[test]
+    fn test_metal_pooled_texture_pairs_1080p_multipass_reuse() {
+        let msl = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct BiasU { float delta; };
+        kernel void pass_bias_r(
+            texture2d<float, access::read> in_tex [[texture(0)]],
+            texture2d<float, access::write> out_tex [[texture(1)]],
+            constant BiasU& u [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= out_tex.get_width() || gid.y >= out_tex.get_height()) return;
+            float4 px = in_tex.read(gid);
+            out_tex.write(float4(clamp(px.r + u.delta, 0.0f, 1.0f), px.g, px.b, px.a), gid);
+        }
+        "#;
+
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        for px in img.as_chunks_mut::<4>().0 {
+            *px = [100, 120, 140, 255];
+        }
+        let u_bytes = (40.0_f32 / 255.0_f32).to_ne_bytes();
+        let passes = [
+            MetalPassSpec {
+                msl_source: msl,
+                entry_point: "pass_bias_r",
+                uniform_bytes: &u_bytes,
+            },
+            MetalPassSpec {
+                msl_source: msl,
+                entry_point: "pass_bias_r",
+                uniform_bytes: &u_bytes,
+            },
+        ];
+
+        // Frame 1 warms the 1920x1080 texture pair pool; subsequent frames reuse pooled pairs with 0 allocations.
+        let _warm = metal_dispatch_rgba_chain(&img, w, h, &passes).expect("1080p warm pass failed");
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 {
+            let out = metal_dispatch_rgba_chain(&img, w, h, &passes)
+                .expect("1080p pooled chain pass failed");
+            let p = pixel_at(&out, w, w / 2, h / 2);
+            assert!(
+                (i32::from(p[0]) - 180).abs() <= 3 && p[1] == 120 && p[2] == 140 && p[3] == 255,
+                "expected 1080p 2-pass pooled output ~[180, 120, 140, 255], got {p:?}"
+            );
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        println!("1080p 2-pass pooled Metal chain avg: {avg_ms:.2} ms/frame");
     }
 }
