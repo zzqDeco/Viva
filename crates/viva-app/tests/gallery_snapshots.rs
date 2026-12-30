@@ -42,10 +42,7 @@ fn baseline_dir() -> PathBuf {
 fn has_usable_display() -> bool {
     #[cfg(target_os = "macos")]
     {
-        if std::env::var_os("VIVA_SKIP_SNAPSHOTS").is_some() {
-            return false;
-        }
-        true
+        std::env::var_os("VIVA_SKIP_SNAPSHOTS").is_none()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -92,11 +89,9 @@ fn main() -> ExitCode {
     let update_mode = std::env::var("VIVA_UPDATE_SNAPSHOTS").as_deref() == Ok("1");
     let dir = baseline_dir();
 
-    if update_mode {
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            eprintln!("ERROR: failed to create {}: {err}", dir.display());
-            return ExitCode::FAILURE;
-        }
+    if update_mode && let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("ERROR: failed to create {}: {err}", dir.display());
+        return ExitCode::FAILURE;
     }
 
     let init_result = std::panic::catch_unwind(|| {

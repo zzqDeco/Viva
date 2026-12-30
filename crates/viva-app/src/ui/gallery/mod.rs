@@ -8,7 +8,7 @@ mod components_section;
 pub mod snapshot_diff;
 mod tokens_section;
 
-use crate::ui::components::{Icon, IconName, IconSize};
+use crate::ui::components::{Button, ButtonVariant, Icon, IconName, IconSize};
 use crate::ui::i18n::{AppLocale, current_locale, set_locale};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use gpui::{
@@ -87,53 +87,28 @@ impl GalleryView {
         label: String,
         icon: Option<IconName>,
         active: bool,
-        theme: &VivaTheme,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let bg = if active {
-            theme.colors.accent
-        } else {
-            theme.colors.bg.elevated
-        };
-        let fg = if active {
-            theme.colors.text.on_accent
-        } else {
-            theme.colors.text.primary
-        };
-        let border = if active {
-            theme.colors.accent
-        } else {
-            theme.colors.border.subtle
-        };
-
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(theme.spacing.xs)
-            .px(theme.spacing.sm)
-            .py(theme.spacing.xs)
-            .rounded(theme.radii.md)
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .text_size(theme.typography.label)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(|style| {
-                if active {
-                    style.bg(theme.colors.accent_hover)
-                } else {
-                    style.bg(theme.colors.bg.hover)
-                }
+        let entity = cx.entity().clone();
+        let mut btn = Button::new(id)
+            .sm()
+            .variant(if active {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_click(this, window, cx);
-            }))
-            .children(icon.map(|name| Icon::new(name).size(IconSize::Sm).color(fg)))
-            .child(SharedString::from(label))
+            .selected(active)
+            .label(label)
+            .on_click(move |_, window, app| {
+                entity.update(app, |this, cx| {
+                    on_click(this, window, cx);
+                });
+            });
+        if let Some(name) = icon {
+            btn = btn.icon(name);
+        }
+        btn
     }
 
     fn nav_button(
@@ -141,47 +116,21 @@ impl GalleryView {
         id: &'static str,
         section: GallerySection,
         label: String,
-        theme: &VivaTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.active_section == section;
-        let bg = if active {
-            theme.colors.bg.selected
-        } else {
-            theme.colors.bg.window
-        };
-        let fg = if active {
-            theme.colors.text.primary
-        } else {
-            theme.colors.text.secondary
-        };
-
-        div()
-            .id(id)
-            .px(theme.spacing.sm)
-            .py(theme.spacing.xs)
-            .rounded(theme.radii.md)
-            .bg(bg)
-            .border_1()
-            .border_color(if active {
-                theme.colors.border.strong
-            } else {
-                theme.colors.border.subtle
+        let entity = cx.entity().clone();
+        Button::new(id)
+            .sm()
+            .variant(ButtonVariant::Secondary)
+            .selected(active)
+            .label(label)
+            .on_click(move |_, _, app| {
+                entity.update(app, |this, cx| {
+                    this.active_section = section;
+                    cx.notify();
+                });
             })
-            .text_size(theme.typography.label)
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.colors.bg.hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_section = section;
-                cx.notify();
-            }))
-            .child(SharedString::from(label))
     }
 }
 
@@ -211,7 +160,7 @@ impl Render for GalleryView {
                     .child(
                         Icon::new(IconName::Palette)
                             .size(IconSize::Lg)
-                            .color(theme.colors.accent),
+                            .color(theme.colors.accent_text),
                     )
                     .child(
                         div()
@@ -247,7 +196,6 @@ impl Render for GalleryView {
                                 t!("gallery.toolbar.light").into_owned(),
                                 Some(IconName::Sun),
                                 !is_dark,
-                                &theme,
                                 |this, window, cx| this.set_mode(ThemeMode::Light, window, cx),
                                 cx,
                             ))
@@ -256,7 +204,6 @@ impl Render for GalleryView {
                                 t!("gallery.toolbar.dark").into_owned(),
                                 Some(IconName::Moon),
                                 is_dark,
-                                &theme,
                                 |this, window, cx| this.set_mode(ThemeMode::Dark, window, cx),
                                 cx,
                             )),
@@ -271,7 +218,6 @@ impl Render for GalleryView {
                                 t!("gallery.toolbar.english").into_owned(),
                                 Some(IconName::Globe),
                                 !is_zh,
-                                &theme,
                                 |this, _, cx| this.set_locale(AppLocale::En, cx),
                                 cx,
                             ))
@@ -280,7 +226,6 @@ impl Render for GalleryView {
                                 t!("gallery.toolbar.chinese").into_owned(),
                                 None,
                                 is_zh,
-                                &theme,
                                 |this, _, cx| this.set_locale(AppLocale::ZhCn, cx),
                                 cx,
                             )),
@@ -294,7 +239,6 @@ impl Render for GalleryView {
                         },
                         Some(IconName::Settings),
                         reduce_motion,
-                        &theme,
                         |this, _, cx| this.toggle_reduce_motion(cx),
                         cx,
                     )),
@@ -313,42 +257,36 @@ impl Render for GalleryView {
                 "gallery-nav-all",
                 GallerySection::All,
                 t!("gallery.nav.all").into_owned(),
-                &theme,
                 cx,
             ))
             .child(self.nav_button(
                 "gallery-nav-colors",
                 GallerySection::Colors,
                 t!("gallery.nav.colors").into_owned(),
-                &theme,
                 cx,
             ))
             .child(self.nav_button(
                 "gallery-nav-typography",
                 GallerySection::Typography,
                 t!("gallery.nav.typography").into_owned(),
-                &theme,
                 cx,
             ))
             .child(self.nav_button(
                 "gallery-nav-layout",
                 GallerySection::Layout,
                 t!("gallery.nav.layout").into_owned(),
-                &theme,
                 cx,
             ))
             .child(self.nav_button(
                 "gallery-nav-icons-motion",
                 GallerySection::IconsMotion,
                 t!("gallery.nav.icons_motion").into_owned(),
-                &theme,
                 cx,
             ))
             .child(self.nav_button(
                 "gallery-nav-components",
                 GallerySection::Components,
                 t!("gallery.nav.components").into_owned(),
-                &theme,
                 cx,
             ));
 

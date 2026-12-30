@@ -329,6 +329,12 @@ pub(crate) fn render_colors_section(theme: &VivaTheme) -> AnyElement {
             dark: dc.text.on_accent,
             contrast_pair: Some((lc.accent, dc.accent)),
         },
+        SwatchEntry {
+            name: "text.on_fill",
+            light: lc.text.on_fill,
+            dark: dc.text.on_fill,
+            contrast_pair: Some((lc.accent_fill, dc.accent_fill)),
+        },
     ];
 
     let accent_status = vec![
@@ -357,10 +363,34 @@ pub(crate) fn render_colors_section(theme: &VivaTheme) -> AnyElement {
             contrast_pair: Some((lc.bg.panel, dc.bg.panel)),
         },
         SwatchEntry {
+            name: "accent_fill",
+            light: lc.accent_fill,
+            dark: dc.accent_fill,
+            contrast_pair: Some((lc.text.on_fill, dc.text.on_fill)),
+        },
+        SwatchEntry {
+            name: "accent_fill_hover",
+            light: lc.accent_fill_hover,
+            dark: dc.accent_fill_hover,
+            contrast_pair: None,
+        },
+        SwatchEntry {
             name: "danger",
             light: lc.danger,
             dark: dc.danger,
             contrast_pair: Some((lc.bg.panel, dc.bg.panel)),
+        },
+        SwatchEntry {
+            name: "danger_fill",
+            light: lc.danger_fill,
+            dark: dc.danger_fill,
+            contrast_pair: Some((lc.text.on_fill, dc.text.on_fill)),
+        },
+        SwatchEntry {
+            name: "danger_fill_hover",
+            light: lc.danger_fill_hover,
+            dark: dc.danger_fill_hover,
+            contrast_pair: None,
         },
         SwatchEntry {
             name: "danger_muted",

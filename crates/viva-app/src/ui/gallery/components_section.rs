@@ -402,7 +402,7 @@ pub(crate) fn render_components_section(
         .child(
             Icon::new(IconName::Palette)
                 .size(IconSize::Md)
-                .color(theme.colors.accent),
+                .color(theme.colors.accent_text),
         )
         .child(
             Icon::new(IconName::Palette)
