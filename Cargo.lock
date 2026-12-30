@@ -5045,6 +5045,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "gpui_platform_apple",
  "image",
  "parking_lot",
  "serde",

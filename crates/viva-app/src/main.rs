@@ -25,6 +25,11 @@ actions!(
         DeleteClip,
         ToggleSafeZones,
         ExportMp4,
+        ImportMedia,
+        AddMarker,
+        ZoomInTimeline,
+        ZoomOutTimeline,
+        FocusEffectSearch,
     ]
 );
 
@@ -41,7 +46,11 @@ pub(crate) fn build_macos_menus() -> Vec<Menu> {
         },
         Menu {
             name: "文件".into(),
-            items: vec![MenuItem::action("导出 MP4 (硬件加速)", ExportMp4)],
+            items: vec![
+                MenuItem::action("导入本地素材...", ImportMedia),
+                MenuItem::separator(),
+                MenuItem::action("导出 MP4 (硬件加速)", ExportMp4),
+            ],
             disabled: false,
         },
         Menu {
@@ -52,6 +61,9 @@ pub(crate) fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("分割选中片段", SplitClip),
                 MenuItem::action("波纹删除选中片段", DeleteClip),
+                MenuItem::separator(),
+                MenuItem::action("在播放头添加标记", AddMarker),
+                MenuItem::action("搜索特效库", FocusEffectSearch),
             ],
             disabled: false,
         },
@@ -61,6 +73,9 @@ pub(crate) fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::action("播放 / 暂停", TogglePlay),
                 MenuItem::separator(),
                 MenuItem::action("切换安全区参考线", ToggleSafeZones),
+                MenuItem::separator(),
+                MenuItem::action("放大时间线", ZoomInTimeline),
+                MenuItem::action("缩小时间线", ZoomOutTimeline),
             ],
             disabled: false,
         },
@@ -77,6 +92,7 @@ pub(crate) fn build_macos_keybindings() -> Vec<KeyBinding> {
             Some("!ChatComposer && !EffectSearch"),
         ),
         KeyBinding::new("cmd-y", RedoEdit, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new("cmd-i", ImportMedia, None),
         KeyBinding::new("cmd-e", ExportMp4, None),
         KeyBinding::new("cmd-b", SplitClip, Some("!ChatComposer && !EffectSearch")),
         KeyBinding::new(
@@ -85,6 +101,18 @@ pub(crate) fn build_macos_keybindings() -> Vec<KeyBinding> {
             Some("!ChatComposer && !EffectSearch"),
         ),
         KeyBinding::new("cmd-p", TogglePlay, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new("cmd-m", AddMarker, Some("!ChatComposer && !EffectSearch")),
+        KeyBinding::new(
+            "cmd-=",
+            ZoomInTimeline,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new(
+            "cmd--",
+            ZoomOutTimeline,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new("cmd-f", FocusEffectSearch, None),
         KeyBinding::new("cmd-shift-s", ToggleSafeZones, None),
     ]
 }

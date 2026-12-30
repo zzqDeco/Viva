@@ -2,9 +2,10 @@
 
 use anyhow::{Result, bail};
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, RenderImage, ShapedLine, SharedString,
-    Window, div, img, prelude::*, px, rgb,
+    App, Bounds, Context, FocusHandle, Focusable, FontRun, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, PlatformTextSystem, Render,
+    RenderGlyphParams, RenderImage, ShapedLine, SharedString, Window, div, font, img, point,
+    prelude::*, px, rgb,
 };
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
@@ -18,14 +19,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use viva_acp::{
     AcpAgentDescriptor, AcpCancelHandle, PermissionMode, discover_acp_agents, load_media_map,
+    save_media_map,
 };
 use viva_apple_sys::{
     CoreAiHardwareStatus, audio_player_play_wav, audio_player_status, audio_player_stop,
     extract_audio_waveform_and_loudness, query_coreai_hardware_status,
 };
 use viva_coreai::{
-    ALL_46_MODEL_IDS, CoreAiCapability, CoreAiExecutionRequest, CoreAiRuntime, MediaMap,
-    global_model_catalog,
+    ALL_46_MODEL_IDS, CoreAiCapability, CoreAiExecutionRequest, CoreAiRuntime, MediaAssetEntry,
+    MediaMap, global_model_catalog,
 };
 use viva_effects::{ALL_328_EFFECT_IDS, EffectCategory, global_catalog};
 use viva_render::{
@@ -40,7 +42,10 @@ use viva_timeline::{
 use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
 use crate::inspector_view::{ParamSliderDragState, default_param_value};
 use crate::timeline_view::{TimelineDragState, format_smpte};
-use crate::{DeleteClip, ExportMp4, RedoEdit, SplitClip, TogglePlay, ToggleSafeZones, UndoEdit};
+use crate::{
+    AddMarker, DeleteClip, ExportMp4, FocusEffectSearch, ImportMedia, RedoEdit, SplitClip,
+    TogglePlay, ToggleSafeZones, UndoEdit, ZoomInTimeline, ZoomOutTimeline,
+};
 
 /// Debounce/coalescing window for rapid parameter stepper clicks or slider drags (Issue #24).
 pub const PARAM_COALESCE_WINDOW_MS: u64 = 350;
@@ -198,6 +203,9 @@ pub struct SmokeTestReport {
     pub bgra_bytes: usize,
     pub render_image_frames: usize,
     pub bgra_channel_swap_verified: bool,
+    pub text_system_font_count: usize,
+    pub glyph_rasterization_verified: bool,
+    pub cjk_glyph_nonzero_pixels: usize,
     pub hardware_metal_device: String,
     pub bundle_hash: String,
 }
@@ -315,6 +323,94 @@ pub fn run_smoke_test() -> Result<SmokeTestReport> {
             bail!("BGRA RenderImage channel swap verification failed");
         }
 
+        // Verify real macOS font-kit / CoreText text system (catches NoopTextSystem blank-UI regression)
+        let platform_text_sys: Arc<dyn PlatformTextSystem> =
+            if gpui_platform_apple::main_thread_marker().is_some() {
+                gpui_platform::current_platform(true).text_system()
+            } else {
+                Arc::new(gpui_platform_apple::AppleTextSystem::new())
+            };
+        let text_system_font_count = platform_text_sys.all_font_names().len();
+        if text_system_font_count <= 10 {
+            bail!(
+                "PlatformTextSystem reported only {text_system_font_count} font(s) (expected > 10; font-kit feature missing or NoopTextSystem active)"
+            );
+        }
+
+        let fid = platform_text_sys.font_id(&font(".SystemUIFont"))?;
+        let sample = "VIVA 纯原生剪辑 00:01:23:15";
+        let layout = platform_text_sys.layout_line(
+            sample,
+            px(16.0),
+            &[FontRun {
+                len: sample.len(),
+                font_id: fid,
+            }],
+        );
+        let cjk_idx = sample
+            .find('纯')
+            .ok_or_else(|| anyhow::anyhow!("Sample string missing CJK character '纯'"))?;
+        let digit_idx = sample
+            .find('0')
+            .ok_or_else(|| anyhow::anyhow!("Sample string missing digit '0'"))?;
+
+        let mut cjk_glyph_nonzero_pixels = 0_usize;
+        for (label, target_idx, is_cjk) in [
+            ("ASCII 'V'", 0_usize, false),
+            ("CJK '纯'", cjk_idx, true),
+            ("digit '0'", digit_idx, false),
+        ] {
+            let (run_font_id, glyph_id) = layout
+                .runs
+                .iter()
+                .find_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .find(|g| g.index == target_idx)
+                        .map(|g| (run.font_id, g.id))
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Shaped line missing glyph for {label} at byte offset {target_idx}"
+                    )
+                })?;
+
+            let params = RenderGlyphParams {
+                font_id: run_font_id,
+                glyph_id,
+                font_size: px(16.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = platform_text_sys.glyph_raster_bounds(&params)?;
+            if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
+                bail!(
+                    "Empty glyph raster bounds for {label}: {}×{}",
+                    bounds.size.width.0,
+                    bounds.size.height.0
+                );
+            }
+            let (bmp_size, pixels) = platform_text_sys.rasterize_glyph(&params, bounds)?;
+            if bmp_size.width.0 <= 0 || bmp_size.height.0 <= 0 {
+                bail!(
+                    "Empty rasterized bitmap for {label}: {}×{}",
+                    bmp_size.width.0,
+                    bmp_size.height.0
+                );
+            }
+            let nonzero = pixels.iter().filter(|&&alpha| alpha > 0).count();
+            if nonzero == 0 {
+                bail!("Rasterized glyph for {label} has 0 non-zero alpha pixels");
+            }
+            if is_cjk {
+                cjk_glyph_nonzero_pixels = nonzero;
+            }
+        }
+        let glyph_rasterization_verified = cjk_glyph_nonzero_pixels > 0;
+
         let hardware_metal_device = query_coreai_hardware_status()
             .map(|h| h.metal_device)
             .unwrap_or_else(|_| "Headless / Software Fallback".to_string());
@@ -332,6 +428,9 @@ pub fn run_smoke_test() -> Result<SmokeTestReport> {
             bgra_bytes: bgra_slice.len(),
             render_image_frames,
             bgra_channel_swap_verified,
+            text_system_font_count,
+            glyph_rasterization_verified,
+            cjk_glyph_nonzero_pixels,
             hardware_metal_device,
             bundle_hash: doc.seal_bundle_hash(),
         })
@@ -966,6 +1065,8 @@ pub struct VivaWorkbench {
 
     pub(crate) last_qa: Option<QaReport>,
     pub(crate) status_banner: String,
+    pub(crate) background_job_busy: bool,
+    pub(crate) active_coreai_model: Option<String>,
 
     pub(crate) acp_agents: Vec<AcpAgentDescriptor>,
     pub(crate) selected_acp_idx: usize,
@@ -1115,6 +1216,8 @@ impl VivaWorkbench {
             status_banner:
                 "0 Errors · Space 播放 · ←/→ 逐帧 · S 分割 · ⌫ 删除 · ⌘Z 撤销 · ⌘⇧Z 重做"
                     .to_string(),
+            background_job_busy: false,
+            active_coreai_model: None,
             acp_agents,
             selected_acp_idx: 0,
             acp_permission_mode: PermissionMode::AutoApproveWorkspace,
@@ -1353,6 +1456,34 @@ impl VivaWorkbench {
             }
             "s" if !mods.shift => {
                 self.split_selected_at_playhead(cx);
+                cx.stop_propagation();
+            }
+            "m" if !mods.shift => {
+                self.add_marker_at_playhead(cx);
+                cx.stop_propagation();
+            }
+            "=" | "+" => {
+                self.timeline_px_per_sec = (self.timeline_px_per_sec + 12.0).min(140.0);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "-" => {
+                self.timeline_px_per_sec = (self.timeline_px_per_sec - 12.0).max(24.0);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.stop_playback();
+                self.playhead_sec = 0.0;
+                self.refresh_preview();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.stop_playback();
+                self.playhead_sec = self.doc.duration.max(0.0);
+                self.refresh_preview();
+                cx.notify();
                 cx.stop_propagation();
             }
             "backspace" | "delete" => {
@@ -1926,58 +2057,340 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn run_export(&mut self, fmt: ExportFormat, rel_out: &str, cx: &mut Context<Self>) {
-        let dest = self.workspace.root.join("outputs").join(rel_out);
-        match export_sequence(
-            &self.compositor,
-            &self.doc,
-            fmt,
-            &dest,
-            Some(&self.workspace.root),
-        ) {
-            Ok(out) => {
-                self.status_banner = format!("导出成功: {}", out.output_path.display());
-                self.chat.push_system(format!(
-                    "导出 {:?} -> {}",
-                    out.format,
-                    out.output_path.display()
-                ));
-            }
-            Err(e) => {
-                self.status_banner = format!("导出失败: {e}");
-            }
+        if self.background_job_busy {
+            self.status_banner = "⏳ 后台任务正在执行，请等待当前任务完成...".into();
+            cx.notify();
+            return;
         }
+        self.background_job_busy = true;
+        let rel_out_label = rel_out.to_string();
+        self.status_banner = format!("⏳ 正在后台导出 {rel_out_label}...");
         cx.notify();
+
+        let compositor = Arc::clone(&self.compositor);
+        let doc = self.doc.clone();
+        let root = self.workspace.root.clone();
+        let dest = root.join("outputs").join(rel_out);
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { export_sequence(&compositor, &doc, fmt, &dest, Some(&root)) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.background_job_busy = false;
+                match outcome {
+                    Ok(out) => {
+                        view.status_banner = format!("导出成功: {}", out.output_path.display());
+                        view.chat.push_system(format!(
+                            "导出 {:?} -> {}",
+                            out.format,
+                            out.output_path.display()
+                        ));
+                    }
+                    Err(e) => {
+                        let msg = format!("导出失败: {e}");
+                        view.status_banner = msg.clone();
+                        view.chat.push_system(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_timeline_qa(&mut self, cx: &mut Context<Self>) {
+        if self.background_job_busy {
+            self.status_banner = "⏳ 后台任务正在执行，请等待当前任务完成...".into();
+            cx.notify();
+            return;
+        }
+        self.background_job_busy = true;
+        self.status_banner = "⏳ 正在后台成片质检...".into();
+        cx.notify();
+
+        let compositor = Arc::clone(&self.compositor);
+        let doc = self.doc.clone();
+        let root = self.workspace.root.clone();
+
+        cx.spawn(async move |this, cx| {
+            let qa = cx
+                .background_executor()
+                .spawn(async move {
+                    review_timeline_output_with_root(&compositor, &doc, 2.0, Some(&root))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.background_job_busy = false;
+                view.status_banner = format!(
+                    "QA Review: {} (抽样 {} 帧, 平均亮度 {:.1}, 告警 {} 项)",
+                    if qa.passed { "通过" } else { "存在错误" },
+                    qa.frames_sampled,
+                    qa.mean_luma,
+                    qa.issues.len()
+                );
+                view.last_qa = Some(qa);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn run_coreai_demo(&mut self, model_id: String, cx: &mut Context<Self>) {
-        let wav_out = self
-            .workspace
-            .root
-            .join("outputs")
-            .join(format!("{model_id}.wav"));
-        let req = CoreAiExecutionRequest {
-            model_id: model_id.clone(),
-            input_path: None,
-            output_path: Some(wav_out),
-            text_prompt: Some("Viva 原生 Apple CoreAI 神经引擎推理测试".into()),
-            language: Some("zh-CN".into()),
-            custom_coreai_bundle: None,
+        if self.background_job_busy || self.active_coreai_model.is_some() {
+            self.status_banner = "⏳ 后台任务正在执行，请等待当前任务完成...".into();
+            cx.notify();
+            return;
+        }
+
+        let cap = global_model_catalog()
+            .get(&model_id)
+            .map(|s| s.capability)
+            .unwrap_or(CoreAiCapability::NativeSystemRuntime);
+        let expects_media_input = !matches!(
+            cap,
+            CoreAiCapability::SpeechSynthesis | CoreAiCapability::NativeSystemRuntime
+        );
+        let target = if expects_media_input {
+            resolve_coreai_target_for_doc(
+                &self.doc,
+                self.selected_clip_id.as_deref(),
+                &self.media_map,
+                &self.workspace.root,
+                cap,
+            )
+        } else {
+            None
         };
-        match CoreAiRuntime::execute(&req) {
-            Ok(res) => {
-                let summary = serde_json::to_string(&res).unwrap_or_default();
-                let clipped: String = summary.chars().take(120).collect();
-                self.status_banner = format!("CoreAI [{model_id}] 执行完成");
-                self.chat
-                    .push_system(format!("CoreAI {model_id}: {clipped}"));
+
+        self.background_job_busy = true;
+        self.active_coreai_model = Some(model_id.clone());
+        self.status_banner = format!("⏳ 正在运行 CoreAI [{model_id}]...");
+        cx.notify();
+
+        let root = self.workspace.root.clone();
+        let mut map_clone = self.media_map.clone();
+        let run_model_id = model_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let outputs_dir = root.join("outputs");
+                    let _ = std::fs::create_dir_all(&outputs_dir);
+                    let out_ext = if matches!(
+                        cap,
+                        CoreAiCapability::Matting | CoreAiCapability::SuperResolution
+                    ) {
+                        "png"
+                    } else {
+                        "wav"
+                    };
+                    let out_path = outputs_dir.join(format!("{run_model_id}.{out_ext}"));
+
+                    let req = CoreAiExecutionRequest {
+                        model_id: run_model_id.clone(),
+                        input_path: target.as_ref().map(|(_, p, _)| p.clone()),
+                        output_path: Some(out_path),
+                        text_prompt: Some("Viva 原生 Apple CoreAI 神经引擎推理测试".into()),
+                        language: Some("zh-CN".into()),
+                        custom_coreai_bundle: None,
+                    };
+
+                    if expects_media_input
+                        && let Some((asset_id, disk_path, media_src)) = target
+                        && disk_path.is_file()
+                    {
+                        map_clone.assets.entry(asset_id.clone()).or_insert_with(|| {
+                            MediaAssetEntry {
+                                asset_id: asset_id.clone(),
+                                display_name: disk_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(asset_id.as_str())
+                                    .to_string(),
+                                media_path: media_src,
+                                duration_sec: 5.0,
+                                width: None,
+                                height: None,
+                                words: vec![],
+                                analyzed_spans: vec![],
+                                issued_receipts: HashSet::new(),
+                            }
+                        });
+                        let res = CoreAiRuntime::execute_into_media_map_with_root(
+                            &mut map_clone,
+                            &asset_id,
+                            &req,
+                            Some(&root),
+                        )?;
+                        save_media_map(&root, &map_clone)?;
+                        Ok::<
+                            (
+                                viva_coreai::CoreAiExecutionOutput,
+                                Option<(String, MediaMap)>,
+                            ),
+                            anyhow::Error,
+                        >((res, Some((asset_id, map_clone))))
+                    } else {
+                        let res = CoreAiRuntime::execute(&req)?;
+                        Ok((res, None))
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.background_job_busy = false;
+                view.active_coreai_model = None;
+                match outcome {
+                    Ok((res, maybe_updated)) => {
+                        let summary = serde_json::to_string(&res).unwrap_or_default();
+                        let clipped: String = summary.chars().take(120).collect();
+                        if let Some((asset_id, updated_map)) = maybe_updated {
+                            view.media_map = updated_map;
+                            view.sync_current_revision_media_map_snapshot();
+                            view.status_banner =
+                                format!("CoreAI [{model_id}] 完成 · 已写入 MediaMap [{asset_id}]");
+                            view.chat.push_system(format!(
+                                "CoreAI {model_id} -> MediaMap[{asset_id}]: {clipped}"
+                            ));
+                        } else {
+                            view.status_banner = format!("CoreAI [{model_id}] 执行完成");
+                            view.chat
+                                .push_system(format!("CoreAI {model_id}: {clipped}"));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("CoreAI {model_id} 提示: {e}");
+                        view.status_banner = msg.clone();
+                        view.chat.push_system(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn is_image_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "heic"
+    )
+}
+
+fn is_audio_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "wav" | "mp3" | "m4a" | "aac" | "flac" | "aiff" | "aif" | "ogg"
+    )
+}
+
+fn capability_prefers_audio(cap: CoreAiCapability) -> bool {
+    matches!(
+        cap,
+        CoreAiCapability::Transcribe
+            | CoreAiCapability::WordAlignment
+            | CoreAiCapability::VoiceActivity
+            | CoreAiCapability::SpeakerDiarization
+            | CoreAiCapability::AudioUnderstanding
+            | CoreAiCapability::MusicTagging
+            | CoreAiCapability::BeatTracking
+            | CoreAiCapability::SpeechDenoise
+            | CoreAiCapability::VocalSeparation
+            | CoreAiCapability::VoiceCloning
+    )
+}
+
+fn capability_prefers_visual(cap: CoreAiCapability) -> bool {
+    matches!(
+        cap,
+        CoreAiCapability::VisualDecision
+            | CoreAiCapability::VisualDescription
+            | CoreAiCapability::ImageTextEmbedding
+            | CoreAiCapability::Ocr
+            | CoreAiCapability::FaceDetection
+            | CoreAiCapability::FaceRecognition
+            | CoreAiCapability::Matting
+            | CoreAiCapability::SuperResolution
+    )
+}
+
+/// Resolves `(asset_id, media_disk_path, media_src)` for running a CoreAI capability by checking
+/// the currently selected timeline clip first and falling back to the first matching existing
+/// on-disk asset in `media_map`.
+pub fn resolve_coreai_target_for_doc(
+    doc: &TimelineDocument,
+    selected_clip_id: Option<&str>,
+    media_map: &MediaMap,
+    workspace_root: &Path,
+    cap: CoreAiCapability,
+) -> Option<(String, PathBuf, String)> {
+    if let Some(sel_id) = selected_clip_id
+        && let Some(clip) = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == sel_id)
+    {
+        let src_opt = match &clip.kind {
+            ClipKind::Video { src, .. } | ClipKind::Audio { src, .. } | ClipKind::Image { src } => {
+                Some(src.as_str())
             }
-            Err(e) => {
-                self.chat
-                    .push_system(format!("CoreAI {model_id} 提示: {e}"));
+            ClipKind::Component { .. } => None,
+        };
+        if let Some(src) = src_opt
+            && let Some(disk_path) = resolve_media_path(src, Some(workspace_root))
+            && disk_path.is_file()
+        {
+            let matched_asset_id = media_map
+                .assets
+                .values()
+                .find(|a| {
+                    a.media_path == src
+                        || resolve_media_path(&a.media_path, Some(workspace_root)).as_deref()
+                            == Some(disk_path.as_path())
+                })
+                .map(|a| a.asset_id.clone())
+                .unwrap_or_else(|| clip.id.clone());
+            return Some((matched_asset_id, disk_path, src.to_string()));
+        }
+    }
+
+    let mut any_existing: Option<(String, PathBuf, String)> = None;
+    for asset in media_map.assets.values() {
+        if let Some(disk_path) = resolve_media_path(&asset.media_path, Some(workspace_root))
+            && disk_path.is_file()
+        {
+            let is_match = if capability_prefers_audio(cap) {
+                !is_image_ext(&disk_path)
+            } else if capability_prefers_visual(cap) {
+                !is_audio_ext(&disk_path)
+            } else {
+                true
+            };
+            if is_match {
+                return Some((asset.asset_id.clone(), disk_path, asset.media_path.clone()));
+            }
+            if any_existing.is_none() {
+                any_existing = Some((asset.asset_id.clone(), disk_path, asset.media_path.clone()));
             }
         }
-        cx.notify();
     }
+
+    any_existing
 }
 
 impl Render for VivaWorkbench {
@@ -1990,6 +2403,7 @@ impl Render for VivaWorkbench {
             .id("viva-workbench-root")
             .key_context("VivaWorkbench")
             .track_focus(&self.focus_handle)
+            .font_family(".SystemUIFont")
             .size_full()
             .flex()
             .flex_col()
@@ -2018,6 +2432,25 @@ impl Render for VivaWorkbench {
             }))
             .on_action(cx.listener(|this, _: &ExportMp4, _, cx| {
                 this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
+            }))
+            .on_action(cx.listener(|this, _: &ImportMedia, _, cx| {
+                this.trigger_local_media_import(cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddMarker, _, cx| {
+                this.add_marker_at_playhead(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomInTimeline, _, cx| {
+                this.timeline_px_per_sec = (this.timeline_px_per_sec + 12.0).min(140.0);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOutTimeline, _, cx| {
+                this.timeline_px_per_sec = (this.timeline_px_per_sec - 12.0).max(24.0);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusEffectSearch, window, cx| {
+                this.left_tab = LeftTab::Effects328;
+                window.focus(&this.effect_search_focus_handle, cx);
+                cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_stage_key_down(event, window, cx);
@@ -2063,7 +2496,7 @@ impl VivaWorkbench {
         let gpu_badge = self
             .hardware
             .as_ref()
-            .map(|h| format!("{} · CoreAI Ready", h.metal_device))
+            .map(|h| format!("{} · CoreAI", h.metal_device))
             .unwrap_or_else(|| "Apple Silicon · CoreAI".to_string());
 
         div()
@@ -2072,16 +2505,21 @@ impl VivaWorkbench {
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .bg(rgb(0x0F131D))
             .border_b_1()
             .border_color(rgb(0x1E293B))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -2092,11 +2530,17 @@ impl VivaWorkbench {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
                             .text_color(rgb(0xF8FAFC))
                             .child(SharedString::from(self.doc.title.clone())),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
@@ -2108,12 +2552,13 @@ impl VivaWorkbench {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(action_btn(
                         "btn-magnet",
-                        "主轨磁吸",
+                        "磁吸",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.doc.apply_main_track_magnet();
@@ -2123,29 +2568,15 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-qa",
-                        "成片质检",
+                        "质检",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            let qa = review_timeline_output_with_root(
-                                &this.compositor,
-                                &this.doc,
-                                2.0,
-                                Some(&this.workspace.root),
-                            );
-                            this.status_banner = format!(
-                                "QA Review: {} (抽样 {} 帧, 平均亮度 {:.1}, 告警 {} 项)",
-                                if qa.passed { "通过" } else { "存在错误" },
-                                qa.frames_sampled,
-                                qa.mean_luma,
-                                qa.issues.len()
-                            );
-                            this.last_qa = Some(qa);
-                            cx.notify();
+                            this.run_timeline_qa(cx);
                         }),
                     ))
                     .child(action_btn(
                         "btn-undo",
-                        "撤销 (⌘Z)",
+                        "撤销",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.undo_revision(cx);
@@ -2153,7 +2584,7 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-redo",
-                        "重做 (⌘⇧Z)",
+                        "重做",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.redo_revision(cx);
@@ -2161,7 +2592,7 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-fcpxml",
-                        "导出 FCPXML",
+                        "FCPXML",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.run_export(ExportFormat::Fcpxml, "viva-sequence.fcpxml", cx);
@@ -2169,7 +2600,7 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-otio",
-                        "导出达芬奇 OTIO",
+                        "OTIO",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.run_export(ExportFormat::Otio, "viva-sequence.otio", cx);
@@ -2177,7 +2608,7 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-jy",
-                        "导出剪映草稿",
+                        "剪映",
                         0x1E293B,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.run_export(ExportFormat::Jianying, "viva-jianying-draft", cx);
@@ -2185,7 +2616,7 @@ impl VivaWorkbench {
                     ))
                     .child(action_btn(
                         "btn-mp4",
-                        "导出 MP4 (硬件加速)",
+                        "导出 MP4",
                         0x0369A1,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
@@ -2197,9 +2628,17 @@ impl VivaWorkbench {
     fn render_center_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tc = format_smpte(self.playhead_sec, self.doc.fps);
         let total_tc = format_smpte(self.doc.duration, self.doc.fps);
+        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
 
         // Multi-Sequence Switcher Header Bar (`source/flova.html`)
-        let mut seq_tabs = div().flex().items_center().gap_1().overflow_hidden();
+        let mut seq_tabs = div()
+            .id("seq-tabs-scroll")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .overflow_x_scroll();
         for seq in &self.sequences {
             let sid = seq.id.clone();
             let active = seq.is_default;
@@ -2211,6 +2650,8 @@ impl VivaWorkbench {
             seq_tabs = seq_tabs.child(
                 div()
                     .id(SharedString::from(format!("seq-tab-{}", seq.id)))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_2p5()
                     .py_0p5()
                     .rounded_sm()
@@ -2247,6 +2688,7 @@ impl VivaWorkbench {
             .child(seq_tabs)
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2256,7 +2698,6 @@ impl VivaWorkbench {
                         0x161E2E,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.create_quick_sequence(true, cx);
-                            cx.stop_propagation();
                         }),
                     ))
                     .child(action_btn(
@@ -2265,23 +2706,25 @@ impl VivaWorkbench {
                         0x161E2E,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.create_quick_sequence(false, cx);
-                            cx.stop_propagation();
                         }),
                     )),
             );
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(seq_bar)
-            // Top: Route-C Metal Preview Monitor
+            // Top: Route-C Metal Preview Monitor (aspect-adaptive)
             .child(
                 div()
                     .flex_1()
-                    .p_3()
+                    .min_h_0()
+                    .p_2()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -2289,8 +2732,9 @@ impl VivaWorkbench {
                     .bg(rgb(0x07090E))
                     .child(
                         div()
-                            .w(px(640.0))
-                            .h(px(360.0))
+                            .w(px(pw as f32))
+                            .h(px(ph as f32))
+                            .max_w_full()
                             .rounded_lg()
                             .overflow_hidden()
                             .border_1()
@@ -2305,19 +2749,22 @@ impl VivaWorkbench {
                     // Transport Controls
                     .child(
                         div()
-                            .mt_3()
-                            .px_4()
+                            .mt_2()
+                            .px_3()
                             .py_1p5()
+                            .max_w_full()
                             .rounded_md()
                             .bg(rgb(0x111622))
                             .border_1()
                             .border_color(rgb(0x1E293B))
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .justify_center()
+                            .gap_1p5()
                             .child(action_btn(
                                 "tr-zero",
-                                "⏮ 开头",
+                                "⏮",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.stop_playback();
@@ -2338,9 +2785,9 @@ impl VivaWorkbench {
                             .child(action_btn(
                                 "tr-play",
                                 if self.is_playing {
-                                    "⏸ 暂停 (Space)"
+                                    "⏸ 暂停"
                                 } else {
-                                    "▶ 播放 (Space)"
+                                    "▶ 播放"
                                 },
                                 0x0284C7,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -2358,7 +2805,7 @@ impl VivaWorkbench {
                             ))
                             .child(action_btn(
                                 "tr-split",
-                                "✂ 分割 (S)",
+                                "✂ 分割",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.split_selected_at_playhead(cx);
@@ -2366,7 +2813,7 @@ impl VivaWorkbench {
                             ))
                             .child(action_btn(
                                 "tr-del",
-                                "🗑 删除 (⌫)",
+                                "🗑 删除",
                                 0x7F1D1D,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.delete_selected_clip(cx);
@@ -2374,12 +2821,12 @@ impl VivaWorkbench {
                             ))
                             .child(action_btn(
                                 "tr-safe",
+                                "安全区",
                                 if self.show_safe_zones {
-                                    "安全区: 开"
+                                    0x0369A1
                                 } else {
-                                    "安全区: 关"
+                                    0x1E293B
                                 },
-                                0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.show_safe_zones = !this.show_safe_zones;
                                     this.refresh_preview();
@@ -2388,7 +2835,9 @@ impl VivaWorkbench {
                             ))
                             .child(
                                 div()
-                                    .ml_2()
+                                    .ml_1()
+                                    .flex_shrink_0()
+                                    .font_family("Menlo")
                                     .text_xs()
                                     .text_color(rgb(0x38BDF8))
                                     .child(format!("{tc} / {total_tc}")),
@@ -2402,6 +2851,7 @@ impl VivaWorkbench {
     fn render_right_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w(px(368.0))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
@@ -2419,16 +2869,30 @@ impl VivaWorkbench {
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .bg(rgb(0x0B0E17))
             .border_t_1()
             .border_color(rgb(0x1E293B))
             .text_xs()
             .text_color(rgb(0x94A3B8))
-            .child(SharedString::from(self.status_banner.clone()))
-            .child(SharedString::from(format!(
-                "Bundle: {}",
-                &self.doc.seal_bundle_hash()[..20]
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(SharedString::from(self.status_banner.clone())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family("Menlo")
+                    .child(SharedString::from(format!(
+                        "Bundle: {}",
+                        &self.doc.seal_bundle_hash()[..20]
+                    ))),
+            )
     }
 }
 
@@ -2450,6 +2914,8 @@ where
 {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -2458,7 +2924,10 @@ where
         .hover(|s| s.opacity(0.85))
         .text_xs()
         .text_color(rgb(0xF8FAFC))
-        .on_mouse_down(MouseButton::Left, handler)
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            handler(event, window, cx);
+            cx.stop_propagation();
+        })
         .child(label)
 }
 
@@ -2473,14 +2942,28 @@ where
 {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
         .py_1()
         .rounded_md()
         .cursor_pointer()
-        .bg(rgb(if active { 0x1E293B } else { 0x0D111A }))
+        .bg(rgb(if active { 0x0284C7 } else { 0x131926 }))
+        .border_1()
+        .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
+        .hover(|s| {
+            if active {
+                s.opacity(0.95)
+            } else {
+                s.bg(rgb(0x1E293B)).text_color(rgb(0xE2E8F0))
+            }
+        })
         .text_xs()
-        .text_color(rgb(if active { 0x38BDF8 } else { 0x94A3B8 }))
-        .on_mouse_down(MouseButton::Left, handler)
+        .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            handler(event, window, cx);
+            cx.stop_propagation();
+        })
         .child(label)
 }
 
@@ -2501,10 +2984,11 @@ mod tests {
     };
     use crate::timeline_view::{
         MIN_CLIP_DURATION_SEC, MIN_CLIP_WIDTH_PX, TimelineDragKind, TrimEdge,
-        clip_timeline_left_px, clip_timeline_width_px, compute_clamped_move_start,
-        compute_clamped_trimmed_clip_bounds, compute_neighbor_clamp_bounds,
-        compute_neighbor_move_clamp_bounds, compute_trimmed_clip_bounds, format_smpte,
-        insert_marker_at_time, marker_kind_color_hex, resolve_marker_jump_time, scrub_x_to_time,
+        apply_curve_preserving_edge_trim, clip_timeline_left_px, clip_timeline_width_px,
+        compute_clamped_move_start, compute_clamped_trimmed_clip_bounds,
+        compute_neighbor_clamp_bounds, compute_neighbor_move_clamp_bounds,
+        compute_trimmed_clip_bounds, format_smpte, insert_marker_at_time, marker_kind_color_hex,
+        remove_marker_by_id, resolve_marker_jump_time, scrub_x_to_time,
     };
     use crate::{build_macos_keybindings, build_macos_menus};
     use std::collections::HashSet;
@@ -2529,6 +3013,19 @@ mod tests {
         assert_eq!(report.bgra_bytes, 640 * 360 * 4);
         assert_eq!(report.render_image_frames, 1);
         assert!(report.bgra_channel_swap_verified);
+        assert!(
+            report.text_system_font_count > 10,
+            "expected > 10 system fonts, got {}",
+            report.text_system_font_count
+        );
+        assert!(
+            report.glyph_rasterization_verified,
+            "glyph rasterization must be verified"
+        );
+        assert!(
+            report.cjk_glyph_nonzero_pixels > 0,
+            "CJK glyph rasterization must produce non-zero alpha pixels"
+        );
 
         let serialized = serde_json::to_string(&report).expect("report serializes to JSON");
         let parsed: SmokeTestReport =
@@ -4767,14 +5264,264 @@ while True:
 
         let expanded_groups =
             group_coreai_panel_operators(models_cat, CoreAiGroupFilter::All, true);
-        let expanded_legacy_count = expanded_groups
+        let expanded_specs: Vec<_> = expanded_groups
             .iter()
-            .flat_map(|g| g.models.iter())
-            .filter(|(spec, _)| spec.is_legacy_alias)
+            .flat_map(|g| g.models.iter().map(|(spec, _)| *spec))
+            .collect();
+        let expanded_legacy_count = expanded_specs
+            .iter()
+            .filter(|spec| spec.is_legacy_alias)
             .count();
         assert_eq!(
             expanded_legacy_count, 46,
             "toggling show_legacy_coreai_aliases=true must expose all 46 legacy compatibility entries"
         );
+        let unique_expanded_ids: HashSet<&str> =
+            expanded_specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            unique_expanded_ids.len(),
+            expanded_specs.len(),
+            "expanded CoreAI panel must have 0 duplicate IDs"
+        );
+        let expected_extra_legacy = models_cat
+            .all()
+            .iter()
+            .filter(|s| !default_ids.contains(s.id.as_str()))
+            .count();
+        assert_eq!(
+            expanded_specs.len(),
+            10 + expected_extra_legacy,
+            "expanded CoreAI panel must equal 10 primary + non-overlapping legacy aliases"
+        );
+    }
+
+    #[test]
+    fn v022_excise_sentence_and_edge_trim_preserve_speed_curve_and_volume_envelope() {
+        let orig_curve = SpeedCurve {
+            version: 1,
+            reverse: false,
+            keys: vec![
+                SpeedKey {
+                    t: 0.0,
+                    rate: 0.5,
+                    ease: "ease-in-out".into(),
+                },
+                SpeedKey {
+                    t: 3.0,
+                    rate: 2.0,
+                    ease: "linear".into(),
+                },
+                SpeedKey {
+                    t: 6.0,
+                    rate: 1.0,
+                    ease: "linear".into(),
+                },
+            ],
+        };
+        let orig_env = VolumeEnvelope {
+            version: 1,
+            points: vec![
+                VolumePoint { t: 0.0, gain: 0.2 },
+                VolumePoint { t: 3.0, gain: 1.0 },
+                VolumePoint { t: 6.0, gain: 0.4 },
+            ],
+        };
+
+        let base_clip = Clip {
+            id: "curved-main".into(),
+            label: Some("Curved Shot".into()),
+            start: 0.0,
+            duration: 6.0,
+            playback_rate: None,
+            volume: Some(1.0),
+            fade_in: Some(0.8),
+            fade_out: Some(0.8),
+            disabled: false,
+            link_group: None,
+            anchor_start: None,
+            anchor_end: None,
+            speed_curve: Some(orig_curve.clone()),
+            volume_envelope: Some(orig_env.clone()),
+            effects: vec![],
+            style: None,
+            kind: ClipKind::Video {
+                src: "@project/media/ramp.mp4".into(),
+                media_start: 2.0,
+                muted: false,
+            },
+        };
+
+        // 1. GUI sentence excision split branch conserves speed_curve integral & volume_envelope
+        let mut doc = TimelineDocument {
+            id: "excise-curve-doc".into(),
+            composition_id: "main".into(),
+            title: "Excise Curve".into(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 6.0,
+            main_magnet_track_id: Some("video-1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![Track {
+                id: "video-1".into(),
+                name: "V1".into(),
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![base_clip.clone()],
+            }],
+        };
+
+        let out = excise_time_span_on_main_track(&mut doc, 1.5, 4.0);
+        assert!(out.changed);
+        assert_eq!(out.split_clips, 1);
+        let v1 = &doc.tracks[0].clips;
+        assert_eq!(v1.len(), 2);
+        let left = &v1[0];
+        let right = &v1[1];
+        assert!((left.duration - 1.5).abs() < 1e-6);
+        assert!((right.duration - 2.0).abs() < 1e-6);
+        let expected_right_ms = 2.0 + orig_curve.consumed_source_duration(4.0);
+        match &right.kind {
+            ClipKind::Video { media_start, .. } => {
+                assert!(
+                    (*media_start - expected_right_ms).abs() < 1e-5,
+                    "right media_start expected {expected_right_ms}, got {media_start}"
+                );
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
+        let left_sc = left.speed_curve.as_ref().expect("left speed_curve");
+        let right_sc = right.speed_curve.as_ref().expect("right speed_curve");
+        assert!(
+            (left_sc.consumed_source_duration(1.5) - orig_curve.consumed_source_duration(1.5))
+                .abs()
+                < 1e-5
+        );
+        let expected_right_span =
+            orig_curve.consumed_source_duration(6.0) - orig_curve.consumed_source_duration(4.0);
+        assert!((right_sc.consumed_source_duration(2.0) - expected_right_span).abs() < 1e-5);
+        let right_env = right
+            .volume_envelope
+            .as_ref()
+            .expect("right volume_envelope");
+        assert!((right_env.gain_at(0.0) - orig_env.gain_at(4.0)).abs() < 1e-5);
+        assert!((right_env.gain_at(2.0) - orig_env.gain_at(6.0)).abs() < 1e-5);
+
+        // 2. Left inward trim via `apply_curve_preserving_edge_trim`
+        let mut left_trimmed = base_clip.clone();
+        left_trimmed.start = 2.0;
+        let orig_for_trim = left_trimmed.clone();
+        apply_curve_preserving_edge_trim(
+            &orig_for_trim,
+            &mut left_trimmed,
+            TrimEdge::Left,
+            1.5,
+            0.0,
+            None,
+        );
+        assert!((left_trimmed.start - 3.5).abs() < 1e-6);
+        assert!((left_trimmed.duration - 4.5).abs() < 1e-6);
+        let expected_lt_ms = 2.0 + orig_curve.consumed_source_duration(1.5);
+        match &left_trimmed.kind {
+            ClipKind::Video { media_start, .. } => {
+                assert!(
+                    (*media_start - expected_lt_ms).abs() < 1e-5,
+                    "inward left trim media_start expected {expected_lt_ms}, got {media_start}"
+                );
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
+        let lt_sc = left_trimmed
+            .speed_curve
+            .as_ref()
+            .expect("trimmed speed_curve");
+        let expected_lt_span =
+            orig_curve.consumed_source_duration(6.0) - orig_curve.consumed_source_duration(1.5);
+        assert!((lt_sc.consumed_source_duration(4.5) - expected_lt_span).abs() < 1e-5);
+        let lt_env = left_trimmed
+            .volume_envelope
+            .as_ref()
+            .expect("trimmed volume_envelope");
+        assert!((lt_env.gain_at(0.0) - orig_env.gain_at(1.5)).abs() < 1e-5);
+
+        // 3. Right inward trim via `apply_curve_preserving_edge_trim`
+        let mut right_trimmed = orig_for_trim.clone();
+        apply_curve_preserving_edge_trim(
+            &orig_for_trim,
+            &mut right_trimmed,
+            TrimEdge::Right,
+            -2.0,
+            0.0,
+            None,
+        );
+        assert!((right_trimmed.duration - 4.0).abs() < 1e-6);
+        let rt_sc = right_trimmed
+            .speed_curve
+            .as_ref()
+            .expect("right-trimmed speed_curve");
+        assert!(
+            (rt_sc.consumed_source_duration(4.0) - orig_curve.consumed_source_duration(4.0)).abs()
+                < 1e-5
+        );
+        let rt_env = right_trimmed
+            .volume_envelope
+            .as_ref()
+            .expect("right-trimmed volume_envelope");
+        assert!((rt_env.gain_at(4.0) - orig_env.gain_at(4.0)).abs() < 1e-5);
+
+        // 4. Outward left-extend (`media_delta < 0.0`) uses instantaneous_rate_at(0.0) = 0.5
+        let mut left_extended = orig_for_trim.clone();
+        apply_curve_preserving_edge_trim(
+            &orig_for_trim,
+            &mut left_extended,
+            TrimEdge::Left,
+            -1.0,
+            0.0,
+            None,
+        );
+        assert!((left_extended.start - 1.0).abs() < 1e-6);
+        assert!((left_extended.duration - 7.0).abs() < 1e-6);
+        match &left_extended.kind {
+            ClipKind::Video { media_start, .. } => {
+                // orig media_start 2.0 + (-1.0 * 0.5) = 1.5
+                assert!(
+                    (*media_start - 1.5).abs() < 1e-5,
+                    "outward left extend media_start expected 1.5, got {media_start}"
+                );
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v022_marker_deletion_keybindings_and_chat_clear() {
+        let mut doc = TimelineDocument::default_demo("Marker Delete Test");
+        let mk = insert_marker_at_time(&mut doc, 3.25, Some("Hook".into()), "chapter");
+        assert!(doc.markers.iter().any(|m| m.id == mk.id));
+        assert!(remove_marker_by_id(&mut doc, &mk.id));
+        assert!(!doc.markers.iter().any(|m| m.id == mk.id));
+        assert!(!remove_marker_by_id(&mut doc, &mk.id));
+
+        // Verify all new macOS keybindings exist in build_macos_keybindings()
+        let bindings = build_macos_keybindings();
+        for combo in ["cmd-i", "cmd-m", "cmd-f", "cmd-=", "cmd--"] {
+            let parsed = gpui::Keystroke::parse(combo).expect("valid keystroke");
+            assert!(
+                bindings
+                    .iter()
+                    .any(|b| b.match_keystrokes(std::slice::from_ref(&parsed)).is_some()),
+                "missing macOS keybinding '{combo}'"
+            );
+        }
+
+        // ChatComposerState::clear_messages clears idle log cleanly
+        let mut chat = ChatComposerState::new(vec!["hello".into(), "world".into()]);
+        assert_eq!(chat.messages.len(), 2);
+        chat.clear_messages();
+        assert!(chat.messages.is_empty());
     }
 }

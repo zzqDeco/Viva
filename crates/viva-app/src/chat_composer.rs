@@ -484,6 +484,15 @@ impl ChatComposerState {
         (&self.input_text[..byte_idx], &self.input_text[byte_idx..])
     }
 
+    pub fn clear_messages(&mut self) {
+        if let Some(active_id) = self.active_stream_msg_id {
+            self.messages.retain(|m| m.id == active_id);
+        } else {
+            self.messages.clear();
+        }
+        self.live_tool_activities.clear();
+    }
+
     pub fn push_system(&mut self, body: impl Into<String>) {
         let id = self.alloc_id();
         self.messages.push(ChatMessage {
@@ -1985,10 +1994,18 @@ impl VivaWorkbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            if this.acp_busy {
+                                this.status_banner =
+                                    "⏳ 当前 ACP 回合正在生成中，请先停止后再切换 Agent".into();
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
                             if this.selected_acp_idx != idx {
                                 this.selected_acp_idx = idx;
-                                this.active_acp_session_id = None;
+                                this.reset_acp_session(cx);
                             }
+                            cx.stop_propagation();
                             cx.notify();
                         }),
                     )
@@ -1997,7 +2014,7 @@ impl VivaWorkbench {
         }
 
         let mut message_list = div().flex().flex_col().gap_1p5();
-        for msg in self.chat.messages.iter().rev().take(18).rev() {
+        for msg in self.chat.messages.iter().rev().take(200).rev() {
             let (bg_hex, border_hex, header_color) = match msg.role {
                 ChatMessageRole::User => (0x0F2942, 0x0369A1, 0x7DD3FC),
                 ChatMessageRole::Assistant => (
@@ -2182,23 +2199,36 @@ impl VivaWorkbench {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
                             .text_xs()
                             .text_color(rgb(0x38BDF8))
                             .child(SharedString::from(header_title)),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .child(action_btn(
+                                "btn-acp-clear",
+                                "清空",
+                                0x1E293B,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.chat.clear_messages();
+                                    this.status_banner = "已清空 ACP 对话记录".into();
+                                    cx.notify();
+                                }),
+                            ))
                             .child(action_btn(
                                 "btn-acp-reset",
                                 "↻ 新会话",
                                 0x1E293B,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     this.reset_acp_session(cx);
-                                    cx.stop_propagation();
                                 }),
                             ))
                             .child(action_btn(
