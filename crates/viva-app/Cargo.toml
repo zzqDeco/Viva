@@ -35,5 +35,10 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
 gpui_platform_apple = { workspace = true, features = ["test-support"] }
 
+[[test]]
+name = "gallery_snapshots"
+path = "tests/gallery_snapshots.rs"
+harness = false
+
 [lints]
 workspace = true

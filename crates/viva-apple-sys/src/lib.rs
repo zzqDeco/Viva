@@ -9,6 +9,14 @@ use std::ptr;
 
 unsafe extern "C" {
     fn viva_apple_free_buffer(ptr: *mut u8, len: usize);
+    fn viva_apple_system_accent_rgba(
+        out_r: *mut f32,
+        out_g: *mut f32,
+        out_b: *mut f32,
+        out_a: *mut f32,
+    ) -> i32;
+    fn viva_apple_reduce_motion_enabled() -> i32;
+    fn viva_apple_set_app_appearance(mode: i32);
     fn viva_apple_coreai_status_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     fn viva_apple_coreai_inspect_asset_json(
         path_ptr: *const u8,
@@ -1783,6 +1791,43 @@ pub fn trim_media_lossless_avfoundation(
     Ok(())
 }
 
+/// Query macOS `NSColor.controlAccentColor` converted to sRGB RGBA `[r, g, b, a]` in `0.0..=1.0`.
+/// Returns `None` if unavailable on this system/color space.
+pub fn system_accent_color_rgba() -> Option<[f32; 4]> {
+    let mut r = 0.0f32;
+    let mut g = 0.0f32;
+    let mut b = 0.0f32;
+    let mut a = 1.0f32;
+    let rc = unsafe { viva_apple_system_accent_rgba(&mut r, &mut g, &mut b, &mut a) };
+    if rc == 0 && r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite() {
+        Some([
+            r.clamp(0.0, 1.0),
+            g.clamp(0.0, 1.0),
+            b.clamp(0.0, 1.0),
+            a.clamp(0.0, 1.0),
+        ])
+    } else {
+        None
+    }
+}
+
+/// Query macOS `NSWorkspace.shared.accessibilityDisplayShouldReduceMotion`.
+pub fn reduce_motion_enabled() -> bool {
+    unsafe { viva_apple_reduce_motion_enabled() != 0 }
+}
+
+/// Set the macOS `NSApplication.appearance` so native window chrome, vibrancy,
+/// menus, and dialogs match the active in-app theme mode.
+/// `None` restores following the system appearance (`NSApp.appearance = nil`).
+pub fn set_app_appearance(dark: Option<bool>) {
+    let mode = match dark {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    unsafe { viva_apple_set_app_appearance(mode) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3368,5 +3413,15 @@ mod tests {
             px_eof[2] > 180 && px_eof[0] < 60,
             "expected near-EOF jump at t=2.98 center pixel to be BLUE (b > 180 && r < 60), got {px_eof:?}"
         );
+    }
+
+    #[test]
+    fn test_system_accent_and_reduce_motion_ffi_links() {
+        if let Some([r, g, b, a]) = system_accent_color_rgba() {
+            for c in [r, g, b, a] {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+        }
+        let _ = reduce_motion_enabled();
     }
 }

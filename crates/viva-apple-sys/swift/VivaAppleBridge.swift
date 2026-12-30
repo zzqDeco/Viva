@@ -6427,3 +6427,50 @@ public func vivaAppleTrimMediaLosslessJson(
     }
     return writeJsonOut(["ok": true, "output_path": outPath], code: 0, outPtr, outLen)
 }
+
+@_cdecl("viva_apple_system_accent_rgba")
+public func viva_apple_system_accent_rgba(
+    _ outR: UnsafeMutablePointer<Float>?,
+    _ outG: UnsafeMutablePointer<Float>?,
+    _ outB: UnsafeMutablePointer<Float>?,
+    _ outA: UnsafeMutablePointer<Float>?
+) -> Int32 {
+    guard let outR, let outG, let outB, let outA else { return -1 }
+    guard let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return -2 }
+    var r: CGFloat = 0
+    var g: CGFloat = 0
+    var b: CGFloat = 0
+    var a: CGFloat = 1
+    srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+    outR.pointee = Float(r)
+    outG.pointee = Float(g)
+    outB.pointee = Float(b)
+    outA.pointee = Float(a)
+    return 0
+}
+
+@_cdecl("viva_apple_reduce_motion_enabled")
+public func viva_apple_reduce_motion_enabled() -> Int32 {
+    return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
+}
+
+@_cdecl("viva_apple_set_app_appearance")
+public func viva_apple_set_app_appearance(_ mode: Int32) {
+    // 0 = follow system (nil), 1 = Light (.aqua), 2 = Dark (.darkAqua)
+    let apply = {
+        guard let app = NSApp else { return }
+        switch mode {
+        case 1:
+            app.appearance = NSAppearance(named: .aqua)
+        case 2:
+            app.appearance = NSAppearance(named: .darkAqua)
+        default:
+            app.appearance = nil
+        }
+    }
+    if Thread.isMainThread {
+        apply()
+    } else {
+        DispatchQueue.main.async(execute: apply)
+    }
+}

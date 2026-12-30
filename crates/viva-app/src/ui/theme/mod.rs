@@ -1,14 +1,33 @@
 //! Viva theme system — semantic design tokens, appearance tracking, and `gpui-component` bridge.
 
+pub mod bridge;
 pub mod tokens;
 
+pub use bridge::{
+    TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX, sidebar_vibrancy_bg, sync_gpui_component_theme,
+    sync_native_window_appearance, titlebar_options, window_background_appearance,
+};
 pub use tokens::{
     BgColors, BorderColors, ColorTokens, DiffColors, IconSizeTokens, MotionTokens, RadiiTokens,
     SpacingTokens, TextColors, ThemeMode, TrackColors, TypographyTokens, contrast_ratio,
-    fallback_accent, neutral, readable_on, relative_luminance, rgba_hex,
+    ensure_contrast, fallback_accent, neutral, readable_on, relative_luminance, rgba_hex,
 };
 
-use gpui::{App, Global, Hsla, Window, WindowAppearance};
+use gpui::{App, Global, Hsla, Rgba, Subscription, Window, WindowAppearance};
+
+/// Read the active macOS system accent color via `viva-apple-sys`, falling back
+/// to Viva's neutral blue if unavailable.
+pub fn system_accent_or_fallback() -> Hsla {
+    match viva_apple_sys::system_accent_color_rgba() {
+        Some([r, g, b, a]) => Hsla::from(Rgba { r, g, b, a }),
+        None => fallback_accent(),
+    }
+}
+
+/// Read the active macOS Reduce Motion accessibility preference.
+pub fn system_reduce_motion() -> bool {
+    viva_apple_sys::reduce_motion_enabled()
+}
 
 /// Global active Viva theme state stored on `App`.
 #[derive(Debug, Clone)]
@@ -69,15 +88,21 @@ impl VivaTheme {
     }
 
     /// Initialize global theme state during app startup (after `gpui_component::init(cx)`).
+    /// Reads system appearance, macOS accent color, and Reduce Motion flag, and syncs
+    /// `gpui-component`'s theme so all widgets match Viva's tokens from the first frame.
     pub fn init(cx: &mut App) {
         let mode = ThemeMode::from(cx.window_appearance());
-        let theme = Self::for_mode(mode, fallback_accent(), false);
+        let accent = system_accent_or_fallback();
+        let reduce_motion = system_reduce_motion();
+        let theme = Self::for_mode(mode, accent, reduce_motion);
+        sync_gpui_component_theme(&theme, None, cx);
         cx.set_global(theme);
     }
 
     /// Set an explicit mode override (`None` resumes following system appearance).
-    pub fn set_mode(mode: Option<ThemeMode>, window: Option<&Window>, cx: &mut App) {
+    pub fn set_mode(mode: Option<ThemeMode>, window: Option<&mut Window>, cx: &mut App) {
         let system_mode = window
+            .as_deref()
             .map(|w| ThemeMode::from(w.appearance()))
             .unwrap_or_else(|| ThemeMode::from(cx.window_appearance()));
         let resolved = mode.unwrap_or(system_mode);
@@ -87,28 +112,60 @@ impl VivaTheme {
             .unwrap_or_else(|| (fallback_accent(), false));
         let mut next = Self::for_mode(resolved, accent, reduce_motion);
         next.appearance_override = mode;
+        sync_native_window_appearance(mode);
+        sync_gpui_component_theme(&next, window, cx);
         cx.set_global(next);
+        cx.refresh_windows();
     }
 
-    /// Update the Reduce Motion flag globally.
+    /// Update the Reduce Motion flag globally and sync `gpui-component`.
     pub fn set_reduce_motion(reduce_motion: bool, cx: &mut App) {
         let current = cx.try_global::<Self>().cloned().unwrap_or_default();
         let mut next = Self::for_mode(current.mode, current.accent, reduce_motion);
         next.appearance_override = current.appearance_override;
+        sync_gpui_component_theme(&next, None, cx);
         cx.set_global(next);
+        cx.refresh_windows();
     }
 
-    /// Synchronize theme mode from the given window's system appearance (unless overridden).
-    pub fn sync_from_window(window: &Window, cx: &mut App) {
+    /// Re-read macOS system accent color and Reduce Motion preference and update if changed.
+    pub fn refresh_system_preferences(window: Option<&mut Window>, cx: &mut App) {
         let current = cx.try_global::<Self>().cloned().unwrap_or_default();
-        if current.appearance_override.is_some() {
-            return;
-        }
-        let system_mode = ThemeMode::from(window.appearance());
-        if system_mode != current.mode {
-            let next = Self::for_mode(system_mode, current.accent, current.motion.reduce_motion);
+        let accent = system_accent_or_fallback();
+        let reduce_motion = system_reduce_motion();
+        if accent != current.accent || reduce_motion != current.motion.reduce_motion {
+            let mut next = Self::for_mode(current.mode, accent, reduce_motion);
+            next.appearance_override = current.appearance_override;
+            sync_gpui_component_theme(&next, window, cx);
             cx.set_global(next);
+            cx.refresh_windows();
         }
+    }
+
+    /// Synchronize theme mode (plus system accent and Reduce Motion) from `window`.
+    pub fn sync_from_window(window: &mut Window, cx: &mut App) {
+        let current = cx.try_global::<Self>().cloned().unwrap_or_default();
+        let system_mode = ThemeMode::from(window.appearance());
+        let resolved_mode = current.appearance_override.unwrap_or(system_mode);
+        let accent = system_accent_or_fallback();
+        let reduce_motion = system_reduce_motion();
+        if resolved_mode != current.mode
+            || accent != current.accent
+            || reduce_motion != current.motion.reduce_motion
+        {
+            let mut next = Self::for_mode(resolved_mode, accent, reduce_motion);
+            next.appearance_override = current.appearance_override;
+            sync_gpui_component_theme(&next, Some(window), cx);
+            cx.set_global(next);
+            cx.refresh_windows();
+        }
+    }
+
+    /// Attach a live system-appearance observer to `window`.
+    pub fn observe_window_appearance(window: &Window, _cx: &App) -> Subscription {
+        window.observe_window_appearance(|window, cx| {
+            Self::sync_from_window(window, cx);
+        })
     }
 }
 

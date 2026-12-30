@@ -15,6 +15,7 @@ use gpui::{
     WindowOptions, actions, prelude::*, px, size,
 };
 use gpui_platform::application;
+use rust_i18n::t;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use workbench::{VivaWorkbench, run_smoke_test};
@@ -42,46 +43,65 @@ actions!(
 pub fn build_macos_menus() -> Vec<Menu> {
     vec![
         Menu {
-            name: "Viva".into(),
+            name: t!("theme.menu.app").into_owned().into(),
             items: vec![
-                MenuItem::os_submenu("服务", SystemMenuType::Services),
+                MenuItem::os_submenu(
+                    t!("theme.menu.services").into_owned(),
+                    SystemMenuType::Services,
+                ),
                 MenuItem::separator(),
-                MenuItem::action("退出 Viva", QuitApp),
+                MenuItem::action(t!("theme.menu.quit").into_owned(), QuitApp),
             ],
             disabled: false,
         },
         Menu {
-            name: "文件".into(),
+            name: t!("theme.menu.file").into_owned().into(),
             items: vec![
-                MenuItem::action("导入本地素材...", ImportMedia),
+                MenuItem::action(t!("theme.menu.import_media").into_owned(), ImportMedia),
                 MenuItem::separator(),
-                MenuItem::action("导出 MP4 (硬件加速)", ExportMp4),
+                MenuItem::action(t!("theme.menu.export_mp4").into_owned(), ExportMp4),
             ],
             disabled: false,
         },
         Menu {
-            name: "编辑".into(),
+            name: t!("theme.menu.edit").into_owned().into(),
             items: vec![
-                MenuItem::os_action("撤销", UndoEdit, OsAction::Undo),
-                MenuItem::os_action("重做", RedoEdit, OsAction::Redo),
+                MenuItem::os_action(t!("theme.menu.undo").into_owned(), UndoEdit, OsAction::Undo),
+                MenuItem::os_action(t!("theme.menu.redo").into_owned(), RedoEdit, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::action("分割选中片段", SplitClip),
-                MenuItem::action("波纹删除选中片段", DeleteClip),
+                MenuItem::action(t!("theme.menu.split_clip").into_owned(), SplitClip),
+                MenuItem::action(t!("theme.menu.delete_clip").into_owned(), DeleteClip),
                 MenuItem::separator(),
-                MenuItem::action("在播放头添加标记", AddMarker),
-                MenuItem::action("搜索特效库", FocusEffectSearch),
+                MenuItem::action(t!("theme.menu.add_marker").into_owned(), AddMarker),
+                MenuItem::action(
+                    t!("theme.menu.search_effects").into_owned(),
+                    FocusEffectSearch,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.command_palette").into_owned(),
+                    OpenCommandPalette,
+                ),
             ],
             disabled: false,
         },
         Menu {
-            name: "视图".into(),
+            name: t!("theme.menu.view").into_owned().into(),
             items: vec![
-                MenuItem::action("播放 / 暂停", TogglePlay),
+                MenuItem::action(t!("theme.menu.toggle_play").into_owned(), TogglePlay),
                 MenuItem::separator(),
-                MenuItem::action("切换安全区参考线", ToggleSafeZones),
+                MenuItem::action(
+                    t!("theme.menu.toggle_safe_zones").into_owned(),
+                    ToggleSafeZones,
+                ),
                 MenuItem::separator(),
-                MenuItem::action("放大时间线", ZoomInTimeline),
-                MenuItem::action("缩小时间线", ZoomOutTimeline),
+                MenuItem::action(
+                    t!("theme.menu.zoom_in_timeline").into_owned(),
+                    ZoomInTimeline,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.zoom_out_timeline").into_owned(),
+                    ZoomOutTimeline,
+                ),
             ],
             disabled: false,
         },
@@ -125,6 +145,9 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
 }
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+// Initial desktop window dimensions for launching the main workbench.
+const DEFAULT_WINDOW_WIDTH_PX: f32 = 1440.0;
+const DEFAULT_WINDOW_HEIGHT_PX: f32 = 900.0;
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -177,6 +200,7 @@ fn print_help() {
 
 /// Main entry point invoked by `src/main.rs`.
 pub fn run_main() -> ExitCode {
+    ui::i18n::init_locale();
     match parse_cli_args(std::env::args()) {
         CliAction::Version => {
             println!("viva-app {APP_VERSION}");
@@ -205,7 +229,7 @@ pub fn run_main() -> ExitCode {
         },
         CliAction::LaunchGui { project_dir } => {
             application()
-                .with_assets(gpui_kit_assets::Assets)
+                .with_assets(gpui_kit_assets::AllAssets)
                 .run(move |cx: &mut App| {
                     gpui_component::init(cx);
                     ui::theme::VivaTheme::init(cx);
@@ -216,19 +240,28 @@ pub fn run_main() -> ExitCode {
                     cx.bind_keys(build_macos_keybindings());
                     cx.set_menus(build_macos_menus());
 
-                    let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+                    let bounds = Bounds::centered(
+                        None,
+                        size(px(DEFAULT_WINDOW_WIDTH_PX), px(DEFAULT_WINDOW_HEIGHT_PX)),
+                        cx,
+                    );
                     let proj = project_dir.clone();
                     cx.open_window(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            titlebar: Some(ui::theme::titlebar_options()),
+                            window_background: ui::theme::window_background_appearance(),
                             focus: true,
                             ..Default::default()
                         },
                         move |window, cx| {
+                            ui::theme::VivaTheme::sync_from_window(window, cx);
+                            ui::theme::VivaTheme::observe_window_appearance(window, cx).detach();
                             let view = cx.new(|cx| VivaWorkbench::new(proj, cx));
                             let fh = view.read(cx).focus_handle(cx);
+                            let root = cx.new(|cx| gpui_component::Root::new(view, window, cx));
                             window.focus(&fh, cx);
-                            view
+                            root
                         },
                     )
                     .detach_and_log_err(cx);

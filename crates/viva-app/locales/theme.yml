@@ -16,10 +16,10 @@ theme:
       zh-CN: "文件"
     import_media:
       en: "Import Media..."
-      zh-CN: "导入本地素材..."
+      zh-CN: "导入素材…"
     export_mp4:
-      en: "Export MP4 (Hardware Accelerated)"
-      zh-CN: "导出 MP4 (硬件加速)"
+      en: "Export MP4"
+      zh-CN: "导出 MP4"
     edit:
       en: "Edit"
       zh-CN: "编辑"
