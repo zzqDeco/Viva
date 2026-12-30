@@ -1,10 +1,12 @@
 //! Embedded Viva MCP Server (`viva mcp --project <DIR>`) over JSON-RPC 2.0 stdio.
 
 use crate::editorial_tools::{dispatch_editorial_tool, editorial_tool_specs, load_media_map};
+use crate::workflow_tools::load_project_info;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use viva_coreai::{
@@ -15,7 +17,10 @@ use viva_render::{
     CompositorOptions, ExportFormat, RouteCCompositor, export_sequence, review_timeline_output,
     save_frame_png,
 };
-use viva_timeline::{DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument};
+use viva_timeline::{
+    DiagnosticSeverity, EffectInstance, ProjectWorkspace, TimelineDocument,
+    parse_archived_sequences_html,
+};
 
 pub struct VivaMcpDispatcher {
     pub workspace: ProjectWorkspace,
@@ -46,7 +51,7 @@ impl VivaMcpDispatcher {
         let mut tools = vec![
             McpToolSpec {
                 name: "get_project_context",
-                description: "Inspect Viva project paths, active HTML timeline summary, revision count, and Apple Silicon CoreAI status.",
+                description: "Inspect Viva project title, source/flova.html sequences, active HTML timeline stats & bundle_hash, asset count, persisted .viva/project-info.json rules/best_takes/transcript_corrections, revision count, and Apple Silicon CoreAI status.",
                 input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             },
             McpToolSpec {
@@ -194,12 +199,33 @@ impl VivaMcpDispatcher {
                 let doc = self.workspace.load_active_timeline()?;
                 let revs = self.workspace.list_revisions()?;
                 let hw = CoreAiRuntime::hardware_status().ok();
+                let manifest = self.workspace.load_manifest().ok();
+                let archived_sequences =
+                    fs::read_to_string(self.workspace.root.join("source/flova.html"))
+                        .ok()
+                        .and_then(|raw| parse_archived_sequences_html(&raw).ok())
+                        .unwrap_or_default();
+                let project_info = load_project_info(&self.workspace.root);
+                let project_title = manifest
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .unwrap_or_else(|| doc.title.clone());
+                let sequences = manifest
+                    .as_ref()
+                    .map(|m| m.sequences.clone())
+                    .unwrap_or_default();
+                let clip_count: usize = doc.tracks.iter().map(|t| t.clips.len()).sum();
+
                 Ok(json!({
+                    "project_title": project_title,
                     "workspace": {
                         "project_root": self.workspace.root,
                         "source_root": self.workspace.root.join("source"),
+                        "manifest_path": self.workspace.root.join("source/flova.html"),
                         "active_timeline": self.workspace.active_timeline_path()
                     },
+                    "sequences": sequences,
+                    "archived_sequences": archived_sequences,
                     "timeline": {
                         "title": doc.title,
                         "width": doc.width,
@@ -207,12 +233,21 @@ impl VivaMcpDispatcher {
                         "fps": doc.fps,
                         "duration_sec": doc.duration,
                         "track_count": doc.tracks.len(),
+                        "clip_count": clip_count,
                         "bundle_hash": doc.seal_bundle_hash()
+                    },
+                    "asset_count": self.media_map.assets.len(),
+                    "project_information": {
+                        "rules": project_info.rules,
+                        "best_takes": project_info.best_takes,
+                        "transcript_corrections": project_info.transcript_corrections,
+                        "entries": project_info.entries
                     },
                     "catalog_counts": {
                         "builtin_effects": fx_cat.len(),
                         "coreai_models": global_model_catalog().len(),
-                        "saved_revisions": revs.len()
+                        "saved_revisions": revs.len(),
+                        "media_assets": self.media_map.assets.len()
                     },
                     "coreai_hardware": hw
                 }))
