@@ -3,9 +3,8 @@
 use anyhow::{Result, bail};
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, FontRun, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, PlatformTextSystem, Render,
-    RenderGlyphParams, RenderImage, ShapedLine, SharedString, Window, div, font, img, point,
-    prelude::*, px, rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformTextSystem, Render,
+    RenderGlyphParams, RenderImage, ShapedLine, Window, div, font, point, prelude::*, px,
 };
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
@@ -41,11 +40,14 @@ use viva_timeline::{
 
 use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
 use crate::inspector_view::{ParamSliderDragState, default_param_value};
-use crate::timeline_view::{TimelineDragState, format_smpte};
+use crate::timeline_view::TimelineDragState;
+use crate::ui::shell::ShellState;
+use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::{
-    AddMarker, DeleteClip, ExportMp4, FocusEffectSearch, ImportMedia, RedoEdit, SplitClip,
-    TogglePlay, ToggleSafeZones, UndoEdit, ZoomInTimeline, ZoomOutTimeline,
+    AddMarker, DeleteClip, ExportMp4, FocusEffectSearch, ImportMedia, OpenCommandPalette, RedoEdit,
+    SplitClip, TogglePlay, ToggleSafeZones, UndoEdit, ZoomInTimeline, ZoomOutTimeline,
 };
+use rust_i18n::t;
 
 /// Debounce/coalescing window for rapid parameter stepper clicks or slider drags (Issue #24).
 pub const PARAM_COALESCE_WINDOW_MS: u64 = 350;
@@ -78,17 +80,6 @@ pub enum CoreAiGroupFilter {
 }
 
 impl CoreAiGroupFilter {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部能力",
-            Self::SpeechAndAsr => "语音/ASR",
-            Self::AudioAndMusic => "音频/节拍",
-            Self::VisionAndVlm => "视觉/OCR",
-            Self::FaceMattingSr => "人脸/抠像/超分",
-            Self::NativeRuntime => "原生引擎",
-        }
-    }
-
     pub(crate) fn matches(self, cap: CoreAiCapability) -> bool {
         match self {
             Self::All => true,
@@ -140,18 +131,6 @@ pub enum EffectFilter {
 }
 
 impl EffectFilter {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部 (328)",
-            Self::ColorAndOcio => "调色/Log",
-            Self::KeyingAndMatte => "抠像/遮罩",
-            Self::DistortAndBlur => "扭曲/模糊",
-            Self::Sim3DVr => "粒子/3D/VR",
-            Self::Transitions => "转场/擦除",
-            Self::AudioDsp => "音频DSP",
-        }
-    }
-
     pub(crate) fn matches(self, cat: EffectCategory) -> bool {
         match self {
             Self::All => true,
@@ -339,9 +318,10 @@ pub fn run_smoke_test() -> Result<SmokeTestReport> {
 
         let fid = platform_text_sys.font_id(&font(".SystemUIFont"))?;
         let sample = "VIVA 纯原生剪辑 00:01:23:15";
+        let smoke_font_px = 16.0_f32;
         let layout = platform_text_sys.layout_line(
             sample,
-            px(16.0),
+            px(smoke_font_px),
             &[FontRun {
                 len: sample.len(),
                 font_id: fid,
@@ -378,7 +358,7 @@ pub fn run_smoke_test() -> Result<SmokeTestReport> {
             let params = RenderGlyphParams {
                 font_id: run_font_id,
                 glyph_id,
-                font_size: px(16.0),
+                font_size: px(smoke_font_px),
                 subpixel_variant: point(0, 0),
                 scale_factor: 2.0,
                 is_emoji: false,
@@ -1078,6 +1058,12 @@ pub struct VivaWorkbench {
     pub(crate) active_acp_session_id: Option<String>,
     pub(crate) transcribing_asset_id: Option<String>,
     pub(crate) chat: ChatComposerState,
+    pub(crate) shell: ShellState,
+    pub(crate) chat_ui: crate::ui::chat::ChatUiState,
+    pub(crate) drawers_ui: crate::ui::drawers::DrawersUiState,
+    pub(crate) palette_ui: crate::ui::palette::PaletteState,
+    pub(crate) timeline_ui: crate::ui::timeline::TimelineUiState,
+    pub(crate) inspector_ui: crate::ui::inspector::InspectorUiState,
 }
 
 impl Drop for VivaWorkbench {
@@ -1191,7 +1177,7 @@ impl VivaWorkbench {
             effect_search_marked_range: None,
             effect_search_last_bounds: None,
             effect_search_last_layout: None,
-            effect_search_last_scroll_x: px(0.0),
+            effect_search_last_scroll_x: Pixels::ZERO,
             coreai_group_filter: CoreAiGroupFilter::All,
             show_legacy_coreai_aliases: false,
             playhead_sec: 1.2,
@@ -1213,9 +1199,7 @@ impl VivaWorkbench {
             preview_image,
             pending_old_image: None,
             last_qa: None,
-            status_banner:
-                "0 Errors · Space 播放 · ←/→ 逐帧 · S 分割 · ⌫ 删除 · ⌘Z 撤销 · ⌘⇧Z 重做"
-                    .to_string(),
+            status_banner: t!("shell.footer.ready_hint").into_owned(),
             background_job_busy: false,
             active_coreai_model: None,
             acp_agents,
@@ -1228,6 +1212,12 @@ impl VivaWorkbench {
             active_acp_session_id: None,
             transcribing_asset_id: None,
             chat: ChatComposerState::new(initial_notes),
+            shell: ShellState::load(),
+            chat_ui: crate::ui::chat::ChatUiState::default(),
+            drawers_ui: crate::ui::drawers::DrawersUiState::default(),
+            palette_ui: crate::ui::palette::PaletteState::default(),
+            timeline_ui: crate::ui::timeline::TimelineUiState::default(),
+            inspector_ui: crate::ui::inspector::InspectorUiState::default(),
         };
         wb.playhead_sec = wb.playhead_sec.clamp(0.0, wb.doc.duration);
         wb.refresh_missing_waveforms(cx);
@@ -2058,13 +2048,14 @@ impl VivaWorkbench {
 
     pub(crate) fn run_export(&mut self, fmt: ExportFormat, rel_out: &str, cx: &mut Context<Self>) {
         if self.background_job_busy {
-            self.status_banner = "⏳ 后台任务正在执行，请等待当前任务完成...".into();
+            self.status_banner = t!("shell.status.busy").into_owned();
             cx.notify();
             return;
         }
         self.background_job_busy = true;
         let rel_out_label = rel_out.to_string();
-        self.status_banner = format!("⏳ 正在后台导出 {rel_out_label}...");
+        self.status_banner =
+            t!("shell.status.exporting", file = rel_out_label.as_str()).into_owned();
         cx.notify();
 
         let compositor = Arc::clone(&self.compositor);
@@ -2103,12 +2094,12 @@ impl VivaWorkbench {
 
     pub(crate) fn run_timeline_qa(&mut self, cx: &mut Context<Self>) {
         if self.background_job_busy {
-            self.status_banner = "⏳ 后台任务正在执行，请等待当前任务完成...".into();
+            self.status_banner = t!("shell.status.busy").into_owned();
             cx.notify();
             return;
         }
         self.background_job_busy = true;
-        self.status_banner = "⏳ 正在后台成片质检...".into();
+        self.status_banner = t!("shell.status.reviewing").into_owned();
         cx.notify();
 
         let compositor = Arc::clone(&self.compositor);
@@ -2141,7 +2132,7 @@ impl VivaWorkbench {
 
     pub(crate) fn run_coreai_demo(&mut self, model_id: String, cx: &mut Context<Self>) {
         if self.background_job_busy || self.active_coreai_model.is_some() {
-            self.status_banner = "⏳ 后台任务正在执行，请等待当前任务完成...".into();
+            self.status_banner = t!("shell.status.busy").into_owned();
             cx.notify();
             return;
         }
@@ -2168,7 +2159,7 @@ impl VivaWorkbench {
 
         self.background_job_busy = true;
         self.active_coreai_model = Some(model_id.clone());
-        self.status_banner = format!("⏳ 正在运行 CoreAI [{model_id}]...");
+        self.status_banner = t!("shell.status.ai_running", model = model_id.as_str()).into_owned();
         cx.notify();
 
         let root = self.workspace.root.clone();
@@ -2395,21 +2386,32 @@ pub fn resolve_coreai_target_for_doc(
 
 impl Render for VivaWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        VivaTheme::sync_from_window(window, cx);
         if let Some(old_img) = self.pending_old_image.take() {
             let _ = window.drop_image(old_img);
         }
+
+        let theme = cx.viva_theme().clone();
+        let header = self.render_shell_header(cx);
+        let body = self.render_app_shell_body(window, cx);
+        let footer = self.render_shell_footer(cx);
+        let palette_overlay = self.render_command_palette(window, cx);
 
         div()
             .id("viva-workbench-root")
             .key_context("VivaWorkbench")
             .track_focus(&self.focus_handle)
+            .relative()
             .font_family(".SystemUIFont")
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x090B10))
-            .text_color(rgb(0xE2E8F0))
-            .text_sm()
+            .bg(theme.colors.bg.window)
+            .text_color(theme.colors.text.primary)
+            .text_size(theme.typography.body)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
                 this.undo_revision(cx);
             }))
@@ -2448,11 +2450,14 @@ impl Render for VivaWorkbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusEffectSearch, window, cx| {
-                this.left_tab = LeftTab::Effects328;
+                this.open_drawer(LeftTab::Effects328);
                 window.focus(&this.effect_search_focus_handle, cx);
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_palette_key_down(event, window, cx) {
+                    return;
+                }
                 this.handle_stage_key_down(event, window, cx);
             }))
             .on_mouse_down(
@@ -2477,422 +2482,10 @@ impl Render for VivaWorkbench {
                     this.handle_global_mouse_up(event, cx);
                 }),
             )
-            .child(self.render_header(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .overflow_hidden()
-                    .child(self.render_left_browser(window, cx))
-                    .child(self.render_center_stage(cx))
-                    .child(self.render_right_panel(window, cx)),
-            )
-            .child(self.render_status_footer())
-    }
-}
-
-impl VivaWorkbench {
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let gpu_badge = self
-            .hardware
-            .as_ref()
-            .map(|h| format!("{} · CoreAI", h.metal_device))
-            .unwrap_or_else(|| "Apple Silicon · CoreAI".to_string());
-
-        div()
-            .h(px(48.0))
-            .px_4()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .bg(rgb(0x0F131D))
-            .border_b_1()
-            .border_color(rgb(0x1E293B))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0x0284C7))
-                            .text_color(rgb(0xFFFFFF))
-                            .text_xs()
-                            .child("VIVA STUDIO"),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .text_color(rgb(0xF8FAFC))
-                            .child(SharedString::from(self.doc.title.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x172554))
-                            .text_color(rgb(0x7DD3FC))
-                            .text_xs()
-                            .child(SharedString::from(gpu_badge)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(action_btn(
-                        "btn-magnet",
-                        "磁吸",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.doc.apply_main_track_magnet();
-                            this.commit_doc("执行主轨磁吸紧凑对齐");
-                            cx.notify();
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-qa",
-                        "质检",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.run_timeline_qa(cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-undo",
-                        "撤销",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.undo_revision(cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-redo",
-                        "重做",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.redo_revision(cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-fcpxml",
-                        "FCPXML",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.run_export(ExportFormat::Fcpxml, "viva-sequence.fcpxml", cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-otio",
-                        "OTIO",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.run_export(ExportFormat::Otio, "viva-sequence.otio", cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-jy",
-                        "剪映",
-                        0x1E293B,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.run_export(ExportFormat::Jianying, "viva-jianying-draft", cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-mp4",
-                        "导出 MP4",
-                        0x0369A1,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
-                        }),
-                    )),
-            )
-    }
-
-    fn render_center_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tc = format_smpte(self.playhead_sec, self.doc.fps);
-        let total_tc = format_smpte(self.doc.duration, self.doc.fps);
-        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
-
-        // Multi-Sequence Switcher Header Bar (`source/flova.html`)
-        let mut seq_tabs = div()
-            .id("seq-tabs-scroll")
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .overflow_x_scroll();
-        for seq in &self.sequences {
-            let sid = seq.id.clone();
-            let active = seq.is_default;
-            let label = if active {
-                format!("{} ({}×{})", seq.name, self.doc.width, self.doc.height)
-            } else {
-                seq.name.clone()
-            };
-            seq_tabs = seq_tabs.child(
-                div()
-                    .id(SharedString::from(format!("seq-tab-{}", seq.id)))
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if active { 0x0284C7 } else { 0x161E2E }))
-                    .border_1()
-                    .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
-                    .hover(|s| s.opacity(0.9))
-                    .text_xs()
-                    .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            if !active {
-                                this.switch_sequence(&sid, cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(SharedString::from(label)),
-            );
-        }
-
-        let seq_bar = div()
-            .h(px(34.0))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .bg(rgb(0x0D111A))
-            .border_b_1()
-            .border_color(rgb(0x1E293B))
-            .child(seq_tabs)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(action_btn(
-                        "btn-new-seq-9-16",
-                        "＋ 新序列 9:16",
-                        0x161E2E,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.create_quick_sequence(true, cx);
-                        }),
-                    ))
-                    .child(action_btn(
-                        "btn-new-seq-16-9",
-                        "＋ 新序列 16:9",
-                        0x161E2E,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            this.create_quick_sequence(false, cx);
-                        }),
-                    )),
-            );
-
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(seq_bar)
-            // Top: Route-C Metal Preview Monitor (aspect-adaptive)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_2()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(0x07090E))
-                    .child(
-                        div()
-                            .w(px(pw as f32))
-                            .h(px(ph as f32))
-                            .max_w_full()
-                            .rounded_lg()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .bg(rgb(0x000000))
-                            .child(
-                                img(Arc::clone(&self.preview_image))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    )
-                    // Transport Controls
-                    .child(
-                        div()
-                            .mt_2()
-                            .px_3()
-                            .py_1p5()
-                            .max_w_full()
-                            .rounded_md()
-                            .bg(rgb(0x111622))
-                            .border_1()
-                            .border_color(rgb(0x1E293B))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .child(action_btn(
-                                "tr-zero",
-                                "⏮",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.stop_playback();
-                                    this.playhead_sec = 0.0;
-                                    this.refresh_preview();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_btn(
-                                "tr-frame-b",
-                                "-1帧",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    let step = -1.0 / this.doc.fps.max(1) as f64;
-                                    this.step_playhead(step, cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "tr-play",
-                                if self.is_playing {
-                                    "⏸ 暂停"
-                                } else {
-                                    "▶ 播放"
-                                },
-                                0x0284C7,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.toggle_playback(cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "tr-frame-f",
-                                "+1帧",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    let step = 1.0 / this.doc.fps.max(1) as f64;
-                                    this.step_playhead(step, cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "tr-split",
-                                "✂ 分割",
-                                0x1E293B,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.split_selected_at_playhead(cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "tr-del",
-                                "🗑 删除",
-                                0x7F1D1D,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.delete_selected_clip(cx);
-                                }),
-                            ))
-                            .child(action_btn(
-                                "tr-safe",
-                                "安全区",
-                                if self.show_safe_zones {
-                                    0x0369A1
-                                } else {
-                                    0x1E293B
-                                },
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.show_safe_zones = !this.show_safe_zones;
-                                    this.refresh_preview();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .ml_1()
-                                    .flex_shrink_0()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(rgb(0x38BDF8))
-                                    .child(format!("{tc} / {total_tc}")),
-                            ),
-                    ),
-            )
-            // Bottom: Interactive Multi-Track Magnetic Timeline
-            .child(self.render_timeline_panel(cx))
-    }
-
-    fn render_right_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(368.0))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x0D111A))
-            .border_l_1()
-            .border_color(rgb(0x1E293B))
-            .child(self.render_clip_inspector(cx))
-            .child(self.render_acp_chat_panel(window, cx))
-    }
-
-    fn render_status_footer(&self) -> impl IntoElement {
-        div()
-            .h(px(28.0))
-            .px_4()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .bg(rgb(0x0B0E17))
-            .border_t_1()
-            .border_color(rgb(0x1E293B))
-            .text_xs()
-            .text_color(rgb(0x94A3B8))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .child(SharedString::from(self.status_banner.clone())),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family("Menlo")
-                    .child(SharedString::from(format!(
-                        "Bundle: {}",
-                        &self.doc.seal_bundle_hash()[..20]
-                    ))),
-            )
+            .child(header)
+            .child(body)
+            .child(footer)
+            .child(palette_overlay)
     }
 }
 
@@ -2901,70 +2494,6 @@ pub fn rgba_frame_to_gpui_image(frame: &viva_effects::RgbaFrame) -> Arc<RenderIm
     let buf = RgbaImage::from_raw(frame.width, frame.height, bgra)
         .expect("Valid BGRA dimensions for GPUI RenderImage");
     Arc::new(RenderImage::new(smallvec![Frame::new(buf)]))
-}
-
-pub(crate) fn action_btn<F>(
-    id: &'static str,
-    label: &'static str,
-    bg_hex: u32,
-    handler: F,
-) -> impl IntoElement
-where
-    F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-{
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_2p5()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(rgb(bg_hex))
-        .hover(|s| s.opacity(0.85))
-        .text_xs()
-        .text_color(rgb(0xF8FAFC))
-        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            handler(event, window, cx);
-            cx.stop_propagation();
-        })
-        .child(label)
-}
-
-pub(crate) fn tab_btn<F>(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    handler: F,
-) -> impl IntoElement
-where
-    F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-{
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(rgb(if active { 0x0284C7 } else { 0x131926 }))
-        .border_1()
-        .border_color(rgb(if active { 0x38BDF8 } else { 0x1E293B }))
-        .hover(|s| {
-            if active {
-                s.opacity(0.95)
-            } else {
-                s.bg(rgb(0x1E293B)).text_color(rgb(0xE2E8F0))
-            }
-        })
-        .text_xs()
-        .text_color(rgb(if active { 0xFFFFFF } else { 0x94A3B8 }))
-        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            handler(event, window, cx);
-            cx.stop_propagation();
-        })
-        .child(label)
 }
 
 #[cfg(test)]
@@ -4190,10 +3719,17 @@ while True:
             "alias collapse should reduce duplicate legacy entries ({collapsed_total} < {expanded_total})"
         );
 
-        // Native macOS application menus contain all 4 required top-level menus
+        // Native macOS application menus contain all 4 required top-level menus (en or zh-CN).
         let menus = build_macos_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
-        assert_eq!(names, vec!["Viva", "文件", "编辑", "视图"]);
+        assert_eq!(names.len(), 4);
+        assert_eq!(names[0], "Viva");
+        assert!(
+            matches!(names[1], "File" | "文件")
+                && matches!(names[2], "Edit" | "编辑")
+                && matches!(names[3], "View" | "视图"),
+            "unexpected localized menu names: {names:?}"
+        );
         assert!(!build_macos_keybindings().is_empty());
 
         // `resolve_viva_cli_binary_with_env` probes sibling -> target -> PATH cleanly

@@ -1,6 +1,246 @@
 _version: 2
 
 shell:
-  placeholder:
-    en: "Shell"
-    zh-CN: "外壳"
+  brand:
+    name:
+      en: "Viva"
+      zh-CN: "Viva"
+  header:
+    auto_close_gaps:
+      en: "Magnetic"
+      zh-CN: "主轨磁吸"
+    review_video:
+      en: "Review"
+      zh-CN: "检查成片"
+    undo:
+      en: "Undo"
+      zh-CN: "撤销"
+    redo:
+      en: "Redo"
+      zh-CN: "重做"
+    export_fcpxml:
+      en: "FCPXML"
+      zh-CN: "FCPXML"
+    export_otio:
+      en: "OTIO"
+      zh-CN: "OTIO"
+    export_jianying:
+      en: "Jianying"
+      zh-CN: "剪映"
+    export_mp4:
+      en: "Export MP4"
+      zh-CN: "导出 MP4"
+    commands:
+      en: "Commands"
+      zh-CN: "命令面板"
+    gpu_badge:
+      en: "%{device} · CoreAI"
+      zh-CN: "%{device} · CoreAI"
+    gpu_default:
+      en: "Apple Silicon · CoreAI"
+      zh-CN: "Apple Silicon · CoreAI"
+    toggle_theme:
+      en: "Switch appearance"
+      zh-CN: "切换外观"
+    toggle_locale:
+      en: "EN / 中文"
+      zh-CN: "EN / 中文"
+  rail:
+    assets:
+      en: "Assets"
+      zh-CN: "素材"
+    effects:
+      en: "Effects"
+      zh-CN: "特效"
+    ai_models:
+      en: "AI"
+      zh-CN: "AI"
+    toggle_bottom:
+      en: "Timeline"
+      zh-CN: "时间线"
+    close_drawer:
+      en: "Close drawer"
+      zh-CN: "收起侧栏"
+  inspector:
+    title:
+      en: "Inspector"
+      zh-CN: "检查器"
+    close:
+      en: "Close inspector"
+      zh-CN: "关闭检查器"
+  sequence:
+    new_portrait:
+      en: "9:16"
+      zh-CN: "9:16"
+    new_landscape:
+      en: "16:9"
+      zh-CN: "16:9"
+    new_tooltip_portrait:
+      en: "New 9:16 sequence"
+      zh-CN: "新建 9:16 序列"
+    new_tooltip_landscape:
+      en: "New 16:9 sequence"
+      zh-CN: "新建 16:9 序列"
+  transport:
+    jump_start:
+      en: "Go to start"
+      zh-CN: "回到开头"
+    frame_back:
+      en: "Prev frame"
+      zh-CN: "上一帧"
+    play:
+      en: "Play"
+      zh-CN: "播放"
+    pause:
+      en: "Pause"
+      zh-CN: "暂停"
+    frame_forward:
+      en: "Next frame"
+      zh-CN: "下一帧"
+    split:
+      en: "Split"
+      zh-CN: "分割"
+    delete:
+      en: "Delete"
+      zh-CN: "删除"
+    safe_zones:
+      en: "Safe zones"
+      zh-CN: "安全区参考线"
+    collapse_bottom:
+      en: "Hide timeline"
+      zh-CN: "收起时间线"
+    expand_bottom:
+      en: "Show timeline"
+      zh-CN: "展开时间线"
+  empty:
+    title:
+      en: "Start your edit"
+      zh-CN: "开始你的剪辑"
+    subtitle:
+      en: "Drop video, audio, or images here — or tell Viva what you want to create."
+      zh-CN: "拖入视频、音频或图片素材，或直接告诉 Viva 你想怎么剪。"
+    drop_hint:
+      en: "Drop media files to add them to your project"
+      zh-CN: "释放素材文件即可添加到当前项目"
+    drop_active:
+      en: "Release to import media"
+      zh-CN: "松开以导入素材"
+    import_button:
+      en: "Import media…"
+      zh-CN: "导入素材…"
+    prompt_hint:
+      en: "Use the Assistant panel on the right to describe your edit, or import clips to open the canvas."
+      zh-CN: "在右侧 AI 助手中输入剪辑需求，或导入素材开始编辑。"
+  footer:
+    bundle_label:
+      en: "Bundle %{hash}"
+      zh-CN: "版本哈希 %{hash}"
+    ready_hint:
+      en: "Space Play · ←/→ Frame · S Split · ⌫ Delete · ⌘Z Undo"
+      zh-CN: "Space 播放 · ←/→ 逐帧 · S 分割 · ⌫ 删除 · ⌘Z 撤销"
+    errors_one:
+      en: "%{count} error"
+      zh-CN: "%{count} 个错误"
+    errors_other:
+      en: "%{count} errors"
+      zh-CN: "%{count} 个错误"
+  status:
+    saved_revision:
+      en: "Saved revision %{rev} · %{message}"
+      zh-CN: "已保存版本 %{rev} · %{message}"
+    save_failed:
+      en: "Save failed: %{error}"
+      zh-CN: "保存失败：%{error}"
+    select_clip_first:
+      en: "Select a clip on the timeline first"
+      zh-CN: "请先在时间线上选择一个片段"
+    track_locked:
+      en: "Track '%{name}' is locked"
+      zh-CN: "轨道「%{name}」已锁定"
+    playhead_outside_clip:
+      en: "Move playhead inside '%{clip}' to split"
+      zh-CN: "请将播放头移至片段「%{clip}」内部后再分割"
+    split_done:
+      en: "Split '%{clip}' at %{time}s"
+      zh-CN: "已在 %{time}s 分割片段「%{clip}」"
+    delete_done:
+      en: "Deleted clip '%{clip}'"
+      zh-CN: "已波纹删除片段「%{clip}」"
+    magnet_done:
+      en: "Auto-closed gaps on main track"
+      zh-CN: "已完成主轨磁吸对齐"
+    undone:
+      en: "Undone to revision %{idx}/%{total} · %{rev}"
+      zh-CN: "已撤销至版本 %{idx}/%{total} · %{rev}"
+    undo_at_start:
+      en: "Already at the initial revision"
+      zh-CN: "当前已是初始版本"
+    undo_failed:
+      en: "Undo failed: %{error}"
+      zh-CN: "撤销失败：%{error}"
+    redone:
+      en: "Redone to revision %{idx}/%{total} · %{rev}"
+      zh-CN: "已重做至版本 %{idx}/%{total} · %{rev}"
+    redo_at_latest:
+      en: "Already at the latest revision"
+      zh-CN: "当前已是最新版本"
+    redo_failed:
+      en: "Redo failed: %{error}"
+      zh-CN: "重做失败：%{error}"
+    imported_count_one:
+      en: "Imported %{count} media file"
+      zh-CN: "已导入 %{count} 个素材文件"
+    imported_count_other:
+      en: "Imported %{count} media files"
+      zh-CN: "已导入 %{count} 个素材文件"
+    import_failed:
+      en: "Import failed: %{error}"
+      zh-CN: "导入失败：%{error}"
+    busy:
+      en: "A background task is still running…"
+      zh-CN: "后台任务正在执行，请稍候…"
+    exporting:
+      en: "Exporting %{file}…"
+      zh-CN: "正在导出 %{file}…"
+    exported:
+      en: "Exported: %{path}"
+      zh-CN: "导出成功：%{path}"
+    export_failed:
+      en: "Export failed: %{error}"
+      zh-CN: "导出失败：%{error}"
+    reviewing:
+      en: "Reviewing video…"
+      zh-CN: "正在检查成片…"
+    review_done:
+      en: "Review %{result} · %{frames} frames · %{issues} issues"
+      zh-CN: "成片检查%{result} · 抽样 %{frames} 帧 · %{issues} 项提示"
+    review_passed:
+      en: "passed"
+      zh-CN: "通过"
+    review_failed:
+      en: "found issues"
+      zh-CN: "发现问题"
+    ai_running:
+      en: "Running AI task [%{model}]…"
+      zh-CN: "正在运行 AI 任务 [%{model}]…"
+    ai_done:
+      en: "AI task [%{model}] complete"
+      zh-CN: "AI 任务 [%{model}] 已完成"
+    ai_failed:
+      en: "AI task [%{model}] notice: %{error}"
+      zh-CN: "AI 任务 [%{model}] 提示：%{error}"
+    switched_sequence:
+      en: "Switched to %{title} (%{w}×%{h} @ %{fps}fps)"
+      zh-CN: "已切换序列：%{title}（%{w}×%{h} @ %{fps}fps）"
+    sequence_load_failed:
+      en: "Failed to load sequence: %{error}"
+      zh-CN: "加载序列失败：%{error}"
+    sequence_switch_failed:
+      en: "Failed to switch sequence: %{error}"
+      zh-CN: "切换序列失败：%{error}"
+    sequence_created:
+      en: "Created sequence %{name} (%{w}×%{h})"
+      zh-CN: "已新建序列：%{name}（%{w}×%{h}）"
+    sequence_create_failed:
+      en: "Failed to create sequence: %{error}"
+      zh-CN: "创建序列失败：%{error}"
