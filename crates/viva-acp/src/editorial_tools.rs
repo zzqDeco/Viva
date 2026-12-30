@@ -1,8 +1,11 @@
-//! Expanded Flova-parity editorial MCP tools (12 new tools bringing Viva MCP to 26 total tools)
+//! Expanded Flova-parity editorial & workflow MCP tools (20 tools alongside 14 core tools = 34 total)
 //! plus cross-process persistence for `.viva/media-map.json` and `.viva/artifacts.json`.
 
 use crate::mcp_server::{McpToolSpec, VivaMcpDispatcher};
 use crate::session_pool::resolve_sandboxed_write_path;
+use crate::workflow_tools::{
+    dispatch_workflow_tool, is_filler_token, load_speech_plan, workflow_tool_specs,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,14 +14,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+use viva_apple_sys::probe_media_file;
 use viva_coreai::{
     AnalyzedSpan, MediaAssetEntry, MediaMap, MediaMapQuery, MediaObservation, image as viva_image,
 };
 use viva_effects::{RgbaFrame, global_catalog};
+use viva_render::contact_sheet::{PlatformSafeZone, make_contact_sheet_with_root};
 use viva_render::{CompositorOptions, RouteCCompositor, compare_frames_tile_diff, save_frame_png};
 use viva_timeline::{
     Clip, ClipKind, DiagnosticSeverity, SpeedCurve, SpeedKey, TimelineDocument, Track,
-    VoiceDuckSpan,
+    TranscriptWord, VoiceDuckSpan, WordAnchor, apply_speech_word_deletions,
 };
 
 /// Persistent metadata entry for a registered Markdown script, storyboard, or editorial artifact.
@@ -93,9 +98,9 @@ fn save_artifacts(project_root: &Path, registry: &ArtifactRegistry) -> Result<Pa
     Ok(path)
 }
 
-/// Returns the 12 Flova-parity editorial MCP tool specifications added alongside the core 14 tools.
+/// Returns the 20 Flova-parity editorial & workflow MCP tool specifications added alongside the core 14 tools (34 total).
 pub fn editorial_tool_specs() -> Vec<McpToolSpec> {
-    vec![
+    let mut specs = vec![
         McpToolSpec {
             name: "import_local_media",
             description: "Validate an existing local video/audio/image path, probe dimensions and duration, register a MediaAssetEntry in MediaMap (.viva/media-map.json), and return its @project/... or @external/... mediaRef.",
@@ -140,10 +145,11 @@ pub fn editorial_tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "apply_speech_edit",
-            description: "Cut specified word IDs or time ranges on a dialogue track, split clips cleanly, remap transitions, and run Main-Track Magnet ripple compaction.",
+            description: "Cut specified word IDs (or a saved plan_id from plan_speech_edit) via canonical viva_timeline::apply_speech_word_deletions preserving paired <video>+<audio> pair-<hex> links and reconciling data-fc-anchor captions, or cut raw time ranges on a dialogue track.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "plan_id": { "type": "string" },
                     "track_id": { "type": "string" },
                     "asset_id": { "type": "string" },
                     "word_ids": { "type": "array", "items": { "type": "string" } },
@@ -187,11 +193,15 @@ pub fn editorial_tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "make_contact_sheet",
-            description: "Render a multi-frame grid PNG from RouteCCompositor into outputs/contact-sheets/, issue an authentic viewing receipt_id in MediaMap (.viva/media-map.json), and return frame timestamps + receipt_id.",
+            description: "Render a timestamped multi-frame grid PNG with platform safe-zone guides via canonical viva_render::contact_sheet into outputs/contact-sheets/, issue an authentic viewing receipt_id in MediaMap (.viva/media-map.json), and return timestamps, sha256, and receipt_id.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "asset_id": { "type": "string" },
+                    "platform": {
+                        "type": "string",
+                        "enum": ["douyin", "xiaohongshu", "tiktok", "youtube", "bilibili"]
+                    },
                     "columns": { "type": "integer", "minimum": 1, "maximum": 8 },
                     "rows": { "type": "integer", "minimum": 1, "maximum": 8 },
                     "start_sec": { "type": "number", "minimum": 0.0 },
@@ -331,10 +341,12 @@ pub fn editorial_tool_specs() -> Vec<McpToolSpec> {
                 "additionalProperties": false
             }),
         },
-    ]
+    ];
+    specs.extend(workflow_tool_specs());
+    specs
 }
 
-/// Dispatches any of the 12 editorial MCP tools. Returns `None` if `name` is not handled here.
+/// Dispatches any of the 20 editorial & workflow MCP tools. Returns `None` if `name` is not handled here.
 pub fn dispatch_editorial_tool(
     dispatcher: &mut VivaMcpDispatcher,
     name: &str,
@@ -353,19 +365,19 @@ pub fn dispatch_editorial_tool(
         "restore_revision" => Some(tool_restore_revision(dispatcher, args)),
         "register_artifact" => Some(tool_register_artifact(dispatcher, args)),
         "check_determinism" => Some(tool_check_determinism(dispatcher, args)),
-        _ => None,
+        _ => dispatch_workflow_tool(dispatcher, name, args),
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaKind {
+pub(crate) enum MediaKind {
     Video,
     Audio,
     Image,
 }
 
 impl MediaKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Video => "video",
             Self::Audio => "audio",
@@ -373,7 +385,7 @@ impl MediaKind {
         }
     }
 
-    fn from_extension(ext: &str) -> Option<Self> {
+    pub(crate) fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "mts" | "m2ts" | "ts" => {
                 Some(Self::Video)
@@ -390,11 +402,27 @@ impl MediaKind {
 }
 
 #[derive(Debug, Clone)]
-struct ProbedMedia {
-    width: Option<u32>,
-    height: Option<u32>,
-    duration_sec: f64,
-    probe_method: &'static str,
+pub(crate) struct ProbedMedia {
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) duration_sec: f64,
+    pub(crate) probe_method: &'static str,
+}
+
+/// Resolves `@project/...`, `@external/...`, absolute, or workspace-relative paths to an on-disk `PathBuf`.
+pub(crate) fn resolve_media_ref_to_disk_path(project_root: &Path, media_ref: &str) -> PathBuf {
+    if let Some(rel) = media_ref.strip_prefix("@project/") {
+        project_root.join(rel)
+    } else if let Some(ext) = media_ref.strip_prefix("@external/") {
+        PathBuf::from(format!("/{ext}"))
+    } else {
+        let p = Path::new(media_ref);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            project_root.join(p)
+        }
+    }
 }
 
 fn tool_import_local_media(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result<Value> {
@@ -546,7 +574,7 @@ fn tool_import_local_media(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
     }))
 }
 
-fn probe_local_media(
+pub(crate) fn probe_local_media(
     path: &Path,
     kind: MediaKind,
     duration_override: Option<f64>,
@@ -560,6 +588,35 @@ fn probe_local_media(
             duration_sec: duration_override.unwrap_or(0.0).max(0.0),
             probe_method: "image_header",
         });
+    }
+
+    // Primary path: canonical Apple AVFoundation `AVURLAsset` native probe via `viva-apple-sys`.
+    if let Ok(info) = probe_media_file(path) {
+        let valid_dur = info.duration_sec.is_finite() && info.duration_sec > 0.0;
+        match kind {
+            MediaKind::Video => {
+                let has_dims = info.width > 0 && info.height > 0;
+                if (info.has_video || has_dims) && (valid_dur || duration_override.is_some()) {
+                    return Ok(ProbedMedia {
+                        width: has_dims.then_some(info.width),
+                        height: has_dims.then_some(info.height),
+                        duration_sec: round3(duration_override.unwrap_or(info.duration_sec)),
+                        probe_method: "avurlasset_native",
+                    });
+                }
+            }
+            MediaKind::Audio => {
+                if (info.has_audio || valid_dur) && (valid_dur || duration_override.is_some()) {
+                    return Ok(ProbedMedia {
+                        width: None,
+                        height: None,
+                        duration_sec: round3(duration_override.unwrap_or(info.duration_sec)),
+                        probe_method: "avurlasset_native",
+                    });
+                }
+            }
+            MediaKind::Image => {}
+        }
     }
 
     if let Some(probed) = try_ffprobe(path, kind) {
@@ -1123,9 +1180,192 @@ fn tool_get_transcript(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Resu
     Ok(out)
 }
 
+fn clip_matches_asset_key(src: &str, key: &str) -> bool {
+    if src == key {
+        return true;
+    }
+    if src.strip_prefix("asset:") == Some(key) {
+        return true;
+    }
+    let norm_src = src.strip_prefix("@project/").unwrap_or(src);
+    let norm_key = key.strip_prefix("@project/").unwrap_or(key);
+    if norm_src == norm_key {
+        return true;
+    }
+    let p = Path::new(norm_src);
+    if p.file_name().and_then(|s| s.to_str()) == Some(norm_key) {
+        return true;
+    }
+    if p.file_stem().and_then(|s| s.to_str()) == Some(norm_key) {
+        return true;
+    }
+    false
+}
+
+/// Temporarily rewrites `data-fc-anchor` / `data-fc-anchor-end` strings whose `asset_id` equals
+/// `from_asset_id` to `to_key`, returning `(track_idx, clip_idx, is_start)` handles so they can be
+/// restored back to `from_asset_id` after `apply_speech_word_deletions` reconciles coordinates.
+fn rewrite_anchor_asset_keys(
+    doc: &mut TimelineDocument,
+    from_asset_id: &str,
+    to_key: &str,
+) -> Vec<(usize, usize, bool)> {
+    let mut rewritten = Vec::new();
+    if from_asset_id == to_key {
+        return rewritten;
+    }
+    for (ti, track) in doc.tracks.iter_mut().enumerate() {
+        for (ci, clip) in track.clips.iter_mut().enumerate() {
+            if let Some(ref raw) = clip.anchor_start
+                && let Ok(mut anchor) = WordAnchor::parse(raw)
+                && anchor.asset_id == from_asset_id
+            {
+                anchor.asset_id = to_key.to_string();
+                clip.anchor_start = Some(anchor.format());
+                rewritten.push((ti, ci, true));
+            }
+            if let Some(ref raw) = clip.anchor_end
+                && let Ok(mut anchor) = WordAnchor::parse(raw)
+                && anchor.asset_id == from_asset_id
+            {
+                anchor.asset_id = to_key.to_string();
+                clip.anchor_end = Some(anchor.format());
+                rewritten.push((ti, ci, false));
+            }
+        }
+    }
+    rewritten
+}
+
+fn restore_anchor_asset_keys(
+    doc: &mut TimelineDocument,
+    rewritten: &[(usize, usize, bool)],
+    from_key: &str,
+    orig_asset_id: &str,
+) {
+    for &(ti, ci, is_start) in rewritten {
+        if let Some(clip) = doc.tracks.get_mut(ti).and_then(|t| t.clips.get_mut(ci)) {
+            let slot = if is_start {
+                &mut clip.anchor_start
+            } else {
+                &mut clip.anchor_end
+            };
+            if let Some(ref raw) = *slot
+                && let Ok(mut anchor) = WordAnchor::parse(raw)
+                && anchor.asset_id == from_key
+            {
+                anchor.asset_id = orig_asset_id.to_string();
+                *slot = Some(anchor.format());
+            }
+        }
+    }
+}
+
+fn word_exists_on_timeline(doc: &TimelineDocument, asset: &MediaAssetEntry, word_id: &str) -> bool {
+    let Some(w) = asset.words.iter().find(|w| w.word_id == word_id) else {
+        return false;
+    };
+    for track in &doc.tracks {
+        for clip in &track.clips {
+            if clip.disabled {
+                continue;
+            }
+            if let Some((src, m0)) = clip_media_source(clip)
+                && (clip_matches_asset_key(src, &asset.asset_id)
+                    || clip_matches_asset_key(src, &asset.media_path))
+            {
+                let rate = clip.playback_rate.unwrap_or(1.0).max(1e-4);
+                let m1 = m0 + clip.duration * rate;
+                if w.end_sec > m0 + 1e-4 && w.start_sec < m1 - 1e-4 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves any same-track `FC1108` overlaps introduced when `apply_speech_word_deletions` shifts
+/// `data-fc-anchor` captions/overlays earlier after speech excision.
+fn reconcile_anchored_track_overlaps(
+    doc: &mut TimelineDocument,
+    edited_assets: &[&MediaAssetEntry],
+) {
+    let mut anchored_track_indices = Vec::new();
+    for (ti, track) in doc.tracks.iter().enumerate() {
+        if !track.locked
+            && track
+                .clips
+                .iter()
+                .any(|c| c.anchor_start.is_some() || c.anchor_end.is_some())
+        {
+            anchored_track_indices.push(ti);
+        }
+    }
+
+    for ti in anchored_track_indices {
+        let mut sorted: Vec<Clip> = doc.tracks[ti].clips.clone();
+        sorted.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let has_overlap = sorted
+            .windows(2)
+            .any(|pair| pair[0].end() > pair[1].start + 1e-4);
+        if !has_overlap {
+            continue;
+        }
+
+        // First, drop orphaned anchored clips whose word no longer exists on surviving timeline media.
+        let mut orphaned_ids: HashSet<String> = HashSet::new();
+        for clip in &sorted {
+            if let Some(ref raw) = clip.anchor_start
+                && let Ok(anchor) = WordAnchor::parse(raw)
+                && let Some(asset) = edited_assets
+                    .iter()
+                    .find(|a| a.asset_id == anchor.asset_id || a.media_path == anchor.asset_id)
+                && !word_exists_on_timeline(doc, asset, &anchor.word_id)
+            {
+                orphaned_ids.insert(clip.id.clone());
+            }
+        }
+        if !orphaned_ids.is_empty() {
+            sorted.retain(|c| !orphaned_ids.contains(&c.id));
+        }
+
+        // Then resolve any remaining same-track overlap by trimming the earlier clip cleanly
+        // at the next clip's start (or nudging if both share an identical start timestamp).
+        let mut resolved: Vec<Clip> = Vec::with_capacity(sorted.len());
+        for mut clip in sorted {
+            if let Some(prev) = resolved.last_mut()
+                && prev.end() > clip.start + 1e-4
+            {
+                if clip.start > prev.start + 0.05 {
+                    prev.duration = round3(clip.start - prev.start);
+                } else {
+                    clip.start = round3(prev.end());
+                }
+            }
+            resolved.push(clip);
+        }
+        doc.tracks[ti].clips = resolved;
+    }
+    doc.recompute_duration();
+}
+
 fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> Result<Value> {
     let mut doc = dispatcher.workspace.load_active_timeline()?;
     let fx_cat = global_catalog();
+
+    // Load saved SpeechCutPlan if `plan_id` was supplied.
+    let loaded_plan = if let Some(pid) = args.get("plan_id").and_then(Value::as_str) {
+        Some(load_speech_plan(&dispatcher.workspace.root, pid)?)
+    } else {
+        None
+    };
 
     let track_id = if let Some(tid) = args.get("track_id").and_then(Value::as_str) {
         tid.to_string()
@@ -1155,59 +1395,171 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
     let pad_sec = args
         .get("pad_sec")
         .and_then(Value::as_f64)
+        .or_else(|| loaded_plan.as_ref().map(|p| p.pad_sec))
         .unwrap_or(0.0)
         .max(0.0);
     let coord_space = args
         .get("coordinate_space")
         .and_then(Value::as_str)
         .unwrap_or("timeline");
-    let asset_filter = args.get("asset_id").and_then(Value::as_str);
+    let asset_filter = args
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .or_else(|| loaded_plan.as_ref().map(|p| p.asset_id.as_str()));
+    let apply_magnet = args
+        .get("apply_magnet")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
-    let mut timeline_cuts: Vec<(f64, f64)> = Vec::new();
-    let mut matched_words: Vec<String> = Vec::new();
+    let clips_before = doc.tracks[track_idx].clips.len();
 
-    // 1. Resolve word_ids via MediaMap into timeline intervals on the target track
-    if let Some(word_ids) = args.get("word_ids").and_then(Value::as_array) {
-        let requested_ids: Vec<&str> = word_ids.iter().filter_map(Value::as_str).collect();
-        for wid in requested_ids {
-            let mut found_word: Option<(String, f64, f64)> = None;
-            for asset in dispatcher.media_map.assets.values() {
-                if let Some(aid) = asset_filter
-                    && asset.asset_id != aid
-                {
-                    continue;
-                }
-                if let Some(w) = asset.words.iter().find(|w| w.word_id == wid) {
-                    found_word = Some((asset.media_path.clone(), w.start_sec, w.end_sec));
-                    break;
-                }
+    // Collect word deletions grouped by asset_id (from plan_id and/or explicit word_ids).
+    let mut requested_words: Vec<String> = Vec::new();
+    let mut seen_words: HashSet<String> = HashSet::new();
+    if let Some(ref plan) = loaded_plan {
+        for wid in &plan.delete_word_ids {
+            if seen_words.insert(wid.clone()) {
+                requested_words.push(wid.clone());
             }
-            let Some((media_path, w_start, w_end)) = found_word else {
-                bail!("Word ID '{wid}' not found in MediaMap");
-            };
-            matched_words.push(wid.to_string());
-            let src_start = (w_start - pad_sec).max(0.0);
-            let src_end = w_end + pad_sec;
-
-            for clip in &doc.tracks[track_idx].clips {
-                if let Some((clip_src, media_start)) = clip_media_source(clip)
-                    && clip_src == media_path
-                {
-                    let rate = clip.playback_rate.unwrap_or(1.0).max(1e-4);
-                    let clip_src_end = media_start + clip.duration * rate;
-                    let ov_start = src_start.max(media_start);
-                    let ov_end = src_end.min(clip_src_end);
-                    if ov_end > ov_start + 1e-4 {
-                        let tl_start = clip.start + (ov_start - media_start) / rate;
-                        let tl_end = clip.start + (ov_end - media_start) / rate;
-                        timeline_cuts.push((tl_start, tl_end));
-                    }
-                }
+        }
+    }
+    if let Some(word_ids) = args.get("word_ids").and_then(Value::as_array) {
+        for wid in word_ids.iter().filter_map(Value::as_str) {
+            if seen_words.insert(wid.to_string()) {
+                requested_words.push(wid.to_string());
             }
         }
     }
 
-    // 2. Resolve explicit cut_ranges (timeline or source coordinates)
+    let mut per_asset_word_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut matched_words: Vec<String> = Vec::new();
+    for wid in &requested_words {
+        let mut found_asset_id: Option<String> = None;
+        for asset in dispatcher.media_map.assets.values() {
+            if let Some(aid) = asset_filter
+                && asset.asset_id != aid
+            {
+                continue;
+            }
+            if asset.words.iter().any(|w| w.word_id == *wid) {
+                found_asset_id = Some(asset.asset_id.clone());
+                break;
+            }
+        }
+        let Some(aid) = found_asset_id else {
+            bail!("Word ID '{wid}' not found in MediaMap");
+        };
+        matched_words.push(wid.clone());
+        per_asset_word_ids.entry(aid).or_default().push(wid.clone());
+    }
+
+    let mut total_removed_sec = 0.0_f64;
+    let mut new_link_groups: Vec<String> = Vec::new();
+    let mut updated_anchors_count: usize = 0;
+    let mut excised_spans_json: Vec<Value> = Vec::new();
+    let mut affected_clip_ids: Vec<String> = Vec::new();
+    let mut generated_clip_ids: Vec<String> = Vec::new();
+    let mut removed_clip_ids: Vec<String> = Vec::new();
+    let mut used_canonical_word_engine = false;
+
+    // 1. Canonical path: delegate word-level deletions to `viva_timeline::apply_speech_word_deletions`
+    // so paired `<video>` + `<audio>` clips receive matching fresh `pair-<hex>` link groups and all
+    // `data-fc-anchor` / `data-fc-anchor-end` captions & B-roll overlays reconcile automatically.
+    if !per_asset_word_ids.is_empty() {
+        used_canonical_word_engine = true;
+        let saved_magnet = doc.main_magnet_track_id.clone();
+        if !apply_magnet {
+            doc.main_magnet_track_id = None;
+        }
+
+        for (aid, delete_ids) in &per_asset_word_ids {
+            let asset = dispatcher
+                .media_map
+                .assets
+                .get(aid)
+                .ok_or_else(|| anyhow::anyhow!("Asset '{aid}' not found in MediaMap"))?;
+
+            // Choose the key matching clips in `doc` (`asset_id` if clips directly match it,
+            // otherwise `asset.media_path`) and temporarily bridge `data-fc-anchor` asset IDs
+            // so `apply_speech_word_deletions` reconciles both clips and anchors in one pass.
+            let clips_match_asset_id = doc.tracks.iter().any(|t| {
+                !t.locked
+                    && t.clips.iter().any(|c| {
+                        clip_media_source(c)
+                            .is_some_and(|(src, _)| clip_matches_asset_key(src, &asset.asset_id))
+                    })
+            });
+            let canonical_key = if clips_match_asset_id {
+                asset.asset_id.clone()
+            } else {
+                asset.media_path.clone()
+            };
+
+            let transcript_words: Vec<TranscriptWord> = asset
+                .words
+                .iter()
+                .map(|w| TranscriptWord {
+                    word_id: w.word_id.clone(),
+                    asset_id: canonical_key.clone(),
+                    text: w.text.clone(),
+                    start_sec: w.start_sec,
+                    end_sec: w.end_sec,
+                    is_filler: is_filler_token(&w.text),
+                })
+                .collect();
+
+            let track_dur_before: f64 =
+                doc.tracks[track_idx].clips.iter().map(|c| c.duration).sum();
+            let rewritten_anchors =
+                rewrite_anchor_asset_keys(&mut doc, &asset.asset_id, &canonical_key);
+
+            let report = apply_speech_word_deletions(
+                &mut doc,
+                &canonical_key,
+                delete_ids,
+                &transcript_words,
+                pad_sec,
+            );
+
+            restore_anchor_asset_keys(
+                &mut doc,
+                &rewritten_anchors,
+                &canonical_key,
+                &asset.asset_id,
+            );
+
+            let track_dur_after: f64 = doc.tracks[track_idx].clips.iter().map(|c| c.duration).sum();
+            let removed_here = (track_dur_before - track_dur_after)
+                .max(report.removed_duration_sec)
+                .max(0.0);
+            total_removed_sec += removed_here;
+            new_link_groups.extend(report.new_link_groups);
+            updated_anchors_count += report.updated_anchors_count;
+            affected_clip_ids.extend(report.affected_clip_ids);
+            generated_clip_ids.extend(report.generated_clip_ids);
+            removed_clip_ids.extend(report.removed_clip_ids);
+            for span in report.excised_spans {
+                excised_spans_json.push(json!({
+                    "start_sec": round3(span.media_start),
+                    "end_sec": round3(span.media_end),
+                    "word_ids": span.word_ids
+                }));
+            }
+        }
+
+        if !apply_magnet {
+            doc.main_magnet_track_id = saved_magnet;
+        }
+
+        let edited_assets: Vec<&MediaAssetEntry> = per_asset_word_ids
+            .keys()
+            .filter_map(|aid| dispatcher.media_map.assets.get(aid))
+            .collect();
+        reconcile_anchored_track_overlaps(&mut doc, &edited_assets);
+    }
+
+    // 2. Fallback / additional raw time-range cuts when `cut_ranges` is provided.
+    let mut timeline_cuts: Vec<(f64, f64)> = Vec::new();
     if let Some(ranges) = args.get("cut_ranges").and_then(Value::as_array) {
         for r in ranges {
             let s = r
@@ -1249,108 +1601,106 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
         }
     }
 
-    if timeline_cuts.is_empty() {
+    if !used_canonical_word_engine && timeline_cuts.is_empty() {
+        bail!("apply_speech_edit produced no cut intervals overlapping track '{track_id}'");
+    }
+    if used_canonical_word_engine && affected_clip_ids.is_empty() && timeline_cuts.is_empty() {
         bail!("apply_speech_edit produced no cut intervals overlapping track '{track_id}'");
     }
 
-    let merged_cuts = merge_intervals(timeline_cuts, 1e-4);
-    let mut existing_ids: HashSet<String> = doc
-        .tracks
-        .iter()
-        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
-        .collect();
+    let mut merged_cuts: Vec<(f64, f64)> = Vec::new();
+    if !timeline_cuts.is_empty() {
+        merged_cuts = merge_intervals(timeline_cuts, 1e-4);
+        let mut existing_ids: HashSet<String> = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+            .collect();
 
-    let clips_before = doc.tracks[track_idx].clips.len();
-    let old_clips = std::mem::take(&mut doc.tracks[track_idx].clips);
-    let mut new_clips = Vec::new();
-    let mut id_remap: HashMap<String, (String, String)> = HashMap::new(); // orig -> (first_id, last_id)
-    let mut total_removed_sec = 0.0_f64;
+        let old_clips = std::mem::take(&mut doc.tracks[track_idx].clips);
+        let mut new_clips = Vec::new();
+        let mut id_remap: HashMap<String, (String, String)> = HashMap::new();
 
-    for orig in old_clips {
-        let kept = subtract_intervals(orig.start, orig.end(), &merged_cuts);
-        let kept_dur: f64 = kept.iter().map(|(a, b)| b - a).sum();
-        total_removed_sec += (orig.duration - kept_dur).max(0.0);
+        for orig in old_clips {
+            let kept = subtract_intervals(orig.start, orig.end(), &merged_cuts);
+            let kept_dur: f64 = kept.iter().map(|(a, b)| b - a).sum();
+            total_removed_sec += (orig.duration - kept_dur).max(0.0);
 
-        if kept.is_empty() {
-            continue;
-        }
-        let mut piece_ids = Vec::with_capacity(kept.len());
-        for (idx, (seg_start, seg_end)) in kept.into_iter().enumerate() {
-            let seg_dur = seg_end - seg_start;
-            if seg_dur <= 1e-3 {
+            if kept.is_empty() {
                 continue;
             }
-            let offset = seg_start - orig.start;
-            let piece_id = if idx == 0 {
-                orig.id.clone()
-            } else {
-                allocate_unique_id(&format!("{}-p{}", orig.id, idx + 1), &mut existing_ids)
-            };
-            let mut piece = orig.clone();
-            piece.id = piece_id.clone();
-            piece.start = round3(seg_start);
-            piece.duration = round3(seg_dur);
-            if idx > 0 {
-                piece.link_group = None;
+            let mut piece_ids = Vec::with_capacity(kept.len());
+            for (idx, (seg_start, seg_end)) in kept.into_iter().enumerate() {
+                let seg_dur = seg_end - seg_start;
+                if seg_dur <= 1e-3 {
+                    continue;
+                }
+                let offset = seg_start - orig.start;
+                let piece_id = if idx == 0 {
+                    orig.id.clone()
+                } else {
+                    allocate_unique_id(&format!("{}-p{}", orig.id, idx + 1), &mut existing_ids)
+                };
+                let mut piece = orig.clone();
+                piece.id = piece_id.clone();
+                piece.start = round3(seg_start);
+                piece.duration = round3(seg_dur);
+                if idx > 0 {
+                    piece.link_group = None;
+                }
+                advance_clip_media_start(&mut piece, offset);
+                piece_ids.push(piece_id);
+                new_clips.push(piece);
             }
-            advance_clip_media_start(&mut piece, offset);
-            piece_ids.push(piece_id);
-            new_clips.push(piece);
+            if let (Some(first), Some(last)) = (piece_ids.first(), piece_ids.last()) {
+                id_remap.insert(orig.id.clone(), (first.clone(), last.clone()));
+            }
         }
-        if let (Some(first), Some(last)) = (piece_ids.first(), piece_ids.last()) {
-            id_remap.insert(orig.id.clone(), (first.clone(), last.clone()));
-        }
-    }
 
-    doc.tracks[track_idx].clips = new_clips;
+        doc.tracks[track_idx].clips = new_clips;
 
-    // Remap or drop transitions referencing split/deleted clips
-    doc.transitions.retain_mut(|tr| {
-        if let Some((_, last)) = id_remap.get(&tr.from) {
-            tr.from = last.clone();
-        } else if !doc
-            .tracks
-            .iter()
-            .any(|t| t.clips.iter().any(|c| c.id == tr.from))
-        {
-            return false;
-        }
-        if let Some((first, _)) = id_remap.get(&tr.to) {
-            tr.to = first.clone();
-        } else if !doc
-            .tracks
-            .iter()
-            .any(|t| t.clips.iter().any(|c| c.id == tr.to))
-        {
-            return false;
-        }
-        true
-    });
+        doc.transitions.retain_mut(|tr| {
+            if let Some((_, last)) = id_remap.get(&tr.from) {
+                tr.from = last.clone();
+            } else if !doc
+                .tracks
+                .iter()
+                .any(|t| t.clips.iter().any(|c| c.id == tr.from))
+            {
+                return false;
+            }
+            if let Some((first, _)) = id_remap.get(&tr.to) {
+                tr.to = first.clone();
+            } else if !doc
+                .tracks
+                .iter()
+                .any(|t| t.clips.iter().any(|c| c.id == tr.to))
+            {
+                return false;
+            }
+            true
+        });
 
-    let apply_magnet = args
-        .get("apply_magnet")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    if apply_magnet {
-        if doc.main_magnet_track_id.as_deref() == Some(track_id.as_str()) {
-            doc.apply_main_track_magnet();
+        if apply_magnet {
+            if doc.main_magnet_track_id.as_deref() == Some(track_id.as_str()) {
+                doc.apply_main_track_magnet();
+            } else {
+                ripple_compact_track(&mut doc.tracks[track_idx]);
+                doc.recompute_duration();
+            }
         } else {
-            ripple_compact_track(&mut doc.tracks[track_idx]);
             doc.recompute_duration();
         }
-    } else {
-        doc.recompute_duration();
-    }
 
-    // Re-align transitions to sit centered at their `from` clip end after compaction
-    let clip_ends: HashMap<String, f64> = doc
-        .tracks
-        .iter()
-        .flat_map(|t| t.clips.iter().map(|c| (c.id.clone(), c.end())))
-        .collect();
-    for tr in &mut doc.transitions {
-        if let Some(&boundary) = clip_ends.get(&tr.from) {
-            tr.start = round3((boundary - tr.duration * 0.5).max(0.0));
+        let clip_ends: HashMap<String, f64> = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| (c.id.clone(), c.end())))
+            .collect();
+        for tr in &mut doc.transitions {
+            if let Some(&boundary) = clip_ends.get(&tr.from) {
+                tr.start = round3((boundary - tr.duration * 0.5).max(0.0));
+            }
         }
     }
 
@@ -1372,14 +1722,29 @@ fn tool_apply_speech_edit(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> R
         .unwrap_or("Apply speech edit and main-track magnet compaction");
     let rev = dispatcher.workspace.write_active_timeline(&doc, msg)?;
 
+    let mut cuts_applied: Vec<Value> = excised_spans_json;
+    cuts_applied.extend(
+        merged_cuts
+            .iter()
+            .map(|(s, e)| json!({ "start_sec": round3(*s), "end_sec": round3(*e) })),
+    );
+
     Ok(json!({
         "ok": true,
+        "engine": if used_canonical_word_engine {
+            "viva_timeline::apply_speech_word_deletions"
+        } else {
+            "time_range_cut"
+        },
+        "plan_id": loaded_plan.as_ref().map(|p| p.plan_id.as_str()),
         "track_id": track_id,
         "matched_words": matched_words,
-        "cuts_applied": merged_cuts
-            .iter()
-            .map(|(s, e)| json!({ "start_sec": round3(*s), "end_sec": round3(*e) }))
-            .collect::<Vec<_>>(),
+        "cuts_applied": cuts_applied,
+        "affected_clip_ids": affected_clip_ids,
+        "generated_clip_ids": generated_clip_ids,
+        "removed_clip_ids": removed_clip_ids,
+        "new_link_groups": new_link_groups,
+        "updated_anchors_count": updated_anchors_count,
         "clips_before": clips_before,
         "clips_after": doc.tracks[track_idx].clips.len(),
         "total_removed_sec": round3(total_removed_sec),
@@ -1549,16 +1914,16 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         .and_then(Value::as_u64)
         .unwrap_or(3)
         .clamp(1, 8) as u32;
-    let tile_w = args
-        .get("tile_width")
-        .and_then(Value::as_u64)
-        .unwrap_or(320)
-        .clamp(64, 960) as u32;
-    let tile_h = args
-        .get("tile_height")
-        .and_then(Value::as_u64)
-        .unwrap_or(180)
-        .clamp(36, 540) as u32;
+
+    let platform_raw = args
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("bilibili");
+    let safe_zone = PlatformSafeZone::parse(platform_raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unsupported contact-sheet platform '{platform_raw}' (expected douyin|xiaohongshu|tiktok|youtube|bilibili)"
+        )
+    })?;
 
     let target_asset_id = if let Some(aid) = args.get("asset_id").and_then(Value::as_str) {
         if !dispatcher.media_map.assets.contains_key(aid) {
@@ -1608,38 +1973,6 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         build_single_asset_preview_doc(&asset)
     };
 
-    let start_sec = args
-        .get("start_sec")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let default_end = render_doc.duration.max(1.0);
-    let end_sec = args
-        .get("end_sec")
-        .and_then(Value::as_f64)
-        .unwrap_or(default_end)
-        .max(start_sec);
-
-    let frame_count = (columns * rows) as usize;
-    let timestamps = sample_timestamps(start_sec, end_sec, frame_count);
-
-    let sheet_w = columns * tile_w;
-    let sheet_h = rows * tile_h;
-    let mut sheet = RgbaFrame::new_solid(sheet_w, sheet_h, [12, 14, 20, 255]);
-    let opts = CompositorOptions {
-        width: tile_w,
-        height: tile_h,
-        show_safe_zones: false,
-        project_root: Some(dispatcher.workspace.root.clone()),
-    };
-
-    for (idx, &t) in timestamps.iter().enumerate() {
-        let frame = dispatcher.compositor.render_frame(&render_doc, t, &opts);
-        let col = (idx as u32) % columns;
-        let row = (idx as u32) / columns;
-        blit_tile(&mut sheet, &frame, col * tile_w, row * tile_h);
-    }
-
     let out_dir = dispatcher.workspace.root.join("outputs/contact-sheets");
     fs::create_dir_all(&out_dir)?;
     let filename = args
@@ -1664,16 +1997,27 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
             )
         });
     let output_path = out_dir.join(filename);
-    save_frame_png(&sheet, &output_path)?;
+
+    // Delegate directly to canonical `viva_render::contact_sheet::make_contact_sheet_with_root`
+    // (burned-in timestamps, platform safe-zone overlays, and SHA-256 verification).
+    let report = make_contact_sheet_with_root(
+        &dispatcher.compositor,
+        &render_doc,
+        columns,
+        rows,
+        safe_zone,
+        &output_path,
+        Some(&dispatcher.workspace.root),
+    )?;
 
     let context_tag = format!(
-        "contact_sheet:{}:{columns}x{rows}:{:.3}..{:.3}",
+        "contact_sheet:{}:{columns}x{rows}:{}:{}",
         output_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("sheet.png"),
-        start_sec,
-        end_sec
+        safe_zone.label(),
+        &report.sha256[..12.min(report.sha256.len())]
     );
     let receipt_id = dispatcher
         .media_map
@@ -1683,21 +2027,33 @@ fn tool_make_contact_sheet(dispatcher: &mut VivaMcpDispatcher, args: &Value) -> 
         })?;
     let persisted = save_media_map(&dispatcher.workspace.root, &dispatcher.media_map)?;
 
+    let platform_name = match report.platform_safe_zone {
+        PlatformSafeZone::Douyin => "douyin",
+        PlatformSafeZone::Xiaohongshu => "xiaohongshu",
+        PlatformSafeZone::TikTok => "tiktok",
+        PlatformSafeZone::YouTube => "youtube",
+        PlatformSafeZone::Bilibili => "bilibili",
+    };
+
     Ok(json!({
         "ok": true,
         "asset_id": target_asset_id,
         "receipt_id": receipt_id,
-        "contact_sheet_png": output_path,
-        "columns": columns,
-        "rows": rows,
-        "width": sheet_w,
-        "height": sheet_h,
-        "frame_timestamps": timestamps,
+        "output_path": report.output_path,
+        "contact_sheet_png": report.output_path,
+        "sha256": report.sha256,
+        "platform": platform_name,
+        "columns": report.cols,
+        "rows": report.rows,
+        "width": report.width,
+        "height": report.height,
+        "timestamps": report.timestamps,
+        "frame_timestamps": report.timestamps,
         "persisted_to": persisted
     }))
 }
 
-fn build_single_asset_preview_doc(asset: &MediaAssetEntry) -> TimelineDocument {
+pub(crate) fn build_single_asset_preview_doc(asset: &MediaAssetEntry) -> TimelineDocument {
     let resolved_src = if let Some(rest) = asset.media_path.strip_prefix("@external/") {
         format!("/{rest}")
     } else {
@@ -1759,26 +2115,6 @@ fn build_single_asset_preview_doc(asset: &MediaAssetEntry) -> TimelineDocument {
                 kind,
             }],
         }],
-    }
-}
-
-fn blit_tile(dst: &mut RgbaFrame, tile: &RgbaFrame, dst_x: u32, dst_y: u32) {
-    let w = tile.width.min(dst.width.saturating_sub(dst_x));
-    let h = tile.height.min(dst.height.saturating_sub(dst_y));
-    for y in 0..h {
-        let src_row_start = (y as usize * tile.width as usize) * 4;
-        let dst_row_start = (((dst_y + y) as usize * dst.width as usize) + dst_x as usize) * 4;
-        let row_bytes = (w as usize) * 4;
-        dst.data[dst_row_start..dst_row_start + row_bytes]
-            .copy_from_slice(&tile.data[src_row_start..src_row_start + row_bytes]);
-    }
-    // Subtle 1px dark border around each tile for clear visual separation
-    let border = [28, 34, 48, 255];
-    for x in 0..w {
-        dst.set_pixel(dst_x + x, dst_y, border);
-    }
-    for y in 0..h {
-        dst.set_pixel(dst_x, dst_y + y, border);
     }
 }
 
@@ -2930,7 +3266,7 @@ fn sample_timestamps(start: f64, end: f64, count: usize) -> Vec<f64> {
         .collect()
 }
 
-fn slugify(raw: &str) -> String {
+pub(crate) fn slugify(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = false;
     for ch in raw.chars() {
@@ -2950,7 +3286,7 @@ fn slugify(raw: &str) -> String {
     }
 }
 
-fn short_hash_hex(input: &str) -> String {
+pub(crate) fn short_hash_hex(input: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in input.as_bytes() {
         h ^= *b as u64;
@@ -2959,11 +3295,11 @@ fn short_hash_hex(input: &str) -> String {
     format!("{h:016x}")[..8].to_string()
 }
 
-fn round3(v: f64) -> f64 {
+pub(crate) fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn unix_timestamp_now() -> u64 {
+pub(crate) fn unix_timestamp_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -3027,19 +3363,20 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_server_exposes_all_26_tools_and_jsonrpc_framing() {
+    fn test_mcp_server_exposes_all_34_tools_and_jsonrpc_framing() {
         let root = unique_project_dir("jsonrpc");
         let mut mcp = VivaMcpDispatcher::open(&root).expect("open dispatcher");
 
         let tools = VivaMcpDispatcher::list_tools();
         assert_eq!(
             tools.len(),
-            26,
-            "Expected 14 core + 12 editorial = 26 tools"
+            34,
+            "Expected 14 core + 12 editorial + 8 Flova-parity workflow = 34 tools"
         );
         let names: HashSet<&str> = tools.iter().map(|t| t.name).collect();
-        assert_eq!(names.len(), 26, "All 26 MCP tool names must be unique");
+        assert_eq!(names.len(), 34, "All 34 MCP tool names must be unique");
         for required in [
+            "get_project_context",
             "import_local_media",
             "list_project_items",
             "get_transcript",
@@ -3052,6 +3389,14 @@ mod tests {
             "restore_revision",
             "register_artifact",
             "check_determinism",
+            "list_model_capabilities",
+            "request_analysis",
+            "process_media",
+            "capture_frames",
+            "plan_speech_edit",
+            "manage_sequences",
+            "write_project_information",
+            "set_clip_overrides",
         ] {
             assert!(names.contains(required), "Missing expected tool {required}");
         }
@@ -3077,7 +3422,7 @@ mod tests {
             &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         )
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 34);
 
         let call = handle_mcp_jsonrpc_message(
             &mut mcp,
@@ -3132,6 +3477,7 @@ mod tests {
                     .starts_with("@external/")
             );
             assert_eq!(imp_wav["media_kind"], "audio");
+            assert_eq!(imp_wav["probe_method"], "avurlasset_native");
             assert!((imp_wav["duration_sec"].as_f64().unwrap() - 2.0).abs() < 0.05);
             assert!(media_map_path(&root).exists());
         }
@@ -3148,24 +3494,36 @@ mod tests {
                     "make_contact_sheet",
                     &json!({
                         "asset_id": "hero-card",
+                        "platform": "douyin",
                         "columns": 2,
-                        "rows": 2,
-                        "tile_width": 160,
-                        "tile_height": 90
+                        "rows": 2
                     }),
                 )
                 .expect("make_contact_sheet failed");
             receipt_id = sheet["receipt_id"].as_str().unwrap().to_string();
             assert!(receipt_id.starts_with("rcpt_"));
+            assert_eq!(sheet["platform"], "douyin");
+            assert_eq!(sheet["sha256"].as_str().unwrap().len(), 64);
+            assert_eq!(sheet["timestamps"].as_array().unwrap().len(), 4);
             assert_eq!(sheet["frame_timestamps"].as_array().unwrap().len(), 4);
-            let png_path = PathBuf::from(sheet["contact_sheet_png"].as_str().unwrap());
+            let png_path = PathBuf::from(sheet["output_path"].as_str().unwrap());
+            assert_eq!(
+                PathBuf::from(sheet["contact_sheet_png"].as_str().unwrap()),
+                png_path
+            );
             assert!(png_path.exists());
             assert!(
                 png_path
                     .to_string_lossy()
                     .contains("outputs/contact-sheets")
             );
-            assert_eq!(viva_image::image_dimensions(&png_path).unwrap(), (320, 180));
+            assert_eq!(
+                viva_image::image_dimensions(&png_path).unwrap(),
+                (
+                    sheet["width"].as_u64().unwrap() as u32,
+                    sheet["height"].as_u64().unwrap() as u32
+                )
+            );
         }
 
         // Process 3: verify receipt gate on visual.observation, screen.operations, product.features

@@ -470,7 +470,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("viva-mcp-test-proj");
         let _ = std::fs::remove_dir_all(&tmp);
         let mut mcp = VivaMcpDispatcher::open(&tmp).expect("open Viva MCP dispatcher");
-        assert_eq!(VivaMcpDispatcher::list_tools().len(), 26);
+        assert_eq!(VivaMcpDispatcher::list_tools().len(), 34);
 
         let ctx = mcp.call_tool("get_project_context", &json!({})).unwrap();
         assert_eq!(ctx["catalog_counts"]["builtin_effects"], 328);
