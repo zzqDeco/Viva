@@ -250,7 +250,7 @@ impl AcpPersistentSession {
                             "writeTextFile": write_cap
                         }
                     },
-                    "clientInfo": { "name": "Viva", "version": "0.1.0" }
+                    "clientInfo": { "name": "Viva", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
         )

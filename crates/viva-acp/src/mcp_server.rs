@@ -588,7 +588,7 @@ pub fn handle_mcp_jsonrpc_message(
             "result": {
                 "protocolVersion": "2025-11-25",
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "viva", "version": "0.1.0" }
+                "serverInfo": { "name": "viva", "version": env!("CARGO_PKG_VERSION") }
             }
         }),
         "tools/list" => json!({

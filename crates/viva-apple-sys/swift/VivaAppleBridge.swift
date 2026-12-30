@@ -461,6 +461,12 @@ private func vivaVisionOcrImpl(
     }
     let url = URL(fileURLWithPath: path)
     let request = VNRecognizeTextRequest()
+    // On Darwin 27.2, Revision 3 triggers a ~32s cold ANE XPC stall on freshly linked Mach-O
+    // binaries even when `.main` is pinned to CPU, whereas Revision 2 starts cold in ~1.8s and
+    // runs steady-state 1080p CJK+Latin `.accurate` OCR in ~100-130ms with identical accuracy.
+    if !fastMode && VNRecognizeTextRequest.supportedRevisions.contains(2) {
+        request.revision = 2
+    }
     request.recognitionLevel = fastMode ? .fast : .accurate
     request.usesLanguageCorrection = languageCorrection
 

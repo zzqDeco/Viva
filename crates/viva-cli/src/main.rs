@@ -1,18 +1,20 @@
 //! `viva` — Command-Line Interface & Embedded MCP Server for Viva macOS Video Workbench.
 
+mod bench_and_bundle;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use viva_acp::{AcpStudioClient, VivaMcpDispatcher, discover_acp_agents, run_mcp_stdio_server};
 use viva_apple_sys::query_coreai_hardware_status;
 use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, global_model_catalog};
-use viva_effects::global_catalog;
+use viva_effects::{CameraLogPreset, global_catalog};
 use viva_render::contact_sheet::{PlatformSafeZone, make_contact_sheet_with_root};
 use viva_render::{
     CompositorOptions, ExportFormat, RouteCCompositor, export_sequence,
     review_timeline_output_with_root, save_frame_png,
 };
-use viva_timeline::ProjectWorkspace;
+use viva_timeline::{ALL_SUPPORTED_FC_CODES, ProjectWorkspace};
 
 #[derive(Parser)]
 #[command(
@@ -111,6 +113,15 @@ enum Commands {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
+    /// Run quantitative Apple Silicon hardware performance & REA parity benchmarks
+    Bench,
+    /// Package a Hardened-Runtime signed macOS Viva.app bundle (containing viva-app + viva sidecar)
+    Bundle {
+        #[arg(long, default_value = "target/release/Viva.app")]
+        output: PathBuf,
+        #[arg(long, default_value = "-")]
+        sign_identity: String,
+    },
 }
 
 #[tokio::main]
@@ -124,6 +135,8 @@ async fn main() -> Result<()> {
                 "version": env!("CARGO_PKG_VERSION"),
                 "hardware": hw,
                 "registered_builtin_effects": global_catalog().len(),
+                "registered_camera_log_presets": CameraLogPreset::ALL.len(),
+                "supported_fc_diagnostic_codes": ALL_SUPPORTED_FC_CODES.len(),
                 "primary_native_operators": model_cat.primary_operators().len(),
                 "registered_coreai_models": model_cat.len(),
                 "registered_mcp_tools": VivaMcpDispatcher::list_tools().len(),
@@ -308,6 +321,17 @@ async fn main() -> Result<()> {
         }
         Commands::Mcp { project } => {
             run_mcp_stdio_server(&project)?;
+        }
+        Commands::Bench => {
+            let report = bench_and_bundle::run_quantitative_benchmark()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Bundle {
+            output,
+            sign_identity,
+        } => {
+            let report = bench_and_bundle::build_macos_app_bundle(&output, &sign_identity)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
     Ok(())
