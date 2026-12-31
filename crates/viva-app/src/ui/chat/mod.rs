@@ -23,13 +23,12 @@ use gpui::{
     Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
     Window, div,
 };
-use gpui_component::Icon;
 use rust_i18n::t;
 use viva_acp::{AcpStreamEvent, load_media_map};
 
 use crate::chat_composer::{AcpTurnChannels, resolve_viva_cli_binary};
 use crate::ui::components::{
-    Button, ButtonSize, ButtonVariant, Chip, IconButton, IconName, PanelHeader,
+    Button, ButtonSize, ButtonVariant, Chip, Icon, IconButton, IconName, IconSize, PanelHeader,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::{VivaWorkbench, restore_media_map_snapshot};
@@ -167,6 +166,7 @@ impl VivaWorkbench {
 
         self.acp_busy = true;
         self.active_cancel_handle = None;
+        self.chat_ui.confirming_clear_chat = false;
         self.chat_ui.thinking_stage = ThinkingStage::Connecting;
         self.chat.push_user(&agent.id, &display_prompt);
         self.chat.begin_assistant_stream(&agent.display_name);
@@ -238,7 +238,7 @@ impl VivaWorkbench {
         cx.spawn(async move |this, cx| {
             let outcome = match result_rx.await {
                 Ok(res) => res,
-                Err(_) => Err(anyhow!("ACP session channel closed")),
+                Err(_) => Err(anyhow!("{}", t!("chat.status.session_channel_closed"))),
             };
 
             let _ = this.update(cx, |view, cx| {
@@ -283,6 +283,7 @@ impl VivaWorkbench {
                                     highlight,
                                     restored: false,
                                 });
+                                view.chat_ui.active_highlight_card_id = Some(card_id);
                             }
                         }
 
@@ -303,6 +304,50 @@ impl VivaWorkbench {
             });
         })
         .detach();
+    }
+
+    /// Focuses a non-restored ChangeCard: activates its timeline change highlight, expands the
+    /// bottom timeline if collapsed, selects its first changed clip if present, and seeks the
+    /// playhead to its first changed region.
+    pub(crate) fn focus_change_card(&mut self, card_id: usize, cx: &mut Context<Self>) {
+        let Some(card) = self
+            .chat_ui
+            .change_cards
+            .iter()
+            .find(|c| c.id == card_id && !c.restored)
+        else {
+            return;
+        };
+
+        let first_region = card.highlight.regions.first().cloned();
+        let first_existing_clip_id = card.highlight.regions.iter().find_map(|r| {
+            let cid = r.clip_id.as_ref()?;
+            let exists = self
+                .doc
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .any(|c| c.id == *cid);
+            exists.then(|| cid.clone())
+        });
+
+        self.chat_ui.active_highlight_card_id = Some(card_id);
+        self.timeline_ui.show_change_highlights = true;
+        if !self.shell.layout.bottom_expanded {
+            self.shell.layout.bottom_expanded = true;
+        }
+        if !self.timeline_ui.expanded {
+            self.timeline_ui.expanded = true;
+        }
+        if let Some(clip_id) = first_existing_clip_id {
+            self.selected_clip_id = Some(clip_id);
+        }
+        if let Some(region) = first_region {
+            self.stop_playback();
+            self.playhead_sec = region.start_sec.clamp(0.0, self.doc.duration);
+            self.refresh_preview();
+        }
+        cx.notify();
     }
 
     /// Restores the timeline and MediaMap snapshot to the revision recorded immediately before
@@ -372,6 +417,10 @@ impl VivaWorkbench {
 
         if self.chat_ui.show_agent_picker && !self.acp_agents.is_empty() {
             column = column.child(self.render_agent_picker_bar(&theme, cx));
+        }
+
+        if self.chat_ui.confirming_clear_chat {
+            column = column.child(self.render_clear_chat_confirm_bar(&theme, cx));
         }
 
         if self.resolved_viva_cli.is_none() {
@@ -465,19 +514,85 @@ impl VivaWorkbench {
                     .sm()
                     .tooltip(t!("chat.header.new_conversation").into_owned())
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                        this.chat_ui.confirming_clear_chat = false;
                         this.reset_acp_session(cx);
                     })),
             )
             .action(
                 IconButton::new("chat-header-clear", IconName::Trash)
                     .sm()
+                    .selected(self.chat_ui.confirming_clear_chat)
                     .tooltip(t!("chat.header.clear_chat").into_owned())
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.chat.clear_messages();
-                        this.chat_ui.clear_thread_ui();
-                        this.status_banner = t!("chat.status.chat_cleared").into_owned();
+                        this.chat_ui.confirming_clear_chat = !this.chat_ui.confirming_clear_chat;
                         cx.notify();
                     })),
+            )
+    }
+
+    fn render_clear_chat_confirm_bar(
+        &self,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("chat-clear-confirm-bar")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(theme.spacing.sm)
+            .px(theme.spacing.md)
+            .py(theme.spacing.sm)
+            .border_b_1()
+            .border_color(theme.colors.danger)
+            .bg(theme.colors.danger_muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(IconSize::Sm)
+                            .color(theme.colors.danger),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.typography.label)
+                            .text_color(theme.colors.text.primary)
+                            .child(t!("chat.clear.confirm_prompt").into_owned()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        Button::new("chat-clear-cancel")
+                            .label(t!("common.action.cancel").into_owned())
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.chat_ui.confirming_clear_chat = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-clear-confirm")
+                            .label(t!("chat.clear.confirm_action").into_owned())
+                            .icon(IconName::Trash)
+                            .variant(ButtonVariant::Danger)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.chat.clear_messages();
+                                this.chat_ui.clear_thread_ui();
+                                this.status_banner = t!("chat.status.chat_cleared").into_owned();
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
@@ -595,8 +710,8 @@ fn render_cli_missing_notice(theme: &VivaTheme) -> impl IntoElement {
         .border_color(theme.colors.warning)
         .child(
             Icon::new(IconName::TriangleAlert)
-                .size(theme.icons.sm)
-                .text_color(theme.colors.warning),
+                .size(IconSize::Sm)
+                .color(theme.colors.warning),
         )
         .child(
             div()

@@ -1,11 +1,8 @@
-//! ACP Persistent Multi-Turn Session Bridge, `ChatComposerState`, and `effect_search` IME
-//! helpers (`EntityInputHandler` for `VivaWorkbench`).
+//! Persistent multi-turn editing assistant session bridge, `ChatComposerState`,
+//! and UTF-16/IME text-range helpers.
 
 use anyhow::{Result, anyhow};
-use gpui::{
-    Bounds, Context, EntityInputHandler, Pixels, Point, ShapedLine, UTF16Selection, Window, point,
-    px,
-};
+use gpui::{Bounds, Context, Pixels, ShapedLine, px};
 use rust_i18n::t;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -17,9 +14,8 @@ use viva_acp::{
 
 use crate::workbench::VivaWorkbench;
 
-/// Coordinate math constants for `EntityInputHandler` caret bounds.
+/// Default horizontal scroll offset for `ChatComposerState`.
 const ZERO_PX: f32 = 0.0;
-const MIN_CARET_PX: f32 = 1.0;
 
 /// Resolves the `viva` CLI binary used to inject Viva's embedded `viva mcp` tool server into
 /// external ACP agents.
@@ -106,6 +102,22 @@ pub enum ChatMessageRole {
     Tool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ChatMessageMeta {
+    #[default]
+    None,
+    User {
+        agent_id: String,
+    },
+    Assistant {
+        agent_name: String,
+        agent_version: Option<String>,
+        turn_no: Option<usize>,
+        stop_reason: Option<String>,
+        cancelled: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: usize,
@@ -113,10 +125,108 @@ pub struct ChatMessage {
     pub header: String,
     pub body: String,
     pub streaming: bool,
+    pub meta: ChatMessageMeta,
+}
+
+impl ChatMessage {
+    /// Computes a creator-friendly localized role header dynamically using the active locale,
+    /// avoiding stale cached strings when the user switches languages at runtime.
+    pub fn localized_header(&self) -> String {
+        let locale = rust_i18n::locale();
+        self.localized_header_for_locale(&locale)
+    }
+
+    /// Computes the localized role header for an explicit BCP-47 locale tag (`"en"` / `"zh-CN"`).
+    pub fn localized_header_for_locale(&self, locale: &str) -> String {
+        match self.role {
+            ChatMessageRole::System => t!("chat.thread.system", locale = locale).into_owned(),
+            ChatMessageRole::User => t!("chat.thread.you", locale = locale).into_owned(),
+            ChatMessageRole::Tool => t!("chat.thread.tool_activity", locale = locale).into_owned(),
+            ChatMessageRole::Assistant => match &self.meta {
+                ChatMessageMeta::Assistant {
+                    agent_name,
+                    agent_version,
+                    turn_no,
+                    stop_reason,
+                    cancelled,
+                } => {
+                    let display = if agent_name.trim().is_empty() {
+                        t!("chat.header.title", locale = locale).into_owned()
+                    } else if let Some(ver) = agent_version.as_deref().filter(|v| !v.is_empty()) {
+                        format!("{agent_name} v{ver}")
+                    } else {
+                        agent_name.clone()
+                    };
+
+                    if self.streaming {
+                        t!(
+                            "chat.thread.streaming_header",
+                            locale = locale,
+                            name = display.as_str()
+                        )
+                        .into_owned()
+                    } else if let Some(turn) = turn_no {
+                        if *cancelled {
+                            let status = t!("chat.thread.stopped", locale = locale).into_owned();
+                            t!(
+                                "chat.thread.turn_header_status",
+                                locale = locale,
+                                name = display.as_str(),
+                                turn = *turn,
+                                status = status.as_str()
+                            )
+                            .into_owned()
+                        } else if let Some(reason) = stop_reason
+                            .as_deref()
+                            .filter(|r| !r.is_empty() && *r != "end_turn")
+                        {
+                            t!(
+                                "chat.thread.turn_header_status",
+                                locale = locale,
+                                name = display.as_str(),
+                                turn = *turn,
+                                status = reason
+                            )
+                            .into_owned()
+                        } else {
+                            t!(
+                                "chat.thread.turn_header",
+                                locale = locale,
+                                name = display.as_str(),
+                                turn = *turn
+                            )
+                            .into_owned()
+                        }
+                    } else if let Some(reason) = stop_reason
+                        .as_deref()
+                        .filter(|r| !r.is_empty() && *r != "end_turn")
+                    {
+                        format!("{display} · {reason}")
+                    } else {
+                        display
+                    }
+                }
+                _ => {
+                    let title = t!("chat.header.title", locale = locale).into_owned();
+                    if self.streaming {
+                        t!(
+                            "chat.thread.streaming_header",
+                            locale = locale,
+                            name = title.as_str()
+                        )
+                        .into_owned()
+                    } else {
+                        title
+                    }
+                }
+            },
+        }
+    }
 }
 
 /// Sanitizes single-line chat composer text by collapsing `\r\n`/`\r`/`\n`/`\t` to spaces
 /// and stripping non-printable ASCII control characters while preserving all Unicode/CJK/emoji.
+#[cfg_attr(not(test), allow(dead_code))]
 fn sanitize_single_line(raw: &str) -> String {
     raw.replace("\r\n", " ")
         .chars()
@@ -130,17 +240,24 @@ fn sanitize_single_line(raw: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ChatComposerState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub input_text: String,
     /// Selected byte range in UTF-8 coordinates (`0..=input_text.len()`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub selected_range: Range<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub selection_reversed: bool,
     /// Active macOS/CJK IME preedit underline span in UTF-8 byte coordinates.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub marked_range: Option<Range<usize>>,
     /// Painted bounds of the text input element in window coordinates.
+    #[allow(dead_code)]
     pub last_input_bounds: Option<Bounds<Pixels>>,
     /// Last shaped text line for pixel-accurate cursor/IME candidate anchoring.
+    #[allow(dead_code)]
     pub last_layout: Option<ShapedLine>,
     /// Last horizontal scroll offset applied inside the single-line input box.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub last_scroll_x: Pixels,
     pub messages: Vec<ChatMessage>,
     pub active_stream_msg_id: Option<usize>,
@@ -176,6 +293,7 @@ impl ChatComposerState {
     }
 
     /// Active caret byte offset in UTF-8 coordinates.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cursor_offset(&self) -> usize {
         let raw = if self.selection_reversed {
             self.selected_range.start
@@ -185,6 +303,7 @@ impl ChatComposerState {
         self.clamp_char_boundary(raw)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn clamp_char_boundary(&self, byte_offset: usize) -> usize {
         let mut idx = byte_offset.min(self.input_text.len());
         while idx > 0 && !self.input_text.is_char_boundary(idx) {
@@ -204,6 +323,7 @@ impl ChatComposerState {
     }
 
     /// Converts a UTF-8 byte offset in `input_text` to a UTF-16 code-unit offset.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
@@ -218,6 +338,7 @@ impl ChatComposerState {
     }
 
     /// Converts a UTF-16 code-unit offset in `input_text` to a valid UTF-8 byte offset.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offset_from_utf16(&self, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
@@ -232,29 +353,35 @@ impl ChatComposerState {
     }
 
     /// Converts a UTF-8 byte range to a UTF-16 code-unit range.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
     }
 
     /// Converts a UTF-16 code-unit range to a UTF-8 byte range.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn text_length_utf16(&self) -> usize {
         self.input_text.encode_utf16().count()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn text_for_utf16_range(&self, range_utf16: Range<usize>) -> (Range<usize>, String) {
         let range = self.range_from_utf16(&range_utf16);
         let adjusted = self.range_to_utf16(&range);
         (adjusted, self.input_text[range].to_string())
     }
 
+    #[allow(dead_code)]
     pub fn selected_utf16_range(&self) -> Range<usize> {
         self.range_to_utf16(&self.selected_range)
     }
 
+    #[allow(dead_code)]
     pub fn set_selected_utf16_range(&mut self, range_utf16: Range<usize>) {
         let range = self.range_from_utf16(&range_utf16);
         let (lo, hi) = if range.start <= range.end {
@@ -266,18 +393,21 @@ impl ChatComposerState {
         self.selection_reversed = false;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn marked_utf16_range(&self) -> Option<Range<usize>> {
         self.marked_range
             .as_ref()
             .map(|range| self.range_to_utf16(range))
     }
 
+    #[allow(dead_code)]
     pub fn unmark_text(&mut self) {
         self.marked_range = None;
     }
 
     /// Commits text into `range_utf16` (or active `marked_range`, or `selected_range`),
     /// filtering `\r`/`\n` into spaces and clearing any active IME preedit span.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replace_text_in_utf16_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -302,6 +432,7 @@ impl ChatComposerState {
 
     /// Replaces `range_utf16` (or active `marked_range`, or `selected_range`) with IME
     /// preedit text and marks the inserted UTF-8 span in `marked_range`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replace_and_mark_text_in_utf16_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -432,49 +563,74 @@ impl ChatComposerState {
 
     pub fn push_system(&mut self, body: impl Into<String>) {
         let id = self.alloc_id();
-        self.messages.push(ChatMessage {
+        let mut msg = ChatMessage {
             id,
             role: ChatMessageRole::System,
-            header: "系统".into(),
+            header: String::new(),
             body: body.into(),
             streaming: false,
-        });
+            meta: ChatMessageMeta::None,
+        };
+        msg.header = msg.localized_header();
+        self.messages.push(msg);
     }
 
     pub fn push_user(&mut self, agent_id: &str, prompt: &str) {
         let id = self.alloc_id();
-        self.messages.push(ChatMessage {
+        let mut msg = ChatMessage {
             id,
             role: ChatMessageRole::User,
-            header: format!("你 -> [{agent_id}]"),
+            header: String::new(),
             body: prompt.to_string(),
             streaming: false,
-        });
+            meta: ChatMessageMeta::User {
+                agent_id: agent_id.to_string(),
+            },
+        };
+        msg.header = msg.localized_header();
+        self.messages.push(msg);
     }
 
     pub fn begin_assistant_stream(&mut self, agent_display: &str) {
         let id = self.alloc_id();
         self.live_tool_activities.clear();
         self.active_stream_msg_id = Some(id);
-        self.messages.push(ChatMessage {
+        let mut msg = ChatMessage {
             id,
             role: ChatMessageRole::Assistant,
-            header: format!("{agent_display} (流式响应中...)"),
+            header: String::new(),
             body: String::new(),
             streaming: true,
-        });
+            meta: ChatMessageMeta::Assistant {
+                agent_name: agent_display.to_string(),
+                agent_version: None,
+                turn_no: None,
+                stop_reason: None,
+                cancelled: false,
+            },
+        };
+        msg.header = msg.localized_header();
+        self.messages.push(msg);
     }
 
     pub fn apply_stream_event(&mut self, ev: AcpStreamEvent) {
         match ev {
             AcpStreamEvent::AgentConnected { name, version } => {
                 if let Some(msg) = self.active_stream_msg_mut() {
-                    msg.header = format!("{name} v{version} (流式响应中...)");
+                    msg.meta = ChatMessageMeta::Assistant {
+                        agent_name: name,
+                        agent_version: Some(version),
+                        turn_no: None,
+                        stop_reason: None,
+                        cancelled: false,
+                    };
+                    msg.header = msg.localized_header();
                 }
             }
             AcpStreamEvent::SessionStarted { session_id } => {
-                self.live_tool_activities
-                    .push(format!("ACP 持久会话已建立: {session_id}"));
+                self.live_tool_activities.push(
+                    t!("chat.thread.session_connected", id = session_id.as_str()).into_owned(),
+                );
             }
             AcpStreamEvent::TextDelta(chunk) => {
                 if let Some(msg) = self.active_stream_msg_mut() {
@@ -482,13 +638,22 @@ impl ChatComposerState {
                 } else {
                     let id = self.alloc_id();
                     self.active_stream_msg_id = Some(id);
-                    self.messages.push(ChatMessage {
+                    let mut msg = ChatMessage {
                         id,
                         role: ChatMessageRole::Assistant,
-                        header: "ACP Agent".into(),
+                        header: String::new(),
                         body: chunk,
                         streaming: true,
-                    });
+                        meta: ChatMessageMeta::Assistant {
+                            agent_name: String::new(),
+                            agent_version: None,
+                            turn_no: None,
+                            stop_reason: None,
+                            cancelled: false,
+                        },
+                    };
+                    msg.header = msg.localized_header();
+                    self.messages.push(msg);
                 }
             }
             AcpStreamEvent::ToolActivity(activity) => {
@@ -497,79 +662,92 @@ impl ChatComposerState {
                     self.live_tool_activities.push(entry);
                 }
                 let id = self.alloc_id();
-                self.messages.push(ChatMessage {
+                let mut msg = ChatMessage {
                     id,
                     role: ChatMessageRole::Tool,
-                    header: "MCP / 工具活动".into(),
+                    header: String::new(),
                     body: activity,
                     streaming: false,
-                });
+                    meta: ChatMessageMeta::None,
+                };
+                msg.header = msg.localized_header();
+                self.messages.push(msg);
             }
         }
     }
 
     #[allow(dead_code)]
     pub fn finish_assistant_stream(&mut self, rep: &AcpPromptResult) {
+        let meta = ChatMessageMeta::Assistant {
+            agent_name: rep.agent_name.clone(),
+            agent_version: Some(rep.agent_version.clone()),
+            turn_no: None,
+            stop_reason: Some(rep.stop_reason.clone()),
+            cancelled: false,
+        };
         if let Some(msg) = self.active_stream_msg_mut() {
-            msg.header = format!(
-                "{} v{} · {}",
-                rep.agent_name, rep.agent_version, rep.stop_reason
-            );
+            msg.meta = meta;
             if msg.body.trim().is_empty() && !rep.reply_text.trim().is_empty() {
                 msg.body = rep.reply_text.clone();
             }
             msg.streaming = false;
+            msg.header = msg.localized_header();
         } else {
             let id = self.alloc_id();
-            self.messages.push(ChatMessage {
+            let mut msg = ChatMessage {
                 id,
                 role: ChatMessageRole::Assistant,
-                header: format!("{} v{}", rep.agent_name, rep.agent_version),
+                header: String::new(),
                 body: rep.reply_text.clone(),
                 streaming: false,
-            });
+                meta,
+            };
+            msg.header = msg.localized_header();
+            self.messages.push(msg);
         }
         self.active_stream_msg_id = None;
     }
 
     pub fn finish_assistant_turn(&mut self, rep: &AcpTurnResult) {
         let turn_no = rep.turn_index + 1;
-        let status_tag = if rep.cancelled {
-            "已停止"
-        } else {
-            rep.stop_reason.as_str()
+        let stopped_marker = t!("chat.thread.stopped_marker").into_owned();
+        let meta = ChatMessageMeta::Assistant {
+            agent_name: rep.agent_name.clone(),
+            agent_version: Some(rep.agent_version.clone()),
+            turn_no: Some(turn_no),
+            stop_reason: Some(rep.stop_reason.clone()),
+            cancelled: rep.cancelled,
         };
         if let Some(msg) = self.active_stream_msg_mut() {
-            msg.header = format!(
-                "{} v{} · 回合 #{turn_no} · {status_tag}",
-                rep.agent_name, rep.agent_version
-            );
+            msg.meta = meta;
             if msg.body.trim().is_empty() {
                 if !rep.reply_text.trim().is_empty() {
                     msg.body = rep.reply_text.clone();
                 } else if rep.cancelled {
-                    msg.body = "[已停止生成]".to_string();
+                    msg.body = stopped_marker;
                 }
             } else if rep.cancelled {
-                msg.body.push_str("\n[已停止生成]");
+                msg.body.push('\n');
+                msg.body.push_str(&stopped_marker);
             }
             msg.streaming = false;
+            msg.header = msg.localized_header();
         } else {
             let id = self.alloc_id();
-            self.messages.push(ChatMessage {
+            let mut msg = ChatMessage {
                 id,
                 role: ChatMessageRole::Assistant,
-                header: format!(
-                    "{} v{} · 回合 #{turn_no} · {status_tag}",
-                    rep.agent_name, rep.agent_version
-                ),
+                header: String::new(),
                 body: if rep.reply_text.trim().is_empty() && rep.cancelled {
-                    "[已停止生成]".to_string()
+                    stopped_marker
                 } else {
                     rep.reply_text.clone()
                 },
                 streaming: false,
-            });
+                meta,
+            };
+            msg.header = msg.localized_header();
+            self.messages.push(msg);
         }
         self.active_stream_msg_id = None;
     }
@@ -577,13 +755,16 @@ impl ChatComposerState {
     pub fn fail_assistant_stream(&mut self, err: &str) {
         if let Some(msg) = self.active_stream_msg_mut() {
             msg.streaming = false;
+            msg.header = msg.localized_header();
             if msg.body.is_empty() {
-                msg.body = format!("执行异常: {err}");
+                msg.body = t!("chat.thread.error_prefix", error = err).into_owned();
             } else {
-                msg.body.push_str(&format!("\n[异常: {err}]"));
+                msg.body.push('\n');
+                msg.body
+                    .push_str(&t!("chat.thread.error_inline", error = err));
             }
         } else {
-            self.push_system(format!("ACP 执行异常: {err}"));
+            self.push_system(t!("chat.thread.error_prefix", error = err).into_owned());
         }
         self.active_stream_msg_id = None;
     }
@@ -702,9 +883,10 @@ impl PersistentAcpBridge {
                                 }
 
                                 let Some(active) = live.as_mut() else {
-                                    let _ = dispatch
-                                        .result_tx
-                                        .send(Err(anyhow!("ACP 持久会话未初始化")));
+                                    let _ = dispatch.result_tx.send(Err(anyhow!(
+                                        "{}",
+                                        t!("chat.status.session_not_initialized")
+                                    )));
                                     continue;
                                 };
 
@@ -784,7 +966,7 @@ impl PersistentAcpBridge {
                 cancel_handle_tx,
                 result_tx,
             }))
-            .map_err(|_| anyhow!("ACP 持久会话后台线程已关闭"))?;
+            .map_err(|_| anyhow!("{}", t!("chat.status.session_worker_closed")))?;
 
         Ok(AcpTurnChannels {
             event_rx,
@@ -826,6 +1008,7 @@ impl Drop for PersistentAcpBridge {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_clamp_char_boundary(text: &str, byte_offset: usize) -> usize {
     let mut idx = byte_offset.min(text.len());
     while idx > 0 && !text.is_char_boundary(idx) {
@@ -834,6 +1017,7 @@ pub fn effect_search_clamp_char_boundary(text: &str, byte_offset: usize) -> usiz
     idx
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
     let mut utf16_offset = 0;
     let mut utf8_count = 0;
@@ -847,6 +1031,7 @@ pub fn effect_search_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
     utf16_offset
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_offset_from_utf16(text: &str, utf16_offset: usize) -> usize {
     let mut utf8_offset = 0;
     let mut utf16_count = 0;
@@ -860,15 +1045,18 @@ pub fn effect_search_offset_from_utf16(text: &str, utf16_offset: usize) -> usize
     utf8_offset
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_range_to_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
     effect_search_offset_to_utf16(text, range.start)..effect_search_offset_to_utf16(text, range.end)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_range_from_utf16(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
     effect_search_offset_from_utf16(text, range_utf16.start)
         ..effect_search_offset_from_utf16(text, range_utf16.end)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_text_for_utf16_range(
     query: &str,
     range_utf16: Range<usize>,
@@ -878,6 +1066,7 @@ pub fn effect_search_text_for_utf16_range(
     (adjusted, query[range].to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_replace_text_in_utf16_range(
     query: &mut String,
     cursor: &mut usize,
@@ -901,6 +1090,7 @@ pub fn effect_search_replace_text_in_utf16_range(
     *marked_range = None;
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_search_replace_and_mark_text_in_utf16_range(
     query: &mut String,
     cursor: &mut usize,
@@ -937,270 +1127,9 @@ pub fn effect_search_replace_and_mark_text_in_utf16_range(
         .unwrap_or(start + clean.len());
 }
 
+#[allow(dead_code)]
 pub fn effect_search_unmark_text(marked_range: &mut Option<Range<usize>>) {
     *marked_range = None;
-}
-
-impl EntityInputHandler for VivaWorkbench {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        adjusted_range: &mut Option<Range<usize>>,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let (adjusted, text) = if self.effect_search_focus_handle.is_focused(window) {
-            effect_search_text_for_utf16_range(&self.effect_search_query, range_utf16)
-        } else {
-            self.chat.text_for_utf16_range(range_utf16)
-        };
-        adjusted_range.replace(adjusted);
-        Some(text)
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        if self.effect_search_focus_handle.is_focused(window) {
-            let clamped = effect_search_clamp_char_boundary(
-                &self.effect_search_query,
-                self.effect_search_cursor,
-            );
-            let utf16_caret = effect_search_offset_to_utf16(&self.effect_search_query, clamped);
-            return Some(UTF16Selection {
-                range: utf16_caret..utf16_caret,
-                reversed: false,
-            });
-        }
-        Some(UTF16Selection {
-            range: self.chat.selected_utf16_range(),
-            reversed: self.chat.selection_reversed,
-        })
-    }
-
-    fn set_selected_text_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.effect_search_focus_handle.is_focused(window) {
-            self.effect_search_cursor =
-                effect_search_offset_from_utf16(&self.effect_search_query, range_utf16.end);
-            window.notify_text_selection_changed(&self.effect_search_focus_handle);
-            cx.notify();
-            return;
-        }
-        self.chat.set_selected_utf16_range(range_utf16);
-        window.notify_text_selection_changed(&self.chat_focus_handle);
-        cx.notify();
-    }
-
-    fn text_length_utf16(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        if self.effect_search_focus_handle.is_focused(window) {
-            return Some(self.effect_search_query.encode_utf16().count());
-        }
-        Some(self.chat.text_length_utf16())
-    }
-
-    fn marked_text_range(
-        &self,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        if self.effect_search_focus_handle.is_focused(window) {
-            return self
-                .effect_search_marked_range
-                .as_ref()
-                .map(|r| effect_search_range_to_utf16(&self.effect_search_query, r));
-        }
-        self.chat.marked_utf16_range()
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.effect_search_focus_handle.is_focused(window) {
-            effect_search_unmark_text(&mut self.effect_search_marked_range);
-            window.notify_text_input_changed(&self.effect_search_focus_handle);
-            cx.notify();
-            return;
-        }
-        self.chat.unmark_text();
-        window.notify_text_input_changed(&self.chat_focus_handle);
-        cx.notify();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.effect_search_focus_handle.is_focused(window) {
-            effect_search_replace_text_in_utf16_range(
-                &mut self.effect_search_query,
-                &mut self.effect_search_cursor,
-                &mut self.effect_search_marked_range,
-                range_utf16,
-                text,
-            );
-            window.notify_text_input_changed(&self.effect_search_focus_handle);
-            cx.notify();
-            return;
-        }
-        self.chat.replace_text_in_utf16_range(range_utf16, text);
-        window.notify_text_input_changed(&self.chat_focus_handle);
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.effect_search_focus_handle.is_focused(window) {
-            effect_search_replace_and_mark_text_in_utf16_range(
-                &mut self.effect_search_query,
-                &mut self.effect_search_cursor,
-                &mut self.effect_search_marked_range,
-                range_utf16,
-                new_text,
-                new_selected_range,
-            );
-            window.notify_text_input_changed(&self.effect_search_focus_handle);
-            cx.notify();
-            return;
-        }
-        self.chat
-            .replace_and_mark_text_in_utf16_range(range_utf16, new_text, new_selected_range);
-        window.notify_text_input_changed(&self.chat_focus_handle);
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let max_w = element_bounds.size.width.max(px(MIN_CARET_PX));
-        if self.effect_search_focus_handle.is_focused(window) {
-            let range = effect_search_range_from_utf16(&self.effect_search_query, &range_utf16);
-            if let Some(last_layout) = self.effect_search_last_layout.as_ref()
-                && last_layout.text.as_ref() == self.effect_search_query.as_str()
-            {
-                let x0 = (last_layout.x_for_index(range.start) - self.effect_search_last_scroll_x)
-                    .clamp(px(ZERO_PX), max_w);
-                let x1 = (last_layout.x_for_index(range.end) - self.effect_search_last_scroll_x)
-                    .clamp(x0, max_w);
-                return Some(Bounds::from_corners(
-                    point(element_bounds.left() + x0, element_bounds.top()),
-                    point(
-                        (element_bounds.left() + x1.max(x0 + px(MIN_CARET_PX)))
-                            .min(element_bounds.right()),
-                        element_bounds.bottom(),
-                    ),
-                ));
-            }
-            let prefix_end =
-                effect_search_clamp_char_boundary(&self.effect_search_query, range.start);
-            let approx_px: f32 = self.effect_search_query[..prefix_end]
-                .chars()
-                .map(|c| if c.is_ascii() { 7.0_f32 } else { 13.0_f32 })
-                .sum();
-            let x0 = px((approx_px - f32::from(self.effect_search_last_scroll_x))
-                .clamp(0.0, f32::from(max_w)));
-            return Some(Bounds::from_corners(
-                point(element_bounds.left() + x0, element_bounds.top()),
-                point(
-                    (element_bounds.left() + x0 + px(MIN_CARET_PX)).min(element_bounds.right()),
-                    element_bounds.bottom(),
-                ),
-            ));
-        }
-
-        let range = self.chat.range_from_utf16(&range_utf16);
-
-        if let Some(last_layout) = self.chat.last_layout.as_ref()
-            && last_layout.text.as_ref() == self.chat.input_text.as_str()
-        {
-            let x0 = (last_layout.x_for_index(range.start) - self.chat.last_scroll_x)
-                .clamp(px(ZERO_PX), max_w);
-            let x1 =
-                (last_layout.x_for_index(range.end) - self.chat.last_scroll_x).clamp(x0, max_w);
-            return Some(Bounds::from_corners(
-                point(element_bounds.left() + x0, element_bounds.top()),
-                point(
-                    (element_bounds.left() + x1.max(x0 + px(MIN_CARET_PX)))
-                        .min(element_bounds.right()),
-                    element_bounds.bottom(),
-                ),
-            ));
-        }
-
-        // Immediate fallback right after IME preedit mutation (before next frame's prepaint)
-        // so the macOS Chinese candidate popup always stays anchored directly below the cursor.
-        let prefix_end = self.chat.clamp_char_boundary(range.start);
-        let approx_px: f32 = self.chat.input_text[..prefix_end]
-            .chars()
-            .map(|c| if c.is_ascii() { 7.0_f32 } else { 13.0_f32 })
-            .sum();
-        let x0 = px((approx_px - f32::from(self.chat.last_scroll_x)).clamp(0.0, f32::from(max_w)));
-        Some(Bounds::from_corners(
-            point(element_bounds.left() + x0, element_bounds.top()),
-            point(
-                (element_bounds.left() + x0 + px(MIN_CARET_PX)).min(element_bounds.right()),
-                element_bounds.bottom(),
-            ),
-        ))
-    }
-
-    fn selection_bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, element_bounds, window, cx)
-            .into_iter()
-            .collect()
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        point: Point<Pixels>,
-        window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        if self.effect_search_focus_handle.is_focused(window) {
-            let line_point = self.effect_search_last_bounds?.localize(&point)?;
-            let last_layout = self.effect_search_last_layout.as_ref()?;
-            if last_layout.text.as_ref() != self.effect_search_query.as_str() {
-                return None;
-            }
-            let utf8_index =
-                last_layout.closest_index_for_x(line_point.x + self.effect_search_last_scroll_x);
-            return Some(effect_search_offset_to_utf16(
-                &self.effect_search_query,
-                utf8_index,
-            ));
-        }
-        let line_point = self.chat.last_input_bounds?.localize(&point)?;
-        let last_layout = self.chat.last_layout.as_ref()?;
-        if last_layout.text.as_ref() != self.chat.input_text.as_str() {
-            return None;
-        }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.chat.last_scroll_x);
-        Some(self.chat.offset_to_utf16(utf8_index))
-    }
 }
 
 impl VivaWorkbench {
@@ -1299,5 +1228,151 @@ impl VivaWorkbench {
         self.status_banner = msg.clone();
         self.chat.push_system(msg);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contains_cjk(text: &str) -> bool {
+        text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    fn contains_forbidden_jargon(text: &str) -> bool {
+        text.contains("ACP") || text.contains("MCP")
+    }
+
+    #[test]
+    fn english_mode_chat_messages_contain_zero_chinese_or_protocol_jargon() {
+        let prev_locale = rust_i18n::locale().to_string();
+        rust_i18n::set_locale("en");
+
+        let mut chat = ChatComposerState::new(vec!["Ready".into()]);
+        chat.push_user("codex", "Trim pauses on the main track");
+        chat.begin_assistant_stream("Codex");
+        chat.apply_stream_event(AcpStreamEvent::AgentConnected {
+            name: "Codex".into(),
+            version: "1.2.0".into(),
+        });
+        chat.apply_stream_event(AcpStreamEvent::SessionStarted {
+            session_id: "sess-12345678".into(),
+        });
+        chat.apply_stream_event(AcpStreamEvent::ToolActivity("trim_silences".into()));
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("Trimmed 2 pauses.".into()));
+        chat.finish_assistant_turn(&AcpTurnResult {
+            agent_name: "Codex".into(),
+            agent_version: "1.2.0".into(),
+            session_id: "sess-12345678".into(),
+            turn_index: 0,
+            reply_text: "Trimmed 2 pauses.".into(),
+            stop_reason: "end_turn".into(),
+            tool_calls: vec![],
+            permission_decisions: vec![],
+            cancelled: false,
+        });
+
+        // Cancelled turn with empty body
+        chat.begin_assistant_stream("Codex");
+        chat.finish_assistant_turn(&AcpTurnResult {
+            agent_name: "Codex".into(),
+            agent_version: "1.2.0".into(),
+            session_id: "sess-12345678".into(),
+            turn_index: 1,
+            reply_text: String::new(),
+            stop_reason: "cancelled".into(),
+            tool_calls: vec![],
+            permission_decisions: vec![],
+            cancelled: true,
+        });
+
+        // Stream failure both with and without an active stream message
+        chat.begin_assistant_stream("Codex");
+        chat.fail_assistant_stream("network timeout");
+        chat.fail_assistant_stream("disconnected");
+
+        // TextDelta without prior begin_assistant_stream (fallback title)
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("Hello".into()));
+
+        for msg in &chat.messages {
+            assert!(
+                !contains_cjk(&msg.header),
+                "unexpected CJK in English header: {:?}",
+                msg.header
+            );
+            assert!(
+                !contains_cjk(&msg.body),
+                "unexpected CJK in English body: {:?}",
+                msg.body
+            );
+            assert!(
+                !contains_forbidden_jargon(&msg.header),
+                "unexpected ACP/MCP jargon in header: {:?}",
+                msg.header
+            );
+            assert!(
+                !contains_forbidden_jargon(&msg.body),
+                "unexpected ACP/MCP jargon in body: {:?}",
+                msg.body
+            );
+        }
+
+        for activity in &chat.live_tool_activities {
+            assert!(
+                !contains_cjk(activity),
+                "unexpected CJK in English activity: {activity:?}"
+            );
+            assert!(
+                !contains_forbidden_jargon(activity),
+                "unexpected ACP/MCP jargon in activity: {activity:?}"
+            );
+        }
+
+        // Dynamic locale rendering switches cleanly without stale cached headers
+        let user_msg = chat
+            .messages
+            .iter()
+            .find(|m| m.role == ChatMessageRole::User)
+            .unwrap();
+        assert_eq!(user_msg.localized_header_for_locale("en"), "You");
+        assert_eq!(user_msg.localized_header_for_locale("zh-CN"), "你");
+
+        let cancelled_msg = chat
+            .messages
+            .iter()
+            .find(|m| {
+                matches!(
+                    m.meta,
+                    ChatMessageMeta::Assistant {
+                        cancelled: true,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(
+            cancelled_msg
+                .localized_header_for_locale("en")
+                .contains("Stopped")
+        );
+        assert!(
+            cancelled_msg
+                .localized_header_for_locale("zh-CN")
+                .contains("已停止")
+        );
+
+        let fallback_assistant = chat.messages.last().unwrap();
+        assert!(
+            fallback_assistant
+                .localized_header_for_locale("en")
+                .starts_with("AI Assistant")
+        );
+        assert!(
+            fallback_assistant
+                .localized_header_for_locale("zh-CN")
+                .starts_with("AI 助手")
+        );
+
+        rust_i18n::set_locale(&prev_locale);
     }
 }
