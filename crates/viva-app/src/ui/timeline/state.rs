@@ -1,6 +1,8 @@
 //! UI state and pure headless helpers for the canvas bottom area (`Timeline ⇄ Transcript`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::ui::chat::{ChangeKind, TimelineChangeHighlight, TimelineChangeRegion};
 use viva_coreai::MediaMap;
@@ -80,6 +82,8 @@ pub struct TimelineUiState {
     pub show_change_highlights: bool,
     /// Current word-level selection in the transcript editor.
     pub transcript_selection: Option<TranscriptWordSelection>,
+    /// Shared cancellation flag for an active speech transcription background job.
+    pub transcribe_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for TimelineUiState {
@@ -91,6 +95,7 @@ impl Default for TimelineUiState {
             hovered_track_id: None,
             show_change_highlights: true,
             transcript_selection: None,
+            transcribe_cancel: None,
         }
     }
 }
@@ -478,5 +483,53 @@ mod tests {
         let (left, width) = normalized_span(2.0, 4.0, 8.0).unwrap();
         assert!((left - 0.25).abs() < 1e-5);
         assert!((width - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn transcribe_cancel_defaults_none_and_clones_shared_flag() {
+        use std::sync::atomic::Ordering;
+
+        let mut state = TimelineUiState::default();
+        assert!(state.transcribe_cancel.is_none());
+
+        let flag = Arc::new(AtomicBool::new(false));
+        state.transcribe_cancel = Some(flag.clone());
+        let cloned = state.clone();
+        flag.store(true, Ordering::Relaxed);
+        assert!(
+            cloned
+                .transcribe_cancel
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+        );
+    }
+
+    #[test]
+    fn timeline_locale_trim_edge_out_and_transcript_keys_have_zh_cn_parity() {
+        use rust_i18n::t;
+
+        assert_eq!(t!("timeline.status.trim_edge_in", locale = "en"), "in");
+        assert_eq!(t!("timeline.status.trim_edge_in", locale = "zh-CN"), "入点");
+        assert_eq!(t!("timeline.status.trim_edge_out", locale = "en"), "out");
+        assert_eq!(
+            t!("timeline.status.trim_edge_out", locale = "zh-CN"),
+            "出点"
+        );
+
+        for key in [
+            "timeline.transcript.busy",
+            "timeline.transcript.cancelled",
+            "timeline.status.import_unsupported",
+        ] {
+            for locale in ["en", "zh-CN"] {
+                let resolved = t!(key, locale = locale);
+                assert_ne!(
+                    resolved.as_ref(),
+                    key,
+                    "missing translation for {key} ({locale})"
+                );
+                assert!(!resolved.trim().is_empty());
+            }
+        }
     }
 }

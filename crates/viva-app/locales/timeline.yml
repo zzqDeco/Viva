@@ -148,6 +148,7 @@ timeline:
       zh-CN: "入点"
     trim_edge_out:
       en: "out"
+      zh-CN: "出点"
     commit_trim:
       en: "Trim clip %{clip} %{edge}"
       zh-CN: "裁切片段 %{clip} %{edge}"
@@ -187,6 +188,9 @@ timeline:
     effect_dropped:
       en: "Applied effect '%{name}' to %{clip}"
       zh-CN: "已为片段 %{clip} 应用特效「%{name}」"
+    import_unsupported:
+      en: "No supported media files found in dropped items."
+      zh-CN: "拖入的文件中没有受支持的媒体格式。"
   diff:
     added:
       en: "Added"
@@ -214,6 +218,12 @@ timeline:
     transcribing:
       en: "Transcribing speech…"
       zh-CN: "正在识别语音…"
+    busy:
+      en: "A background task is already running…"
+      zh-CN: "后台任务正在执行，请稍候…"
+    cancelled:
+      en: "Transcription cancelled"
+      zh-CN: "已取消语音转文字"
     empty_title:
       en: "No transcript yet"
       zh-CN: "暂无文字稿"

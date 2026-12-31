@@ -4,11 +4,10 @@
 //! Structural pixel dimensions (track row height, header width, ruler height, etc.) are
 //! isolated here as documented constants rather than scattered inline literals.
 
-use gpui::{Hsla, Pixels, Styled};
-use gpui_component::{Icon as GpuiIcon, Sizable, Size};
-use gpui_kit_assets::IconName as LucideIcon;
+use gpui::{Hsla, Pixels};
 
 use crate::ui::chat::ChangeKind;
+use crate::ui::components::{Icon, IconName, IconSize};
 use crate::ui::theme::{VivaTheme, readable_on};
 use crate::ui::timeline::state::TrackColorCategory;
 
@@ -24,9 +23,9 @@ pub const TOOLBAR_HEIGHT_PX: f32 = 34.0;
 pub const TOOLBAR_DIVIDER_W_PX: f32 = 1.0;
 pub const TOOLBAR_DIVIDER_H_PX: f32 = 14.0;
 /// Timecode ruler height (top band for marker flags, bottom band for second ticks).
-pub const RULER_HEIGHT_PX: f32 = 36.0;
+pub const RULER_HEIGHT_PX: f32 = 44.0;
 /// Lower ruler band height holding second labels and vertical tick dividers.
-pub const RULER_TICK_ROW_PX: f32 = 16.0;
+pub const RULER_TICK_ROW_PX: f32 = 18.0;
 /// Sticky left track header column width (inner card width).
 pub const TRACK_HEADER_WIDTH_PX: f32 = 212.0;
 /// Extra horizontal padding inside the sticky track header column container.
@@ -46,7 +45,7 @@ pub const PLAYHEAD_WIDTH_PX: f32 = 2.0;
 /// Marker stem width on the timecode ruler.
 pub const MARKER_LINE_WIDTH_PX: f32 = 2.0;
 /// Marker flag pill height on the timecode ruler.
-pub const MARKER_FLAG_HEIGHT_PX: f32 = 16.0;
+pub const MARKER_FLAG_HEIGHT_PX: f32 = 18.0;
 /// Marker flag pill maximum width on the timecode ruler.
 pub const MARKER_FLAG_MAX_W_PX: f32 = 128.0;
 /// Transition badge height inside a track lane.
@@ -83,14 +82,22 @@ pub const CLIP_NARROW_THRESHOLD_PX: f32 = 20.0;
 /// Ducking label visibility threshold.
 pub const DUCK_LABEL_MIN_W_PX: f32 = 38.0;
 
-/// Renders any Lucide icon from `gpui-kit-assets` constrained strictly to a `VivaTheme` icon token.
-pub fn lucide_icon(icon: LucideIcon, size: Pixels, color: Hsla) -> GpuiIcon {
-    GpuiIcon::new(icon)
-        .with_size(Size::Size(size))
-        .text_color(color)
+/// Renders any Lucide icon via `ui::components::Icon` constrained strictly to `VivaTheme` icon tokens.
+pub fn lucide_icon(icon: IconName, size: Pixels, color: Hsla) -> Icon {
+    let icon_size = if f32::from(size) >= 19.0 {
+        IconSize::Lg
+    } else if f32::from(size) >= 15.0 {
+        IconSize::Md
+    } else {
+        IconSize::Sm
+    };
+    Icon::new(icon).size(icon_size).color(color)
 }
 
 /// Base background color for a timeline clip by track category and hidden/disabled state.
+///
+/// Always composites over `theme.colors.bg.canvas` so clip cards remain opaque and
+/// background lane grid lines underneath never bleed through clip title text.
 pub fn clip_bg_color(
     theme: &VivaTheme,
     category: TrackColorCategory,
@@ -98,7 +105,11 @@ pub fn clip_bg_color(
     is_selected: bool,
 ) -> Hsla {
     if disabled {
-        return theme.colors.bg.elevated.opacity(0.65);
+        return theme
+            .colors
+            .bg
+            .canvas
+            .blend(theme.colors.bg.elevated.opacity(0.65));
     }
     let base = match category {
         TrackColorCategory::Video => theme.colors.track.video,
@@ -108,7 +119,7 @@ pub fn clip_bg_color(
     if is_selected {
         base
     } else {
-        base.opacity(0.88)
+        theme.colors.bg.canvas.blend(base.opacity(0.88))
     }
 }
 

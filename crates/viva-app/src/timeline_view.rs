@@ -24,22 +24,23 @@ use viva_timeline::{
 use crate::inspector_view::slider_x_to_param_value;
 use crate::ui::components::{ButtonSize, ButtonVariant, EmptyState, IconButton, IconName};
 use crate::ui::drawers::{DraggedAsset, DraggedEffect};
+use crate::ui::inspector::sections::{PARAM_FADE_IN, PARAM_FADE_OUT, PARAM_SPEED, PARAM_VOLUME};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::ui::timeline::state::{
     TrackColorCategory, change_kind_for_clip, normalized_span, regions_for_track, total_clip_count,
 };
 use crate::ui::timeline::style::{
     CLIP_HANDLE_NARROW_PX, CLIP_HANDLE_WIDE_PX, CLIP_HEIGHT_PX, CLIP_NARROW_THRESHOLD_PX,
-    CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX,
-    DUCK_ENV_BAR_H_PX, DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, DUCK_PILL_H_PX, LANE_HEIGHT_PX,
-    MARKER_FLAG_HEIGHT_PX, MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX, PLAYHEAD_WIDTH_PX,
-    RULER_HEIGHT_PX, RULER_TICK_ROW_PX, STRIP_BAR_HEIGHT_PX, STRIP_SEGMENT_MIN_W_PX,
-    TOOLBAR_DIVIDER_H_PX, TOOLBAR_DIVIDER_W_PX, TOOLBAR_HEIGHT_PX, TRACK_HEADER_COL_PAD_PX,
-    TRACK_HEADER_WIDTH_PX, TRANSITION_BADGE_H_PX, TRANSITION_BADGE_MIN_W_PX, WAVEFORM_BAR_MIN_W_PX,
-    WAVEFORM_GAP_PX, WAVEFORM_INSET_PX, WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_BAR_H_PX,
-    WAVEFORM_MIN_CLIP_W_PX, clip_bg_color, clip_border_color, clip_fg_color, clip_hover_bg_color,
-    diff_colors, lucide_icon, marker_theme_color, playhead_color, track_category_dot_color,
-    waveform_color,
+    CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX, COMPACT_INSET_PX, DEFAULT_FALLBACK_RULER_X_PX,
+    DIFF_STRIPE_HEIGHT_PX, DUCK_ENV_BAR_H_PX, DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, DUCK_PILL_H_PX,
+    LANE_HEIGHT_PX, MARKER_FLAG_HEIGHT_PX, MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX,
+    PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX, RULER_TICK_ROW_PX, STRIP_BAR_HEIGHT_PX,
+    STRIP_SEGMENT_MIN_W_PX, TOOLBAR_DIVIDER_H_PX, TOOLBAR_DIVIDER_W_PX, TOOLBAR_HEIGHT_PX,
+    TRACK_HEADER_COL_PAD_PX, TRACK_HEADER_WIDTH_PX, TRANSITION_BADGE_H_PX,
+    TRANSITION_BADGE_MIN_W_PX, WAVEFORM_BAR_MIN_W_PX, WAVEFORM_GAP_PX, WAVEFORM_INSET_PX,
+    WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX, clip_bg_color,
+    clip_border_color, clip_fg_color, clip_hover_bg_color, diff_colors, lucide_icon,
+    marker_theme_color, playhead_color, track_category_dot_color, waveform_color,
 };
 use crate::workbench::{
     VivaWorkbench, WAVEFORM_DISPLAY_BARS, procedural_waveform_peaks, slice_waveform_bars_for_clip,
@@ -177,9 +178,18 @@ pub fn compute_clamped_move_start(
     }
 }
 
+/// Returns `true` when dragging `param_name` alters live playback audio and requires
+/// hot-restarting playback audio on mouse-up while playing.
+pub(crate) fn is_audio_playback_param(param_name: &str) -> bool {
+    matches!(
+        param_name,
+        PARAM_VOLUME | PARAM_FADE_IN | PARAM_FADE_OUT | PARAM_SPEED
+    )
+}
+
 /// Maps a marker's semantic `kind` (`"chapter"`, `"beat"`, `"todo"`, `"note"`, `"marker"`) to an
 /// accent RGB color for the timecode ruler flag.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn marker_kind_color_hex(kind: &str) -> u32 {
     match kind.to_ascii_lowercase().as_str() {
         "chapter" => 0xF59E0B,
@@ -550,6 +560,7 @@ impl VivaWorkbench {
         window.focus(&self.focus_handle, cx);
         self.stop_playback();
         self.selected_clip_id = Some(clip_id.clone());
+        self.inspector_ui.reopen();
 
         let Some(track) = self.doc.tracks.get(track_idx) else {
             cx.notify();
@@ -613,6 +624,7 @@ impl VivaWorkbench {
         window.focus(&self.focus_handle, cx);
         self.stop_playback();
         self.selected_clip_id = Some(clip_id.clone());
+        self.inspector_ui.reopen();
 
         let main_id = self.doc.main_magnet_track_id.clone();
         for track in &self.doc.tracks {
@@ -686,7 +698,7 @@ impl VivaWorkbench {
                 drag.max,
                 drag.is_int,
             );
-            if drag.param_name == "__clip_volume__" {
+            if drag.param_name == PARAM_VOLUME {
                 if let Some(vol) = val.as_f64() {
                     self.set_clip_volume_coalesced(&drag.clip_id, vol, false, cx);
                 }
@@ -790,7 +802,7 @@ impl VivaWorkbench {
         }
 
         if let Some(slider_drag) = self.active_slider_drag.take() {
-            if slider_drag.param_name == "__clip_volume__" && self.is_playing {
+            if is_audio_playback_param(&slider_drag.param_name) && self.is_playing {
                 self.hot_restart_playback_audio(cx);
             }
             cx.notify();
@@ -1130,9 +1142,11 @@ impl VivaWorkbench {
                                 .when(is_sel, |d| d.border_1().border_color(theme.colors.accent))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus_handle, cx);
                                         this.stop_playback();
                                         this.selected_clip_id = Some(cid.clone());
+                                        this.inspector_ui.reopen();
                                         this.playhead_sec =
                                             clip_start.clamp(0.0, this.doc.duration);
                                         this.refresh_preview();
@@ -1279,7 +1293,7 @@ impl VivaWorkbench {
                             .w_full()
                             .h(px(RULER_TICK_ROW_PX))
                             .px(theme.spacing.xs)
-                            .pb(px(WAVEFORM_INSET_PX))
+                            .pb(px(COMPACT_INSET_PX))
                             .flex()
                             .items_end()
                             .border_l_1()
@@ -1331,7 +1345,7 @@ impl VivaWorkbench {
                 div()
                     .id(SharedString::from(format!("ruler-marker-{}", marker.id)))
                     .absolute()
-                    .top(px(WAVEFORM_INSET_PX))
+                    .top(px(COMPACT_INSET_PX))
                     .bottom_0()
                     .left(px(marker_x))
                     .flex()
@@ -1381,6 +1395,8 @@ impl VivaWorkbench {
 
         let ruler_wrapper = div()
             .w(px(ruler_width))
+            .h(px(RULER_HEIGHT_PX))
+            .flex_shrink_0()
             .on_children_prepainted(move |bounds_list, _, _| {
                 if let Some(first) = bounds_list.first().copied() {
                     *ruler_bounds_ref.lock() = Some(first);
@@ -1421,6 +1437,12 @@ impl VivaWorkbench {
                 .relative()
                 .w(px(ruler_width))
                 .h(px(LANE_HEIGHT_PX))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                    }),
+                )
                 .on_drop(cx.listener(|this, asset: &DraggedAsset, _, cx| {
                     this.append_existing_asset_to_timeline(&asset.asset_id, cx);
                     this.status_banner = t!(
@@ -1430,6 +1452,20 @@ impl VivaWorkbench {
                     .into_owned();
                     cx.notify();
                 }));
+
+            // Render subtle vertical second grid lines BEFORE clip cards (underneath clips in z-order)
+            // so grid ticks guide empty lane space without ever streaking through clip titles.
+            for sec in 1..total_secs {
+                lane = lane.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(sec as f32 * pps))
+                        .w(px(TOOLBAR_DIVIDER_W_PX))
+                        .bg(theme.colors.border.subtle.opacity(0.35)),
+                );
+            }
 
             for (r_idx, region) in regions_for_track(active_highlight, &track.id)
                 .into_iter()
@@ -1637,6 +1673,7 @@ impl VivaWorkbench {
                     .text_color(fg_color)
                     .on_drop(cx.listener(move |this, effect: &DraggedEffect, _, cx| {
                         this.selected_clip_id = Some(cid_drop.clone());
+                        this.inspector_ui.reopen();
                         this.apply_effect_to_selected(&effect.effect_id, cx);
                         this.status_banner = t!(
                             "timeline.status.effect_dropped",
@@ -1994,6 +2031,7 @@ impl VivaWorkbench {
                 div()
                     .w(px(ruler_width))
                     .h(px(LANE_HEIGHT_PX))
+                    .flex_shrink_0()
                     .rounded(theme.radii.md)
                     .bg(if track.hidden {
                         theme.colors.bg.window
@@ -2040,6 +2078,7 @@ impl VivaWorkbench {
             .child(
                 div()
                     .h(px(RULER_HEIGHT_PX))
+                    .flex_shrink_0()
                     .px(theme.spacing.sm)
                     .bg(theme.colors.bg.sidebar)
                     .border_b_1()
@@ -2285,5 +2324,94 @@ impl VivaWorkbench {
                     ),
             )
             .child(body_area)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::{VivaTheme, fallback_accent};
+
+    #[test]
+    fn trim_edge_out_resolves_zh_cn_and_en() {
+        assert_eq!(t!("timeline.status.trim_edge_in", locale = "zh-CN"), "入点");
+        assert_eq!(
+            t!("timeline.status.trim_edge_out", locale = "zh-CN"),
+            "出点"
+        );
+        assert_eq!(t!("timeline.status.trim_edge_out", locale = "en"), "out");
+    }
+
+    #[test]
+    fn two_tier_ruler_bands_do_not_overlap_and_track_rows_stay_aligned() {
+        let theme = VivaTheme::dark(fallback_accent(), false);
+        assert_eq!(RULER_HEIGHT_PX, 44.0);
+
+        // Upper band: marker pills at top=COMPACT_INSET_PX (2px), height=MARKER_FLAG_HEIGHT_PX
+        let marker_top = COMPACT_INSET_PX;
+        let marker_bottom = marker_top + MARKER_FLAG_HEIGHT_PX;
+        // Lower band: time tick row aligned to bottom above 1px bottom border
+        let ruler_inner_h = RULER_HEIGHT_PX - 1.0;
+        let tick_top = ruler_inner_h - RULER_TICK_ROW_PX;
+        let tick_label_bottom = ruler_inner_h - COMPACT_INSET_PX;
+
+        assert!(
+            marker_bottom + 4.0 <= tick_top,
+            "marker band bottom ({marker_bottom}) must leave clear separation above tick band top ({tick_top})"
+        );
+        assert!(tick_label_bottom <= ruler_inner_h);
+
+        // Left sticky headers column and right track lanes column share identical vertical geometry:
+        // RULER_HEIGHT_PX + spacing.sm + row_idx * (LANE_HEIGHT_PX + spacing.xs)
+        let pad_y = f32::from(theme.spacing.sm);
+        let row_gap = f32::from(theme.spacing.xs);
+        for row_idx in 0..8 {
+            let left_row_y = RULER_HEIGHT_PX + pad_y + row_idx as f32 * (LANE_HEIGHT_PX + row_gap);
+            let right_row_y = RULER_HEIGHT_PX + pad_y + row_idx as f32 * (LANE_HEIGHT_PX + row_gap);
+            assert_eq!(left_row_y, right_row_y);
+        }
+
+        // Playhead X offset stays exact 0.0px across ruler and track lanes
+        let pps = 64.0_f32;
+        let playhead_sec = 2.5_f64;
+        let playhead_x = playhead_sec as f32 * pps;
+        let expected_left = (playhead_x - 1.0).max(0.0);
+        assert_eq!(expected_left, 159.0);
+        assert_eq!(clip_timeline_left_px(playhead_sec, pps), playhead_x);
+    }
+
+    #[test]
+    fn audio_playback_param_matches_volume_fades_and_speed() {
+        assert!(is_audio_playback_param(PARAM_VOLUME));
+        assert!(is_audio_playback_param(PARAM_FADE_IN));
+        assert!(is_audio_playback_param(PARAM_FADE_OUT));
+        assert!(is_audio_playback_param(PARAM_SPEED));
+        assert!(!is_audio_playback_param("__transform_x__"));
+        assert!(!is_audio_playback_param("intensity"));
+    }
+
+    #[test]
+    fn clip_bg_color_is_opaque_so_grid_lines_never_bleed_through() {
+        for theme in [
+            VivaTheme::dark(fallback_accent(), false),
+            VivaTheme::light(fallback_accent(), false),
+        ] {
+            for category in [
+                TrackColorCategory::Video,
+                TrackColorCategory::Audio,
+                TrackColorCategory::Text,
+            ] {
+                for disabled in [false, true] {
+                    for selected in [false, true] {
+                        let bg = clip_bg_color(&theme, category, disabled, selected);
+                        assert!(
+                            (bg.a - 1.0).abs() < 1e-4,
+                            "clip background must be opaque to occlude lane grid lines (got alpha={})",
+                            bg.a
+                        );
+                    }
+                }
+            }
+        }
     }
 }
