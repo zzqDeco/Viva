@@ -4,14 +4,13 @@ use anyhow::{Result, bail};
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, FontRun, KeyDownEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformTextSystem, Render, RenderGlyphParams,
-    RenderImage, ShapedLine, Window, div, font, point, prelude::*, px,
+    RenderImage, Window, div, font, point, prelude::*, px,
 };
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1205,30 +1204,8 @@ pub struct VivaWorkbench {
     pub(crate) hardware: Option<CoreAiHardwareStatus>,
 
     pub(crate) focus_handle: FocusHandle,
-    pub(crate) chat_focus_handle: FocusHandle,
-    pub(crate) effect_search_focus_handle: FocusHandle,
 
     pub(crate) left_tab: LeftTab,
-    pub(crate) effect_filter: EffectFilter,
-    pub(crate) effect_search_query: String,
-    /// Caret UTF-8 byte offset inside `effect_search_query` for macOS CJK IME (Issue #48).
-    #[allow(dead_code)]
-    pub(crate) effect_search_cursor: usize,
-    /// Active IME preedit span in UTF-8 byte coordinates inside `effect_search_query` (Issue #48).
-    #[allow(dead_code)]
-    pub(crate) effect_search_marked_range: Option<Range<usize>>,
-    /// Painted bounds of the `#fx-search-input` text canvas for IME popup anchoring.
-    #[allow(dead_code)]
-    pub(crate) effect_search_last_bounds: Option<Bounds<Pixels>>,
-    /// Last shaped text line of `#fx-search-input`.
-    #[allow(dead_code)]
-    pub(crate) effect_search_last_layout: Option<ShapedLine>,
-    /// Last horizontal scroll offset of `#fx-search-input`.
-    #[allow(dead_code)]
-    pub(crate) effect_search_last_scroll_x: Pixels,
-    pub(crate) coreai_group_filter: CoreAiGroupFilter,
-    #[allow(dead_code)]
-    pub(crate) show_legacy_coreai_aliases: bool,
     pub(crate) playhead_sec: f64,
     pub(crate) is_playing: bool,
     pub(crate) playback_generation: u64,
@@ -1250,8 +1227,6 @@ pub struct VivaWorkbench {
     pub(crate) ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) is_scrubbing: bool,
     pub(crate) timeline_drag: Option<TimelineDragState>,
-    #[allow(dead_code)]
-    pub(crate) slider_bounds_map: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) active_slider_drag: Option<ParamSliderDragState>,
 
     pub(crate) preview_image: Arc<RenderImage>,
@@ -1414,18 +1389,7 @@ impl VivaWorkbench {
             compositor,
             hardware,
             focus_handle: cx.focus_handle(),
-            chat_focus_handle: cx.focus_handle(),
-            effect_search_focus_handle: cx.focus_handle(),
             left_tab: LeftTab::Effects328,
-            effect_filter: EffectFilter::All,
-            effect_search_query: String::new(),
-            effect_search_cursor: 0,
-            effect_search_marked_range: None,
-            effect_search_last_bounds: None,
-            effect_search_last_layout: None,
-            effect_search_last_scroll_x: Pixels::ZERO,
-            coreai_group_filter: CoreAiGroupFilter::All,
-            show_legacy_coreai_aliases: false,
             playhead_sec: 1.2,
             is_playing: false,
             playback_generation: 0,
@@ -1440,7 +1404,6 @@ impl VivaWorkbench {
             ruler_bounds: Arc::new(Mutex::new(None)),
             is_scrubbing: false,
             timeline_drag: None,
-            slider_bounds_map: Arc::new(Mutex::new(HashMap::new())),
             active_slider_drag: None,
             preview_image,
             pending_old_image: None,
@@ -1550,12 +1513,25 @@ impl VivaWorkbench {
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
             || self
+                .drawers_ui
+                .assets_input
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .drawers_ui
+                .ai_input
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            || self
                 .palette_ui
                 .search_input
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
-            || self.chat_focus_handle.is_focused(window)
-            || self.effect_search_focus_handle.is_focused(window)
+            || self
+                .inspector_ui
+                .string_inputs
+                .values()
+                .any(|s| s.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub(crate) fn refresh_missing_waveforms(&mut self, cx: &mut Context<Self>) {
@@ -3118,10 +3094,7 @@ pub fn rgba_frame_to_gpui_image(frame: &viva_effects::RgbaFrame) -> Arc<RenderIm
 mod tests {
     use super::*;
     use crate::chat_composer::{
-        ChatComposerState, ChatMessageRole, PersistentAcpBridge, effect_search_offset_to_utf16,
-        effect_search_range_to_utf16, effect_search_replace_and_mark_text_in_utf16_range,
-        effect_search_replace_text_in_utf16_range, effect_search_text_for_utf16_range,
-        resolve_viva_cli_binary_with_env,
+        ChatComposerState, ChatMessageRole, PersistentAcpBridge, resolve_viva_cli_binary_with_env,
     };
     use crate::inspector_view::{
         clamp_and_step_param, effect_matches_search, excise_speech_words,
@@ -3343,18 +3316,12 @@ mod tests {
     #[test]
     fn chat_composer_utf8_editing_and_live_acp_stream_events() {
         let mut chat = ChatComposerState::new(vec!["init".into()]);
-        chat.insert_str("给主镜头加颗粒");
-        chat.move_left();
-        chat.move_left();
-        chat.insert_str("胶片");
-        assert_eq!(chat.input_text, "给主镜头加胶片颗粒");
-        chat.backspace();
-        assert_eq!(chat.input_text, "给主镜头加胶颗粒");
-        chat.move_end();
-        chat.insert_str(" !!");
-        let prompt = chat.take_prompt().expect("non-empty prompt");
-        assert_eq!(prompt, "给主镜头加胶颗粒 !!");
-        assert!(chat.input_text.is_empty());
+        chat.push_user("fx", "给主镜头加胶片颗粒 !!");
+        assert!(
+            chat.messages
+                .iter()
+                .any(|m| m.role == ChatMessageRole::User && m.body == "给主镜头加胶片颗粒 !!")
+        );
 
         // Live streaming events update assistant bubble + tool cards
         chat.begin_assistant_stream("fx CLI");
@@ -3451,51 +3418,20 @@ mod tests {
     }
 
     #[test]
-    fn chat_composer_ime_utf8_utf16_preedit_commit_and_enter_guard() {
-        let mut chat = ChatComposerState::new(vec![]);
-        // Mix ASCII, 3-byte CJK, and 4-byte surrogate-pair emoji ("🎬" = 4 UTF-8 bytes, 2 UTF-16 code units)
-        chat.insert_str("剪辑🎬");
-        assert_eq!(chat.input_text, "剪辑🎬");
-        assert_eq!(chat.text_length_utf16(), 4); // '剪'(1) + '辑'(1) + '🎬'(2)
-        assert_eq!(chat.offset_to_utf16(3), 1);
-        assert_eq!(chat.offset_to_utf16(6), 2);
-        assert_eq!(chat.offset_to_utf16(10), 4);
-        assert_eq!(chat.offset_from_utf16(2), 6);
-        assert_eq!(chat.offset_from_utf16(4), 10);
-        assert_eq!(chat.range_to_utf16(&(3..10)), 1..4);
-        assert_eq!(chat.range_from_utf16(&(1..4)), 3..10);
-        assert!(chat.should_submit_on_enter());
+    fn chat_composer_cjk_mentions_and_slash_completion_utf8_boundaries() {
+        use crate::ui::chat::mentions::{
+            ComposerTriggerKind, apply_trigger_completion, parse_composer_trigger,
+        };
 
-        // Start Chinese Pinyin IME preedit via replace_and_mark_text_in_utf16_range
-        chat.replace_and_mark_text_in_utf16_range(None, "zhuan'chang", Some(11..11));
-        assert_eq!(chat.input_text, "剪辑🎬zhuan'chang");
-        assert_eq!(chat.marked_range, Some(10..21));
-        assert_eq!(chat.marked_utf16_range(), Some(4..15));
-        assert_eq!(chat.selected_range, 21..21);
-        // Enter MUST NOT submit while IME preedit marked_range is active!
-        assert!(!chat.should_submit_on_enter());
+        let text = "请给 @开场";
+        let trig = parse_composer_trigger(text, text.len()).expect("detect CJK @ mention");
+        assert_eq!(trig.kind, ComposerTriggerKind::Mention);
+        assert_eq!(trig.query, "开场");
 
-        // IME updates preedit candidate in-place (range=None replaces active marked_range)
-        chat.replace_and_mark_text_in_utf16_range(None, "转场", Some(0..2));
-        assert_eq!(chat.input_text, "剪辑🎬转场");
-        assert_eq!(chat.marked_range, Some(10..16));
-        assert_eq!(chat.selected_range, 10..16);
-        assert!(!chat.should_submit_on_enter());
-
-        // Commit final IME text containing newline -> \r/\n filtered into spaces, marked_range cleared
-        chat.replace_text_in_utf16_range(None, "转场\r\n特效");
-        assert_eq!(chat.input_text, "剪辑🎬转场 特效");
-        assert_eq!(chat.marked_range, None);
-        assert_eq!(
-            chat.selected_range,
-            chat.input_text.len()..chat.input_text.len()
-        );
-        assert!(chat.should_submit_on_enter());
-
-        // Verify text_for_utf16_range extracts exact UTF-16 slice across emoji boundary
-        let (adj, slice) = chat.text_for_utf16_range(1..6);
-        assert_eq!(adj, 1..6);
-        assert_eq!(slice, "辑🎬转场");
+        let (completed, next_cursor) = apply_trigger_completion(text, &trig, "@clip:shot-a");
+        assert_eq!(completed, "请给 @clip:shot-a ");
+        assert_eq!(next_cursor, completed.len());
+        assert!(completed.is_char_boundary(next_cursor));
     }
 
     #[test]
@@ -5332,55 +5268,7 @@ while True:
             "marker HTML errors: {marker_errs:?}"
         );
 
-        // 4. `#fx-search-input` UTF-16 Chinese IME `replace_and_mark_text_in_range` + commit
-        let mut query = String::new();
-        let mut cursor = 0_usize;
-        let mut marked: Option<Range<usize>> = None;
-
-        // Commit ASCII + emoji prefix ("fx🎨" -> UTF-8: 6 bytes, UTF-16: 4 code units)
-        effect_search_replace_text_in_utf16_range(
-            &mut query,
-            &mut cursor,
-            &mut marked,
-            None,
-            "fx🎨",
-        );
-        assert_eq!(query, "fx🎨");
-        assert_eq!(effect_search_offset_to_utf16(&query, cursor), 4);
-        assert_eq!(marked, None);
-
-        // Start Chinese Pinyin IME preedit ("mo'hu")
-        effect_search_replace_and_mark_text_in_utf16_range(
-            &mut query,
-            &mut cursor,
-            &mut marked,
-            None,
-            "mo'hu",
-            Some(5..5),
-        );
-        assert_eq!(query, "fx🎨mo'hu");
-        assert_eq!(marked, Some(6..11));
-        assert_eq!(
-            effect_search_range_to_utf16(&query, marked.as_ref().unwrap()),
-            4..9
-        );
-
-        // Commit Chinese candidate ("模糊") replacing active marked preedit span
-        effect_search_replace_text_in_utf16_range(
-            &mut query,
-            &mut cursor,
-            &mut marked,
-            None,
-            "模糊",
-        );
-        assert_eq!(query, "fx🎨模糊");
-        assert_eq!(marked, None);
-        assert_eq!(effect_search_offset_to_utf16(&query, cursor), 6); // 2 + 2 + 2 UTF-16 units
-        let (adj, slice) = effect_search_text_for_utf16_range(&query, 4..6);
-        assert_eq!(adj, 4..6);
-        assert_eq!(slice, "模糊");
-
-        // Verify Chinese query filters 328-effect catalog cleanly
+        // 4. Verify Chinese IME queries filter the 328-effect catalog cleanly
         let zh_hits: Vec<_> = cat
             .all()
             .iter()
@@ -5389,6 +5277,15 @@ while True:
         assert!(
             !zh_hits.is_empty(),
             "Chinese IME search '模糊' must match blur effects in catalog"
+        );
+        let gauss_hits: Vec<_> = cat
+            .all()
+            .iter()
+            .filter(|m| effect_matches_search(m, EffectFilter::All, "高斯"))
+            .collect();
+        assert!(
+            !gauss_hits.is_empty(),
+            "Chinese IME search '高斯' must match gaussian blur effects in catalog"
         );
 
         // 5. CoreAI Left Panel default 10 primary native operators filter

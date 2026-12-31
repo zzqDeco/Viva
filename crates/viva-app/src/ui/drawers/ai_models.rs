@@ -327,7 +327,6 @@ impl VivaWorkbench {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.drawers_ui.ai_show_legacy_aliases =
                             !this.drawers_ui.ai_show_legacy_aliases;
-                        this.show_legacy_coreai_aliases = this.drawers_ui.ai_show_legacy_aliases;
                         cx.notify();
                     })),
             );
@@ -375,7 +374,6 @@ impl VivaWorkbench {
                 .selected(active)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.drawers_ui.ai_group_filter = gf;
-                    this.coreai_group_filter = gf;
                     cx.notify();
                 })),
             );

@@ -9,7 +9,7 @@ pub use state::{
     regions_for_track, total_change_region_count, total_clip_count,
 };
 
-use gpui::{ClickEvent, Context, ExternalPaths, Window, div, prelude::*, px};
+use gpui::{ClickEvent, Context, ExternalPaths, Window, div, prelude::*};
 use rust_i18n::t;
 
 use crate::ui::components::{
@@ -17,8 +17,6 @@ use crate::ui::components::{
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::VivaWorkbench;
-
-use style::PANEL_HEADER_HEIGHT_PX;
 
 impl VivaWorkbench {
     /// Returns whether the canvas bottom area is currently expanded (`false` = slim strip).
@@ -206,7 +204,7 @@ fn render_bottom_panel_header(
     );
 
     div()
-        .h(px(PANEL_HEADER_HEIGHT_PX))
+        .h(theme.spacing.xxl)
         .flex_shrink_0()
         .px(theme.spacing.sm)
         .bg(theme.colors.bg.sidebar)

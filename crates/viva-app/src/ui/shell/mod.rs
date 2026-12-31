@@ -30,18 +30,16 @@ const COLLAPSED_BOTTOM_STRIP_PX: f32 = 52.0;
 #[derive(Debug, Clone, Default)]
 pub struct ShellState {
     pub layout: ShellLayoutState,
-    /// Tracks the last clip ID observed so selecting a different clip re-opens the Inspector.
-    last_selected_clip_id: Option<String>,
     /// Developer/runtime startup diagnostics shown in the footer details popover rather than chat.
     pub diagnostics: Vec<String>,
 }
 
 impl ShellState {
     /// Loads persisted pane sizes/collapsed states from the user's app support directory.
+    #[allow(dead_code)]
     pub fn load() -> Self {
         Self {
             layout: ShellLayoutState::load_default(),
-            last_selected_clip_id: None,
             diagnostics: Vec::new(),
         }
     }
@@ -50,26 +48,8 @@ impl ShellState {
     pub fn load_with_diagnostics(diagnostics: Vec<String>) -> Self {
         Self {
             layout: ShellLayoutState::load_default(),
-            last_selected_clip_id: None,
             diagnostics,
         }
-    }
-
-    /// Computes whether the contextual Inspector column should currently be shown.
-    #[allow(dead_code)]
-    pub fn should_show_inspector(
-        &mut self,
-        selected_clip_id: Option<&str>,
-        has_qa_report: bool,
-    ) -> bool {
-        let changed_selection = self.last_selected_clip_id.as_deref() != selected_clip_id;
-        if changed_selection {
-            self.last_selected_clip_id = selected_clip_id.map(str::to_string);
-            if selected_clip_id.is_some() {
-                self.layout.inspector_closed = false;
-            }
-        }
-        (selected_clip_id.is_some() || has_qa_report) && !self.layout.inspector_closed
     }
 
     /// Pure drawer-toggle logic for `IconRail`: clicking the active open drawer closes it;
@@ -90,10 +70,6 @@ impl ShellState {
 
     pub fn toggle_bottom_panel(&mut self) {
         self.layout.bottom_expanded = !self.layout.bottom_expanded;
-    }
-
-    pub fn close_inspector(&mut self) {
-        self.layout.inspector_closed = true;
     }
 }
 
@@ -413,12 +389,17 @@ mod tests {
         st.toggle_drawer(DrawerKind::Effects);
         assert!(!st.layout.drawer_open);
 
-        // Inspector hidden when nothing selected; appears on clip selection; re-opens on new clip.
-        assert!(!st.should_show_inspector(None, false));
-        assert!(st.should_show_inspector(Some("clip-a"), false));
-        st.close_inspector();
-        assert!(!st.should_show_inspector(Some("clip-a"), false));
-        assert!(st.should_show_inspector(Some("clip-b"), false));
+        // Contextual inspector visibility is owned by InspectorUiState (single source of truth).
+        let mut inspector = crate::ui::inspector::InspectorUiState::default();
+        assert!(!inspector.is_visible(None, false));
+        assert!(inspector.is_visible(Some("clip-a"), false));
+        inspector.dismiss_for(Some("clip-a"));
+        assert!(!inspector.is_visible(Some("clip-a"), false));
+        inspector.reopen();
+        assert!(inspector.is_visible(Some("clip-a"), false));
+        inspector.dismiss_for(Some("clip-a"));
+        inspector.sync_selection(Some("clip-b"));
+        assert!(inspector.is_visible(Some("clip-b"), false));
 
         // Diagnostics attach cleanly for the footer details popover.
         let diag_state = ShellState::load_with_diagnostics(vec!["Timeline source: /tmp".into()]);
