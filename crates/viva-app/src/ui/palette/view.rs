@@ -12,8 +12,8 @@ use crate::ui::components::{
 };
 use crate::ui::theme::ActiveVivaTheme;
 use gpui::{
-    AnyElement, App, FontWeight, IntoElement, MouseButton, Pixels, SharedString, div, prelude::*,
-    px,
+    AnyElement, App, FontWeight, IntoElement, KeyDownEvent, MouseButton, Pixels, SharedString, div,
+    prelude::*, px,
 };
 use gpui_component::input::Input;
 use rust_i18n::t;
@@ -62,11 +62,13 @@ pub fn kind_badge_label(kind: CatalogKind) -> String {
         CatalogKind::Action => t!("palette.kind.action").into_owned(),
         CatalogKind::Effect => t!("palette.kind.effect").into_owned(),
         CatalogKind::Transition => t!("palette.kind.transition").into_owned(),
+        CatalogKind::LutPreset => t!("palette.kind.lut").into_owned(),
         CatalogKind::AiCapability => t!("palette.kind.ai").into_owned(),
         CatalogKind::SlashCommand => t!("palette.kind.command").into_owned(),
         CatalogKind::Clip => t!("palette.kind.clip").into_owned(),
         CatalogKind::Asset => t!("palette.kind.asset").into_owned(),
         CatalogKind::Marker => t!("palette.kind.marker").into_owned(),
+        CatalogKind::Transcript => t!("palette.kind.transcript").into_owned(),
         CatalogKind::Time => t!("palette.kind.time").into_owned(),
     }
 }
@@ -74,10 +76,14 @@ pub fn kind_badge_label(kind: CatalogKind) -> String {
 fn kind_badge_variant(kind: CatalogKind) -> BadgeVariant {
     match kind {
         CatalogKind::AiCapability | CatalogKind::SlashCommand => BadgeVariant::Accent,
-        CatalogKind::Effect | CatalogKind::Transition => BadgeVariant::Info,
-        CatalogKind::Clip | CatalogKind::Asset | CatalogKind::Marker | CatalogKind::Time => {
-            BadgeVariant::Neutral
+        CatalogKind::Effect | CatalogKind::Transition | CatalogKind::LutPreset => {
+            BadgeVariant::Info
         }
+        CatalogKind::Clip
+        | CatalogKind::Asset
+        | CatalogKind::Marker
+        | CatalogKind::Transcript
+        | CatalogKind::Time => BadgeVariant::Neutral,
         CatalogKind::Action => BadgeVariant::Outline,
     }
 }
@@ -395,6 +401,7 @@ pub fn render_command_palette_overlay(
 
     let dialog = div()
         .id("command-palette-dialog")
+        .key_context("EffectSearch")
         .w(px(PALETTE_PANEL_WIDTH))
         .max_w_full()
         .flex()
@@ -407,6 +414,20 @@ pub fn render_command_palette_overlay(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
+        })
+        .on_key_down(|event: &KeyDownEvent, _, cx| {
+            // Stop non-printable editing keys and Cmd-modified shortcuts from bubbling to
+            // timeline stage handlers. Printable characters stay propagating here so macOS
+            // NSTextInputClient delivers them to the focused `Input` while `handle_palette_key_down`
+            // still blocks `handle_stage_key_down` at the root.
+            let ks = &event.keystroke;
+            if ks.key_char.is_none()
+                || ks.modifiers.platform
+                || ks.modifiers.control
+                || ks.modifiers.alt
+            {
+                cx.stop_propagation();
+            }
         })
         .child(search_header)
         .child(filter_bar)
@@ -561,6 +582,11 @@ mod tests {
             let many = t!("palette.result_count.other", locale = locale, count = 5);
             assert!(one.contains('1'), "one={one}");
             assert!(many.contains('5'), "many={many}");
+            assert_ne!(t!("palette.kind.lut", locale = locale), "palette.kind.lut");
+            assert_ne!(
+                t!("palette.kind.transcript", locale = locale),
+                "palette.kind.transcript"
+            );
         }
     }
 

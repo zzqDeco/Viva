@@ -16,8 +16,8 @@ pub mod workbench_ext;
 pub use catalog::{
     AppActionId, CatalogEntry, CatalogIcon, CatalogKind, CatalogLocale, CatalogPayload,
     CatalogTrigger, PaletteFilter, ProjectAssetRef, ProjectClipRef, ProjectContext,
-    ProjectMarkerRef, ScoredCatalogEntry, SlashCommandId, StaticCatalog, format_time_short,
-    parse_time_query, search_commands, search_mentions,
+    ProjectMarkerRef, ProjectTranscriptRef, ScoredCatalogEntry, SlashCommandId, StaticCatalog,
+    format_time_short, parse_time_query, search_commands, search_mentions,
 };
 pub use fuzzy::{FuzzyMatch, fuzzy_match, fuzzy_match_entry};
 pub use icon::to_lucide_icon;
