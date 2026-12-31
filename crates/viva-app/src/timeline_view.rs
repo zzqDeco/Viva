@@ -30,15 +30,14 @@ use crate::ui::timeline::state::{
     TrackColorCategory, change_kind_for_clip, normalized_span, regions_for_track, total_clip_count,
 };
 use crate::ui::timeline::style::{
-    CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX, CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX,
-    COMPACT_INSET_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX, DUCK_LABEL_MIN_W_PX,
-    DUCK_MIN_H_PX, LANE_HEIGHT_PX, MARKER_FLAG_HEIGHT_PX, MARKER_FLAG_MAX_W_PX,
-    MARKER_LINE_WIDTH_PX, PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX, RULER_TICK_ROW_PX,
-    STRIP_SEGMENT_MIN_W_PX, TOOLBAR_DIVIDER_W_PX, TOOLBAR_HEIGHT_PX, TRACK_HEADER_WIDTH_PX,
-    WAVEFORM_BAR_MIN_W_PX, WAVEFORM_GAP_PX, WAVEFORM_INSET_PX, WAVEFORM_MAX_BAR_H_PX,
-    WAVEFORM_MIN_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX, clip_bg_color, clip_border_color, clip_fg_color,
-    clip_hover_bg_color, diff_colors, lucide_icon, marker_theme_color, playhead_color,
-    track_category_dot_color, waveform_color,
+    CLIP_CARD_HEIGHT_PX, CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX, CLIP_TOP_PX,
+    CLIP_WIDE_THRESHOLD_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX,
+    DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, LANE_HEIGHT_PX, MARKER_FLAG_HEIGHT_PX,
+    MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX, PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX,
+    RULER_TICK_ROW_PX, STRIP_SEGMENT_MIN_W_PX, TOOLBAR_DIVIDER_W_PX, TRACK_HEADER_WIDTH_PX,
+    WAVEFORM_BAR_MIN_W_PX, WAVEFORM_GAP_PX, WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX,
+    clip_bg_color, clip_border_color, clip_fg_color, clip_hover_bg_color, diff_colors, lucide_icon,
+    marker_theme_color, playhead_color, track_category_dot_color, waveform_color,
 };
 use crate::workbench::{
     VivaWorkbench, WAVEFORM_DISPLAY_BARS, procedural_waveform_peaks, slice_waveform_bars_for_clip,
@@ -559,7 +558,6 @@ impl VivaWorkbench {
         window.focus(&self.focus_handle, cx);
         self.stop_playback();
         self.selected_clip_id = Some(clip_id.clone());
-        self.inspector_ui.reopen();
 
         let Some(track) = self.doc.tracks.get(track_idx) else {
             cx.notify();
@@ -571,11 +569,11 @@ impl VivaWorkbench {
         };
         let clip_start = clip.start;
 
-        // Double-click jumps playhead cleanly to clip start without starting a move drag
+        // Double-click jumps playhead cleanly to clip start and focuses the Inspector tab
         if event.click_count >= 2 {
             self.playhead_sec = clip_start.clamp(0.0, self.doc.duration);
             self.refresh_preview();
-            cx.notify();
+            self.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
             return;
         }
 
@@ -623,7 +621,6 @@ impl VivaWorkbench {
         window.focus(&self.focus_handle, cx);
         self.stop_playback();
         self.selected_clip_id = Some(clip_id.clone());
-        self.inspector_ui.reopen();
 
         let main_id = self.doc.main_magnet_track_id.clone();
         for track in &self.doc.tracks {
@@ -947,6 +944,7 @@ impl VivaWorkbench {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn nudge_selected_clip_start(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
             self.status_banner = t!("timeline.status.select_clip_first").into_owned();
@@ -1006,6 +1004,7 @@ impl VivaWorkbench {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn nudge_selected_clip_duration(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
             self.status_banner = t!("timeline.status.select_clip_first").into_owned();
@@ -1132,7 +1131,7 @@ impl VivaWorkbench {
                                 .id(SharedString::from(format!("strip-clip-{}", clip.id)))
                                 .absolute()
                                 .top(px(DIFF_STRIPE_HEIGHT_PX))
-                                .bottom(px(WAVEFORM_INSET_PX))
+                                .bottom(theme.spacing.xs)
                                 .left(gpui::relative(left))
                                 .w(gpui::relative(width))
                                 .min_w(px(STRIP_SEGMENT_MIN_W_PX))
@@ -1141,16 +1140,22 @@ impl VivaWorkbench {
                                 .when(is_sel, |d| d.border_1().border_color(theme.colors.accent))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                         window.focus(&this.focus_handle, cx);
                                         this.stop_playback();
                                         this.selected_clip_id = Some(cid.clone());
-                                        this.inspector_ui.reopen();
                                         this.playhead_sec =
                                             clip_start.clamp(0.0, this.doc.duration);
                                         this.refresh_preview();
+                                        if event.click_count >= 2 {
+                                            this.focus_right_dock_tab(
+                                                crate::ui::shell::RightDockTab::Inspector,
+                                                cx,
+                                            );
+                                        } else {
+                                            cx.notify();
+                                        }
                                         cx.stop_propagation();
-                                        cx.notify();
                                     }),
                                 ),
                         );
@@ -1292,7 +1297,7 @@ impl VivaWorkbench {
                             .w_full()
                             .h(px(RULER_TICK_ROW_PX))
                             .px(theme.spacing.xs)
-                            .pb(px(COMPACT_INSET_PX))
+                            .pb(theme.spacing.xs)
                             .flex()
                             .items_end()
                             .border_l_1()
@@ -1344,7 +1349,7 @@ impl VivaWorkbench {
                 div()
                     .id(SharedString::from(format!("ruler-marker-{}", marker.id)))
                     .absolute()
-                    .top(px(COMPACT_INSET_PX))
+                    .top(theme.spacing.xs)
                     .bottom_0()
                     .left(px(marker_x))
                     .flex()
@@ -1591,11 +1596,12 @@ impl VivaWorkbench {
                     let mut wave_row = div()
                         .absolute()
                         .inset_0()
-                        .px(px(WAVEFORM_INSET_PX))
-                        .pb(px(WAVEFORM_INSET_PX))
+                        .px(theme.spacing.xs)
+                        .pb(theme.spacing.xs)
                         .flex()
                         .items_end()
                         .gap(px(WAVEFORM_GAP_PX));
+                    let min_bar_h = f32::from(theme.spacing.xs);
                     for idx in 0..bar_count {
                         let src_idx = if peaks.is_empty() {
                             0
@@ -1603,8 +1609,8 @@ impl VivaWorkbench {
                             (idx * peaks.len()) / bar_count.max(1)
                         };
                         let peak = peaks.get(src_idx).copied().unwrap_or(0.25).clamp(0.08, 1.0);
-                        let bar_h = (peak * WAVEFORM_MAX_BAR_H_PX)
-                            .clamp(WAVEFORM_MIN_BAR_H_PX, WAVEFORM_MAX_BAR_H_PX);
+                        let bar_h =
+                            (peak * WAVEFORM_MAX_BAR_H_PX).clamp(min_bar_h, WAVEFORM_MAX_BAR_H_PX);
                         wave_row = wave_row.child(
                             div()
                                 .flex_1()
@@ -1659,7 +1665,7 @@ impl VivaWorkbench {
                     .left(px(clip_left))
                     .top(px(CLIP_TOP_PX))
                     .w(px(clip_w))
-                    .h(theme.spacing.xxl)
+                    .h(px(CLIP_CARD_HEIGHT_PX))
                     .rounded(theme.radii.md)
                     .overflow_hidden()
                     .flex()
@@ -1672,7 +1678,6 @@ impl VivaWorkbench {
                     .text_color(fg_color)
                     .on_drop(cx.listener(move |this, effect: &DraggedEffect, _, cx| {
                         this.selected_clip_id = Some(cid_drop.clone());
-                        this.inspector_ui.reopen();
                         this.apply_effect_to_selected(&effect.effect_id, cx);
                         this.status_banner = t!(
                             "timeline.status.effect_dropped",
@@ -1680,7 +1685,7 @@ impl VivaWorkbench {
                             clip = cid_drop.as_str()
                         )
                         .into_owned();
-                        cx.notify();
+                        this.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
                     }));
 
                 if handle_w > 0.0 {
@@ -1767,7 +1772,7 @@ impl VivaWorkbench {
                     .id(SharedString::from(format!("duck-{}-{didx}", track.id)))
                     .absolute()
                     .left(px(duck_left))
-                    .bottom(px(WAVEFORM_INSET_PX))
+                    .bottom(theme.spacing.xs)
                     .w(px(duck_w))
                     .h(theme.icons.sm)
                     .flex()
@@ -1941,7 +1946,7 @@ impl VivaWorkbench {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(WAVEFORM_INSET_PX))
+                        .gap(theme.spacing.xs)
                         .child(
                             IconButton::new(
                                 SharedString::from(format!("trk-hide-{}", track.id)),
@@ -2042,32 +2047,6 @@ impl VivaWorkbench {
             );
         }
 
-        let sel_label = self
-            .selected_clip_id
-            .as_deref()
-            .map(|id| {
-                self.doc
-                    .tracks
-                    .iter()
-                    .flat_map(|t| t.clips.iter())
-                    .find(|c| c.id == id)
-                    .and_then(|c| c.label.clone())
-                    .filter(|l| !l.trim().is_empty())
-                    .unwrap_or_else(|| id.to_string())
-            })
-            .unwrap_or_else(|| t!("timeline.toolbar.no_selection").into_owned());
-        let playhead_label = t!("timeline.toolbar.playhead_label").into_owned();
-        let playhead_tc = format_smpte(self.playhead_sec, self.doc.fps);
-        let selected_status =
-            t!("timeline.toolbar.selected", name = sel_label.as_str()).into_owned();
-        let toolbar_divider = || {
-            div()
-                .w(px(TOOLBAR_DIVIDER_W_PX))
-                .h(theme.icons.sm)
-                .flex_shrink_0()
-                .bg(theme.colors.border.subtle)
-        };
-
         let sticky_headers_col = div()
             .w(px(TRACK_HEADER_WIDTH) + theme.spacing.lg)
             .flex_shrink_0()
@@ -2146,183 +2125,6 @@ impl VivaWorkbench {
             .flex()
             .flex_col()
             .bg(theme.colors.bg.panel)
-            .child(
-                div()
-                    .h(px(TOOLBAR_HEIGHT_PX))
-                    .flex_shrink_0()
-                    .px(theme.spacing.sm)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme.spacing.sm)
-                    .bg(theme.colors.bg.panel)
-                    .border_b_1()
-                    .border_color(theme.colors.border.subtle)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.sm)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme.spacing.xs)
-                                    .child(lucide_icon(
-                                        LucideIcon::Clock,
-                                        theme.icons.sm,
-                                        theme.colors.text.tertiary,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(theme.typography.caption)
-                                            .text_color(theme.colors.text.secondary)
-                                            .child(SharedString::from(playhead_label)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme.typography.caption)
-                                            .text_color(theme.colors.text.primary)
-                                            .child(SharedString::from(playhead_tc)),
-                                    ),
-                            )
-                            .child(toolbar_divider())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .text_size(theme.typography.caption)
-                                    .text_color(theme.colors.text.secondary)
-                                    .child(SharedString::from(selected_status)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.xs)
-                            .child(
-                                IconButton::new("btn-add-marker", IconName::Flag)
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ButtonSize::Sm)
-                                    .tooltip(t!("timeline.toolbar.add_marker").into_owned())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.add_marker_at_playhead(cx);
-                                    })),
-                            )
-                            .child(toolbar_divider())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(WAVEFORM_INSET_PX))
-                                    .child(
-                                        IconButton::new("nudge-start-l", IconName::ChevronLeft)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .tooltip(
-                                                t!("timeline.toolbar.nudge_start_earlier")
-                                                    .into_owned(),
-                                            )
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.nudge_selected_clip_start(-0.2, cx);
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        IconButton::new("nudge-start-r", IconName::ChevronRight)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .tooltip(
-                                                t!("timeline.toolbar.nudge_start_later")
-                                                    .into_owned(),
-                                            )
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.nudge_selected_clip_start(0.2, cx);
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(WAVEFORM_INSET_PX))
-                                    .child(
-                                        IconButton::new("nudge-dur-l", IconName::ArrowLeftToLine)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .tooltip(
-                                                t!("timeline.toolbar.nudge_dur_shorter")
-                                                    .into_owned(),
-                                            )
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.nudge_selected_clip_duration(-0.2, cx);
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        IconButton::new("nudge-dur-r", IconName::ArrowRightToLine)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .tooltip(
-                                                t!("timeline.toolbar.nudge_dur_longer")
-                                                    .into_owned(),
-                                            )
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.nudge_selected_clip_duration(0.2, cx);
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(toolbar_divider())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(WAVEFORM_INSET_PX))
-                                    .child(
-                                        IconButton::new("zm-out", IconName::ZoomOut)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .tooltip(t!("timeline.toolbar.zoom_out").into_owned())
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.timeline_px_per_sec =
-                                                        (this.timeline_px_per_sec - 12.0).max(24.0);
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        IconButton::new("zm-in", IconName::ZoomIn)
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .tooltip(t!("timeline.toolbar.zoom_in").into_owned())
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.timeline_px_per_sec =
-                                                        (this.timeline_px_per_sec + 12.0)
-                                                            .min(140.0);
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    ),
-            )
             .child(body_area)
     }
 }
@@ -2346,14 +2148,16 @@ mod tests {
     fn two_tier_ruler_bands_do_not_overlap_and_track_rows_stay_aligned() {
         let theme = VivaTheme::dark(fallback_accent(), false);
         assert_eq!(RULER_HEIGHT_PX, 44.0);
+        assert_eq!(CLIP_CARD_HEIGHT_PX, 32.0);
 
-        // Upper band: marker pills at top=COMPACT_INSET_PX (2px), height=MARKER_FLAG_HEIGHT_PX
-        let marker_top = COMPACT_INSET_PX;
+        // Upper band: marker pills at top=spacing.xs (2px), height=MARKER_FLAG_HEIGHT_PX
+        let compact_inset = f32::from(theme.spacing.xs);
+        let marker_top = compact_inset;
         let marker_bottom = marker_top + MARKER_FLAG_HEIGHT_PX;
         // Lower band: time tick row aligned to bottom above 1px bottom border
         let ruler_inner_h = RULER_HEIGHT_PX - 1.0;
         let tick_top = ruler_inner_h - RULER_TICK_ROW_PX;
-        let tick_label_bottom = ruler_inner_h - COMPACT_INSET_PX;
+        let tick_label_bottom = ruler_inner_h - compact_inset;
 
         assert!(
             marker_bottom + 4.0 <= tick_top,

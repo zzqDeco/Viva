@@ -1,6 +1,6 @@
-//! `AppShell` — Agent-first workspace frame with `IconRail`, slide-out drawer host,
-//! resizable canvas (`Preview` + collapsible `Timeline ⇄ Transcript`), contextual `Inspector`,
-//! and resizable right chat column.
+//! `AppShell` — Agent-first Pro NLE workspace frame with `40px` `IconRail`, slide-out drawer host,
+//! resizable canvas (`Dark Cinema Preview` + collapsible `Timeline ⇄ Transcript`), and a single
+//! unified collapsible Right Dock (`AI Assistant ⇄ Inspector`).
 
 pub mod empty_state;
 pub mod footer;
@@ -11,20 +11,30 @@ pub mod preview_stage;
 
 pub use layout_store::{
     DEFAULT_BOTTOM_HEIGHT_PX, DEFAULT_CHAT_WIDTH_PX, DEFAULT_DRAWER_WIDTH_PX,
-    DEFAULT_INSPECTOR_WIDTH_PX, DrawerKind, MAX_BOTTOM_HEIGHT_PX, MAX_CHAT_WIDTH_PX,
-    MAX_DRAWER_WIDTH_PX, MAX_INSPECTOR_WIDTH_PX, MIN_BOTTOM_HEIGHT_PX, MIN_CANVAS_WIDTH_PX,
-    MIN_CHAT_WIDTH_PX, MIN_DRAWER_WIDTH_PX, MIN_INSPECTOR_WIDTH_PX, MIN_PREVIEW_HEIGHT_PX,
+    DEFAULT_INSPECTOR_WIDTH_PX, DEFAULT_RIGHT_DOCK_WIDTH_PX, DrawerKind, MAX_BOTTOM_HEIGHT_PX,
+    MAX_CHAT_WIDTH_PX, MAX_DRAWER_WIDTH_PX, MAX_INSPECTOR_WIDTH_PX, MAX_RIGHT_DOCK_WIDTH_PX,
+    MIN_BOTTOM_HEIGHT_PX, MIN_CANVAS_WIDTH_PX, MIN_CHAT_WIDTH_PX, MIN_DRAWER_WIDTH_PX,
+    MIN_INSPECTOR_WIDTH_PX, MIN_PREVIEW_HEIGHT_PX, MIN_RIGHT_DOCK_WIDTH_PX, RightDockTab,
     ShellLayoutState, default_layout_path,
 };
 
-use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui::{
+    ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Styled, Window, div, px,
+};
 use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
+use rust_i18n::t;
 
+use crate::ui::components::{ButtonVariant, IconButton, IconName, SegmentItem, SegmentedControl};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::workbench::{LeftTab, VivaWorkbench};
 
-/// Collapsed height of the canvas bottom strip (`Timeline ⇄ Transcript` switch + compact overview).
-const COLLAPSED_BOTTOM_STRIP_PX: f32 = 52.0;
+/// Collapsed height of the canvas bottom strip (`32px` control bar + `24px` simplified overview).
+const COLLAPSED_BOTTOM_STRIP_PX: f32 = 56.0;
+/// Compact height of the unified Right Dock segmented tab bar.
+const RIGHT_DOCK_TAB_BAR_HEIGHT_PX: f32 = 32.0;
+/// Diameter of the subtle QA / clip status indicator dot in the Right Dock tab bar.
+const DOCK_DOT_DIAMETER_PX: f32 = 6.0;
 
 /// Runtime shell UI state held as a single field on `VivaWorkbench`.
 #[derive(Debug, Clone, Default)]
@@ -113,7 +123,141 @@ impl VivaWorkbench {
         self.shell.layout.save_default();
     }
 
-    /// Composes the full `AppShell` workspace body (IconRail + Drawer + Canvas + Inspector + Chat).
+    /// Toggles visibility of the unified Right Dock (`AI Assistant ⇄ Inspector`).
+    pub(crate) fn toggle_right_dock(&mut self, cx: &mut Context<Self>) {
+        self.shell.layout.right_dock_open = !self.shell.layout.right_dock_open;
+        self.shell.layout.save_default();
+        cx.notify();
+    }
+
+    /// Opens the unified Right Dock and switches directly to `tab`.
+    pub(crate) fn focus_right_dock_tab(&mut self, tab: RightDockTab, cx: &mut Context<Self>) {
+        self.shell.layout.right_dock_open = true;
+        self.shell.layout.right_dock_tab = tab;
+        if tab == RightDockTab::Inspector {
+            self.inspector_ui.reopen();
+        }
+        self.shell.layout.save_default();
+        cx.notify();
+    }
+
+    /// Renders the unified Right Dock (`32px` segmented tab bar + active Assistant or Inspector body).
+    fn render_right_dock(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.viva_theme().clone();
+        let active_tab = self.shell.layout.right_dock_tab;
+        let weak_tab = cx.entity().downgrade();
+
+        let tab_items = vec![
+            SegmentItem::new(t!("shell.dock.assistant").into_owned()).icon(IconName::Sparkles),
+            SegmentItem::new(t!("shell.dock.inspector").into_owned())
+                .icon(IconName::SlidersHorizontal),
+        ];
+        let tab_switch = SegmentedControl::new("right-dock-tab-switch", tab_items)
+            .selected(active_tab.as_index())
+            .compact(true)
+            .accessibility_label(t!("shell.dock.tab_switch_label").into_owned())
+            .on_change(move |idx: usize, _, cx| {
+                let _ = weak_tab.update(cx, |this, cx| {
+                    this.focus_right_dock_tab(RightDockTab::from_index(idx), cx);
+                });
+            });
+
+        // Subtle status dot when switching back to Assistant while a QA report or clip is active.
+        let indicator_dot = if active_tab != RightDockTab::Inspector {
+            if let Some(ref qa) = self.last_qa {
+                let col = if qa.passed {
+                    theme.colors.success
+                } else {
+                    theme.colors.warning
+                };
+                Some((col, t!("shell.dock.qa_indicator_tooltip").into_owned()))
+            } else if self.selected_clip_id.is_some() {
+                Some((
+                    theme.colors.accent,
+                    t!("shell.dock.clip_indicator_tooltip").into_owned(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let tab_bar = div()
+            .h(px(RIGHT_DOCK_TAB_BAR_HEIGHT_PX))
+            .flex_shrink_0()
+            .px(theme.spacing.sm)
+            .bg(theme.colors.bg.sidebar)
+            .border_b_1()
+            .border_color(theme.colors.border.subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme.spacing.xs)
+            .child(tab_switch)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .children(indicator_dot.map(|(dot_color, _tip)| {
+                        div()
+                            .id("right-dock-status-dot")
+                            .w(px(DOCK_DOT_DIAMETER_PX))
+                            .h(px(DOCK_DOT_DIAMETER_PX))
+                            .rounded(theme.radii.full)
+                            .bg(dot_color)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.focus_right_dock_tab(RightDockTab::Inspector, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                    }))
+                    .child(
+                        IconButton::new("btn-right-dock-collapse", IconName::PanelRightClose)
+                            .sm()
+                            .variant(ButtonVariant::Ghost)
+                            .tooltip(t!("shell.header.toggle_right_dock_tooltip").into_owned())
+                            .accessibility_label(t!("shell.header.toggle_right_dock").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_right_dock(cx);
+                            })),
+                    ),
+            );
+
+        let body = match active_tab {
+            RightDockTab::Assistant => self.render_chat_column(window, cx).into_any_element(),
+            RightDockTab::Inspector => self.render_inspector_panel(window, cx).into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.colors.bg.panel)
+            .border_l_1()
+            .border_color(theme.colors.border.subtle)
+            .child(tab_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
+    }
+
+    /// Composes the full `AppShell` workspace body (IconRail + 3-panel Drawer / Canvas / Right Dock).
     pub(crate) fn render_app_shell_body(
         &mut self,
         window: &mut Window,
@@ -121,20 +265,20 @@ impl VivaWorkbench {
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
         let drawer_open = self.shell.layout.drawer_open;
-        let show_inspector = self.is_inspector_visible();
         let bottom_expanded = self.shell.layout.bottom_expanded;
         let show_empty_canvas = self.is_project_empty();
         let has_chat_activity = self.has_chat_conversation();
-        // Keep only ONE composer visible at a time: hide the right chat column while the
-        // empty-project centered composer is shown.
-        let show_chat_column = !show_empty_canvas || has_chat_activity;
+        // Keep only ONE composer visible at a time: hide the Right Dock while the empty-project
+        // centered composer is shown unless the user explicitly focused the Inspector tab.
+        let show_right_dock = self.shell.layout.right_dock_open
+            && (!show_empty_canvas
+                || has_chat_activity
+                || self.shell.layout.right_dock_tab == RightDockTab::Inspector);
 
         let drawer_w = self.shell.layout.drawer_width;
-        let inspector_w = self.shell.layout.inspector_width;
-        let chat_w = self.shell.layout.chat_width;
+        let right_dock_w = self.shell.layout.right_dock_width;
         let bottom_h = self.shell.layout.bottom_height;
 
-        // Build slot elements wired to each panel owner's new render methods.
         let rail_el = self.render_icon_rail(cx);
         let active_drawer_tab = match self.shell.layout.active_drawer {
             DrawerKind::Assets => crate::ui::drawers::DrawerTab::Assets,
@@ -143,21 +287,8 @@ impl VivaWorkbench {
         };
         let drawer_el = self.render_drawer(active_drawer_tab, window, cx);
         let canvas_el = if show_empty_canvas {
-            let empty_el = self.render_empty_project_canvas(!has_chat_activity, window, cx);
-            if self.sequences.len() > 1 {
-                div()
-                    .size_full()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .bg(theme.colors.bg.canvas)
-                    .child(self.render_sequence_switcher_bar(cx))
-                    .child(div().flex_1().min_h_0().w_full().child(empty_el))
-                    .into_any_element()
-            } else {
-                empty_el.into_any_element()
-            }
+            self.render_empty_project_canvas(!has_chat_activity, window, cx)
+                .into_any_element()
         } else {
             let preview_el = self.render_preview_stage(cx);
             let bottom_el = self.render_bottom_panel(window, cx);
@@ -225,9 +356,7 @@ impl VivaWorkbench {
             }
         };
 
-        let inspector_el = self.render_inspector_panel(window, cx);
-
-        let chat_el = self.render_chat_column(window, cx);
+        let right_dock_el = self.render_right_dock(window, cx);
         let weak_for_h = cx.entity().downgrade();
 
         div()
@@ -246,8 +375,8 @@ impl VivaWorkbench {
                                 return;
                             }
                             let sizes: Vec<gpui::Pixels> = st.sizes().clone();
-                            // Indices: 0=drawer, 1=canvas, 2=inspector, 3=chat
-                            if sizes.len() == 4 {
+                            // Indices: 0=drawer, 1=canvas, 2=right_dock
+                            if sizes.len() == 3 {
                                 let _ = weak_for_h.update(cx, |this, _| {
                                     let mut dirty = false;
                                     if this.shell.layout.drawer_open {
@@ -258,21 +387,18 @@ impl VivaWorkbench {
                                             dirty = true;
                                         }
                                     }
-                                    if this.is_inspector_visible() {
-                                        let w = f32::from(sizes[2]);
-                                        if (this.shell.layout.inspector_width - w).abs() > 1.0 {
-                                            this.shell.layout.inspector_width = w.clamp(
-                                                MIN_INSPECTOR_WIDTH_PX,
-                                                MAX_INSPECTOR_WIDTH_PX,
+                                    let dock_visible = this.shell.layout.right_dock_open
+                                        && (!this.is_project_empty()
+                                            || this.has_chat_conversation()
+                                            || this.shell.layout.right_dock_tab
+                                                == RightDockTab::Inspector);
+                                    if dock_visible {
+                                        let rw = f32::from(sizes[2]);
+                                        if (this.shell.layout.right_dock_width - rw).abs() > 1.0 {
+                                            this.shell.layout.right_dock_width = rw.clamp(
+                                                MIN_RIGHT_DOCK_WIDTH_PX,
+                                                MAX_RIGHT_DOCK_WIDTH_PX,
                                             );
-                                            dirty = true;
-                                        }
-                                    }
-                                    if !this.is_project_empty() || this.has_chat_conversation() {
-                                        let cw = f32::from(sizes[3]);
-                                        if (this.shell.layout.chat_width - cw).abs() > 1.0 {
-                                            this.shell.layout.chat_width =
-                                                cw.clamp(MIN_CHAT_WIDTH_PX, MAX_CHAT_WIDTH_PX);
                                             dirty = true;
                                         }
                                     }
@@ -305,29 +431,13 @@ impl VivaWorkbench {
                         )
                         .child(
                             resizable_panel()
-                                .visible(show_inspector)
+                                .visible(show_right_dock)
                                 .fixed()
-                                .size(px(inspector_w))
-                                .size_range(px(MIN_INSPECTOR_WIDTH_PX)..px(MAX_INSPECTOR_WIDTH_PX))
-                                .child(inspector_el),
-                        )
-                        .child(
-                            resizable_panel()
-                                .visible(show_chat_column)
-                                .fixed()
-                                .size(px(chat_w))
-                                .size_range(px(MIN_CHAT_WIDTH_PX)..px(MAX_CHAT_WIDTH_PX))
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .flex()
-                                        .flex_col()
-                                        .overflow_hidden()
-                                        .bg(theme.colors.bg.panel)
-                                        .border_l_1()
-                                        .border_color(theme.colors.border.subtle)
-                                        .child(chat_el),
-                                ),
+                                .size(px(right_dock_w))
+                                .size_range(
+                                    px(MIN_RIGHT_DOCK_WIDTH_PX)..px(MAX_RIGHT_DOCK_WIDTH_PX),
+                                )
+                                .child(right_dock_el),
                         ),
                 ),
             )
@@ -351,6 +461,9 @@ mod tests {
             drawer_open: true,
             active_drawer: DrawerKind::AiModels,
             drawer_width: 9999.0,
+            right_dock_open: false,
+            right_dock_tab: RightDockTab::Inspector,
+            right_dock_width: 999.0,
             inspector_width: 50.0,
             inspector_closed: true,
             chat_width: 480.0,
@@ -363,6 +476,9 @@ mod tests {
         assert!(loaded.drawer_open);
         assert_eq!(loaded.active_drawer, DrawerKind::AiModels);
         assert_eq!(loaded.drawer_width, MAX_DRAWER_WIDTH_PX);
+        assert!(!loaded.right_dock_open);
+        assert_eq!(loaded.right_dock_tab, RightDockTab::Inspector);
+        assert_eq!(loaded.right_dock_width, MAX_RIGHT_DOCK_WIDTH_PX);
         assert_eq!(loaded.inspector_width, MIN_INSPECTOR_WIDTH_PX);
         assert!(loaded.inspector_closed);
         assert_eq!(loaded.chat_width, 480.0);
@@ -407,16 +523,20 @@ mod tests {
     }
 
     #[test]
-    fn shell_layout_defaults_timeline_expanded_and_theme_cycles_three_way() {
-        use crate::ui::shell::header::next_theme_override;
-        use crate::ui::theme::ThemeMode;
-
-        assert!(ShellLayoutState::default().bottom_expanded);
-        assert_eq!(next_theme_override(None), Some(ThemeMode::Light));
+    fn shell_layout_defaults_match_pro_nle_compact_dimensions() {
+        let defaults = ShellLayoutState::default();
+        assert!(defaults.bottom_expanded);
+        assert_eq!(defaults.drawer_width, 256.0);
+        assert!(defaults.right_dock_open);
+        assert_eq!(defaults.right_dock_tab, RightDockTab::Assistant);
+        assert_eq!(defaults.right_dock_width, 340.0);
         assert_eq!(
-            next_theme_override(Some(ThemeMode::Light)),
-            Some(ThemeMode::Dark)
+            RightDockTab::from_index(RightDockTab::Assistant.as_index()),
+            RightDockTab::Assistant
         );
-        assert_eq!(next_theme_override(Some(ThemeMode::Dark)), None);
+        assert_eq!(
+            RightDockTab::from_index(RightDockTab::Inspector.as_index()),
+            RightDockTab::Inspector
+        );
     }
 }

@@ -222,6 +222,27 @@ pub fn pick_local_media_via_osascript() -> Result<Option<PathBuf>> {
     }
 }
 
+/// Opens the native macOS folder picker via `osascript` without any extra crate dependencies.
+pub fn pick_folder_via_osascript(prompt: &str) -> Result<Option<PathBuf>> {
+    let escaped = prompt.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(r#"POSIX path of (choose folder with prompt "{escaped}")"#);
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .context("Failed to execute macOS osascript folder picker")?;
+    if !output.status.success() {
+        // Exit code 1 with error -128 indicates user pressed Cancel
+        return Ok(None);
+    }
+    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if chosen.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(chosen)))
+    }
+}
+
 pub(crate) fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
         .chars()

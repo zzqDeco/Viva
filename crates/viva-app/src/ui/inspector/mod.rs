@@ -325,10 +325,11 @@ impl VivaWorkbench {
         &mut self.inspector_ui
     }
 
-    /// Returns whether the contextual Inspector panel should be shown by `AppShell`.
+    /// Returns whether the contextual Inspector tab is currently active inside the unified Right Dock.
+    #[allow(dead_code)]
     pub(crate) fn is_inspector_visible(&self) -> bool {
-        self.inspector_ui
-            .is_visible(self.selected_clip_id.as_deref(), self.last_qa.is_some())
+        self.shell.layout.right_dock_open
+            && self.shell.layout.right_dock_tab == crate::ui::shell::RightDockTab::Inspector
     }
 
     /// Renders the full contextual Inspector panel (`PanelHeader` + collapsible sections).
@@ -402,7 +403,7 @@ impl VivaWorkbench {
                         if dismiss_clip_id.is_none() {
                             this.last_qa = None;
                         }
-                        cx.notify();
+                        this.focus_right_dock_tab(crate::ui::shell::RightDockTab::Assistant, cx);
                     })),
             );
 
@@ -454,8 +455,6 @@ impl VivaWorkbench {
             .flex()
             .flex_col()
             .bg(t.colors.bg.panel)
-            .border_l_1()
-            .border_color(t.colors.border.subtle)
             .child(header)
             .when(locked_banner, |el| {
                 el.child(

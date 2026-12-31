@@ -5,6 +5,30 @@ theme:
     app:
       en: "Viva"
       zh-CN: "Viva"
+    manage_agents:
+      en: "Manage ACP Agents…"
+      zh-CN: "管理 AI 助手…"
+    appearance:
+      en: "Appearance"
+      zh-CN: "外观"
+    theme_dark:
+      en: "Dark"
+      zh-CN: "深色"
+    theme_light:
+      en: "Light"
+      zh-CN: "浅色"
+    theme_system:
+      en: "Follow System"
+      zh-CN: "跟随系统"
+    language:
+      en: "Language"
+      zh-CN: "语言"
+    locale_zh_cn:
+      en: "简体中文"
+      zh-CN: "简体中文"
+    locale_en:
+      en: "English"
+      zh-CN: "English"
     services:
       en: "Services"
       zh-CN: "服务"
@@ -14,12 +38,30 @@ theme:
     file:
       en: "File"
       zh-CN: "文件"
+    new_project_folder:
+      en: "New Project in Folder…"
+      zh-CN: "在文件夹新建项目…"
+    clear_sequence:
+      en: "Clear Current Sequence"
+      zh-CN: "清空当前序列"
+    open_project_folder:
+      en: "Open Project Folder…"
+      zh-CN: "打开项目文件夹…"
     import_media:
-      en: "Import Media..."
+      en: "Import Media…"
       zh-CN: "导入素材…"
     export_mp4:
       en: "Export MP4"
       zh-CN: "导出 MP4"
+    export_fcpxml:
+      en: "Export FCPXML"
+      zh-CN: "导出 FCPXML"
+    export_otio:
+      en: "Export OTIO"
+      zh-CN: "导出 OTIO"
+    export_jianying:
+      en: "Export Jianying Draft"
+      zh-CN: "导出剪映草稿"
     edit:
       en: "Edit"
       zh-CN: "编辑"
@@ -30,20 +72,35 @@ theme:
       en: "Redo"
       zh-CN: "重做"
     split_clip:
-      en: "Split Selected Clip"
-      zh-CN: "分割选中片段"
+      en: "Split Clip"
+      zh-CN: "分割片段"
     delete_clip:
-      en: "Ripple Delete Selected Clip"
-      zh-CN: "波纹删除选中片段"
+      en: "Delete Clip"
+      zh-CN: "删除片段"
     add_marker:
-      en: "Add Marker at Playhead"
-      zh-CN: "在播放头添加标记"
+      en: "Add Marker"
+      zh-CN: "添加标记"
     search_effects:
-      en: "Search Effects Library"
-      zh-CN: "搜索特效库"
+      en: "Search Effects"
+      zh-CN: "搜索特效"
     command_palette:
-      en: "Command Palette..."
-      zh-CN: "命令面板..."
+      en: "Command Palette…"
+      zh-CN: "命令面板…"
+    timeline:
+      en: "Timeline"
+      zh-CN: "时间线"
+    auto_close_gaps:
+      en: "Auto-Close Main Gaps"
+      zh-CN: "主轨磁吸对齐"
+    review_video:
+      en: "Review Video"
+      zh-CN: "检查成片"
+    new_portrait_sequence:
+      en: "New 9:16 Portrait Sequence"
+      zh-CN: "新建 9:16 竖屏序列"
+    new_landscape_sequence:
+      en: "New 16:9 Landscape Sequence"
+      zh-CN: "新建 16:9 横屏序列"
     view:
       en: "View"
       zh-CN: "视图"
@@ -51,11 +108,32 @@ theme:
       en: "Play / Pause"
       zh-CN: "播放 / 暂停"
     toggle_safe_zones:
-      en: "Toggle Safe Zones"
-      zh-CN: "切换安全区参考线"
+      en: "Safe Zones"
+      zh-CN: "安全区参考线"
     zoom_in_timeline:
       en: "Zoom In Timeline"
       zh-CN: "放大时间线"
     zoom_out_timeline:
       en: "Zoom Out Timeline"
       zh-CN: "缩小时间线"
+    assets_drawer:
+      en: "Assets Drawer"
+      zh-CN: "素材抽屉"
+    effects_drawer:
+      en: "Effects Drawer"
+      zh-CN: "特效抽屉"
+    ai_drawer:
+      en: "AI Tools Drawer"
+      zh-CN: "AI 工具抽屉"
+    bottom_timeline:
+      en: "Bottom Timeline"
+      zh-CN: "底部时间线"
+    right_panel:
+      en: "Right Panel"
+      zh-CN: "右侧面板"
+    inspector_tab:
+      en: "Inspector Tab"
+      zh-CN: "检查器标签"
+    assistant_tab:
+      en: "AI Assistant Tab"
+      zh-CN: "AI 助手标签"

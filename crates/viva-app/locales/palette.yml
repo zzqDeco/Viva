@@ -198,6 +198,97 @@ palette:
       subtitle:
         en: "Open and focus the effects search input"
         zh-CN: "打开并聚焦特效库搜索框"
+    open_project_folder:
+      title:
+        en: "Open project folder…"
+        zh-CN: "打开项目文件夹…"
+      subtitle:
+        en: "Switch to an existing Viva project directory"
+        zh-CN: "切换到本地已有的 Viva 项目目录"
+    new_project_in_folder:
+      title:
+        en: "New project in folder…"
+        zh-CN: "在文件夹新建项目…"
+      subtitle:
+        en: "Create a clean empty project inside a chosen folder"
+        zh-CN: "在所选文件夹中初始化一个全新空白项目"
+    auto_close_gaps:
+      title:
+        en: "Auto-close main gaps"
+        zh-CN: "主轨磁吸对齐"
+      subtitle:
+        en: "Close all empty gaps on the main video track"
+        zh-CN: "自动吸附并消除主轨道上的空白间隙"
+    review_timeline_qa:
+      title:
+        en: "Review video"
+        zh-CN: "检查成片"
+      subtitle:
+        en: "Check for black frames, freezes, flicker, and loudness"
+        zh-CN: "检查黑帧、冻结帧、频闪与响度状态"
+    toggle_right_dock:
+      title:
+        en: "Toggle right panel"
+        zh-CN: "切换右侧面板"
+      subtitle:
+        en: "Show or hide the unified Assistant and Inspector dock"
+        zh-CN: "显示或隐藏右侧 AI 助手与检查器面板"
+    focus_inspector_tab:
+      title:
+        en: "Open Inspector"
+        zh-CN: "打开检查器"
+      subtitle:
+        en: "Switch the right dock to clip properties and review"
+        zh-CN: "将右侧面板切换至片段参数与检查器"
+    focus_assistant_tab:
+      title:
+        en: "Open AI Assistant"
+        zh-CN: "打开 AI 助手"
+      subtitle:
+        en: "Switch the right dock to the AI editing assistant"
+        zh-CN: "将右侧面板切换至 AI 剪辑助手"
+    set_theme_dark:
+      title:
+        en: "Appearance: Dark"
+        zh-CN: "外观：深色"
+      subtitle:
+        en: "Switch the interface to Pro Dark studio mode"
+        zh-CN: "将界面切换为专业深色剪辑模式"
+    set_theme_light:
+      title:
+        en: "Appearance: Light"
+        zh-CN: "外观：浅色"
+      subtitle:
+        en: "Switch the interface to Light mode"
+        zh-CN: "将界面切换为浅色模式"
+    set_theme_system:
+      title:
+        en: "Appearance: Follow system"
+        zh-CN: "外观：跟随系统"
+      subtitle:
+        en: "Match macOS system appearance automatically"
+        zh-CN: "自动跟随 macOS 系统外观设置"
+    set_locale_zh_cn:
+      title:
+        en: "Language: Simplified Chinese"
+        zh-CN: "语言：简体中文"
+      subtitle:
+        en: "Switch interface language to Simplified Chinese"
+        zh-CN: "将界面语言切换为简体中文"
+    set_locale_en:
+      title:
+        en: "Language: English"
+        zh-CN: "语言：English"
+      subtitle:
+        en: "Switch interface language to English"
+        zh-CN: "将界面语言切换为英文"
+    open_agent_manager:
+      title:
+        en: "Manage AI assistants…"
+        zh-CN: "管理 AI 助手…"
+      subtitle:
+        en: "Open the assistant panel to select or manage connected agents"
+        zh-CN: "打开右侧面板管理与切换已连接的 AI 助手"
     quit_app:
       title:
         en: "Quit Viva"

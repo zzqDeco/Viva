@@ -24,32 +24,79 @@ actions!(
     viva_app,
     [
         QuitApp,
+        OpenAgentManager,
+        SetThemeDark,
+        SetThemeLight,
+        SetThemeSystem,
+        SetLocaleZhCn,
+        SetLocaleEn,
+        NewProjectInFolder,
         NewEmptyProject,
+        OpenProjectFolder,
+        ImportMedia,
+        ExportMp4,
+        ExportFcpxml,
+        ExportOtio,
+        ExportJianying,
         UndoEdit,
         RedoEdit,
-        TogglePlay,
         SplitClip,
         DeleteClip,
-        ToggleSafeZones,
-        ExportMp4,
-        ImportMedia,
+        OpenCommandPalette,
+        FocusEffectSearch,
+        AutoCloseGaps,
+        ReviewTimelineQa,
         AddMarker,
+        NewPortraitSequence,
+        NewLandscapeSequence,
+        TogglePlay,
+        ToggleSafeZones,
         ZoomInTimeline,
         ZoomOutTimeline,
-        FocusEffectSearch,
-        OpenCommandPalette,
         ToggleAssetsDrawer,
         ToggleEffectsDrawer,
         ToggleAiDrawer,
         ToggleTimelinePanel,
+        ToggleRightDock,
+        FocusInspectorTab,
+        FocusAssistantTab,
     ]
 );
 
 pub fn build_macos_menus() -> Vec<Menu> {
+    let active_locale = ui::i18n::current_locale();
     vec![
         Menu {
             name: t!("theme.menu.app").into_owned().into(),
             items: vec![
+                MenuItem::action(
+                    t!("theme.menu.manage_agents").into_owned(),
+                    OpenAgentManager,
+                ),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: t!("theme.menu.appearance").into_owned().into(),
+                    items: vec![
+                        MenuItem::action(t!("theme.menu.theme_dark").into_owned(), SetThemeDark),
+                        MenuItem::action(t!("theme.menu.theme_light").into_owned(), SetThemeLight),
+                        MenuItem::action(
+                            t!("theme.menu.theme_system").into_owned(),
+                            SetThemeSystem,
+                        ),
+                    ],
+                    disabled: false,
+                }),
+                MenuItem::submenu(Menu {
+                    name: t!("theme.menu.language").into_owned().into(),
+                    items: vec![
+                        MenuItem::action(t!("theme.menu.locale_zh_cn").into_owned(), SetLocaleZhCn)
+                            .checked(active_locale == ui::i18n::AppLocale::ZhCn),
+                        MenuItem::action(t!("theme.menu.locale_en").into_owned(), SetLocaleEn)
+                            .checked(active_locale == ui::i18n::AppLocale::En),
+                    ],
+                    disabled: false,
+                }),
+                MenuItem::separator(),
                 MenuItem::os_submenu(
                     t!("theme.menu.services").into_owned(),
                     SystemMenuType::Services,
@@ -63,13 +110,27 @@ pub fn build_macos_menus() -> Vec<Menu> {
             name: t!("theme.menu.file").into_owned().into(),
             items: vec![
                 MenuItem::action(
-                    t!("shell.menu.new_empty_project").into_owned(),
+                    t!("theme.menu.new_project_folder").into_owned(),
+                    NewProjectInFolder,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.clear_sequence").into_owned(),
                     NewEmptyProject,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.open_project_folder").into_owned(),
+                    OpenProjectFolder,
                 ),
                 MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.import_media").into_owned(), ImportMedia),
                 MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.export_mp4").into_owned(), ExportMp4),
+                MenuItem::action(t!("theme.menu.export_fcpxml").into_owned(), ExportFcpxml),
+                MenuItem::action(t!("theme.menu.export_otio").into_owned(), ExportOtio),
+                MenuItem::action(
+                    t!("theme.menu.export_jianying").into_owned(),
+                    ExportJianying,
+                ),
             ],
             disabled: false,
         },
@@ -82,14 +143,31 @@ pub fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::action(t!("theme.menu.split_clip").into_owned(), SplitClip),
                 MenuItem::action(t!("theme.menu.delete_clip").into_owned(), DeleteClip),
                 MenuItem::separator(),
-                MenuItem::action(t!("theme.menu.add_marker").into_owned(), AddMarker),
+                MenuItem::action(
+                    t!("theme.menu.command_palette").into_owned(),
+                    OpenCommandPalette,
+                ),
                 MenuItem::action(
                     t!("theme.menu.search_effects").into_owned(),
                     FocusEffectSearch,
                 ),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: t!("theme.menu.timeline").into_owned().into(),
+            items: vec![
+                MenuItem::action(t!("theme.menu.auto_close_gaps").into_owned(), AutoCloseGaps),
+                MenuItem::action(t!("theme.menu.review_video").into_owned(), ReviewTimelineQa),
+                MenuItem::action(t!("theme.menu.add_marker").into_owned(), AddMarker),
+                MenuItem::separator(),
                 MenuItem::action(
-                    t!("theme.menu.command_palette").into_owned(),
-                    OpenCommandPalette,
+                    t!("theme.menu.new_portrait_sequence").into_owned(),
+                    NewPortraitSequence,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.new_landscape_sequence").into_owned(),
+                    NewLandscapeSequence,
                 ),
             ],
             disabled: false,
@@ -98,24 +176,6 @@ pub fn build_macos_menus() -> Vec<Menu> {
             name: t!("theme.menu.view").into_owned().into(),
             items: vec![
                 MenuItem::action(t!("theme.menu.toggle_play").into_owned(), TogglePlay),
-                MenuItem::separator(),
-                MenuItem::action(
-                    t!("shell.menu.toggle_assets_drawer").into_owned(),
-                    ToggleAssetsDrawer,
-                ),
-                MenuItem::action(
-                    t!("shell.menu.toggle_effects_drawer").into_owned(),
-                    ToggleEffectsDrawer,
-                ),
-                MenuItem::action(
-                    t!("shell.menu.toggle_ai_drawer").into_owned(),
-                    ToggleAiDrawer,
-                ),
-                MenuItem::action(
-                    t!("shell.menu.toggle_timeline_panel").into_owned(),
-                    ToggleTimelinePanel,
-                ),
-                MenuItem::separator(),
                 MenuItem::action(
                     t!("theme.menu.toggle_safe_zones").into_owned(),
                     ToggleSafeZones,
@@ -129,6 +189,30 @@ pub fn build_macos_menus() -> Vec<Menu> {
                     t!("theme.menu.zoom_out_timeline").into_owned(),
                     ZoomOutTimeline,
                 ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t!("theme.menu.assets_drawer").into_owned(),
+                    ToggleAssetsDrawer,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.effects_drawer").into_owned(),
+                    ToggleEffectsDrawer,
+                ),
+                MenuItem::action(t!("theme.menu.ai_drawer").into_owned(), ToggleAiDrawer),
+                MenuItem::action(
+                    t!("theme.menu.bottom_timeline").into_owned(),
+                    ToggleTimelinePanel,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(t!("theme.menu.right_panel").into_owned(), ToggleRightDock),
+                MenuItem::action(
+                    t!("theme.menu.inspector_tab").into_owned(),
+                    FocusInspectorTab,
+                ),
+                MenuItem::action(
+                    t!("theme.menu.assistant_tab").into_owned(),
+                    FocusAssistantTab,
+                ),
             ],
             disabled: false,
         },
@@ -138,7 +222,15 @@ pub fn build_macos_menus() -> Vec<Menu> {
 pub fn build_macos_keybindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-,", OpenAgentManager, None),
+        KeyBinding::new("cmd-shift-n", NewProjectInFolder, None),
         KeyBinding::new("cmd-n", NewEmptyProject, None),
+        KeyBinding::new("cmd-o", OpenProjectFolder, None),
+        KeyBinding::new("cmd-shift-i", ImportMedia, None),
+        KeyBinding::new("cmd-e", ExportMp4, None),
+        KeyBinding::new("cmd-l", ToggleRightDock, None),
+        KeyBinding::new("cmd-i", FocusInspectorTab, None),
+        KeyBinding::new("cmd-shift-l", FocusAssistantTab, None),
         KeyBinding::new("cmd-k", OpenCommandPalette, None),
         KeyBinding::new("cmd-z", UndoEdit, Some("!ChatComposer && !EffectSearch")),
         KeyBinding::new(
@@ -147,8 +239,6 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
             Some("!ChatComposer && !EffectSearch"),
         ),
         KeyBinding::new("cmd-y", RedoEdit, Some("!ChatComposer && !EffectSearch")),
-        KeyBinding::new("cmd-i", ImportMedia, None),
-        KeyBinding::new("cmd-e", ExportMp4, None),
         KeyBinding::new("cmd-b", SplitClip, Some("!ChatComposer && !EffectSearch")),
         KeyBinding::new(
             "cmd-backspace",
