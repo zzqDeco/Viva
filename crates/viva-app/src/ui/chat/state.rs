@@ -66,6 +66,11 @@ pub struct ChatUiState {
     pub dismissed_auto_clip_id: Option<String>,
     /// Inline ChangeCards linked to timeline revisions.
     pub change_cards: Vec<ChangeCardEntry>,
+    /// Explicitly selected ChangeCard whose regions drive timeline highlights.
+    /// When `None` (or pointing at a restored/empty card), falls back to the latest non-restored card.
+    pub active_highlight_card_id: Option<usize>,
+    /// Whether the inline clear-chat confirmation banner is currently displayed.
+    pub confirming_clear_chat: bool,
     /// Snapshot captured when the active ACP turn was dispatched.
     pub pending_turn: Option<PendingTurnSnapshot>,
     /// Live stage label for the active thinking indicator.
@@ -99,6 +104,8 @@ impl ChatUiState {
             attached_chips: Vec::new(),
             dismissed_auto_clip_id: None,
             change_cards: Vec::new(),
+            active_highlight_card_id: None,
+            confirming_clear_chat: false,
             pending_turn: None,
             thinking_stage: ThinkingStage::default(),
             expanded_tool_groups: HashSet::new(),
@@ -115,8 +122,32 @@ impl ChatUiState {
         id
     }
 
-    /// Returns the `TimelineChangeHighlight` for the latest non-restored ChangeCard, if any.
+    /// Returns the ID of the ChangeCard currently driving timeline highlights, if any.
+    pub fn active_change_highlight_card_id(&self) -> Option<usize> {
+        if let Some(active_id) = self.active_highlight_card_id
+            && self.change_cards.iter().any(|card| {
+                card.id == active_id && !card.restored && !card.highlight.regions.is_empty()
+            })
+        {
+            return Some(active_id);
+        }
+        self.change_cards
+            .iter()
+            .rev()
+            .find(|card| !card.restored && !card.highlight.regions.is_empty())
+            .map(|card| card.id)
+    }
+
+    /// Returns the `TimelineChangeHighlight` for the explicitly active ChangeCard if valid
+    /// (non-restored with non-empty regions), otherwise falling back to the latest non-restored card.
     pub fn latest_change_highlight(&self) -> Option<&TimelineChangeHighlight> {
+        if let Some(active_id) = self.active_highlight_card_id
+            && let Some(card) = self.change_cards.iter().find(|card| {
+                card.id == active_id && !card.restored && !card.highlight.regions.is_empty()
+            })
+        {
+            return Some(&card.highlight);
+        }
         self.change_cards
             .iter()
             .rev()
@@ -152,6 +183,8 @@ impl ChatUiState {
     /// Clears transient conversation UI state when the user clears chat history.
     pub fn clear_thread_ui(&mut self) {
         self.change_cards.clear();
+        self.active_highlight_card_id = None;
+        self.confirming_clear_chat = false;
         self.expanded_tool_groups.clear();
         self.expanded_system_groups.clear();
         self.pending_turn = None;
@@ -180,6 +213,11 @@ impl ChatUiState {
         let pre_rev_id = self.change_cards[pos].pre_revision_id.clone()?;
         for card in &mut self.change_cards[pos..] {
             card.restored = true;
+        }
+        if let Some(active_id) = self.active_highlight_card_id
+            && self.change_cards[pos..].iter().any(|c| c.id == active_id)
+        {
+            self.active_highlight_card_id = None;
         }
         Some(pre_rev_id)
     }
@@ -244,6 +282,71 @@ mod tests {
 
         // Restoring card 1 marks all restored and clears highlight completely.
         assert_eq!(st.mark_restored_from(1).as_deref(), Some("rev_0"));
+        assert!(st.latest_change_highlight().is_none());
+    }
+
+    #[test]
+    fn active_highlight_card_id_switches_falls_back_and_resets_cleanly() {
+        let mut st = ChatUiState::new();
+        st.change_cards
+            .push(make_card(1, "rev_0", "rev_1", "shot-a"));
+        st.change_cards
+            .push(make_card(2, "rev_1", "rev_2", "shot-b"));
+        st.change_cards
+            .push(make_card(3, "rev_2", "rev_3", "shot-c"));
+
+        // Default falls back to latest non-restored card (#3)
+        assert_eq!(st.active_change_highlight_card_id(), Some(3));
+        assert_eq!(
+            st.latest_change_highlight()
+                .and_then(|h| h.revision_id.as_deref()),
+            Some("rev_3")
+        );
+
+        // Selecting card #1 switches highlight to card #1
+        st.active_highlight_card_id = Some(1);
+        assert_eq!(st.active_change_highlight_card_id(), Some(1));
+        assert_eq!(
+            st.latest_change_highlight()
+                .and_then(|h| h.revision_id.as_deref()),
+            Some("rev_1")
+        );
+
+        // Restoring card #3 does NOT clear active_highlight_card_id pointing at card #1
+        assert_eq!(st.mark_restored_from(3).as_deref(), Some("rev_2"));
+        assert_eq!(st.active_highlight_card_id, Some(1));
+        assert_eq!(
+            st.latest_change_highlight()
+                .and_then(|h| h.revision_id.as_deref()),
+            Some("rev_1")
+        );
+
+        // Selecting card #2 then restoring card #2 resets active_highlight_card_id and falls back to #1
+        st.active_highlight_card_id = Some(2);
+        assert_eq!(st.mark_restored_from(2).as_deref(), Some("rev_1"));
+        assert_eq!(st.active_highlight_card_id, None);
+        assert_eq!(st.active_change_highlight_card_id(), Some(1));
+        assert_eq!(
+            st.latest_change_highlight()
+                .and_then(|h| h.revision_id.as_deref()),
+            Some("rev_1")
+        );
+
+        // Pointing at an unknown or restored card falls back to latest valid card (#1)
+        st.active_highlight_card_id = Some(999);
+        assert_eq!(st.active_change_highlight_card_id(), Some(1));
+        assert_eq!(
+            st.latest_change_highlight()
+                .and_then(|h| h.revision_id.as_deref()),
+            Some("rev_1")
+        );
+
+        // clear_thread_ui resets both active_highlight_card_id and confirming_clear_chat
+        st.confirming_clear_chat = true;
+        st.active_highlight_card_id = Some(1);
+        st.clear_thread_ui();
+        assert_eq!(st.active_highlight_card_id, None);
+        assert!(!st.confirming_clear_chat);
         assert!(st.latest_change_highlight().is_none());
     }
 }

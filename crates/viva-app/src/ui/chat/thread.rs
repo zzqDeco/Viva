@@ -3,15 +3,14 @@
 
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_component::Icon;
-use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use crate::chat_composer::{ChatMessage, ChatMessageRole};
 use crate::ui::components::{
-    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Section, TaskProgress,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, Section,
+    TaskProgress,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::VivaWorkbench;
@@ -211,8 +210,8 @@ impl VivaWorkbench {
                             .gap(theme.spacing.xs)
                             .child(
                                 Icon::new(IconName::Sparkles)
-                                    .size(theme.icons.md)
-                                    .text_color(theme.colors.accent_text),
+                                    .size(IconSize::Md)
+                                    .color(theme.colors.accent_text),
                             )
                             .child(
                                 div()
@@ -261,12 +260,7 @@ impl VivaWorkbench {
         let meta = t!(meta_key, count = count).into_owned();
         let entity = cx.entity();
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.xs)
-            .px(theme.spacing.sm)
-            .pb(theme.spacing.xs);
+        let mut body = div().flex().flex_col().gap(theme.spacing.xs);
 
         for note in notes {
             body = body.child(render_system_notice(note, theme));
@@ -318,12 +312,7 @@ impl VivaWorkbench {
         };
         let entity = cx.entity();
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.xs)
-            .px(theme.spacing.sm)
-            .pb(theme.spacing.xs);
+        let mut body = div().flex().flex_col().gap(theme.spacing.xs);
 
         for tool in tools {
             body = body.child(
@@ -333,8 +322,8 @@ impl VivaWorkbench {
                     .gap(theme.spacing.xs)
                     .child(
                         Icon::new(IconName::Check)
-                            .size(theme.icons.sm)
-                            .text_color(theme.colors.success),
+                            .size(IconSize::Sm)
+                            .color(theme.colors.success),
                     )
                     .child(
                         div()
@@ -412,6 +401,8 @@ impl VivaWorkbench {
         }
 
         let can_restore = !card.restored && card.pre_revision_id.is_some();
+        let is_active_highlight =
+            !card.restored && self.chat_ui.active_change_highlight_card_id() == Some(card_id);
 
         let action_el = if card.restored {
             div()
@@ -424,8 +415,8 @@ impl VivaWorkbench {
                 .bg(theme.colors.bg.hover)
                 .child(
                     Icon::new(IconName::Check)
-                        .size(theme.icons.sm)
-                        .text_color(theme.colors.text.tertiary),
+                        .size(IconSize::Sm)
+                        .color(theme.colors.text.tertiary),
                 )
                 .child(
                     div()
@@ -437,15 +428,23 @@ impl VivaWorkbench {
         } else if can_restore {
             Button::new(SharedString::from(format!("change-card-restore-{card_id}")))
                 .label(t!("chat.change.restore_to_before").into_owned())
-                .icon(crate::ui::components::IconName::Undo2)
+                .icon(IconName::Undo2)
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Sm)
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     this.restore_to_before_change_card(card_id, cx);
                 }))
                 .into_any_element()
         } else {
-            div().into_any_element()
+            Button::new(SharedString::from(format!("change-card-restore-{card_id}")))
+                .label(t!("chat.change.restore_to_before").into_owned())
+                .icon(IconName::Undo2)
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .disabled(true)
+                .tooltip(t!("chat.change.no_pre_revision").into_owned())
+                .into_any_element()
         };
 
         div()
@@ -459,8 +458,17 @@ impl VivaWorkbench {
             .border_1()
             .border_color(if card.restored {
                 theme.colors.border.subtle
+            } else if is_active_highlight {
+                theme.colors.border.focus
             } else {
                 theme.colors.border.strong
+            })
+            .when(!card.restored, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(theme.colors.bg.hover))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                        this.focus_change_card(card_id, cx);
+                    }))
             })
             .child(
                 div()
@@ -474,15 +482,13 @@ impl VivaWorkbench {
                             .items_center()
                             .gap(theme.spacing.xs)
                             .min_w_0()
-                            .child(
-                                Icon::new(IconName::Sparkles)
-                                    .size(theme.icons.sm)
-                                    .text_color(if card.restored {
-                                        theme.colors.text.tertiary
-                                    } else {
-                                        theme.colors.accent_text
-                                    }),
-                            )
+                            .child(Icon::new(IconName::Sparkles).size(IconSize::Sm).color(
+                                if card.restored {
+                                    theme.colors.text.tertiary
+                                } else {
+                                    theme.colors.accent_text
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_size(theme.typography.label)
@@ -530,19 +536,31 @@ impl VivaWorkbench {
 }
 
 fn render_user_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement {
-    div().flex().justify_end().child(
-        div()
-            .max_w_5_6()
-            .px(theme.spacing.md)
-            .py(theme.spacing.sm)
-            .rounded(theme.radii.lg)
-            .bg(theme.colors.accent_muted)
-            .border_1()
-            .border_color(theme.colors.border.subtle)
-            .text_size(theme.typography.body)
-            .text_color(theme.colors.text.primary)
-            .child(SharedString::from(msg.body.clone())),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(theme.spacing.xs)
+        .child(
+            div()
+                .px(theme.spacing.xs)
+                .text_size(theme.typography.caption)
+                .text_color(theme.colors.text.tertiary)
+                .child(SharedString::from(msg.localized_header())),
+        )
+        .child(
+            div()
+                .max_w_5_6()
+                .px(theme.spacing.md)
+                .py(theme.spacing.sm)
+                .rounded(theme.radii.lg)
+                .bg(theme.colors.accent_muted)
+                .border_1()
+                .border_color(theme.colors.border.subtle)
+                .text_size(theme.typography.body)
+                .text_color(theme.colors.text.primary)
+                .child(SharedString::from(msg.body.clone())),
+        )
 }
 
 fn render_assistant_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement {
@@ -564,14 +582,14 @@ fn render_assistant_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoEl
                 .gap(theme.spacing.xs)
                 .child(
                     Icon::new(IconName::Bot)
-                        .size(theme.icons.sm)
-                        .text_color(theme.colors.accent_text),
+                        .size(IconSize::Sm)
+                        .color(theme.colors.accent_text),
                 )
                 .child(
                     div()
                         .text_size(theme.typography.caption)
                         .text_color(theme.colors.text.tertiary)
-                        .child(SharedString::from(msg.header.clone())),
+                        .child(SharedString::from(msg.localized_header())),
                 ),
         )
         .child(
@@ -608,6 +626,7 @@ mod tests {
             header: String::new(),
             body: body.into(),
             streaming: false,
+            meta: crate::chat_composer::ChatMessageMeta::None,
         }
     }
 

@@ -96,6 +96,34 @@ chat:
     details_other:
       en: "%{count} notes"
       zh-CN: "%{count} 条记录"
+    streaming_header:
+      en: "%{name} · Responding…"
+      zh-CN: "%{name} · 回复中…"
+    turn_header:
+      en: "%{name} · Turn #%{turn}"
+      zh-CN: "%{name} · 第 %{turn} 轮"
+    turn_header_status:
+      en: "%{name} · Turn #%{turn} · %{status}"
+      zh-CN: "%{name} · 第 %{turn} 轮 · %{status}"
+    session_connected:
+      en: "Editing session connected: %{id}"
+      zh-CN: "对话会话已连接：%{id}"
+    tool_activity:
+      en: "Tool activity"
+      zh-CN: "工具调用"
+    stopped_marker:
+      en: "[Stopped]"
+      zh-CN: "[已停止生成]"
+    error_inline:
+      en: "[Error: %{error}]"
+      zh-CN: "[出错：%{error}]"
+  clear:
+    confirm_prompt:
+      en: "Clear conversation history?"
+      zh-CN: "确定清空当前对话记录吗？"
+    confirm_action:
+      en: "Confirm clear"
+      zh-CN: "确认清空"
   welcome:
     title:
       en: "What would you like to edit?"
@@ -375,3 +403,12 @@ chat:
     turn_completed:
       en: "Response complete · timeline synced"
       zh-CN: "回复完成 · 时间线已同步"
+    session_not_initialized:
+      en: "Editing session not initialized"
+      zh-CN: "对话会话未初始化"
+    session_worker_closed:
+      en: "Editing session worker is closed"
+      zh-CN: "对话会话后台已关闭"
+    session_channel_closed:
+      en: "Editing session closed unexpectedly"
+      zh-CN: "对话会话意外中断"

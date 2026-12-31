@@ -5,13 +5,13 @@ use gpui::{
     Context, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
 };
-use gpui_component::Icon;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use viva_acp::PermissionMode;
 
-use crate::ui::components::{Button, ButtonSize, ButtonVariant, ContextChip, IconButton};
+use crate::ui::components::{
+    Button, ButtonSize, ButtonVariant, ContextChip, Icon, IconButton, IconName, IconSize,
+};
 use crate::ui::palette::{
     CatalogLocale, CatalogPayload, CatalogTrigger, ProjectContext, search_commands,
     search_mentions, to_lucide_icon,
@@ -152,6 +152,7 @@ impl VivaWorkbench {
                 TextareaState::new(window, cx)
                     .soft_wrap(true)
                     .auto_grow(min_rows, max_rows)
+                    .submit_on_enter(true)
                     .placeholder(ph)
             });
 
@@ -165,9 +166,13 @@ impl VivaWorkbench {
                         this.sync_composer_popup(&text, cursor);
                         cx.notify();
                     }
-                    InputEvent::PressEnter { secondary, shift } => {
-                        // Shift+Enter inserts a newline naturally.
-                        if *shift || *secondary {
+                    InputEvent::PressEnter {
+                        secondary: _,
+                        shift,
+                    } => {
+                        // Shift+Enter inserts a newline naturally; plain Enter / Cmd+Enter submits
+                        // or accepts the active autocomplete item without leaving a stray `\n`.
+                        if *shift {
                             return;
                         }
                         if this.chat_ui.popup.is_some() {
@@ -479,6 +484,9 @@ impl VivaWorkbench {
             .bg(theme.colors.bg.elevated)
             .border_1()
             .border_color(border_color)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_composer_key_down(event, window, cx);
             }));
@@ -651,6 +659,9 @@ impl VivaWorkbench {
             .bg(theme.colors.bg.panel)
             .border_1()
             .border_color(theme.colors.border.strong)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .px(theme.spacing.sm)
@@ -707,8 +718,8 @@ impl VivaWorkbench {
                     )
                     .child(
                         Icon::new(item.icon)
-                            .size(theme.icons.sm)
-                            .text_color(theme.colors.text.secondary),
+                            .size(IconSize::Sm)
+                            .color(theme.colors.text.secondary),
                     )
                     .child(
                         div()
