@@ -3780,6 +3780,8 @@ while True:
             display_name: "Mock Persistent ACP".into(),
             binary_path: PathBuf::from("python3"),
             acp_args: vec![mock_script.to_string_lossy().to_string()],
+            env: BTreeMap::new(),
+            is_custom: false,
         };
 
         let bridge = PersistentAcpBridge::new();
