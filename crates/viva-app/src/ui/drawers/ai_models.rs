@@ -435,8 +435,8 @@ impl VivaWorkbench {
                     .into_any_element()
             }
         } else {
-            let header_h = theme.spacing.xl + theme.spacing.xs;
-            let op_h = theme.spacing.xxl * 4.0;
+            let header_h = theme.spacing.xxl;
+            let op_h = theme.spacing.xxl * 5.0;
             let item_sizes: Rc<Vec<Size<gpui::Pixels>>> = Rc::new(
                 flat_rows
                     .iter()

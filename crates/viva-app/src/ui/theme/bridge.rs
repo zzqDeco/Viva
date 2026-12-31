@@ -249,9 +249,9 @@ pub fn sync_gpui_component_theme(viva: &VivaTheme, window: Option<&mut Window>, 
 }
 
 /// Height of the unified macOS title bar / header strip (px).
-pub const TITLEBAR_HEIGHT_PX: f32 = 44.0;
+pub const TITLEBAR_HEIGHT_PX: f32 = 36.0;
 /// Left inset inside the unified title bar to clear macOS traffic light buttons (px).
-pub const TITLEBAR_LEFT_INSET_PX: f32 = 80.0;
+pub const TITLEBAR_LEFT_INSET_PX: f32 = 76.0;
 
 /// Transparent macOS title bar options placing traffic lights centered inside
 /// the unified `TITLEBAR_HEIGHT_PX` header strip.
@@ -259,7 +259,7 @@ pub fn titlebar_options() -> TitlebarOptions {
     TitlebarOptions {
         title: None,
         appears_transparent: true,
-        traffic_light_position: Some(point(px(12.0), px(15.0))),
+        traffic_light_position: Some(point(px(12.0), px(11.0))),
     }
 }
 

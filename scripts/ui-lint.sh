@@ -3,7 +3,7 @@
 # Checks crates/viva-app/src/ (excluding src/ui/theme/) and crates/viva-app/locales/*.yml for:
 #   - raw color literals: rgb(0x..., rgba(0x..., hsla(, Hsla { ..., Rgba { ...
 #   - bare px(<digits>...) literals
-#   - token-equivalent const *_PX: f32 = 4|8|12|14|16|20|24|32 constants
+#   - token-equivalent const *_PX: f32 = 4|8|12|14|16|20|24 constants
 #   - emoji characters inside string literals
 #   - heuristic hardcoded user-visible strings in .child("...") / .label("...")
 #   - unscoped inline // ui-lint:allow comments (must specify rule: // ui-lint:allow(<rule>))
@@ -135,7 +135,7 @@ RULES = [
     (
         "token_px_const",
         re.compile(
-            r'\bconst\s+[A-Z0-9_]+_(?:HEIGHT|H|PAD|SIZE|GAP|INSET)_PX\s*:\s*f32\s*=\s*(?:4|8|12|14|16|20|24|32)(?:\.0+)?\s*;'
+            r'\bconst\s+[A-Z0-9_]+_(?:HEIGHT|H|PAD|SIZE|GAP|INSET)_PX\s*:\s*f32\s*=\s*(?:4|8|12|14|16|20|24)(?:\.0+)?\s*;'
         ),
     ),
     ("child_str", re.compile(r'\.child\(\s*"[^"\n]*"')),

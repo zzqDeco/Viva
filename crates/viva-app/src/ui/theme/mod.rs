@@ -11,7 +11,7 @@ pub use tokens::{
     BgColors, BorderColors, ColorTokens, DiffColors, IconSizeTokens, MotionTokens, RadiiTokens,
     SpacingTokens, TextColors, ThemeMode, TrackColors, TypographyTokens, composite_over,
     contrast_ratio, ensure_contrast, fallback_accent, neutral, readable_on, relative_luminance,
-    rgba_hex,
+    rgb_hex, rgba_hex,
 };
 
 use gpui::{App, Global, Hsla, Rgba, Subscription, Window, WindowAppearance};
@@ -95,13 +95,16 @@ impl VivaTheme {
     }
 
     /// Initialize global theme state during app startup (after `gpui_component::init(cx)`).
-    /// Reads system appearance, macOS accent color, and Reduce Motion flag, and syncs
+    /// Defaults to Viva's Pro Dark NLE appearance (`ThemeMode::Dark`), reads macOS accent
+    /// color and Reduce Motion flag, pushes native window appearance, and syncs
     /// `gpui-component`'s theme so all widgets match Viva's tokens from the first frame.
     pub fn init(cx: &mut App) {
-        let mode = ThemeMode::from(cx.window_appearance());
+        let mode = ThemeMode::Dark;
+        bridge::sync_native_window_appearance(Some(mode));
         let accent = system_accent_or_fallback();
         let reduce_motion = system_reduce_motion();
-        let theme = Self::for_mode(mode, accent, reduce_motion);
+        let mut theme = Self::for_mode(mode, accent, reduce_motion);
+        theme.appearance_override = Some(mode);
         sync_gpui_component_theme(&theme, None, cx);
         cx.set_global(theme);
     }
@@ -186,12 +189,17 @@ impl VivaTheme {
         }
     }
 
+    /// Resolve the active theme mode given an optional explicit override and system mode.
+    fn resolve_mode(appearance_override: Option<ThemeMode>, system_mode: ThemeMode) -> ThemeMode {
+        appearance_override.unwrap_or(system_mode)
+    }
+
     /// Synchronize theme mode (plus system accent and Reduce Motion) from `window`,
     /// preserving any active explicit overrides.
     pub fn sync_from_window(window: &mut Window, cx: &mut App) {
         let current = cx.try_global::<Self>().cloned().unwrap_or_default();
         let system_mode = ThemeMode::from(window.appearance());
-        let resolved_mode = current.appearance_override.unwrap_or(system_mode);
+        let resolved_mode = Self::resolve_mode(current.appearance_override, system_mode);
         let accent = current
             .accent_override
             .unwrap_or_else(system_accent_or_fallback);
@@ -263,5 +271,25 @@ mod tests {
         assert_eq!(dark.accent_override, None);
         assert_eq!(dark.reduce_motion_override, None);
         assert!(dark.motion.reduce_motion);
+    }
+
+    #[test]
+    fn appearance_override_controls_window_sync() {
+        assert_eq!(
+            VivaTheme::resolve_mode(Some(ThemeMode::Dark), ThemeMode::Light),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            VivaTheme::resolve_mode(Some(ThemeMode::Light), ThemeMode::Dark),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            VivaTheme::resolve_mode(None, ThemeMode::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            VivaTheme::resolve_mode(None, ThemeMode::Dark),
+            ThemeMode::Dark
+        );
     }
 }

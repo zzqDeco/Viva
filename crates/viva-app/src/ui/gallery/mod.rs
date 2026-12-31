@@ -22,10 +22,10 @@ use gpui_platform::application;
 use rust_i18n::t;
 use std::process::ExitCode;
 
-/// Gallery window width multiplier against `spacing.xxl` (32 * 40 = 1280).
-pub const GALLERY_WIDTH_UNITS: f32 = 40.0;
-/// Gallery window height multiplier against `spacing.xxl` (32 * 27 = 864).
-pub const GALLERY_HEIGHT_UNITS: f32 = 27.0;
+/// Gallery window width multiplier against `spacing.xxl` (`24 * 53 + spacing.md = 1280`).
+pub const GALLERY_WIDTH_UNITS: f32 = 53.0;
+/// Gallery window height multiplier against `spacing.xxl` (`24 * 36 = 864`).
+pub const GALLERY_HEIGHT_UNITS: f32 = 36.0;
 
 /// Section filter shown in the gallery toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -427,7 +427,7 @@ pub fn run() -> ExitCode {
 
             let theme = cx.viva_theme().clone();
             let window_size = size(
-                theme.spacing.xxl * GALLERY_WIDTH_UNITS,
+                theme.spacing.xxl * GALLERY_WIDTH_UNITS + theme.spacing.md,
                 theme.spacing.xxl * GALLERY_HEIGHT_UNITS,
             );
             let bounds = Bounds::centered(None, window_size, cx);

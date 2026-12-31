@@ -333,7 +333,7 @@ impl VivaWorkbench {
                 .action(suggestions)
                 .into_any_element()
         } else {
-            let row_h = theme.spacing.xxl + theme.spacing.xl;
+            let row_h = theme.spacing.xxl * 2.0 + theme.spacing.xs;
             let sizes: Rc<Vec<Size<gpui::Pixels>>> =
                 Rc::new(vec![size(gpui::Pixels::ZERO, row_h); shown]);
             let ids_for_list = Rc::clone(&filtered_ids);

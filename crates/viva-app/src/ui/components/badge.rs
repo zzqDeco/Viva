@@ -399,7 +399,7 @@ impl RenderOnce for ContextChip {
             .child(Icon::new(self.icon).size(IconSize::Sm).color(fg))
             .child(
                 div()
-                    .max_w(t.spacing.xxl * 5.0)
+                    .max_w(t.spacing.xxl * 7.0)
                     .truncate()
                     .child(self.label),
             )
