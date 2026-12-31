@@ -20,28 +20,7 @@ use crate::workbench::{CoreAiGroupFilter, EffectFilter, VivaWorkbench};
 /// tokens, `|` splits OR alternatives inside a token).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn effect_matches_search(manifest: &EffectManifest, filter: EffectFilter, query: &str) -> bool {
-    if !filter.matches(manifest.category) {
-        return false;
-    }
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let haystack = format!(
-        "{} {} {} {}",
-        manifest.id,
-        manifest.name,
-        manifest.summary,
-        manifest.category.display_zh()
-    )
-    .to_lowercase();
-
-    trimmed.split_whitespace().all(|token| {
-        token
-            .split('|')
-            .filter(|alt| !alt.is_empty())
-            .any(|alt| haystack.contains(&alt.to_lowercase()))
-    })
+    crate::ui::drawers::catalog::effect_matches_query(manifest, filter, query)
 }
 
 fn coreai_capability_label(cap: CoreAiCapability) -> &'static str {
@@ -437,7 +416,7 @@ fn append_media_clip_to_doc(
             .position(|t| t.id == main_id && !t.locked)
             .or_else(|| doc.tracks.iter().position(|t| !t.locked))
     }
-    .context("所有轨道均已锁定，请先解锁至少一条轨道后再导入素材")?;
+    .with_context(|| t!("drawers.assets.error_all_tracks_locked").into_owned())?;
 
     let start = doc.tracks[target_track_idx]
         .clips

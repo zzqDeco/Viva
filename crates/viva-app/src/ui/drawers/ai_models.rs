@@ -5,10 +5,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Size,
-    Styled, Window, div, prelude::FluentBuilder as _, size,
+    AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, SharedString, Size, Styled, Window, div,
+    prelude::FluentBuilder as _, size,
 };
-use gpui_component::{Icon as GpuiIcon, Sizable, Size as ComponentSize, v_virtual_list};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::v_virtual_list;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use viva_coreai::{CoreAiCapability, global_model_catalog};
@@ -16,13 +18,14 @@ use viva_coreai::{CoreAiCapability, global_model_catalog};
 use crate::browser_view::group_coreai_panel_operators;
 use crate::ui::components::badge::{Badge, BadgeVariant, Chip};
 use crate::ui::components::button::{Button, ButtonSize, ButtonVariant};
-use crate::ui::components::icon::IconName as CompIconName;
+use crate::ui::components::icon::{Icon, IconName as CompIconName, IconSize};
 use crate::ui::components::panel_header::PanelHeader;
 use crate::ui::components::states::EmptyState;
 use crate::ui::components::task_progress::TaskProgress;
 use crate::ui::drawers::catalog::{
     AI_GROUP_FILTERS, AiToolAvailability, ai_capability_i18n_key, ai_capability_icon,
-    ai_group_i18n_key, check_operator_availability, localized_operator_copy,
+    ai_group_i18n_key, ai_operator_matches_query, check_operator_availability,
+    localized_operator_copy,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::VivaWorkbench;
@@ -33,10 +36,8 @@ enum AiRowItem {
     Operator { id: String, alias_count: usize },
 }
 
-fn lucide_icon(name: IconName, icon_px: gpui::Pixels, color: gpui::Hsla) -> GpuiIcon {
-    GpuiIcon::new(name)
-        .with_size(ComponentSize::Size(icon_px))
-        .text_color(color)
+fn lucide_icon(name: IconName, size: IconSize, color: gpui::Hsla) -> Icon {
+    Icon::new(name).size(size).color(color)
 }
 
 fn render_ai_row(
@@ -146,7 +147,7 @@ fn render_ai_row(
                                                 .justify_center()
                                                 .child(lucide_icon(
                                                     ai_capability_icon(spec.capability),
-                                                    theme.icons.sm,
+                                                    IconSize::Sm,
                                                     theme.colors.accent_text,
                                                 )),
                                         )
@@ -227,7 +228,6 @@ fn render_ai_row(
                                     .loading(is_running)
                                     .disabled(!can_run)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.drawers_ui.ai_cancelled_model_id = None;
                                         this.drawers_ui.ai_started_at =
                                             Some(std::time::Instant::now());
                                         this.run_coreai_demo(mid_for_run.clone(), cx);
@@ -241,16 +241,39 @@ fn render_ai_row(
 }
 
 impl VivaWorkbench {
+    fn ensure_ai_search_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<InputState> {
+        if let Some(existing) = self.drawers_ui.ai_input.clone() {
+            return existing;
+        }
+        let placeholder = t!("drawers.ai.search_placeholder").into_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.drawers_ui.ai_search_query = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        self.drawers_ui.ai_input = Some(input.clone());
+        self.drawers_ui.ai_input_sub = Some(sub);
+        input
+    }
+
     /// Renders the AI Tools drawer (`CoreAI` operators in creator-friendly language).
     pub(crate) fn render_ai_models_drawer(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let input_entity = self.ensure_ai_search_input(window, cx);
         let theme = cx.viva_theme().clone();
         let catalog = global_model_catalog();
         let group_filter = self.drawers_ui.ai_group_filter;
         let show_legacy = self.drawers_ui.ai_show_legacy_aliases;
+        let query = self.drawers_ui.ai_search_query.clone();
         let scroll_handle = self.drawers_ui.ai_scroll_handle.clone();
 
         let primary_ids: HashSet<&str> = catalog
@@ -268,13 +291,18 @@ impl VivaWorkbench {
         let grouped = group_coreai_panel_operators(catalog, group_filter, show_legacy);
         let mut flat_rows: Vec<AiRowItem> = Vec::new();
         for group in grouped {
-            if let Some((first_spec, _)) = group.models.first() {
+            let matching: Vec<_> = group
+                .models
+                .into_iter()
+                .filter(|(spec, _)| ai_operator_matches_query(spec, &query))
+                .collect();
+            if let Some((first_spec, _)) = matching.first() {
                 flat_rows.push(AiRowItem::Header {
                     cap: first_spec.capability,
-                    count: group.models.len(),
+                    count: matching.len(),
                 });
             }
-            for (spec, alias_count) in group.models {
+            for (spec, alias_count) in matching {
                 flat_rows.push(AiRowItem::Operator {
                     id: spec.id.clone(),
                     alias_count,
@@ -302,6 +330,30 @@ impl VivaWorkbench {
                         this.show_legacy_coreai_aliases = this.drawers_ui.ai_show_legacy_aliases;
                         cx.notify();
                     })),
+            );
+
+        let search_bar = div()
+            .key_context("EffectSearch")
+            .flex_shrink_0()
+            .px(theme.spacing.sm)
+            .pt(theme.spacing.sm)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(|ev: &KeyDownEvent, _, cx| {
+                let mods = ev.keystroke.modifiers;
+                if !(mods.platform && matches!(ev.keystroke.key.as_str(), "k" | "q" | "f")) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                Input::new(&input_entity)
+                    .prefix(lucide_icon(
+                        IconName::Search,
+                        IconSize::Sm,
+                        theme.colors.text.tertiary,
+                    ))
+                    .cleanable(true),
             );
 
         let mut filter_row = div()
@@ -359,10 +411,31 @@ impl VivaWorkbench {
         });
 
         let list_body: gpui::AnyElement = if flat_rows.is_empty() {
-            EmptyState::new(t!("drawers.ai.no_tools").into_owned())
-                .icon(CompIconName::Sparkles)
-                .compact(true)
-                .into_any_element()
+            if !query.trim().is_empty() {
+                let input_for_clear = input_entity.clone();
+                EmptyState::new(t!("drawers.ai.no_matches").into_owned())
+                    .icon(CompIconName::Search)
+                    .compact(true)
+                    .action(
+                        Button::new("drawer-ai-clear-search")
+                            .label(t!("drawers.ai.clear_search").into_owned())
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.drawers_ui.ai_search_query.clear();
+                                input_for_clear.update(cx, |s, cx| {
+                                    s.set_value(String::new(), window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                EmptyState::new(t!("drawers.ai.no_tools").into_owned())
+                    .icon(CompIconName::Sparkles)
+                    .compact(true)
+                    .into_any_element()
+            }
         } else {
             let header_h = theme.spacing.xl + theme.spacing.xs;
             let op_h = theme.spacing.xxl * 4.0;
@@ -403,6 +476,7 @@ impl VivaWorkbench {
             .overflow_hidden()
             .bg(theme.colors.bg.sidebar)
             .child(header)
+            .child(search_bar)
             .child(filter_row)
             .when_some(progress_banner, |el, banner| el.child(banner))
             .child(list_body)

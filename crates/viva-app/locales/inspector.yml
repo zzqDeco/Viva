@@ -97,6 +97,12 @@ inspector:
     camera_lut:
       en: "Camera Log LUT"
       zh-CN: "相机 Log LUT"
+    group_camera_log:
+      en: "Camera Log"
+      zh-CN: "相机 Log"
+    group_sdr_display:
+      en: "SDR & Display"
+      zh-CN: "SDR 与显示空间"
     lut_apple2:
       en: "Apple Log 2"
       zh-CN: "Apple Log 2"
@@ -109,6 +115,66 @@ inspector:
     lut_clog:
       en: "Canon C-Log3"
       zh-CN: "Canon C-Log3"
+    lut_sdr_apple:
+      en: "Apple Log"
+      zh-CN: "Apple Log"
+    lut_sdr_apple2:
+      en: "Apple Log 2"
+      zh-CN: "Apple Log 2"
+    lut_sdr_sony:
+      en: "Sony S-Log3"
+      zh-CN: "Sony S-Log3"
+    lut_sdr_sony_cine:
+      en: "Sony S-Cine"
+      zh-CN: "Sony S-Cine"
+    lut_sdr_clog2:
+      en: "Canon C-Log2"
+      zh-CN: "Canon C-Log2"
+    lut_sdr_clog3:
+      en: "Canon C-Log3"
+      zh-CN: "Canon C-Log3"
+    lut_sdr_dlog:
+      en: "DJI D-Log"
+      zh-CN: "DJI D-Log"
+    lut_sdr_dlog2:
+      en: "DJI D-Log 2"
+      zh-CN: "DJI D-Log 2"
+    lut_sdr_dlog_pocket4:
+      en: "DJI D-Log (Pocket 4)"
+      zh-CN: "DJI D-Log (Pocket 4)"
+    lut_sdr_dlogm_pocket3:
+      en: "DJI D-Log M (Pocket 3)"
+      zh-CN: "DJI D-Log M (Pocket 3)"
+    lut_sdr_dlogm_avata2:
+      en: "DJI D-Log M (Avata 2)"
+      zh-CN: "DJI D-Log M (Avata 2)"
+    lut_sdr_flog:
+      en: "Fujifilm F-Log"
+      zh-CN: "富士 F-Log"
+    lut_sdr_flog2:
+      en: "Fujifilm F-Log2"
+      zh-CN: "富士 F-Log2"
+    lut_sdr_vlog:
+      en: "Panasonic V-Log"
+      zh-CN: "松下 V-Log"
+    lut_sdr_ilog_luna:
+      en: "Insta360 I-Log"
+      zh-CN: "Insta360 I-Log"
+    lut_display_linear:
+      en: "Display → Linear"
+      zh-CN: "显示 → 线性"
+    lut_graphics_linear:
+      en: "Graphics → Linear"
+      zh-CN: "图形 → 线性"
+    lut_linear_display:
+      en: "Linear → Display"
+      zh-CN: "线性 → 显示"
+    lut_sdr_legal:
+      en: "SDR Legal"
+      zh-CN: "SDR 广播范围"
+    lut_sdr_srgb:
+      en: "SDR sRGB"
+      zh-CN: "SDR sRGB"
     active_preset:
       en: "Active preset"
       zh-CN: "当前预设"
@@ -129,6 +195,9 @@ inspector:
     speed:
       en: "Speed"
       zh-CN: "变速"
+    speed_curve_avg:
+      en: "Speed (curve avg)"
+      zh-CN: "变速（曲线均值）"
     mute:
       en: "Mute clip"
       zh-CN: "静音片段"
@@ -167,6 +236,173 @@ inspector:
     next_option:
       en: "Next option"
       zh-CN: "下一个选项"
+    string_placeholder:
+      en: "Enter text…"
+      zh-CN: "输入文本…"
+
+  param:
+    preset:
+      en: "Preset"
+      zh-CN: "预设"
+    intensity:
+      en: "Intensity"
+      zh-CN: "强度"
+    interpolation:
+      en: "3D Interpolation"
+      zh-CN: "3D 插值"
+    exposure:
+      en: "Exposure"
+      zh-CN: "曝光"
+    contrast:
+      en: "Contrast"
+      zh-CN: "对比度"
+    highlights:
+      en: "Highlights"
+      zh-CN: "高光"
+    shadows:
+      en: "Shadows"
+      zh-CN: "阴影"
+    saturation:
+      en: "Saturation"
+      zh-CN: "饱和度"
+    temperature:
+      en: "Temperature"
+      zh-CN: "色温"
+    tint:
+      en: "Tint"
+      zh-CN: "色调"
+    radius:
+      en: "Radius"
+      zh-CN: "半径"
+    threshold:
+      en: "Threshold"
+      zh-CN: "阈值"
+    mix:
+      en: "Mix"
+      zh-CN: "混合度"
+    gain:
+      en: "Gain"
+      zh-CN: "增益"
+    amount:
+      en: "Amount"
+      zh-CN: "程度"
+    opacity:
+      en: "Opacity"
+      zh-CN: "不透明度"
+    scale:
+      en: "Scale"
+      zh-CN: "缩放"
+    angle:
+      en: "Angle"
+      zh-CN: "角度"
+    softness:
+      en: "Softness"
+      zh-CN: "柔和度"
+    feather:
+      en: "Feather"
+      zh-CN: "羽化"
+    strength:
+      en: "Strength"
+      zh-CN: "力度"
+    brightness:
+      en: "Brightness"
+      zh-CN: "亮度"
+    vibrance:
+      en: "Vibrance"
+      zh-CN: "自然饱和度"
+    hue:
+      en: "Hue"
+      zh-CN: "色相"
+    gamma:
+      en: "Gamma"
+      zh-CN: "伽马"
+    whites:
+      en: "Whites"
+      zh-CN: "白色色阶"
+    blacks:
+      en: "Blacks"
+      zh-CN: "黑色色阶"
+    color:
+      en: "Color"
+      zh-CN: "颜色"
+    mode:
+      en: "Mode"
+      zh-CN: "模式"
+    text:
+      en: "Text"
+      zh-CN: "文本"
+    size:
+      en: "Size"
+      zh-CN: "大小"
+    width:
+      en: "Width"
+      zh-CN: "宽度"
+    height:
+      en: "Height"
+      zh-CN: "高度"
+    offset:
+      en: "Offset"
+      zh-CN: "偏移"
+    blur:
+      en: "Blur"
+      zh-CN: "模糊"
+    room_size:
+      en: "Room size"
+      zh-CN: "空间大小"
+    damping:
+      en: "Damping"
+      zh-CN: "阻尼"
+    feedback:
+      en: "Feedback"
+      zh-CN: "反馈"
+    ratio:
+      en: "Ratio"
+      zh-CN: "压缩比"
+    pan:
+      en: "Pan"
+      zh-CN: "声像"
+    threshold_db:
+      en: "Threshold (dB)"
+      zh-CN: "阈值 (dB)"
+    gain_db:
+      en: "Gain (dB)"
+      zh-CN: "增益 (dB)"
+    attack_ms:
+      en: "Attack (ms)"
+      zh-CN: "启动时间 (ms)"
+    release_ms:
+      en: "Release (ms)"
+      zh-CN: "释放时间 (ms)"
+    delay_ms:
+      en: "Delay (ms)"
+      zh-CN: "延迟 (ms)"
+    frequency_hz:
+      en: "Frequency (Hz)"
+      zh-CN: "频率 (Hz)"
+    font_size:
+      en: "Font size"
+      zh-CN: "字号"
+    direction:
+      en: "Direction"
+      zh-CN: "方向"
+    progress:
+      en: "Progress"
+      zh-CN: "进度"
+    duration:
+      en: "Duration"
+      zh-CN: "时长"
+    displacement:
+      en: "Displacement"
+      zh-CN: "置换"
+    slope:
+      en: "Slope"
+      zh-CN: "斜率"
+    power:
+      en: "Power"
+      zh-CN: "幂次"
+    inverse:
+      en: "Inverse"
+      zh-CN: "反向"
 
   captions:
     anchor_start:
@@ -187,6 +423,9 @@ inspector:
     variables:
       en: "Properties"
       zh-CN: "属性参数"
+    variable_placeholder:
+      en: "Enter value…"
+      zh-CN: "输入属性值…"
     no_anchors:
       en: "No word anchors linked to this clip."
       zh-CN: "此片段暂无逐词锚点。"
@@ -309,3 +548,6 @@ inspector:
     qa_jumped:
       en: "Jumped to review finding [%{check}] at %{time}s"
       zh-CN: "已跳转至检查告警 [%{check}] (%{time}s)"
+    component_var_updated:
+      en: "Updated %{clip} property %{key}"
+      zh-CN: "已更新片段 %{clip} 属性 %{key}"

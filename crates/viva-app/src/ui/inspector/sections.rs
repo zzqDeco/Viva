@@ -5,19 +5,23 @@ use crate::ui::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconButton, IconName,
     Section,
 };
+use crate::ui::drawers::catalog::localized_effect_title;
+use crate::ui::i18n::{AppLocale, current_locale};
 use crate::ui::inspector::property_row::{PropertyRow, ScrubSlider, value_differs_from_default};
 use crate::ui::inspector::state::{InspectorSection, InspectorUiState};
+use crate::ui::inspector::{effective_clip_fades, effective_clip_speed};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::workbench::VivaWorkbench;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, Focusable as _,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use rust_i18n::t;
 use std::collections::BTreeMap;
 use viva_coreai::{MediaAssetEntry, MediaObservation};
-use viva_effects::{EffectParamKind, global_catalog};
+use viva_effects::{CameraLogPreset, EffectParamKind, global_catalog};
 use viva_render::QaReport;
 use viva_timeline::{Clip, ClipKind, parse_clip_overrides};
 
@@ -25,7 +29,6 @@ use viva_timeline::{Clip, ClipKind, parse_clip_overrides};
 const COLOR_SWATCH_SIZE_PX: f32 = 18.0;
 const COLOR_SWATCH_PREVIEW_PX: f32 = 12.0;
 const FIT_MODE_PILL_MAX_W_PX: f32 = 120.0;
-const VALUE_BADGE_MAX_W_PX: f32 = 140.0;
 
 pub(crate) const PARAM_VOLUME: &str = "__clip_volume__";
 pub(crate) const PARAM_FADE_IN: &str = "__clip_fade_in__";
@@ -618,6 +621,180 @@ pub(crate) fn render_transform_section(
     )
 }
 
+/// Wraps an Inspector text `Input` so clicks and typing never bubble to `#viva-workbench-root`
+/// or trigger timeline keyboard shortcuts.
+fn wrap_isolated_inspector_input(input_entity: &Entity<InputState>, disabled: bool) -> AnyElement {
+    div()
+        .key_context("EffectSearch")
+        .w_full()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_key_down(|ev: &KeyDownEvent, _, cx| {
+            let mods = ev.keystroke.modifiers;
+            if !(mods.platform && matches!(ev.keystroke.key.as_str(), "k" | "q" | "f")) {
+                cx.stop_propagation();
+            }
+        })
+        .child(Input::new(input_entity).disabled(disabled))
+        .into_any_element()
+}
+
+/// Lazily creates or synchronizes a cached `InputState` in `InspectorUiState::string_inputs`.
+fn ensure_inspector_string_input(
+    this: &mut VivaWorkbench,
+    cache_key: String,
+    current_value: &str,
+    placeholder: String,
+    on_commit: impl Fn(&mut VivaWorkbench, String, &mut Context<VivaWorkbench>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<VivaWorkbench>,
+) -> Entity<InputState> {
+    if let Some(existing) = this.inspector_ui.string_inputs.get(&cache_key).cloned() {
+        let is_focused = existing.read(cx).focus_handle(cx).is_focused(window);
+        if !is_focused && existing.read(cx).value().as_ref() != current_value {
+            let next = current_value.to_string();
+            existing.update(cx, |state, cx| {
+                state.set_value(next, window, cx);
+            });
+        }
+        return existing;
+    }
+
+    let initial = current_value.to_string();
+    let input = cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder(placeholder);
+        if !initial.is_empty() {
+            state.set_value(initial, window, cx);
+        }
+        state
+    });
+    let sub = cx.subscribe(&input, move |this, state, ev: &InputEvent, cx| {
+        if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+            let next_text = state.read(cx).value().to_string();
+            on_commit(this, next_text, cx);
+        }
+    });
+    this.inspector_ui
+        .string_inputs
+        .insert(cache_key.clone(), input.clone());
+    this.inspector_ui.string_input_subs.insert(cache_key, sub);
+    input
+}
+
+/// Resolves localized Inspector parameter labels for common effect parameters.
+/// In `zh-CN`, maps standard parameter names to natural Chinese labels from `locales/inspector.yml`;
+/// in `en`, preserves the catalog's descriptive label (including unit hints).
+pub(crate) fn localized_param_label(param_name: &str, fallback_label: &str) -> String {
+    localized_param_label_for_locale(param_name, fallback_label, current_locale())
+}
+
+pub(crate) fn localized_param_label_for_locale(
+    param_name: &str,
+    fallback_label: &str,
+    locale: AppLocale,
+) -> String {
+    if locale != AppLocale::ZhCn {
+        return fallback_label.to_string();
+    }
+    let key = match param_name.to_ascii_lowercase().as_str() {
+        "preset" => Some("inspector.param.preset"),
+        "intensity" => Some("inspector.param.intensity"),
+        "interpolation" => Some("inspector.param.interpolation"),
+        "exposure" => Some("inspector.param.exposure"),
+        "contrast" => Some("inspector.param.contrast"),
+        "highlights" => Some("inspector.param.highlights"),
+        "shadows" => Some("inspector.param.shadows"),
+        "saturation" => Some("inspector.param.saturation"),
+        "temperature" => Some("inspector.param.temperature"),
+        "tint" => Some("inspector.param.tint"),
+        "radius" => Some("inspector.param.radius"),
+        "threshold" => Some("inspector.param.threshold"),
+        "mix" => Some("inspector.param.mix"),
+        "gain" => Some("inspector.param.gain"),
+        "amount" => Some("inspector.param.amount"),
+        "opacity" => Some("inspector.param.opacity"),
+        "scale" => Some("inspector.param.scale"),
+        "angle" => Some("inspector.param.angle"),
+        "softness" => Some("inspector.param.softness"),
+        "feather" => Some("inspector.param.feather"),
+        "strength" => Some("inspector.param.strength"),
+        "brightness" => Some("inspector.param.brightness"),
+        "vibrance" => Some("inspector.param.vibrance"),
+        "hue" => Some("inspector.param.hue"),
+        "gamma" => Some("inspector.param.gamma"),
+        "whites" => Some("inspector.param.whites"),
+        "blacks" => Some("inspector.param.blacks"),
+        "color" => Some("inspector.param.color"),
+        "mode" => Some("inspector.param.mode"),
+        "text" => Some("inspector.param.text"),
+        "size" => Some("inspector.param.size"),
+        "width" => Some("inspector.param.width"),
+        "height" => Some("inspector.param.height"),
+        "offset" => Some("inspector.param.offset"),
+        "blur" => Some("inspector.param.blur"),
+        "room_size" => Some("inspector.param.room_size"),
+        "damping" => Some("inspector.param.damping"),
+        "feedback" => Some("inspector.param.feedback"),
+        "ratio" => Some("inspector.param.ratio"),
+        "pan" => Some("inspector.param.pan"),
+        "threshold_db" => Some("inspector.param.threshold_db"),
+        "gain_db" => Some("inspector.param.gain_db"),
+        "attack_ms" => Some("inspector.param.attack_ms"),
+        "release_ms" => Some("inspector.param.release_ms"),
+        "delay_ms" => Some("inspector.param.delay_ms"),
+        "frequency_hz" => Some("inspector.param.frequency_hz"),
+        "font_size" => Some("inspector.param.font_size"),
+        "direction" => Some("inspector.param.direction"),
+        "progress" => Some("inspector.param.progress"),
+        "duration" => Some("inspector.param.duration"),
+        "displacement" => Some("inspector.param.displacement"),
+        "slope" => Some("inspector.param.slope"),
+        "power" => Some("inspector.param.power"),
+        "inverse" => Some("inspector.param.inverse"),
+        _ => None,
+    };
+    key.map(|k| t!(k, locale = locale.code()).into_owned())
+        .unwrap_or_else(|| fallback_label.to_string())
+}
+
+fn lut_preset_is_display(preset: CameraLogPreset) -> bool {
+    matches!(
+        preset,
+        CameraLogPreset::DisplayLinear
+            | CameraLogPreset::GraphicsLinear
+            | CameraLogPreset::LinearDisplay
+            | CameraLogPreset::SdrLegal
+            | CameraLogPreset::SdrSrgb
+    )
+}
+
+fn lut_preset_label(preset: CameraLogPreset) -> String {
+    let key = match preset {
+        CameraLogPreset::SdrAppleLog => "inspector.color.lut_sdr_apple",
+        CameraLogPreset::SdrAppleLog2 => "inspector.color.lut_sdr_apple2",
+        CameraLogPreset::SdrSonySLog3 => "inspector.color.lut_sdr_sony",
+        CameraLogPreset::SdrSonyCine => "inspector.color.lut_sdr_sony_cine",
+        CameraLogPreset::SdrCanonCLog2 => "inspector.color.lut_sdr_clog2",
+        CameraLogPreset::SdrCanonCLog3 => "inspector.color.lut_sdr_clog3",
+        CameraLogPreset::SdrDjiDLog => "inspector.color.lut_sdr_dlog",
+        CameraLogPreset::SdrDjiDLog2 => "inspector.color.lut_sdr_dlog2",
+        CameraLogPreset::SdrDjiDLogPocket4 => "inspector.color.lut_sdr_dlog_pocket4",
+        CameraLogPreset::SdrDjiDLogMPocket3 => "inspector.color.lut_sdr_dlogm_pocket3",
+        CameraLogPreset::SdrDjiDLogMAvata2 => "inspector.color.lut_sdr_dlogm_avata2",
+        CameraLogPreset::SdrFujiFLog => "inspector.color.lut_sdr_flog",
+        CameraLogPreset::SdrFujiFLog2 => "inspector.color.lut_sdr_flog2",
+        CameraLogPreset::SdrPanasonicVLog => "inspector.color.lut_sdr_vlog",
+        CameraLogPreset::SdrILogLuna => "inspector.color.lut_sdr_ilog_luna",
+        CameraLogPreset::DisplayLinear => "inspector.color.lut_display_linear",
+        CameraLogPreset::GraphicsLinear => "inspector.color.lut_graphics_linear",
+        CameraLogPreset::LinearDisplay => "inspector.color.lut_linear_display",
+        CameraLogPreset::SdrLegal => "inspector.color.lut_sdr_legal",
+        CameraLogPreset::SdrSrgb => "inspector.color.lut_sdr_srgb",
+    };
+    t!(key).into_owned()
+}
+
 pub(crate) fn render_color_lut_section(
     this: &VivaWorkbench,
     clip: &Clip,
@@ -634,47 +811,81 @@ pub(crate) fn render_color_lut_section(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let presets = [
-        ("sdr-apple2", t!("inspector.color.lut_apple2").into_owned()),
-        ("sdr-sony", t!("inspector.color.lut_sony").into_owned()),
-        (
-            "sdr-dlogm-pocket3",
-            t!("inspector.color.lut_dlog").into_owned(),
-        ),
-        ("sdr-clog3", t!("inspector.color.lut_clog").into_owned()),
-    ];
+    let active_display_label = active_preset
+        .as_deref()
+        .map(|id| {
+            CameraLogPreset::parse(id)
+                .map(lut_preset_label)
+                .unwrap_or_else(|| id.to_string())
+        })
+        .unwrap_or_else(|| t!("inspector.color.none_applied").into_owned());
 
-    let mut grid = div().w_full().flex().flex_wrap().gap(t.spacing.xs);
-    for (preset_id, preset_label) in presets {
+    let mut camera_log_grid = div().w_full().flex().flex_wrap().gap(t.spacing.xs);
+    let mut display_grid = div().w_full().flex().flex_wrap().gap(t.spacing.xs);
+
+    for &preset in CameraLogPreset::ALL {
+        let preset_id = preset.id();
         let is_active = active_preset.as_deref() == Some(preset_id);
-        let pid = preset_id;
-        grid = grid.child(
-            Button::new(SharedString::from(format!("lut-{preset_id}")))
-                .variant(if is_active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                })
-                .size(ButtonSize::Sm)
-                .selected(is_active)
-                .disabled(locked)
-                .label(preset_label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.set_selected_lut_preset(pid, cx);
-                })),
-        );
+        let chip = Button::new(SharedString::from(format!("lut-{preset_id}")))
+            .variant(if is_active {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            })
+            .size(ButtonSize::Sm)
+            .selected(is_active)
+            .disabled(locked)
+            .label(lut_preset_label(preset))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_selected_lut_preset(preset_id, cx);
+            }));
+        if lut_preset_is_display(preset) {
+            display_grid = display_grid.child(chip);
+        } else {
+            camera_log_grid = camera_log_grid.child(chip);
+        }
     }
+
+    let grouped_grids = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(t.spacing.sm)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(t.spacing.xs)
+                .child(
+                    div()
+                        .text_size(t.typography.caption)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.colors.text.tertiary)
+                        .child(t!("inspector.color.group_camera_log").into_owned()),
+                )
+                .child(camera_log_grid),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(t.spacing.xs)
+                .child(
+                    div()
+                        .text_size(t.typography.caption)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.colors.text.tertiary)
+                        .child(t!("inspector.color.group_sdr_display").into_owned()),
+                )
+                .child(display_grid),
+        );
 
     let status_row = PropertyRow::new(
         SharedString::from(format!("lut-active-{}", clip.id)),
         t!("inspector.color.active_preset").into_owned(),
     )
-    .value_text(
-        active_preset
-            .clone()
-            .unwrap_or_else(|| t!("inspector.color.none_applied").into_owned()),
-    )
-    .below(grid)
+    .value_text(active_display_label)
+    .below(grouped_grids)
     .into_any_element();
 
     render_collapsible_section(
@@ -698,15 +909,10 @@ pub(crate) fn render_audio_section(
 ) -> AnyElement {
     let clip_id = clip.id.clone();
     let vol = clip.volume.unwrap_or(1.0).clamp(0.0, 2.0);
-    let fade_in = clip
-        .fade_in
-        .unwrap_or(0.0)
-        .clamp(0.0, clip.duration.max(0.0));
-    let fade_out = clip
-        .fade_out
-        .unwrap_or(0.0)
-        .clamp(0.0, clip.duration.max(0.0));
-    let rate = clip.playback_rate.unwrap_or(1.0).clamp(0.25, 4.0);
+    let (fade_in, fade_out) = effective_clip_fades(clip);
+    let has_speed_curve = clip.speed_curve.is_some();
+    let rate_actual = effective_clip_speed(clip);
+    let rate = rate_actual.clamp(0.25, 4.0);
     let max_fade = clip.duration.clamp(0.1, 10.0);
 
     let mut children: Vec<AnyElement> = Vec::new();
@@ -806,12 +1012,16 @@ pub(crate) fn render_audio_section(
         ),
         (
             PARAM_SPEED,
-            t!("inspector.audio.speed").into_owned(),
+            if has_speed_curve {
+                t!("inspector.audio.speed_curve_avg").into_owned()
+            } else {
+                t!("inspector.audio.speed").into_owned()
+            },
             rate,
             0.25,
             4.0,
             1.0,
-            format!("{rate:.2}x"),
+            format!("{rate_actual:.2}x"),
         ),
     ];
 
@@ -870,10 +1080,10 @@ pub(crate) fn render_audio_section(
 }
 
 pub(crate) fn render_effects_section(
-    this: &VivaWorkbench,
+    this: &mut VivaWorkbench,
     clip: &Clip,
     locked: bool,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VivaWorkbench>,
 ) -> AnyElement {
     let t = cx.viva_theme().clone();
@@ -899,7 +1109,7 @@ pub(crate) fn render_effects_section(
         for (fx_idx, fx) in clip.effects.iter().enumerate() {
             let manifest = catalog.get(&fx.effect_type);
             let fx_title = manifest
-                .map(|m| m.name.clone())
+                .map(localized_effect_title)
                 .unwrap_or_else(|| fx.effect_type.clone());
             let cid_toggle = clip_id.clone();
             let cid_remove = clip_id.clone();
@@ -1019,15 +1229,17 @@ pub(crate) fn render_effects_section(
             if card_open {
                 if let Some(m) = manifest {
                     for spec in &m.params {
+                        let display_label = localized_param_label(&spec.name, &spec.label);
                         card = card.child(render_metadata_param_row(
                             this,
                             &clip_id,
                             fx_idx,
                             &spec.name,
-                            &spec.label,
+                            &display_label,
                             &spec.kind,
                             &fx.params,
                             locked || !fx.enabled,
+                            window,
                             cx,
                         ));
                     }
@@ -1062,7 +1274,7 @@ pub(crate) fn render_effects_section(
 
 #[allow(clippy::too_many_arguments)]
 fn render_metadata_param_row(
-    this: &VivaWorkbench,
+    this: &mut VivaWorkbench,
     clip_id: &str,
     fx_idx: usize,
     param_name: &str,
@@ -1070,6 +1282,7 @@ fn render_metadata_param_row(
     kind: &EffectParamKind,
     params: &BTreeMap<String, serde_json::Value>,
     disabled: bool,
+    window: &mut Window,
     cx: &mut Context<VivaWorkbench>,
 ) -> AnyElement {
     let t = cx.viva_theme().clone();
@@ -1293,22 +1506,40 @@ fn render_metadata_param_row(
 
             let mut swatches = div().flex().flex_wrap().items_center().gap(t.spacing.xs);
             for (sidx, &hex) in STUDIO_COLOR_PALETTE.iter().enumerate() {
+                let swatch_id =
+                    SharedString::from(format!("p-col-{clip_id}-{fx_idx}-{param_name}-{sidx}"));
+                let focus_handle = window
+                    .use_keyed_state(
+                        SharedString::from(format!("{swatch_id}-focus")),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone();
+                let is_focused = focus_handle.is_focused(window);
+                let focus_for_down = focus_handle.clone();
                 let cid_c = clip_id.to_string();
                 let pn_c = param_name.to_string();
                 let c_val = serde_json::json!(hex);
+                let cid_k = clip_id.to_string();
+                let pn_k = param_name.to_string();
+                let c_val_k = c_val.clone();
                 let is_active = val.eq_ignore_ascii_case(hex);
                 swatches = swatches.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "p-col-{clip_id}-{fx_idx}-{param_name}-{sidx}"
-                        )))
+                        .id(swatch_id)
                         .w(px(COLOR_SWATCH_SIZE_PX))
                         .h(px(COLOR_SWATCH_SIZE_PX))
                         .rounded(t.radii.sm)
-                        .when(!disabled, |el| el.cursor_pointer())
+                        .accessibility_id(SharedString::from(format!("{param_label} {hex}")))
+                        .when(!disabled, |el| {
+                            el.cursor_pointer().track_focus(&focus_handle).tab_index(0)
+                        })
                         .bg(gpui::rgb(parse_hex_color_rgb(hex)))
                         .border_2()
-                        .border_color(if is_active {
+                        .border_color(if is_focused && !disabled {
+                            t.colors.border.focus
+                        } else if is_active {
                             t.colors.accent
                         } else {
                             t.colors.border.subtle
@@ -1316,7 +1547,8 @@ fn render_metadata_param_row(
                         .when(!disabled, |el| {
                             el.on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    window.focus(&focus_for_down, cx);
                                     this.set_effect_param_value(
                                         &cid_c,
                                         fx_idx,
@@ -1327,6 +1559,20 @@ fn render_metadata_param_row(
                                     cx.stop_propagation();
                                 }),
                             )
+                            .on_key_down(cx.listener(
+                                move |this, ev: &KeyDownEvent, _, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        this.set_effect_param_value(
+                                            &cid_k,
+                                            fx_idx,
+                                            &pn_k,
+                                            c_val_k.clone(),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                         }),
                 );
             }
@@ -1366,8 +1612,43 @@ fn render_metadata_param_row(
                 .and_then(|v| v.as_str())
                 .unwrap_or(default.as_str())
                 .to_string();
+            let cache_key = format!("fx:{clip_id}:{fx_idx}:{param_name}");
+            let cid_commit = clip_id.to_string();
+            let pn_commit = param_name.to_string();
+            let default_for_commit = default.clone();
+            let input_entity = ensure_inspector_string_input(
+                this,
+                cache_key,
+                &val,
+                t!("inspector.effects.string_placeholder").into_owned(),
+                move |view, next_text, cx| {
+                    let current_effective = view
+                        .doc
+                        .tracks
+                        .iter()
+                        .flat_map(|tr| tr.clips.iter())
+                        .find(|c| c.id == cid_commit)
+                        .and_then(|c| c.effects.get(fx_idx))
+                        .and_then(|fx| fx.params.get(&pn_commit))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(default_for_commit.as_str());
+                    if current_effective != next_text {
+                        view.set_effect_param_value(
+                            &cid_commit,
+                            fx_idx,
+                            &pn_commit,
+                            serde_json::json!(next_text),
+                            cx,
+                        );
+                    }
+                },
+                window,
+                cx,
+            );
+            let input_for_reset = input_entity.clone();
             let cid_r = clip_id.to_string();
             let pn_r = param_name.to_string();
+            let def_str = default.clone();
             let def_val = serde_json::json!(default);
             let entity = cx.entity();
 
@@ -1377,31 +1658,29 @@ fn render_metadata_param_row(
             )
             .can_reset(&val != default)
             .disabled(disabled)
-            .on_reset(move |_, cx| {
+            .on_reset(move |window, cx| {
                 let cid = cid_r.clone();
                 let pn = pn_r.clone();
                 let dv = def_val.clone();
+                let reset_text = def_str.clone();
+                input_for_reset.update(cx, |state, cx| {
+                    state.set_value(reset_text, window, cx);
+                });
                 entity.update(cx, |view, cx| {
                     view.set_effect_param_value(&cid, fx_idx, &pn, dv, cx);
                 });
             })
-            .inline(
-                div()
-                    .max_w(px(VALUE_BADGE_MAX_W_PX))
-                    .truncate()
-                    .text_size(t.typography.caption)
-                    .text_color(t.colors.text.secondary)
-                    .child(SharedString::from(val)),
-            )
+            .below(wrap_isolated_inspector_input(&input_entity, disabled))
             .into_any_element()
         }
     }
 }
 
 pub(crate) fn render_captions_section(
-    this: &VivaWorkbench,
+    this: &mut VivaWorkbench,
     clip: &Clip,
-    _window: &mut Window,
+    locked: bool,
+    window: &mut Window,
     cx: &mut Context<VivaWorkbench>,
 ) -> AnyElement {
     let t = cx.viva_theme().clone();
@@ -1475,12 +1754,32 @@ pub(crate) fn render_captions_section(
                 .into_any_element(),
             );
             for (k, v) in variables {
+                let display_val = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let cache_key = format!("var:{}:{k}", clip.id);
+                let cid_commit = clip.id.clone();
+                let key_commit = k.clone();
+                let input_entity = ensure_inspector_string_input(
+                    this,
+                    cache_key,
+                    &display_val,
+                    t!("inspector.captions.variable_placeholder").into_owned(),
+                    move |view, next_text, cx| {
+                        view.set_component_variable(&cid_commit, &key_commit, next_text, cx);
+                    },
+                    window,
+                    cx,
+                );
+                let row_label = localized_param_label(k, k);
                 children.push(
                     PropertyRow::new(
                         SharedString::from(format!("cap-var-{}-{k}", clip.id)),
-                        k.clone(),
+                        row_label,
                     )
-                    .value_text(v.to_string())
+                    .disabled(locked)
+                    .below(wrap_isolated_inspector_input(&input_entity, locked))
                     .into_any_element(),
                 );
             }
@@ -1663,4 +1962,72 @@ pub(crate) fn render_empty_inspector_state(cx: &App) -> AnyElement {
                 .description(t!("inspector.empty.description").into_owned()),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_20_camera_log_presets_are_grouped_and_labeled() {
+        assert_eq!(CameraLogPreset::ALL.len(), 20);
+        let display_count = CameraLogPreset::ALL
+            .iter()
+            .filter(|&&p| lut_preset_is_display(p))
+            .count();
+        let camera_count = CameraLogPreset::ALL.len() - display_count;
+        assert_eq!(camera_count, 15);
+        assert_eq!(display_count, 5);
+        for &preset in CameraLogPreset::ALL {
+            let label = lut_preset_label(preset);
+            assert!(
+                !label.is_empty() && !label.starts_with("inspector."),
+                "missing label for preset {:?}",
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn common_inspector_param_names_localize_in_zh_cn() {
+        for param in [
+            "preset",
+            "intensity",
+            "interpolation",
+            "exposure",
+            "contrast",
+            "highlights",
+            "shadows",
+            "saturation",
+            "temperature",
+            "tint",
+            "radius",
+            "threshold",
+            "mix",
+            "gain",
+            "amount",
+            "opacity",
+            "scale",
+            "angle",
+            "softness",
+            "feather",
+            "strength",
+        ] {
+            let label = localized_param_label_for_locale(param, "FALLBACK", AppLocale::ZhCn);
+            assert_ne!(
+                label, "FALLBACK",
+                "expected zh-CN localized label for param '{param}'"
+            );
+            assert!(
+                label
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "expected Chinese characters in zh-CN label for '{param}', got '{label}'"
+            );
+            assert_eq!(
+                localized_param_label_for_locale(param, "English Label", AppLocale::En),
+                "English Label"
+            );
+        }
+    }
 }

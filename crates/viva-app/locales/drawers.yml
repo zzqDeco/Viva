@@ -104,6 +104,24 @@ drawers:
     picker_prompt:
       en: "Choose media to import into Viva (.png, .jpg, .mp4, .mov, .wav)"
       zh-CN: "选择要导入到 Viva 的素材 (.png/.jpg/.mp4/.mov/.wav)"
+    search_placeholder:
+      en: "Search media assets…"
+      zh-CN: "搜索素材名称或类型…"
+    clear_search:
+      en: "Clear search"
+      zh-CN: "清除搜索"
+    match_count:
+      en: "%{shown} of %{total}"
+      zh-CN: "%{shown} / %{total}"
+    no_matches_title:
+      en: "No matching assets"
+      zh-CN: "未找到匹配的素材"
+    no_matches_description:
+      en: "Try a different keyword or clear your search."
+      zh-CN: "请尝试其他关键词或清除搜索条件。"
+    error_all_tracks_locked:
+      en: "All tracks are locked. Unlock at least one track before importing media."
+      zh-CN: "所有轨道均已锁定，请先解锁至少一条轨道后再导入素材。"
 
   effects:
     title:
@@ -232,6 +250,190 @@ drawers:
       utility_and_controls:
         en: "Utility"
         zh-CN: "工具"
+    title_map:
+      apply_color_lut:
+        en: "Apply Color LUT"
+        zh-CN: "应用调色 LUT"
+      lumetri_basic:
+        en: "Lumetri Color"
+        zh-CN: "基础调色"
+      brightness_contrast:
+        en: "Brightness & Contrast"
+        zh-CN: "亮度与对比度"
+      brightness:
+        en: "Brightness"
+        zh-CN: "亮度"
+      exposure:
+        en: "Exposure"
+        zh-CN: "曝光"
+      hue_saturation:
+        en: "Hue / Saturation"
+        zh-CN: "色相与饱和度"
+      vibrance:
+        en: "Vibrance"
+        zh-CN: "自然饱和度"
+      saturate:
+        en: "Saturate"
+        zh-CN: "饱和度"
+      curves:
+        en: "Curves"
+        zh-CN: "曲线调色"
+      levels:
+        en: "Levels"
+        zh-CN: "色阶"
+      color_balance:
+        en: "Color Balance"
+        zh-CN: "色彩平衡"
+      shadow_highlight:
+        en: "Shadow / Highlight"
+        zh-CN: "阴影与高光"
+      black_white:
+        en: "Black & White"
+        zh-CN: "黑白"
+      tint:
+        en: "Tint"
+        zh-CN: "着色"
+      photo_filter:
+        en: "Photo Filter"
+        zh-CN: "照片滤镜"
+      ocio_file:
+        en: "OCIO LUT File"
+        zh-CN: "OCIO LUT 文件"
+      ocio_color_space:
+        en: "OCIO Color Space"
+        zh-CN: "OCIO 色彩空间"
+      hdr_tonemap:
+        en: "HDR Tonemap"
+        zh-CN: "HDR 色调映射"
+      gaussian_blur:
+        en: "Gaussian Blur"
+        zh-CN: "高斯模糊"
+      blur:
+        en: "Blur"
+        zh-CN: "模糊"
+      box_blur:
+        en: "Box Blur"
+        zh-CN: "方框模糊"
+      directional_blur:
+        en: "Directional Blur"
+        zh-CN: "方向模糊"
+      radial_blur:
+        en: "Radial Blur"
+        zh-CN: "径向模糊"
+      camera_lens_blur:
+        en: "Camera Lens Blur"
+        zh-CN: "镜头模糊"
+      bilateral_blur:
+        en: "Bilateral Blur"
+        zh-CN: "双边模糊"
+      sharpen:
+        en: "Sharpen"
+        zh-CN: "锐化"
+      unsharp_mask:
+        en: "Unsharp Mask"
+        zh-CN: "USM 锐化"
+      add_grain:
+        en: "Add Grain"
+        zh-CN: "添加颗粒"
+      remove_grain:
+        en: "Remove Grain"
+        zh-CN: "画面降噪"
+      noise:
+        en: "Noise"
+        zh-CN: "噪点"
+      glow:
+        en: "Glow"
+        zh-CN: "辉光"
+      cc_vignette:
+        en: "Vignette"
+        zh-CN: "暗角"
+      drop_shadow:
+        en: "Drop Shadow"
+        zh-CN: "投影"
+      mosaic:
+        en: "Mosaic"
+        zh-CN: "马赛克"
+      mirror:
+        en: "Mirror"
+        zh-CN: "镜像"
+      transform:
+        en: "Transform"
+        zh-CN: "变换"
+      zoom:
+        en: "Zoom"
+        zh-CN: "缩放"
+      warp_stabilizer:
+        en: "Warp Stabilizer"
+        zh-CN: "变形稳定器"
+      color_key:
+        en: "Color Key"
+        zh-CN: "色度键抠像"
+      screen_key:
+        en: "Screen Key"
+        zh-CN: "绿幕抠像"
+      luma_key:
+        en: "Luma Key"
+        zh-CN: "亮度抠像"
+      linear_color_key:
+        en: "Linear Color Key"
+        zh-CN: "线性颜色键"
+      spill_suppressor:
+        en: "Spill Suppressor"
+        zh-CN: "溢色抑制"
+      basic_text:
+        en: "Basic Text"
+        zh-CN: "基础字幕"
+      path_text:
+        en: "Path Text"
+        zh-CN: "路径文字"
+      timecode:
+        en: "Timecode"
+        zh-CN: "时间码"
+      dissolve:
+        en: "Dissolve"
+        zh-CN: "叠化转场"
+      linear_dissolve:
+        en: "Linear Dissolve"
+        zh-CN: "线性叠化"
+      wipe:
+        en: "Wipe"
+        zh-CN: "擦除转场"
+      linear_wipe:
+        en: "Linear Wipe"
+        zh-CN: "线性擦除"
+      radial_wipe:
+        en: "Radial Wipe"
+        zh-CN: "径向擦除"
+      push:
+        en: "Push"
+        zh-CN: "推入转场"
+      audio_compressor:
+        en: "Audio Compressor"
+        zh-CN: "音频压缩器"
+      audio_reverb:
+        en: "Audio Reverb"
+        zh-CN: "音频混响"
+      audio_delay:
+        en: "Audio Delay"
+        zh-CN: "音频延迟"
+      audio_gate:
+        en: "Noise Gate"
+        zh-CN: "噪声门降噪"
+      audio_deesser:
+        en: "De-Esser"
+        zh-CN: "齿音消除"
+      parametric_eq:
+        en: "Parametric EQ"
+        zh-CN: "参量均衡器"
+      bass_treble:
+        en: "Bass & Treble"
+        zh-CN: "低音与高音均衡"
+      stereo_mixer:
+        en: "Stereo Mixer"
+        zh-CN: "立体声混音"
+      upscale:
+        en: "Super Resolution"
+        zh-CN: "画质超分"
 
   ai:
     title:
@@ -273,6 +475,76 @@ drawers:
     no_tools:
       en: "No AI tools in this category."
       zh-CN: "此分类下暂无可用工具。"
+    search_placeholder:
+      en: "Search AI tools…"
+      zh-CN: "搜索 AI 工具…"
+    clear_search:
+      en: "Clear search"
+      zh-CN: "清除搜索"
+    no_matches:
+      en: "No AI tools match your search."
+      zh-CN: "未找到匹配的 AI 工具。"
+    cap_desc:
+      transcribe:
+        en: "Convert spoken audio into timed text locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机将口播语音转为带时间戳的文字。"
+      word_alignment:
+        en: "Align dialogue words to exact timestamps locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机进行逐词时间戳精确对齐。"
+      voice_activity:
+        en: "Detect speech segments and silent pauses locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机检测有效人声区间与静音停顿。"
+      speaker_diarization:
+        en: "Separate and label distinct speakers in dialogue using %{framework}."
+        zh-CN: "通过 %{framework} 在本机区分并标记对话中的不同说话人。"
+      speech_synthesis:
+        en: "Generate local offline voiceover audio using %{framework}."
+        zh-CN: "通过 %{framework} 在本机离线生成旁白配音音频。"
+      voice_cloning:
+        en: "Synthesize voiceover matched to a reference voice using %{framework}."
+        zh-CN: "通过 %{framework} 基于参考人声在本机合成匹配音色的配音。"
+      audio_understanding:
+        en: "Classify ambient sounds and acoustic events locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机识别环境声与多种声音事件。"
+      music_tagging:
+        en: "Tag music genre, mood, and instruments locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机识别背景音乐曲风、情绪与乐器标签。"
+      beat_tracking:
+        en: "Detect tempo, beats, and downbeats for music edits using %{framework}."
+        zh-CN: "通过 %{framework} 检测速度、节拍与小节重拍，辅助音乐卡点。"
+      speech_denoise:
+        en: "Reduce background noise and isolate clear vocals using %{framework}."
+        zh-CN: "通过 %{framework} 抑制背景噪声并提取清晰人声。"
+      vocal_separation:
+        en: "Separate mixed audio into isolated voice and music stems using %{framework}."
+        zh-CN: "通过 %{framework} 将混合音频分离为独立人声与伴奏轨。"
+      visual_decision:
+        en: "Score frames and surface highlight shots locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机评估镜头质量并筛选高光画面。"
+      visual_description:
+        en: "Describe visual scenes across sampled frames locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机为抽样视频帧生成画面语义描述。"
+      image_text_embedding:
+        en: "Index visual frames and text queries for local search using %{framework}."
+        zh-CN: "通过 %{framework} 在本机提取画面与文本特征向量用于检索。"
+      ocr:
+        en: "Extract on-screen text and bounding boxes locally using %{framework}."
+        zh-CN: "通过 %{framework} 在本机高精度识别并提取画面中的文字。"
+      face_detection:
+        en: "Locate faces and facial landmarks across video frames using %{framework}."
+        zh-CN: "通过 %{framework} 在本机检测视频帧中的人脸框与关键点。"
+      face_recognition:
+        en: "Group and follow recurring people across project clips using %{framework}."
+        zh-CN: "通过 %{framework} 在当前项目中对人物进行聚类与跟踪。"
+      matting:
+        en: "Generate clean foreground person and subject cutout masks using %{framework}."
+        zh-CN: "通过 %{framework} 在本机生成精细的人像与前景主体抠像遮罩。"
+      super_resolution:
+        en: "Enhance and upscale low-resolution video or image frames using %{framework}."
+        zh-CN: "通过 %{framework} 对低分辨率画面进行硬件超分辨率放大。"
+      native_system_runtime:
+        en: "Built-in macOS native runtime acceleration powered by %{framework}."
+        zh-CN: "由 %{framework} 驱动的 macOS 本机原生系统加速运行时。"
     group:
       all:
         en: "All"
