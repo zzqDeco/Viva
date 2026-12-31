@@ -6,6 +6,8 @@ use gpui_kit_assets::IconName as LucideIcon;
 use rust_i18n::t;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use viva_acp::save_media_map;
 use viva_apple_sys::{extract_audio_to_wav, speech_transcribe_audio_file};
 use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, MediaAssetEntry, MediaMap};
@@ -274,11 +276,26 @@ pub fn excise_speech_words(
 /// Runs Apple SpeechAnalyzer + CoreAI `sensevoice-small-int8` transcription on an audio/video asset,
 /// automatically extracting 16 kHz mono WAV from container formats when needed, updates `media_map`,
 /// and persists `.viva/media-map.json`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn transcribe_asset_audio_to_media_map(
     workspace_root: &Path,
     media_map: &mut MediaMap,
     asset_id: &str,
 ) -> Result<(usize, usize)> {
+    transcribe_asset_audio_into_media_map_cancellable(workspace_root, media_map, asset_id, None)
+}
+
+fn transcribe_asset_audio_into_media_map_cancellable(
+    workspace_root: &Path,
+    media_map: &mut MediaMap,
+    asset_id: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(usize, usize)> {
+    let is_cancelled = || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Ok((0, 0));
+    }
+
     let asset = media_map.assets.get(asset_id).cloned().ok_or_else(|| {
         anyhow::anyhow!(
             "{}",
@@ -312,12 +329,19 @@ pub fn transcribe_asset_audio_to_media_map(
     let wav_path = if ext == "wav" {
         resolved.clone()
     } else {
+        if is_cancelled() {
+            return Ok((0, 0));
+        }
         let cache_dir = workspace_root.join(".viva").join("asr-cache");
         std::fs::create_dir_all(&cache_dir)?;
         let out_wav = cache_dir.join(format!("{}.wav", sanitize_slug(asset_id)));
         extract_audio_to_wav(&resolved, &out_wav, 16_000.0, 1)?;
         out_wav
     };
+
+    if is_cancelled() {
+        return Ok((0, 0));
+    }
 
     // Prefer macOS Speech.framework (`SpeechAnalyzer` / `SFSpeechRecognizer`) recognized text when
     // authorized on-device, feeding it into `sensevoice-small-int8` for forced word-level timestamps;
@@ -347,6 +371,10 @@ pub fn transcribe_asset_audio_to_media_map(
                 })
         });
 
+    if is_cancelled() {
+        return Ok((0, 0));
+    }
+
     // Clear stale speech.transcript observations for this asset before ingesting fresh output
     media_map
         .observations
@@ -362,6 +390,11 @@ pub fn transcribe_asset_audio_to_media_map(
     };
 
     CoreAiRuntime::execute_into_media_map(media_map, asset_id, &req)?;
+
+    // Strictly guard disk persistence so a cancelled job can never overwrite `.viva/media-map.json`.
+    if is_cancelled() {
+        return Ok((0, 0));
+    }
     save_media_map(workspace_root, media_map)?;
 
     let word_count = media_map
@@ -585,7 +618,9 @@ impl VivaWorkbench {
         asset_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.transcribing_asset_id.is_some() {
+        if self.background_job_busy || self.transcribing_asset_id.is_some() {
+            self.status_banner = t!("timeline.transcript.busy").into_owned();
+            cx.notify();
             return;
         }
         let Some(asset_name) = self
@@ -597,29 +632,57 @@ impl VivaWorkbench {
             return;
         };
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.background_job_busy = true;
         self.transcribing_asset_id = Some(asset_id.clone());
+        self.timeline_ui.transcribe_cancel = Some(cancel_flag.clone());
         self.status_banner = t!("timeline.transcript.transcribing").into_owned();
         cx.notify();
 
         let workspace_root = self.workspace.root.clone();
         let mut working_map = self.media_map.clone();
         let target_id = asset_id.clone();
+        let cancel_bg = cancel_flag.clone();
+        let cancel_ui = cancel_flag;
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let counts = transcribe_asset_audio_to_media_map(
+                    let counts = transcribe_asset_audio_into_media_map_cancellable(
                         &workspace_root,
                         &mut working_map,
                         &target_id,
+                        Some(cancel_bg.as_ref()),
                     )?;
                     Ok::<(MediaMap, usize, usize), anyhow::Error>((working_map, counts.0, counts.1))
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if cancel_ui.load(Ordering::Relaxed) {
+                    if view
+                        .timeline_ui
+                        .transcribe_cancel
+                        .as_ref()
+                        .is_some_and(|flag| Arc::ptr_eq(flag, &cancel_ui))
+                    {
+                        view.timeline_ui.transcribe_cancel = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+
                 view.transcribing_asset_id = None;
+                view.background_job_busy = false;
+                if view
+                    .timeline_ui
+                    .transcribe_cancel
+                    .as_ref()
+                    .is_some_and(|flag| Arc::ptr_eq(flag, &cancel_ui))
+                {
+                    view.timeline_ui.transcribe_cancel = None;
+                }
                 match outcome {
                     Ok((updated_map, words, segments)) => {
                         view.media_map = updated_map;
@@ -753,7 +816,16 @@ impl VivaWorkbench {
                 )
                 .indeterminate()
                 .detail(busy_name)
-                .compact(true),
+                .compact(true)
+                .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(flag) = this.timeline_ui.transcribe_cancel.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    this.transcribing_asset_id = None;
+                    this.background_job_busy = false;
+                    this.status_banner = t!("timeline.transcript.cancelled").into_owned();
+                    cx.notify();
+                })),
             );
         }
 
@@ -876,7 +948,7 @@ impl VivaWorkbench {
                     &asset.display_name,
                     &meta,
                     is_busy,
-                    self.transcribing_asset_id.is_some(),
+                    self.background_job_busy || self.transcribing_asset_id.is_some(),
                     cx,
                 ));
             }
@@ -1167,4 +1239,51 @@ fn render_asset_transcribe_row(
                     this.transcribe_asset_with_speech_analyzer(aid.clone(), cx);
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cancelled_transcription_does_not_persist_media_map() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "viva-transcript-cancel-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp workspace");
+
+        let mut map = MediaMap::default();
+        map.assets.insert(
+            "a1".to_string(),
+            MediaAssetEntry {
+                asset_id: "a1".to_string(),
+                display_name: "clip.wav".to_string(),
+                media_path: "media/clip.wav".to_string(),
+                duration_sec: 3.0,
+                width: None,
+                height: None,
+                words: Vec::new(),
+                analyzed_spans: Vec::new(),
+                issued_receipts: HashSet::new(),
+            },
+        );
+
+        let cancel = AtomicBool::new(true);
+        let res =
+            transcribe_asset_audio_into_media_map_cancellable(&root, &mut map, "a1", Some(&cancel))
+                .expect("cancelled transcription should return Ok((0, 0))");
+        assert_eq!(res, (0, 0));
+        assert!(
+            !root.join(".viva").join("media-map.json").exists(),
+            "cancelled transcription must never write .viva/media-map.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

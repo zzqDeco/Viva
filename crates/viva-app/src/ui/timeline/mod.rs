@@ -9,7 +9,7 @@ pub use state::{
     regions_for_track, total_change_region_count, total_clip_count,
 };
 
-use gpui::{ClickEvent, Context, Window, div, prelude::*, px};
+use gpui::{ClickEvent, Context, ExternalPaths, Window, div, prelude::*, px};
 use rust_i18n::t;
 
 use crate::ui::components::{
@@ -89,6 +89,9 @@ impl VivaWorkbench {
             }
         };
 
+        let accent = theme.colors.accent;
+        let accent_muted = theme.colors.accent_muted;
+
         div()
             .id("canvas-bottom-panel")
             .w_full()
@@ -98,6 +101,21 @@ impl VivaWorkbench {
             .bg(theme.colors.bg.panel)
             .border_t_1()
             .border_color(theme.colors.border.subtle)
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(accent_muted).border_color(accent))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let valid_paths: Vec<std::path::PathBuf> = paths
+                    .paths()
+                    .iter()
+                    .filter(|p| crate::ui::drawers::is_supported_media_file(p))
+                    .cloned()
+                    .collect();
+                if valid_paths.is_empty() {
+                    this.status_banner = t!("timeline.status.import_unsupported").into_owned();
+                    cx.notify();
+                } else {
+                    this.import_external_paths(&valid_paths, cx);
+                }
+            }))
             .child(header)
             .child(body)
     }
@@ -123,6 +141,11 @@ fn render_bottom_panel_header(
         .on_change(move |idx: usize, _, cx| {
             let _ = weak_tab.update(cx, |this, cx| {
                 this.timeline_ui.set_tab(BottomPanelTab::from_index(idx));
+                if !this.shell.layout.bottom_expanded {
+                    this.shell.layout.bottom_expanded = true;
+                    this.timeline_ui.expanded = true;
+                    this.shell.layout.save_default();
+                }
                 cx.notify();
             });
         });
