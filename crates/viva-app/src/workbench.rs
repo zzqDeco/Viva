@@ -47,12 +47,13 @@ use crate::ui::shell::{RightDockTab, ShellState};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use crate::{
     AddMarker, AutoCloseGaps, DeleteClip, ExportFcpxml, ExportJianying, ExportMp4, ExportOtio,
-    FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, ImportMedia, NewEmptyProject,
-    NewLandscapeSequence, NewPortraitSequence, NewProjectInFolder, OpenAgentManager,
-    OpenCommandPalette, OpenProjectFolder, RedoEdit, ReviewTimelineQa, SetLocaleEn, SetLocaleZhCn,
-    SetThemeDark, SetThemeLight, SetThemeSystem, SplitClip, ToggleAiDrawer, ToggleAssetsDrawer,
-    ToggleEffectsDrawer, TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel,
-    UndoEdit, ZoomInTimeline, ZoomOutTimeline,
+    FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, HideApp, HideOtherApps, ImportMedia,
+    MinimizeWindow, NewEmptyProject, NewLandscapeSequence, NewPortraitSequence, NewProjectInFolder,
+    OpenAgentManager, OpenCommandPalette, OpenProjectFolder, RedoEdit, ReviewTimelineQa,
+    SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem, ShowAllApps,
+    SplitClip, ToggleAiDrawer, ToggleAssetsDrawer, ToggleEffectsDrawer, ToggleFullScreen,
+    TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel, UndoEdit, ZoomInTimeline,
+    ZoomOutTimeline, ZoomWindow,
 };
 use rust_i18n::t;
 
@@ -3210,6 +3211,24 @@ impl Render for VivaWorkbench {
             .bg(theme.colors.bg.window)
             .text_color(theme.colors.text.primary)
             .text_size(theme.typography.body)
+            .on_action(cx.listener(|_this, _: &HideApp, _, cx| {
+                cx.hide();
+            }))
+            .on_action(cx.listener(|_this, _: &HideOtherApps, _, cx| {
+                cx.hide_other_apps();
+            }))
+            .on_action(cx.listener(|_this, _: &ShowAllApps, _, cx| {
+                cx.unhide_other_apps();
+            }))
+            .on_action(cx.listener(|_this, _: &MinimizeWindow, window, _cx| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_this, _: &ZoomWindow, window, _cx| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|_this, _: &ToggleFullScreen, window, _cx| {
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|this, _: &OpenAgentManager, window, cx| {
                 this.open_agent_manager_modal(window, cx);
             }))
@@ -4576,19 +4595,65 @@ while True:
             "alias collapse should reduce duplicate legacy entries ({collapsed_total} < {expanded_total})"
         );
 
-        // Native macOS application menus contain all 5 required top-level menus (en or zh-CN).
+        // Native macOS application menus contain all 6 standard top-level menus (en or zh-CN).
         let menus = build_macos_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
         assert_eq!(names[0], "Viva");
         assert!(
             matches!(names[1], "File" | "文件")
                 && matches!(names[2], "Edit" | "编辑")
                 && matches!(names[3], "Timeline" | "时间线")
-                && matches!(names[4], "View" | "视图"),
+                && matches!(names[4], "View" | "视图")
+                && matches!(names[5], "Window" | "窗口"),
             "unexpected localized menu names: {names:?}"
         );
-        assert!(!build_macos_keybindings().is_empty());
+        let keybindings = build_macos_keybindings();
+        assert!(!keybindings.is_empty());
+        for combo in ["cmd-h", "cmd-alt-h", "ctrl-cmd-f"] {
+            let parsed = gpui::Keystroke::parse(combo).expect("valid macOS keystroke");
+            assert!(
+                keybindings
+                    .iter()
+                    .any(|b| b.match_keystrokes(std::slice::from_ref(&parsed)).is_some()),
+                "missing macOS keybinding '{combo}'"
+            );
+        }
+        // Native clipboard actions must live in Edit menu OsAction items, not global keybindings
+        // that would shadow Input/Textarea shortcuts.
+        for combo in ["cmd-x", "cmd-c", "cmd-v", "cmd-a"] {
+            let parsed = gpui::Keystroke::parse(combo).expect("valid keystroke");
+            assert!(
+                !keybindings
+                    .iter()
+                    .any(|b| b.match_keystrokes(std::slice::from_ref(&parsed)).is_some()),
+                "clipboard keybinding '{combo}' must not be globally bound in build_macos_keybindings"
+            );
+        }
+        let edit_os_actions: Vec<gpui::OsAction> = menus[2]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                gpui::MenuItem::Action {
+                    os_action: Some(os_act),
+                    ..
+                } => Some(*os_act),
+                _ => None,
+            })
+            .collect();
+        for required in [
+            gpui::OsAction::Undo,
+            gpui::OsAction::Redo,
+            gpui::OsAction::Cut,
+            gpui::OsAction::Copy,
+            gpui::OsAction::Paste,
+            gpui::OsAction::SelectAll,
+        ] {
+            assert!(
+                edit_os_actions.contains(&required),
+                "Edit menu missing native OsAction"
+            );
+        }
 
         // `resolve_viva_cli_binary_with_env` probes sibling -> target -> PATH cleanly
         let nanos = SystemTime::now()
@@ -6199,9 +6264,9 @@ while True:
         );
         let _ = std::fs::remove_dir_all(&empty_dir);
 
-        // Verify 5-menu structure includes Appearance and Language submenus
+        // Verify 6-menu structure includes Appearance and Language submenus
         let menus = build_macos_menus();
-        assert_eq!(menus.len(), 5);
+        assert_eq!(menus.len(), 6);
         let app_submenus: Vec<&str> = menus[0]
             .items
             .iter()

@@ -32,6 +32,15 @@ theme:
     services:
       en: "Services"
       zh-CN: "服务"
+    hide_app:
+      en: "Hide Viva"
+      zh-CN: "隐藏 Viva"
+    hide_others:
+      en: "Hide Others"
+      zh-CN: "隐藏其他"
+    show_all:
+      en: "Show All"
+      zh-CN: "全部显示"
     quit:
       en: "Quit Viva"
       zh-CN: "退出 Viva"
@@ -71,6 +80,18 @@ theme:
     redo:
       en: "Redo"
       zh-CN: "重做"
+    cut:
+      en: "Cut"
+      zh-CN: "剪切"
+    copy:
+      en: "Copy"
+      zh-CN: "拷贝"
+    paste:
+      en: "Paste"
+      zh-CN: "粘贴"
+    select_all:
+      en: "Select All"
+      zh-CN: "全选"
     split_clip:
       en: "Split Clip"
       zh-CN: "分割片段"
@@ -137,3 +158,15 @@ theme:
     assistant_tab:
       en: "AI Assistant Tab"
       zh-CN: "AI 助手标签"
+    toggle_full_screen:
+      en: "Enter / Exit Full Screen"
+      zh-CN: "进入 / 退出全屏幕"
+    window:
+      en: "Window"
+      zh-CN: "窗口"
+    minimize:
+      en: "Minimize"
+      zh-CN: "最小化"
+    zoom:
+      en: "Zoom"
+      zh-CN: "缩放"

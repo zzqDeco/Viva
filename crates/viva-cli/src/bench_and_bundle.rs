@@ -27,6 +27,8 @@ use viva_timeline::{
     Track, pack_project_files,
 };
 
+const EMBEDDED_APP_ICON_ICNS: &[u8] = include_bytes!("../../../assets/AppIcon.icns");
+
 /// Runs Viva's quantitative Apple Silicon hardware performance & REA parity benchmark suite.
 pub fn run_quantitative_benchmark() -> Result<Value> {
     let tmp_dir = std::env::temp_dir().join(format!("viva-bench-{}", std::process::id()));
@@ -459,6 +461,7 @@ pub fn build_macos_app_bundle(output_app: &Path, sign_identity: &str) -> Result<
     fs::set_permissions(&dst_cli, fs::Permissions::from_mode(0o755))?;
 
     fs::write(contents_dir.join("PkgInfo"), b"APPLVIVA")?;
+    fs::write(resources_dir.join("AppIcon.icns"), EMBEDDED_APP_ICON_ICNS)?;
 
     let ver = env!("CARGO_PKG_VERSION");
     let info_plist = format!(
@@ -472,6 +475,10 @@ pub fn build_macos_app_bundle(output_app: &Path, sign_identity: &str) -> Result<
     <string>Viva</string>
     <key>CFBundleExecutable</key>
     <string>viva-app</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>sh.viva.studio</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -552,8 +559,28 @@ pub fn build_macos_app_bundle(output_app: &Path, sign_identity: &str) -> Result<
         "version": ver,
         "hardened_runtime": true,
         "codesign_verified": true,
+        "icon_bundled": true,
+        "icon_bytes": EMBEDDED_APP_ICON_ICNS.len(),
         "viva_app_bytes": app_bytes,
         "viva_cli_bytes": cli_bytes,
         "total_bundle_mb": round2((app_bytes + cli_bytes) as f64 / (1024.0 * 1024.0)),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_icns_has_valid_header_and_size() {
+        assert!(
+            EMBEDDED_APP_ICON_ICNS.starts_with(b"icns"),
+            "embedded AppIcon.icns must start with Apple ICNS magic bytes"
+        );
+        assert!(
+            EMBEDDED_APP_ICON_ICNS.len() > 10_000,
+            "embedded AppIcon.icns unexpectedly small: {} bytes",
+            EMBEDDED_APP_ICON_ICNS.len()
+        );
+    }
 }
