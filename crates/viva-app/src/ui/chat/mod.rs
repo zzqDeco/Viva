@@ -1,11 +1,16 @@
 //! Right chat column (PRIMARY surface), ChangeCard revision binding, and centered empty composer.
 
+pub mod agent_manager;
 pub mod changes;
 pub mod composer;
 pub mod mentions;
+pub mod sessions;
 pub mod state;
 pub mod thread;
 
+pub use agent_manager::{
+    format_env_lines, join_command_args, parse_env_lines, slugify_agent_id, split_command_args,
+};
 pub use changes::{
     ChangeCardEntry, ChangeKind, TimelineChangeHighlight, TimelineChangeRegion,
     TimelineChangeSummary, diff_timelines,
@@ -14,21 +19,29 @@ pub use mentions::{
     ActiveTrigger, ComposerTriggerKind, ContextChipItem, ContextChipKind, apply_trigger_completion,
     compose_prompt_with_context, parse_composer_trigger,
 };
+pub use sessions::{
+    HISTORY_PREAMBLE_MAX_CHARS, PersistedChangeCard, PersistedChangeHighlight, PersistedChangeKind,
+    PersistedChangeRegion, PersistedChangeSummary, SAVED_SESSION_VERSION, SavedChatSession,
+    build_history_preamble, delete_project_session, derive_session_title_from_prompt,
+    format_relative_time, load_project_sessions, new_local_session_id, now_epoch_sec,
+    sanitize_session_id, save_project_session, session_file_path, sessions_dir,
+};
 pub use state::{
-    ChatUiState, ComposerPopupState, ComposerVariant, PendingTurnSnapshot, ThinkingStage,
+    AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant, PendingTurnSnapshot,
+    ThinkingStage,
 };
 
 use anyhow::anyhow;
 use gpui::{
-    Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
-    Window, div,
+    ClickEvent, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use rust_i18n::t;
 use viva_acp::{AcpStreamEvent, load_media_map};
 
 use crate::chat_composer::{AcpTurnChannels, resolve_viva_cli_binary};
 use crate::ui::components::{
-    Button, ButtonSize, ButtonVariant, Chip, Icon, IconButton, IconName, IconSize, PanelHeader,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, IconSize,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::{VivaWorkbench, restore_media_map_snapshot};
@@ -88,6 +101,7 @@ impl VivaWorkbench {
 
     /// Dispatches a prompt directly to the active ACP assistant (or queues an error notice if busy/unavailable).
     pub(crate) fn send_prompt_to_chat(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
         if self.acp_busy {
             return;
         }
@@ -100,6 +114,7 @@ impl VivaWorkbench {
             self.chat
                 .push_system(t!("chat.status.no_agent_notice").into_owned());
             self.status_banner = t!("chat.header.no_agent_detected").into_owned();
+            self.persist_active_chat_session();
             cx.notify();
             return;
         }
@@ -114,6 +129,7 @@ impl VivaWorkbench {
         display_prompt: String,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_chat_registry_and_sessions_loaded();
         if self.acp_busy || self.acp_agents.is_empty() {
             return;
         }
@@ -139,12 +155,25 @@ impl VivaWorkbench {
         });
         let before_doc = self.doc.clone();
 
-        let dispatched = match self.acp_bridge.send_prompt(
+        let local_session_id = self.chat_ui.active_session_id.clone();
+        let (resume_remote_session_id, history_preamble) = if self.chat_ui.needs_remote_resume {
+            (
+                self.active_acp_session_id.clone(),
+                build_history_preamble(&self.chat.messages, HISTORY_PREAMBLE_MAX_CHARS),
+            )
+        } else {
+            (None, None)
+        };
+
+        let dispatched = match self.acp_bridge.send_prompt_for_session(
             agent.clone(),
             project_root,
             viva_cli,
             prompt,
             self.acp_permission_mode,
+            local_session_id,
+            resume_remote_session_id,
+            history_preamble,
         ) {
             Ok(channels) => channels,
             Err(err) => {
@@ -166,8 +195,17 @@ impl VivaWorkbench {
 
         self.acp_busy = true;
         self.active_cancel_handle = None;
+        self.chat_ui.needs_remote_resume = false;
         self.chat_ui.confirming_clear_chat = false;
         self.chat_ui.thinking_stage = ThinkingStage::Connecting;
+        if !self.chat_ui.active_session_title_is_custom
+            && self.chat_ui.active_session_title.trim().is_empty()
+        {
+            let derived = derive_session_title_from_prompt(&display_prompt);
+            if !derived.is_empty() {
+                self.chat_ui.active_session_title = derived;
+            }
+        }
         self.chat.push_user(&agent.id, &display_prompt);
         self.chat.begin_assistant_stream(&agent.display_name);
         let anchor_msg_id = self.chat.active_stream_msg_id.unwrap_or(0);
@@ -177,6 +215,7 @@ impl VivaWorkbench {
             before_doc,
             prompt_summary: display_prompt,
         });
+        self.persist_active_chat_session();
         self.status_banner = t!(
             "chat.status.turn_streaming",
             name = agent.display_name.as_str()
@@ -300,6 +339,7 @@ impl VivaWorkbench {
                     }
                 }
                 view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                view.persist_active_chat_session();
                 cx.notify();
             });
         })
@@ -381,6 +421,7 @@ impl VivaWorkbench {
                     .and_then(|revs| revs.iter().position(|r| r.revision_id == pre_rev_id));
                 self.last_param_edit = None;
                 self.chat_ui.mark_restored_from(card_id);
+                self.persist_active_chat_session();
                 self.refresh_preview();
                 self.refresh_missing_waveforms(cx);
                 self.status_banner =
@@ -400,8 +441,28 @@ impl VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.ensure_chat_registry_and_sessions_loaded();
         let theme = cx.viva_theme().clone();
+        let has_conversation = self.chat.messages.iter().any(|m| {
+            matches!(
+                m.role,
+                crate::chat_composer::ChatMessageRole::User
+                    | crate::chat_composer::ChatMessageRole::Assistant
+            )
+        }) || self.acp_busy;
+
+        let header_el = self.render_chat_header(has_conversation, window, cx);
+        let sessions_panel_el = self
+            .chat_ui
+            .show_session_list
+            .then(|| self.render_sessions_list_panel(window, cx));
         let composer = self.render_composer_widget(ComposerVariant::Compact, window, cx);
+        let thread_el = self.render_chat_thread(window, cx);
+        let standalone_modal = if !self.chat_ui.mounted_agent_modal_at_root {
+            self.render_agent_manager_modal(window, cx)
+        } else {
+            None
+        };
 
         let mut column = div()
             .id("chat-column")
@@ -413,10 +474,10 @@ impl VivaWorkbench {
             .flex()
             .flex_col()
             .bg(theme.colors.bg.panel)
-            .child(self.render_chat_header(&theme, cx));
+            .child(header_el);
 
-        if self.chat_ui.show_agent_picker && !self.acp_agents.is_empty() {
-            column = column.child(self.render_agent_picker_bar(&theme, cx));
+        if let Some(panel) = sessions_panel_el {
+            column = column.child(panel);
         }
 
         if self.chat_ui.confirming_clear_chat {
@@ -427,15 +488,6 @@ impl VivaWorkbench {
             column = column.child(render_cli_missing_notice(&theme));
         }
 
-        let has_conversation = self.chat.messages.iter().any(|m| {
-            matches!(
-                m.role,
-                crate::chat_composer::ChatMessageRole::User
-                    | crate::chat_composer::ChatMessageRole::Assistant
-            )
-        }) || self.acp_busy;
-
-        let thread_el = self.render_chat_thread(window, cx);
         if has_conversation {
             column = column.child(
                 div()
@@ -445,14 +497,17 @@ impl VivaWorkbench {
             );
         }
 
-        column.child(thread_el).child(
-            div()
-                .p(theme.spacing.sm)
-                .border_t_1()
-                .border_color(theme.colors.border.subtle)
-                .bg(theme.colors.bg.panel)
-                .child(composer),
-        )
+        column
+            .child(thread_el)
+            .child(
+                div()
+                    .p(theme.spacing.sm)
+                    .border_t_1()
+                    .border_color(theme.colors.border.subtle)
+                    .bg(theme.colors.bg.panel)
+                    .child(composer),
+            )
+            .children(standalone_modal)
     }
 
     /// Centered composer + quick-actions variant mounted by `AppShell` inside its empty-project
@@ -462,8 +517,14 @@ impl VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.ensure_chat_registry_and_sessions_loaded();
         let theme = cx.viva_theme().clone();
         let composer = self.render_composer_widget(ComposerVariant::Centered, window, cx);
+        let standalone_modal = if !self.chat_ui.mounted_agent_modal_at_root {
+            self.render_agent_manager_modal(window, cx)
+        } else {
+            None
+        };
 
         div()
             .id("chat-empty-composer")
@@ -474,59 +535,157 @@ impl VivaWorkbench {
             .gap(theme.spacing.sm)
             .child(composer)
             .child(self.render_quick_actions_row(&theme, cx))
+            .children(standalone_modal)
     }
 
-    fn render_chat_header(&self, _theme: &VivaTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if let Some(ref sid) = self.active_acp_session_id {
-            let short: String = sid.chars().take(8).collect();
-            t!("chat.header.session_badge", id = short.as_str()).into_owned()
+    fn render_chat_header(
+        &mut self,
+        has_conversation: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.viva_theme().clone();
+        let active_id = self.chat_ui.active_session_id.clone();
+        let display_title = self.active_session_display_title();
+        let saved_count = self.chat_ui.saved_sessions.len();
+        let is_renaming_header = !self.chat_ui.show_session_list
+            && self.chat_ui.renaming_session_id.as_deref() == Some(active_id.as_str());
+
+        let left_el = if is_renaming_header {
+            self.render_inline_rename_box(window, cx).into_any_element()
         } else {
-            t!("chat.header.title").into_owned()
+            let rename_id = active_id;
+            let rename_title = display_title.clone();
+            let sessions_open = self.chat_ui.show_session_list;
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(theme.spacing.xs)
+                .child(
+                    div()
+                        .id("chat-header-session-switcher")
+                        .min_w_0()
+                        .max_w_full()
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.xs)
+                        .px(theme.spacing.sm)
+                        .py(theme.spacing.xs)
+                        .rounded(theme.radii.md)
+                        .cursor_pointer()
+                        .bg(if sessions_open {
+                            theme.colors.bg.selected
+                        } else {
+                            theme.colors.bg.panel
+                        })
+                        .border_1()
+                        .border_color(if sessions_open {
+                            theme.colors.border.focus
+                        } else {
+                            theme.colors.border.subtle
+                        })
+                        .hover(|s| s.bg(theme.colors.bg.hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.chat_ui.show_session_list = !this.chat_ui.show_session_list;
+                            this.chat_ui.renaming_session_id = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::MessageSquare)
+                                .size(IconSize::Sm)
+                                .color(theme.colors.accent_text),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme.typography.label)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.colors.text.primary)
+                                .child(SharedString::from(display_title)),
+                        )
+                        .when(saved_count > 0, |row| {
+                            row.child(
+                                Badge::new(SharedString::from(saved_count.to_string()))
+                                    .variant(BadgeVariant::Neutral),
+                            )
+                        })
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(IconSize::Sm)
+                                .color(theme.colors.text.tertiary),
+                        ),
+                )
+                .child(
+                    IconButton::new("chat-header-rename", IconName::Pencil)
+                        .sm()
+                        .tooltip(t!("chat.sessions.rename_tooltip").into_owned())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.begin_inline_rename_session(
+                                rename_id.clone(),
+                                rename_title.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .into_any_element()
         };
 
-        let mut header = PanelHeader::new(title).icon(IconName::Sparkles);
-
-        if !self.acp_agents.is_empty() {
-            header = header.action(
-                IconButton::new("chat-header-agents", IconName::Bot)
-                    .sm()
-                    .selected(self.chat_ui.show_agent_picker)
-                    .tooltip(t!("chat.header.agent_picker").into_owned())
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.chat_ui.show_agent_picker = !this.chat_ui.show_agent_picker;
-                        cx.notify();
-                    })),
-            );
-        }
-
-        header
-            .action(
-                IconButton::new("chat-header-probe", IconName::RefreshCw)
-                    .sm()
-                    .loading(self.acp_busy)
-                    .tooltip(t!("chat.header.test_connection").into_owned())
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.probe_selected_acp_agent(cx);
-                    })),
-            )
-            .action(
-                IconButton::new("chat-header-new", IconName::Plus)
-                    .sm()
-                    .tooltip(t!("chat.header.new_conversation").into_owned())
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.chat_ui.confirming_clear_chat = false;
-                        this.reset_acp_session(cx);
-                    })),
-            )
-            .action(
-                IconButton::new("chat-header-clear", IconName::Trash)
-                    .sm()
-                    .selected(self.chat_ui.confirming_clear_chat)
-                    .tooltip(t!("chat.header.clear_chat").into_owned())
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.chat_ui.confirming_clear_chat = !this.chat_ui.confirming_clear_chat;
-                        cx.notify();
-                    })),
+        div()
+            .id("chat-header")
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme.spacing.xs)
+            .px(theme.spacing.md)
+            .py(theme.spacing.sm)
+            .bg(theme.colors.bg.panel)
+            .border_b_1()
+            .border_color(theme.colors.border.subtle)
+            .child(left_el)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        IconButton::new("chat-header-new", IconName::Plus)
+                            .sm()
+                            .tooltip(t!("chat.sessions.new_session").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.chat_ui.confirming_clear_chat = false;
+                                this.start_new_chat_session(Some(window), cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("chat-header-manage-agents", IconName::Settings2)
+                            .sm()
+                            .selected(self.chat_ui.agent_manager_open)
+                            .tooltip(t!("chat.agents.manage_title").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_agent_manager_modal(window, cx);
+                            })),
+                    )
+                    .when(has_conversation, |row| {
+                        row.child(
+                            IconButton::new("chat-header-clear", IconName::Trash)
+                                .sm()
+                                .selected(self.chat_ui.confirming_clear_chat)
+                                .tooltip(t!("chat.header.clear_chat").into_owned())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.chat_ui.confirming_clear_chat =
+                                        !this.chat_ui.confirming_clear_chat;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -587,56 +746,13 @@ impl VivaWorkbench {
                             .variant(ButtonVariant::Danger)
                             .size(ButtonSize::Sm)
                             .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                this.chat.clear_messages();
-                                this.chat_ui.clear_thread_ui();
+                                let active_id = this.chat_ui.active_session_id.clone();
+                                this.delete_saved_chat_session(&active_id, cx);
                                 this.status_banner = t!("chat.status.chat_cleared").into_owned();
                                 cx.notify();
                             })),
                     ),
             )
-    }
-
-    fn render_agent_picker_bar(
-        &self,
-        theme: &VivaTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(theme.spacing.xs)
-            .px(theme.spacing.md)
-            .py(theme.spacing.xs)
-            .border_b_1()
-            .border_color(theme.colors.border.subtle)
-            .bg(theme.colors.bg.elevated);
-
-        for (idx, agent) in self.acp_agents.iter().enumerate() {
-            let active = idx == self.selected_acp_idx;
-            row = row.child(
-                Chip::new(
-                    SharedString::from(format!("chat-agent-opt-{idx}")),
-                    agent.display_name.clone(),
-                )
-                .selected(active)
-                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    if this.acp_busy {
-                        this.status_banner = t!("chat.header.switch_agent_busy").into_owned();
-                        cx.notify();
-                        return;
-                    }
-                    if this.selected_acp_idx != idx {
-                        this.selected_acp_idx = idx;
-                        this.reset_acp_session(cx);
-                    }
-                    this.chat_ui.show_agent_picker = false;
-                    cx.notify();
-                })),
-            );
-        }
-
-        row
     }
 
     fn render_quick_actions_row(

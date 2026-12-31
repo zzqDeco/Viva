@@ -2,15 +2,20 @@
 //! selection `ContextChip`s, send/stop button, and compact vs centered empty-project variants.
 
 use gpui::{
-    Context, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
+    Anchor, AnyElement, App, Context, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::*, px,
 };
+use gpui_component::Sizable as _;
+use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::popover::Popover;
 use rust_i18n::t;
 use viva_acp::PermissionMode;
 
 use crate::ui::components::{
-    Button, ButtonSize, ButtonVariant, ContextChip, Icon, IconButton, IconName, IconSize,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, ContextChip, Icon, IconButton,
+    IconName, IconSize,
 };
 use crate::ui::palette::{
     CatalogLocale, CatalogPayload, CatalogTrigger, ProjectContext, search_commands,
@@ -33,6 +38,9 @@ const CENTERED_MAX_ROWS: usize = 8;
 const POPUP_MAX_ITEMS: usize = 8;
 const POPUP_MAX_HEIGHT_PX: f32 = 240.0;
 const CENTERED_MAX_WIDTH_PX: f32 = 640.0;
+const AGENT_POPOVER_WIDTH_PX: f32 = 276.0;
+const AGENT_PILL_MAX_WIDTH_PX: f32 = 152.0;
+const HAIRLINE_PX: f32 = 1.0;
 
 #[derive(Debug, Clone)]
 struct PopupSuggestion {
@@ -381,6 +389,7 @@ impl VivaWorkbench {
             self.chat
                 .push_system(t!("chat.status.no_agent_notice").into_owned());
             self.status_banner = t!("chat.header.no_agent_detected").into_owned();
+            self.persist_active_chat_session();
             cx.notify();
             return;
         }
@@ -524,7 +533,7 @@ impl VivaWorkbench {
                 .child(textarea_el),
         );
 
-        // Footer bar: @ / trigger buttons, permission toggle, send / stop
+        // Footer bar: always-visible Agent selector pill, @ / trigger buttons, permission toggle, send / stop
         let (perm_icon, perm_label) = match self.acp_permission_mode {
             PermissionMode::AutoApproveWorkspace => (
                 IconName::LockOpen,
@@ -536,10 +545,16 @@ impl VivaWorkbench {
             ),
         };
 
+        let agent_selector_el = self.render_composer_agent_selector(variant, &theme, cx);
+
         let left_tools = div()
+            .flex_1()
+            .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(theme.spacing.xs)
+            .child(agent_selector_el)
             .child(
                 IconButton::new("chat-trigger-mention", IconName::AtSign)
                     .sm()
@@ -747,6 +762,272 @@ impl VivaWorkbench {
 
         list
     }
+
+    /// Always-visible composer agent selector: renders a Popover pill when agents are available
+    /// and a prominent `+ Add ACP Agent…` button when none are configured or discovered.
+    fn render_composer_agent_selector(
+        &self,
+        variant: ComposerVariant,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let variant_tag = match variant {
+            ComposerVariant::Compact => "compact",
+            ComposerVariant::Centered => "centered",
+        };
+
+        if self.acp_agents.is_empty() {
+            let entity = cx.entity();
+            return Button::new(SharedString::from(format!(
+                "chat-composer-add-agent-{variant_tag}"
+            )))
+            .label(t!("chat.agents.add_agent_button").into_owned())
+            .icon(IconName::Plus)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.open_agent_manager_modal(window, cx);
+                });
+            })
+            .into_any_element();
+        }
+
+        let current_name = self
+            .acp_agents
+            .get(self.selected_acp_idx)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| t!("chat.header.agent_picker").into_owned());
+        let agents_snapshot = self.acp_agents.clone();
+        let selected_idx = self.selected_acp_idx;
+        let wb_entity = cx.entity();
+        let pop_theme = theme.clone();
+        let anchor = match variant {
+            ComposerVariant::Compact => Anchor::BottomLeft,
+            ComposerVariant::Centered => Anchor::TopLeft,
+        };
+
+        let trigger = GpuiButton::new(SharedString::from(format!(
+            "chat-composer-agent-trigger-{variant_tag}"
+        )))
+        .secondary()
+        .small()
+        .rounded(theme.radii.md)
+        .text_size(theme.typography.label)
+        .gap(theme.spacing.xs)
+        .icon(
+            Icon::new(IconName::Bot)
+                .size(IconSize::Sm)
+                .color(theme.colors.accent_text)
+                .into_gpui_icon(theme),
+        )
+        .child(
+            div()
+                .max_w(px(AGENT_PILL_MAX_WIDTH_PX))
+                .truncate()
+                .text_size(theme.typography.label)
+                .text_color(theme.colors.text.primary)
+                .child(SharedString::from(current_name)),
+        )
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .size(IconSize::Sm)
+                .color(theme.colors.text.tertiary),
+        );
+
+        Popover::new(SharedString::from(format!(
+            "chat-composer-agent-popover-{variant_tag}"
+        )))
+        .anchor(anchor)
+        .trigger(trigger)
+        .content(move |_popover_state, _window, cx| {
+            let pop_entity = cx.entity();
+            let mut menu = div()
+                .w(px(AGENT_POPOVER_WIDTH_PX))
+                .p(pop_theme.spacing.xs)
+                .flex()
+                .flex_col()
+                .gap(pop_theme.spacing.xs);
+
+            for (idx, agent) in agents_snapshot.iter().enumerate() {
+                let is_active = idx == selected_idx;
+                let wb = wb_entity.clone();
+                let st = pop_entity.clone();
+                let badge = if agent.is_custom {
+                    Badge::new(t!("chat.agents.source_custom").into_owned())
+                        .variant(BadgeVariant::Accent)
+                } else {
+                    Badge::new(t!("chat.agents.source_discovered").into_owned())
+                        .variant(BadgeVariant::Neutral)
+                };
+                let hover_bg = pop_theme.colors.bg.hover;
+                let selected_bg = pop_theme.colors.bg.selected;
+                let base_bg = if is_active {
+                    selected_bg
+                } else {
+                    gpui::transparent_black()
+                };
+
+                menu = menu.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "composer-agent-opt-{variant_tag}-{idx}"
+                        )))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(pop_theme.spacing.sm)
+                        .px(pop_theme.spacing.sm)
+                        .py(pop_theme.spacing.xs)
+                        .rounded(pop_theme.radii.sm)
+                        .cursor_pointer()
+                        .bg(base_bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_: &MouseDownEvent, window, cx: &mut App| {
+                                st.update(cx, |p, cx| p.dismiss(window, cx));
+                                wb.update(cx, |this, cx| {
+                                    this.select_and_persist_default_agent(idx, cx);
+                                });
+                                cx.stop_propagation();
+                            },
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(pop_theme.spacing.xs)
+                                .child(if is_active {
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::Sm)
+                                        .color(pop_theme.colors.accent_text)
+                                        .into_any_element()
+                                } else {
+                                    div().w(pop_theme.icons.sm).into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(pop_theme.typography.label)
+                                        .text_color(pop_theme.colors.text.primary)
+                                        .child(SharedString::from(agent.display_name.clone())),
+                                ),
+                        )
+                        .child(badge),
+                );
+            }
+
+            // Divider
+            menu = menu.child(
+                div()
+                    .w_full()
+                    .h(px(HAIRLINE_PX))
+                    .my(pop_theme.spacing.xs)
+                    .bg(pop_theme.colors.border.subtle),
+            );
+
+            // Popover footer actions: Add custom Agent, Manage ACP Agents, Rescan
+            let hover_bg = pop_theme.colors.bg.hover;
+            let wb_add = wb_entity.clone();
+            let st_add = pop_entity.clone();
+            let wb_mgr = wb_entity.clone();
+            let st_mgr = pop_entity.clone();
+            let wb_scan = wb_entity.clone();
+            let st_scan = pop_entity.clone();
+
+            menu = menu
+                .child(render_agent_popover_action(
+                    SharedString::from(format!("composer-agent-add-custom-{variant_tag}")),
+                    IconName::Plus,
+                    t!("chat.agents.add_custom_menu_item").into_owned(),
+                    hover_bg,
+                    &pop_theme,
+                    move |window, cx| {
+                        st_add.update(cx, |p, cx| p.dismiss(window, cx));
+                        wb_add.update(cx, |this, cx| {
+                            this.open_agent_manager_for_new(window, cx);
+                        });
+                    },
+                ))
+                .child(render_agent_popover_action(
+                    SharedString::from(format!("composer-agent-manage-{variant_tag}")),
+                    IconName::Settings2,
+                    t!("chat.agents.manage_menu_item").into_owned(),
+                    hover_bg,
+                    &pop_theme,
+                    move |window, cx| {
+                        st_mgr.update(cx, |p, cx| p.dismiss(window, cx));
+                        wb_mgr.update(cx, |this, cx| {
+                            this.open_agent_manager_modal(window, cx);
+                        });
+                    },
+                ))
+                .child(render_agent_popover_action(
+                    SharedString::from(format!("composer-agent-rescan-{variant_tag}")),
+                    IconName::RefreshCw,
+                    t!("chat.agents.rescan_menu_item").into_owned(),
+                    hover_bg,
+                    &pop_theme,
+                    move |window, cx| {
+                        st_scan.update(cx, |p, cx| p.dismiss(window, cx));
+                        wb_scan.update(cx, |this, cx| {
+                            this.reload_acp_agents_from_registry();
+                            this.status_banner = t!(
+                                "chat.agents.rescanned_banner",
+                                count = this.acp_agents.len()
+                            )
+                            .into_owned();
+                            cx.notify();
+                        });
+                    },
+                ));
+
+            menu
+        })
+        .into_any_element()
+    }
+}
+
+fn render_agent_popover_action(
+    id: SharedString,
+    icon: IconName,
+    label: String,
+    hover_bg: gpui::Hsla,
+    theme: &VivaTheme,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(theme.spacing.xs)
+        .px(theme.spacing.sm)
+        .py(theme.spacing.xs)
+        .rounded(theme.radii.sm)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(
+            MouseButton::Left,
+            move |_: &MouseDownEvent, window, cx: &mut App| {
+                on_activate(window, cx);
+                cx.stop_propagation();
+            },
+        )
+        .child(
+            Icon::new(icon)
+                .size(IconSize::Sm)
+                .color(theme.colors.text.secondary),
+        )
+        .child(
+            div()
+                .text_size(theme.typography.label)
+                .text_color(theme.colors.text.primary)
+                .child(SharedString::from(label)),
+        )
 }
 
 fn render_context_chip(

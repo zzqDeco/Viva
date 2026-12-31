@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow};
 use gpui::Context;
 use rust_i18n::t;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use viva_acp::{
@@ -89,15 +90,16 @@ pub(crate) fn resolve_viva_cli_binary_with_env(
     None
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatMessageRole {
+    #[default]
     System,
     User,
     Assistant,
     Tool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatMessageMeta {
     #[default]
     None,
@@ -113,13 +115,16 @@ pub enum ChatMessageMeta {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: usize,
     pub role: ChatMessageRole,
+    #[serde(default)]
     pub header: String,
     pub body: String,
+    #[serde(default)]
     pub streaming: bool,
+    #[serde(default)]
     pub meta: ChatMessageMeta,
 }
 
@@ -247,6 +252,7 @@ impl ChatComposerState {
         id
     }
 
+    #[allow(dead_code)]
     pub fn clear_messages(&mut self) {
         if let Some(active_id) = self.active_stream_msg_id {
             self.messages.retain(|m| m.id == active_id);
@@ -254,6 +260,16 @@ impl ChatComposerState {
             self.messages.clear();
         }
         self.live_tool_activities.clear();
+    }
+
+    pub fn replace_messages(&mut self, mut messages: Vec<ChatMessage>) {
+        self.next_msg_id = messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        self.active_stream_msg_id = None;
+        self.live_tool_activities.clear();
+        for msg in &mut messages {
+            msg.header = msg.localized_header();
+        }
+        self.messages = messages;
     }
 
     pub fn push_system(&mut self, body: impl Into<String>) {
@@ -484,6 +500,9 @@ pub struct AcpTurnDispatch {
     pub viva_cli: Option<PathBuf>,
     pub prompt: String,
     pub permission_mode: PermissionMode,
+    pub local_session_id: String,
+    pub resume_remote_session_id: Option<String>,
+    pub history_preamble: Option<String>,
     pub event_tx: tokio::sync::mpsc::UnboundedSender<AcpStreamEvent>,
     pub cancel_handle_tx: tokio::sync::oneshot::Sender<AcpCancelHandle>,
     pub result_tx: tokio::sync::oneshot::Sender<Result<AcpTurnResult>>,
@@ -498,6 +517,7 @@ enum AcpWorkerCommand {
 }
 
 struct LivePersistentSession {
+    local_session_id: String,
     agent_id: String,
     project_root: PathBuf,
     session: AcpPersistentSession,
@@ -533,7 +553,8 @@ impl PersistentAcpBridge {
                             AcpWorkerCommand::Prompt(dispatch) => {
                                 let needs_respawn = match live.as_mut() {
                                     Some(existing) => {
-                                        existing.agent_id != dispatch.agent.id
+                                        existing.local_session_id != dispatch.local_session_id
+                                            || existing.agent_id != dispatch.agent.id
                                             || existing.project_root != dispatch.project_root
                                             || !existing.session.is_alive()
                                     }
@@ -549,7 +570,11 @@ impl PersistentAcpBridge {
                                         dispatch.project_root.clone(),
                                     )
                                     .with_viva_cli(dispatch.viva_cli.clone())
-                                    .with_permission_mode(dispatch.permission_mode);
+                                    .with_permission_mode(dispatch.permission_mode)
+                                    .with_resume_session_id(
+                                        dispatch.resume_remote_session_id.clone(),
+                                    )
+                                    .with_history_preamble(dispatch.history_preamble.clone());
 
                                     let ev_tx_connect = dispatch.event_tx.clone();
                                     match AcpPersistentSession::connect_with_events(config, |ev| {
@@ -559,6 +584,7 @@ impl PersistentAcpBridge {
                                     {
                                         Ok(session) => {
                                             live = Some(LivePersistentSession {
+                                                local_session_id: dispatch.local_session_id.clone(),
                                                 agent_id: dispatch.agent.id.clone(),
                                                 project_root: dispatch.project_root.clone(),
                                                 session,
@@ -638,6 +664,7 @@ impl PersistentAcpBridge {
 
     /// Dispatches a conversational turn to the persistent session worker.
     /// Returns channels for streaming events, the live [`AcpCancelHandle`], and the final turn result.
+    #[allow(dead_code)]
     pub fn send_prompt(
         &self,
         agent: AcpAgentDescriptor,
@@ -645,6 +672,32 @@ impl PersistentAcpBridge {
         viva_cli: Option<PathBuf>,
         prompt: String,
         permission_mode: PermissionMode,
+    ) -> Result<AcpTurnChannels> {
+        self.send_prompt_for_session(
+            agent,
+            project_root,
+            viva_cli,
+            prompt,
+            permission_mode,
+            "default".to_string(),
+            None,
+            None,
+        )
+    }
+
+    /// Dispatches a conversational turn bound to a specific local session ID, optionally resuming
+    /// a remote ACP session via `session/load` or seeding a `<conversation_history>` preamble.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_prompt_for_session(
+        &self,
+        agent: AcpAgentDescriptor,
+        project_root: PathBuf,
+        viva_cli: Option<PathBuf>,
+        prompt: String,
+        permission_mode: PermissionMode,
+        local_session_id: String,
+        resume_remote_session_id: Option<String>,
+        history_preamble: Option<String>,
     ) -> Result<AcpTurnChannels> {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_handle_tx, cancel_handle_rx) = tokio::sync::oneshot::channel();
@@ -657,6 +710,9 @@ impl PersistentAcpBridge {
                 viva_cli,
                 prompt,
                 permission_mode,
+                local_session_id,
+                resume_remote_session_id,
+                history_preamble,
                 event_tx,
                 cancel_handle_tx,
                 result_tx,
@@ -704,6 +760,7 @@ impl Drop for PersistentAcpBridge {
 }
 
 impl VivaWorkbench {
+    #[allow(dead_code)]
     pub(crate) fn probe_selected_acp_agent(&mut self, cx: &mut Context<Self>) {
         if self.acp_busy || self.acp_agents.is_empty() {
             return;
@@ -773,6 +830,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn reset_acp_session(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.active_cancel_handle.take() {
             self.acp_bridge.cancel_with_handle(handle);
@@ -945,5 +1003,57 @@ mod tests {
         );
 
         rust_i18n::set_locale(&prev_locale);
+    }
+
+    #[test]
+    fn chat_message_serde_and_replace_messages_recompute_ids_and_headers() {
+        let mut chat = ChatComposerState::new(vec!["Ready".into()]);
+        chat.begin_assistant_stream("Codex");
+        chat.apply_stream_event(AcpStreamEvent::ToolActivity("scan_audio".into()));
+        assert!(chat.active_stream_msg_id.is_some());
+        assert!(!chat.live_tool_activities.is_empty());
+
+        let saved = vec![
+            ChatMessage {
+                id: 5,
+                role: ChatMessageRole::User,
+                header: "stale-user".into(),
+                body: "Trim pauses".into(),
+                streaming: false,
+                meta: ChatMessageMeta::User {
+                    agent_id: "codex".into(),
+                },
+            },
+            ChatMessage {
+                id: 12,
+                role: ChatMessageRole::Assistant,
+                header: "stale-assistant".into(),
+                body: "Done!".into(),
+                streaming: false,
+                meta: ChatMessageMeta::Assistant {
+                    agent_name: "Codex".into(),
+                    agent_version: Some("1.0".into()),
+                    turn_no: Some(1),
+                    stop_reason: Some("end_turn".into()),
+                    cancelled: false,
+                },
+            },
+        ];
+
+        let json = serde_json::to_string(&saved).expect("serialize messages");
+        let deserialized: Vec<ChatMessage> =
+            serde_json::from_str(&json).expect("deserialize messages");
+        assert_eq!(deserialized, saved);
+
+        chat.replace_messages(deserialized);
+        assert!(chat.active_stream_msg_id.is_none());
+        assert!(chat.live_tool_activities.is_empty());
+        assert_eq!(chat.messages.len(), 2);
+        assert_eq!(chat.messages[0].header, chat.messages[0].localized_header());
+        assert_eq!(chat.messages[1].header, chat.messages[1].localized_header());
+
+        // Next allocated message ID must be strictly greater than max restored ID (12 -> 13)
+        chat.push_user("codex", "Follow up");
+        assert_eq!(chat.messages.last().unwrap().id, 13);
     }
 }
