@@ -6,8 +6,8 @@ use crate::ui::components::{ClickHandler, VoidHandler};
 use crate::ui::theme::ActiveVivaTheme;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _,
+    ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder as _,
 };
 use rust_i18n::t;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ pub struct Modal {
     icon: Option<IconName>,
     danger: bool,
     inline: bool,
+    max_width: Option<Pixels>,
     confirm_label: Option<SharedString>,
     cancel_label: Option<SharedString>,
     confirm_disabled: bool,
@@ -44,6 +45,7 @@ impl Modal {
             icon: None,
             danger: false,
             inline: false,
+            max_width: None,
             confirm_label: None,
             cancel_label: None,
             confirm_disabled: false,
@@ -73,6 +75,12 @@ impl Modal {
     /// Render only the dialog card inline without a fullscreen backdrop overlay.
     pub fn inline(mut self, inline: bool) -> Self {
         self.inline = inline;
+        self
+    }
+
+    /// Override the default maximum width (`spacing.xxl * 20.0`, i.e. `480px`) of the dialog card.
+    pub fn max_w(mut self, w: Pixels) -> Self {
+        self.max_width = Some(w);
         self
     }
 
@@ -202,7 +210,9 @@ impl RenderOnce for Modal {
         let card = div()
             .id(card_id)
             .w_full()
-            .when(!self.inline, |el| el.max_w(t.spacing.xxl * 14.0))
+            .when(!self.inline, |el| {
+                el.max_w(self.max_width.unwrap_or(t.spacing.xxl * 20.0))
+            })
             .flex()
             .flex_col()
             .gap(t.spacing.md)
@@ -343,5 +353,9 @@ mod tests {
         assert!(modal.inline);
         assert_eq!(modal.confirm_label, Some(SharedString::from("Delete")));
         assert_eq!(modal.cancel_label, Some(SharedString::from("Cancel")));
+        assert_eq!(modal.max_width, None);
+
+        let wide = Modal::new("wide", "Wide modal").max_w(gpui::px(640.0));
+        assert_eq!(wide.max_width, Some(gpui::px(640.0)));
     }
 }

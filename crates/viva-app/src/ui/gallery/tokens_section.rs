@@ -114,8 +114,8 @@ fn swatch_cell(
         .child(
             div()
                 .flex_shrink_0()
-                .w(cell_theme.spacing.lg)
-                .h(cell_theme.spacing.md)
+                .w(cell_theme.spacing.xl)
+                .h(cell_theme.spacing.lg)
                 .rounded(cell_theme.radii.sm)
                 .bg(swatch)
                 .border_1()
@@ -162,7 +162,7 @@ fn color_group_block(
                 .gap(theme.spacing.sm)
                 .child(
                     div()
-                        .w(theme.spacing.xxl * 4.0)
+                        .w(theme.spacing.xxl * 5.5)
                         .flex_shrink_0()
                         .truncate()
                         .text_size(theme.typography.caption)
@@ -200,7 +200,7 @@ fn color_column_header(theme: &VivaTheme) -> AnyElement {
         .border_color(theme.colors.border.subtle)
         .child(
             div()
-                .w(theme.spacing.xxl * 4.0)
+                .w(theme.spacing.xxl * 5.5)
                 .flex_shrink_0()
                 .text_size(theme.typography.caption)
                 .font_weight(FontWeight::SEMIBOLD)
@@ -240,6 +240,12 @@ pub(crate) fn render_colors_section(theme: &VivaTheme) -> AnyElement {
     let dc = &dark.colors;
 
     let surfaces = vec![
+        SwatchEntry {
+            name: "bg.stage",
+            light: lc.bg.stage,
+            dark: dc.bg.stage,
+            contrast_pair: None,
+        },
         SwatchEntry {
             name: "bg.window",
             light: lc.bg.window,
@@ -295,7 +301,7 @@ pub(crate) fn render_colors_section(theme: &VivaTheme) -> AnyElement {
             name: "border.strong",
             light: lc.border.strong,
             dark: dc.border.strong,
-            contrast_pair: Some((lc.bg.panel, dc.bg.panel, 3.0)),
+            contrast_pair: None,
         },
         SwatchEntry {
             name: "border.focus",
@@ -618,7 +624,7 @@ pub(crate) fn render_typography_section(theme: &VivaTheme) -> AnyElement {
                 .border_color(theme.colors.border.subtle)
                 .child(
                     div()
-                        .w(theme.spacing.xxl * 4.0)
+                        .w(theme.spacing.xxl * 5.5)
                         .text_size(theme.typography.caption)
                         .text_color(theme.colors.text.tertiary)
                         .child(SharedString::from(meta)),
@@ -646,12 +652,12 @@ pub(crate) fn render_typography_section(theme: &VivaTheme) -> AnyElement {
 /// Spacing scale and corner radii cards rendered side by side.
 pub(crate) fn render_layout_section(theme: &VivaTheme) -> AnyElement {
     let spacing_items = [
-        ("spacing.xs · 4px", theme.spacing.xs),
-        ("spacing.sm · 8px", theme.spacing.sm),
-        ("spacing.md · 12px", theme.spacing.md),
-        ("spacing.lg · 16px", theme.spacing.lg),
-        ("spacing.xl · 24px", theme.spacing.xl),
-        ("spacing.xxl · 32px", theme.spacing.xxl),
+        ("spacing.xs · 2px", theme.spacing.xs),
+        ("spacing.sm · 4px", theme.spacing.sm),
+        ("spacing.md · 8px", theme.spacing.md),
+        ("spacing.lg · 12px", theme.spacing.lg),
+        ("spacing.xl · 16px", theme.spacing.xl),
+        ("spacing.xxl · 24px", theme.spacing.xxl),
     ];
 
     let mut spacing_rows = div().flex().flex_col().gap(theme.spacing.sm);
@@ -663,7 +669,7 @@ pub(crate) fn render_layout_section(theme: &VivaTheme) -> AnyElement {
                 .gap(theme.spacing.md)
                 .child(
                     div()
-                        .w(theme.spacing.xxl * 4.5)
+                        .w(theme.spacing.xxl * 6.0)
                         .text_size(theme.typography.label)
                         .text_color(theme.colors.text.secondary)
                         .child(SharedString::from(label)),
@@ -695,8 +701,8 @@ pub(crate) fn render_layout_section(theme: &VivaTheme) -> AnyElement {
                 .gap(theme.spacing.xs)
                 .child(
                     div()
-                        .w(theme.spacing.xxl * 2.5)
-                        .h(theme.spacing.xxl * 1.5)
+                        .w(theme.spacing.xxl * 3.5)
+                        .h(theme.spacing.xxl * 2.0)
                         .bg(theme.colors.bg.elevated)
                         .border_1()
                         .border_color(theme.colors.border.strong)
@@ -809,14 +815,14 @@ pub(crate) fn render_icons_and_motion_section(theme: &VivaTheme) -> AnyElement {
             theme.motion.fast_ms(),
             120u64,
             t!("gallery.section.motion_fast_use").into_owned(),
-            theme.spacing.xxl * 2.0,
+            theme.spacing.xxl * 3.0,
         ),
         (
             "motion.normal",
             theme.motion.normal_ms(),
             240u64,
             t!("gallery.section.motion_normal_use").into_owned(),
-            theme.spacing.xxl * 4.0,
+            theme.spacing.xxl * 6.0,
         ),
     ];
 

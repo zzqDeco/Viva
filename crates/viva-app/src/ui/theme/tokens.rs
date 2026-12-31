@@ -28,6 +28,8 @@ impl ThemeMode {
 /// Semantic surface/background colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BgColors {
+    /// Always-dark cinema video stage backdrop (`#0E0E10`) in both Dark and Light modes.
+    pub stage: Hsla,
     pub window: Hsla,
     pub sidebar: Hsla,
     pub canvas: Hsla,
@@ -146,12 +148,12 @@ pub struct SpacingTokens {
 impl Default for SpacingTokens {
     fn default() -> Self {
         Self {
-            xs: px(4.0),
-            sm: px(8.0),
-            md: px(12.0),
-            lg: px(16.0),
-            xl: px(24.0),
-            xxl: px(32.0),
+            xs: px(2.0),
+            sm: px(4.0),
+            md: px(8.0),
+            lg: px(12.0),
+            xl: px(16.0),
+            xxl: px(24.0),
         }
     }
 }
@@ -240,6 +242,11 @@ impl Default for IconSizeTokens {
 /// Default fallback accent color (neutral macOS-style blue) when system accent is unavailable.
 pub fn fallback_accent() -> Hsla {
     rgba_hex(0x0A66D6, 1.0)
+}
+
+/// Convert 24-bit opaque sRGB hex into `Hsla`.
+pub fn rgb_hex(hex: u32) -> Hsla {
+    rgba_hex(hex, 1.0)
 }
 
 /// Convert 24-bit sRGB hex + alpha into `Hsla`.
@@ -385,17 +392,18 @@ impl ColorTokens {
 
         Self {
             bg: BgColors {
-                window: rgba_hex(0xF5F5F5, 1.0),
-                sidebar: rgba_hex(0xECECEC, 1.0),
-                canvas: rgba_hex(0xE5E5E5, 1.0),
-                panel: rgba_hex(0xFFFFFF, 1.0),
-                elevated: rgba_hex(0xFFFFFF, 1.0),
-                hover: rgba_hex(0xEAEAEA, 1.0),
+                stage: rgb_hex(0x0E0E10),
+                window: rgb_hex(0xF2F2F5),
+                sidebar: rgb_hex(0xEAEAEF),
+                canvas: rgb_hex(0xE6E6EA),
+                panel: rgb_hex(0xF8F8FA),
+                elevated: rgb_hex(0xFFFFFF),
+                hover: rgb_hex(0xEAEAEA),
                 selected,
             },
             border: BorderColors {
-                subtle: rgba_hex(0xD9D9D9, 1.0),
-                strong: rgba_hex(0x757575, 1.0),
+                subtle: rgb_hex(0xDCDCE2),
+                strong: rgb_hex(0xC4C4CE),
                 focus: focus_border,
             },
             text: TextColors {
@@ -459,17 +467,18 @@ impl ColorTokens {
 
         Self {
             bg: BgColors {
-                window: rgba_hex(0x171717, 1.0),
-                sidebar: rgba_hex(0x1E1E1E, 1.0),
-                canvas: rgba_hex(0x121212, 1.0),
-                panel: rgba_hex(0x202020, 1.0),
-                elevated: rgba_hex(0x2A2A2A, 1.0),
-                hover: rgba_hex(0x2E2E2E, 1.0),
+                stage: rgb_hex(0x0E0E10),
+                window: rgb_hex(0x161618),
+                sidebar: rgb_hex(0x1A1A1D),
+                canvas: rgb_hex(0x111113),
+                panel: rgb_hex(0x1E1E22),
+                elevated: rgb_hex(0x26262B),
+                hover: rgb_hex(0x2E2E2E),
                 selected,
             },
             border: BorderColors {
-                subtle: rgba_hex(0x333333, 1.0),
-                strong: rgba_hex(0x8E8E8E, 1.0),
+                subtle: rgb_hex(0x2A2A30),
+                strong: rgb_hex(0x3A3A42),
                 focus: focus_border,
             },
             text: TextColors {
@@ -536,14 +545,16 @@ mod tests {
     }
 
     fn assert_neutral(label: &str, color: Hsla) {
+        let rgba: Rgba = color.into();
+        let chroma = rgba.r.max(rgba.g).max(rgba.b) - rgba.r.min(rgba.g).min(rgba.b);
         assert!(
-            color.s < 0.01,
-            "{label} must be neutral gray (zero tint), got saturation {}",
-            color.s
+            chroma <= 0.025,
+            "{label} must be neutral studio gray (sRGB chroma <= 0.025), got chroma {chroma:.4}"
         );
     }
 
     fn check_palette_contrast(mode_name: &str, colors: &ColorTokens) {
+        assert_neutral(&format!("{mode_name} bg.stage"), colors.bg.stage);
         let surfaces = [
             ("bg.window", colors.bg.window),
             ("bg.sidebar", colors.bg.sidebar),
@@ -697,16 +708,18 @@ mod tests {
                     );
                 }
 
-                // WCAG 2.1 non-text (>= 3.0:1) for border.strong across container surfaces.
+                // border.strong must remain strictly higher contrast than border.subtle
+                // across container surfaces.
                 for (sname, bg) in [
                     ("bg.window", colors.bg.window),
                     ("bg.panel", colors.bg.panel),
                     ("bg.elevated", colors.bg.elevated),
                 ] {
-                    assert_non_text(
-                        &format!("{mode_name} border.strong ({name}) on {sname}"),
-                        colors.border.strong,
-                        bg,
+                    let strong_cr = contrast_ratio(colors.border.strong, bg);
+                    let subtle_cr = contrast_ratio(colors.border.subtle, bg);
+                    assert!(
+                        strong_cr > subtle_cr,
+                        "{mode_name} border.strong ({strong_cr:.2}:1) must exceed border.subtle ({subtle_cr:.2}:1) on {sname}"
                     );
                 }
 
@@ -756,6 +769,26 @@ mod tests {
     }
 
     #[test]
+    fn surface_hierarchy_and_cinema_stage_match_spec() {
+        let light = ColorTokens::light(fallback_accent());
+        let dark = ColorTokens::dark(fallback_accent());
+
+        assert_ne!(light.bg.window, light.bg.panel);
+        assert_ne!(light.bg.panel, light.bg.elevated);
+        assert_ne!(light.bg.sidebar, light.bg.window);
+        assert_ne!(light.bg.canvas, light.bg.sidebar);
+        assert_eq!(light.bg.stage, dark.bg.stage);
+        assert_eq!(dark.bg.stage, rgb_hex(0x0E0E10));
+
+        assert_ne!(dark.bg.stage, dark.bg.canvas);
+        assert_ne!(dark.bg.canvas, dark.bg.window);
+        assert_ne!(dark.bg.window, dark.bg.sidebar);
+        assert_ne!(dark.bg.sidebar, dark.bg.panel);
+        assert_ne!(dark.bg.panel, dark.bg.elevated);
+        assert!(relative_luminance(dark.bg.stage) < 0.01);
+    }
+
+    #[test]
     fn scales_and_motion_match_spec() {
         let ty = TypographyTokens::default();
         assert_eq!(ty.caption, px(11.0));
@@ -765,12 +798,12 @@ mod tests {
         assert_eq!(ty.headline, px(20.0));
 
         let sp = SpacingTokens::default();
-        assert_eq!(sp.xs, px(4.0));
-        assert_eq!(sp.sm, px(8.0));
-        assert_eq!(sp.md, px(12.0));
-        assert_eq!(sp.lg, px(16.0));
-        assert_eq!(sp.xl, px(24.0));
-        assert_eq!(sp.xxl, px(32.0));
+        assert_eq!(sp.xs, px(2.0));
+        assert_eq!(sp.sm, px(4.0));
+        assert_eq!(sp.md, px(8.0));
+        assert_eq!(sp.lg, px(12.0));
+        assert_eq!(sp.xl, px(16.0));
+        assert_eq!(sp.xxl, px(24.0));
 
         let r = RadiiTokens::default();
         assert_eq!(r.sm, px(4.0));

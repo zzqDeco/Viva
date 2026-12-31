@@ -157,20 +157,20 @@ fn build_components_top(
             .flex_wrap()
             .items_center()
             .gap(theme.spacing.sm)
-            .child(div().w(theme.spacing.xxl * 3.0))
-            .child(div().w(theme.spacing.xxl * 3.0).child(col_header(
+            .child(div().w(theme.spacing.xxl * 4.0))
+            .child(div().w(theme.spacing.xxl * 4.0).child(col_header(
                 theme,
                 t!("gallery.section.state_default").into_owned(),
             )))
-            .child(div().w(theme.spacing.xxl * 3.0).child(col_header(
+            .child(div().w(theme.spacing.xxl * 4.0).child(col_header(
                 theme,
                 t!("gallery.section.state_selected").into_owned(),
             )))
-            .child(div().w(theme.spacing.xxl * 3.0).child(col_header(
+            .child(div().w(theme.spacing.xxl * 4.0).child(col_header(
                 theme,
                 t!("gallery.section.state_disabled").into_owned(),
             )))
-            .child(div().w(theme.spacing.xxl * 3.0).child(col_header(
+            .child(div().w(theme.spacing.xxl * 4.0).child(col_header(
                 theme,
                 t!("gallery.section.state_loading").into_owned(),
             )))
@@ -200,13 +200,13 @@ fn build_components_top(
                 .gap(theme.spacing.sm)
                 .child(
                     div()
-                        .w(theme.spacing.xxl * 3.0)
+                        .w(theme.spacing.xxl * 4.0)
                         .text_size(theme.typography.label)
                         .text_color(theme.colors.text.secondary)
                         .child(SharedString::from(row_label)),
                 )
                 .child(
-                    div().w(theme.spacing.xxl * 3.0).child(
+                    div().w(theme.spacing.xxl * 4.0).child(
                         Button::new(SharedString::from(format!("gal-btn-def-{slug}")))
                             .variant(variant)
                             .size(ButtonSize::Md)
@@ -215,7 +215,7 @@ fn build_components_top(
                     ),
                 )
                 .child(
-                    div().w(theme.spacing.xxl * 3.0).child(
+                    div().w(theme.spacing.xxl * 4.0).child(
                         Button::new(SharedString::from(format!("gal-btn-sel-{slug}")))
                             .variant(variant)
                             .size(ButtonSize::Md)
@@ -224,7 +224,7 @@ fn build_components_top(
                     ),
                 )
                 .child(
-                    div().w(theme.spacing.xxl * 3.0).child(
+                    div().w(theme.spacing.xxl * 4.0).child(
                         Button::new(SharedString::from(format!("gal-btn-dis-{slug}")))
                             .variant(variant)
                             .size(ButtonSize::Md)
@@ -233,7 +233,7 @@ fn build_components_top(
                     ),
                 )
                 .child(
-                    div().w(theme.spacing.xxl * 3.0).child(
+                    div().w(theme.spacing.xxl * 4.0).child(
                         Button::new(SharedString::from(format!("gal-btn-load-{slug}")))
                             .variant(variant)
                             .size(ButtonSize::Md)

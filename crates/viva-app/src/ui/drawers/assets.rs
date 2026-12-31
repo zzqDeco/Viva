@@ -252,7 +252,7 @@ fn render_asset_grid_card(
         duration_sec: asset.duration_sec,
     };
     let drag_icon = kind.icon();
-    let thumb_h = theme.spacing.xxl * 2.0 + theme.spacing.sm;
+    let thumb_h = theme.spacing.xxl * 2.5 + theme.spacing.sm;
 
     div()
         .id(SharedString::from(format!("drawer-asset-card-{aid}")))
@@ -613,7 +613,7 @@ impl VivaWorkbench {
         } else {
             let list_el: gpui::AnyElement = match view_mode {
                 AssetViewMode::List => {
-                    let row_h = theme.spacing.xxl * 2.0 + theme.spacing.xl;
+                    let row_h = theme.spacing.xxl * 3.0 + theme.spacing.md;
                     let sizes: Rc<Vec<Size<gpui::Pixels>>> =
                         Rc::new(vec![size(gpui::Pixels::ZERO, row_h); shown_count]);
                     let keys_for_list = Rc::clone(&filtered_keys);
@@ -638,7 +638,7 @@ impl VivaWorkbench {
                 }
                 AssetViewMode::Grid => {
                     let row_count = shown_count.div_ceil(2);
-                    let row_h = theme.spacing.xxl * 4.0 + theme.spacing.md;
+                    let row_h = theme.spacing.xxl * 5.5;
                     let sizes: Rc<Vec<Size<gpui::Pixels>>> =
                         Rc::new(vec![size(gpui::Pixels::ZERO, row_h); row_count]);
                     let keys_for_grid = Rc::clone(&filtered_keys);
