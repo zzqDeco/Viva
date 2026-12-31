@@ -24,6 +24,7 @@ actions!(
     viva_app,
     [
         QuitApp,
+        NewEmptyProject,
         UndoEdit,
         RedoEdit,
         TogglePlay,
@@ -37,6 +38,10 @@ actions!(
         ZoomOutTimeline,
         FocusEffectSearch,
         OpenCommandPalette,
+        ToggleAssetsDrawer,
+        ToggleEffectsDrawer,
+        ToggleAiDrawer,
+        ToggleTimelinePanel,
     ]
 );
 
@@ -57,6 +62,11 @@ pub fn build_macos_menus() -> Vec<Menu> {
         Menu {
             name: t!("theme.menu.file").into_owned().into(),
             items: vec![
+                MenuItem::action(
+                    t!("shell.menu.new_empty_project").into_owned(),
+                    NewEmptyProject,
+                ),
+                MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.import_media").into_owned(), ImportMedia),
                 MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.export_mp4").into_owned(), ExportMp4),
@@ -90,6 +100,23 @@ pub fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::action(t!("theme.menu.toggle_play").into_owned(), TogglePlay),
                 MenuItem::separator(),
                 MenuItem::action(
+                    t!("shell.menu.toggle_assets_drawer").into_owned(),
+                    ToggleAssetsDrawer,
+                ),
+                MenuItem::action(
+                    t!("shell.menu.toggle_effects_drawer").into_owned(),
+                    ToggleEffectsDrawer,
+                ),
+                MenuItem::action(
+                    t!("shell.menu.toggle_ai_drawer").into_owned(),
+                    ToggleAiDrawer,
+                ),
+                MenuItem::action(
+                    t!("shell.menu.toggle_timeline_panel").into_owned(),
+                    ToggleTimelinePanel,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(
                     t!("theme.menu.toggle_safe_zones").into_owned(),
                     ToggleSafeZones,
                 ),
@@ -111,6 +138,7 @@ pub fn build_macos_menus() -> Vec<Menu> {
 pub fn build_macos_keybindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-n", NewEmptyProject, None),
         KeyBinding::new("cmd-k", OpenCommandPalette, None),
         KeyBinding::new("cmd-z", UndoEdit, Some("!ChatComposer && !EffectSearch")),
         KeyBinding::new(
@@ -141,6 +169,26 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::new("cmd-f", FocusEffectSearch, None),
         KeyBinding::new("cmd-shift-s", ToggleSafeZones, None),
+        KeyBinding::new(
+            "cmd-1",
+            ToggleAssetsDrawer,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new(
+            "cmd-2",
+            ToggleEffectsDrawer,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new(
+            "cmd-3",
+            ToggleAiDrawer,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
+        KeyBinding::new(
+            "cmd-4",
+            ToggleTimelinePanel,
+            Some("!ChatComposer && !EffectSearch"),
+        ),
     ]
 }
 
@@ -155,7 +203,10 @@ enum CliAction {
     SmokeTest,
     Help,
     Gallery,
-    LaunchGui { project_dir: PathBuf },
+    LaunchGui {
+        project_dir: PathBuf,
+        start_empty: bool,
+    },
 }
 
 fn parse_cli_args<I>(args: I) -> CliAction
@@ -163,11 +214,13 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut project_dir: Option<PathBuf> = None;
+    let mut start_empty = false;
     for arg in args.into_iter().skip(1) {
         match arg.as_str() {
             "--version" | "-V" => return CliAction::Version,
             "--smoke-test" => return CliAction::SmokeTest,
             "--help" | "-h" => return CliAction::Help,
+            "--empty" => start_empty = true,
             "gallery" if project_dir.is_none() => return CliAction::Gallery,
             other if !other.starts_with('-') && project_dir.is_none() => {
                 project_dir = Some(PathBuf::from(other));
@@ -182,6 +235,7 @@ where
     });
     CliAction::LaunchGui {
         project_dir: resolved,
+        start_empty,
     }
 }
 
@@ -193,6 +247,7 @@ fn print_help() {
          \tviva-app gallery\n\n\
          OPTIONS:\n\
          \t-V, --version      Print version and exit\n\
+         \t    --empty        Launch with an empty timeline canvas for new-project onboarding\n\
          \t    --smoke-test   Run headless workspace/compositor/catalog/BGRA verification and print JSON\n\
          \t-h, --help         Print this help message"
     );
@@ -227,7 +282,10 @@ pub fn run_main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::LaunchGui { project_dir } => {
+        CliAction::LaunchGui {
+            project_dir,
+            start_empty,
+        } => {
             application()
                 .with_assets(gpui_kit_assets::AllAssets)
                 .run(move |cx: &mut App| {
@@ -257,7 +315,8 @@ pub fn run_main() -> ExitCode {
                         move |window, cx| {
                             ui::theme::VivaTheme::sync_from_window(window, cx);
                             ui::theme::VivaTheme::observe_window_appearance(window, cx).detach();
-                            let view = cx.new(|cx| VivaWorkbench::new(proj, cx));
+                            let view =
+                                cx.new(|cx| VivaWorkbench::new_with_options(proj, start_empty, cx));
                             let fh = view.read(cx).focus_handle(cx);
                             let root = cx.new(|cx| gpui_component::Root::new(view, window, cx));
                             window.focus(&fh, cx);
@@ -298,6 +357,21 @@ mod tests {
             parse_cli_args(["viva-app".into(), "/tmp/my-proj".into()]),
             CliAction::LaunchGui {
                 project_dir: PathBuf::from("/tmp/my-proj"),
+                start_empty: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["viva-app".into(), "--empty".into(), "/tmp/my-proj".into()]),
+            CliAction::LaunchGui {
+                project_dir: PathBuf::from("/tmp/my-proj"),
+                start_empty: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["viva-app".into(), "/tmp/my-proj".into(), "--empty".into()]),
+            CliAction::LaunchGui {
+                project_dir: PathBuf::from("/tmp/my-proj"),
+                start_empty: true,
             }
         );
     }

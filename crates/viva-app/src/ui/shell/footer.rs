@@ -1,12 +1,15 @@
 //! Slim status footer with hardware indicator and workspace diagnostics popover.
 
-use gpui::{Anchor, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    Anchor, ClickEvent, Context, IntoElement, ParentElement, SharedString, Styled, div,
+    prelude::FluentBuilder as _, px,
+};
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
 use gpui_component::popover::Popover;
 use rust_i18n::t;
 
-use crate::ui::components::{Icon, IconName, IconSize};
+use crate::ui::components::{Icon, IconName, IconSize, TaskProgress};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::workbench::VivaWorkbench;
 
@@ -119,32 +122,58 @@ impl VivaWorkbench {
                 rows
             });
 
+        let bg_task_bar = self.active_bg_task.clone().map(|stage| {
+            div()
+                .w_full()
+                .px(theme.spacing.md)
+                .py(theme.spacing.xs)
+                .bg(theme.colors.bg.window)
+                .border_t_1()
+                .border_color(theme.colors.border.subtle)
+                .child(
+                    TaskProgress::new("footer-bg-task-progress", stage)
+                        .indeterminate()
+                        .compact(true)
+                        .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.cancel_active_background_job(cx);
+                        })),
+                )
+        });
+
         div()
-            .h(px(FOOTER_HEIGHT_PX))
-            .px(theme.spacing.md)
+            .w_full()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(theme.spacing.md)
-            .bg(theme.colors.bg.window)
-            .border_t_1()
-            .border_color(theme.colors.border.subtle)
-            .text_size(theme.typography.caption)
-            .text_color(theme.colors.text.secondary)
+            .flex_col()
+            .flex_shrink_0()
+            .when_some(bg_task_bar, |el, bar| el.child(bar))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .child(SharedString::from(status_text)),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pr(theme.spacing.xs)
-                    .child(diagnostics_popover),
+                    .h(px(FOOTER_HEIGHT_PX))
+                    .px(theme.spacing.md)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.spacing.md)
+                    .bg(theme.colors.bg.window)
+                    .border_t_1()
+                    .border_color(theme.colors.border.subtle)
+                    .text_size(theme.typography.caption)
+                    .text_color(theme.colors.text.secondary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(SharedString::from(status_text)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pr(theme.spacing.xs)
+                            .child(diagnostics_popover),
+                    ),
             )
     }
 }

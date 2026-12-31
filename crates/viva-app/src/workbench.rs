@@ -3,8 +3,8 @@
 use anyhow::{Result, bail};
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, FontRun, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformTextSystem, Render,
-    RenderGlyphParams, RenderImage, ShapedLine, Window, div, font, point, prelude::*, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformTextSystem, Render, RenderGlyphParams,
+    RenderImage, ShapedLine, Window, div, font, point, prelude::*, px,
 };
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use viva_acp::{
@@ -35,17 +36,20 @@ use viva_render::{
 };
 use viva_timeline::{
     ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, RevisionRecord, SequenceAction,
-    SequenceEntry, TimelineDocument, Track, VoiceDuckSpan, slice_clip_curves_for_subspan,
+    SequenceEntry, TimelineDocument, Track, TransitionItem, VoiceDuckSpan,
+    slice_clip_curves_for_subspan,
 };
 
 use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
 use crate::inspector_view::{ParamSliderDragState, default_param_value};
 use crate::timeline_view::TimelineDragState;
 use crate::ui::shell::ShellState;
-use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::theme::ActiveVivaTheme;
 use crate::{
-    AddMarker, DeleteClip, ExportMp4, FocusEffectSearch, ImportMedia, OpenCommandPalette, RedoEdit,
-    SplitClip, TogglePlay, ToggleSafeZones, UndoEdit, ZoomInTimeline, ZoomOutTimeline,
+    AddMarker, DeleteClip, ExportMp4, FocusEffectSearch, ImportMedia, NewEmptyProject,
+    OpenCommandPalette, RedoEdit, SplitClip, ToggleAiDrawer, ToggleAssetsDrawer,
+    ToggleEffectsDrawer, TogglePlay, ToggleSafeZones, ToggleTimelinePanel, UndoEdit,
+    ZoomInTimeline, ZoomOutTimeline,
 };
 use rust_i18n::t;
 
@@ -990,6 +994,209 @@ pub fn redo_workspace_revision(
     Ok(Some((restored, target, target_idx, revs.len())))
 }
 
+/// Outcome of applying an effect or two-input transition onto a selected clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyEffectOutcome {
+    EffectAdded {
+        clip_id: String,
+    },
+    TransitionUpserted {
+        from_clip_id: String,
+        to_clip_id: String,
+        transition_id: String,
+    },
+    TrackLocked(String),
+    VisualEffectOnAudio {
+        clip_id: String,
+    },
+    TransitionNeedsNeighbor {
+        clip_id: String,
+    },
+    TransitionOnAudio {
+        clip_id: String,
+    },
+    ClipNotFound,
+    UnknownEffect,
+}
+
+/// Applies `effect_id` to `clip_id` inside `doc`, routing `EffectCategory::TransitionTwoInput`
+/// into `doc.transitions` against an adjacent clip on the same track and rejecting non-AudioDsp
+/// visual effects/transitions on audio-only clips to prevent `FC2305`.
+pub fn apply_effect_or_transition_to_clip(
+    doc: &mut TimelineDocument,
+    clip_id: &str,
+    effect_id: &str,
+) -> ApplyEffectOutcome {
+    let Some(manifest) = global_catalog().get(effect_id) else {
+        return ApplyEffectOutcome::UnknownEffect;
+    };
+    let mut default_params = BTreeMap::new();
+    for p in &manifest.params {
+        default_params.insert(p.name.clone(), default_param_value(&p.kind));
+    }
+
+    let found = doc.tracks.iter().enumerate().find_map(|(t_idx, tr)| {
+        tr.clips
+            .iter()
+            .position(|c| c.id == clip_id)
+            .map(|c_idx| (t_idx, c_idx))
+    });
+    let Some((track_idx, clip_idx)) = found else {
+        return ApplyEffectOutcome::ClipNotFound;
+    };
+
+    if doc.tracks[track_idx].locked {
+        return ApplyEffectOutcome::TrackLocked(doc.tracks[track_idx].name.clone());
+    }
+
+    if manifest.category == EffectCategory::TransitionTwoInput {
+        let track = &doc.tracks[track_idx];
+        if matches!(track.clips[clip_idx].kind, ClipKind::Audio { .. }) {
+            return ApplyEffectOutcome::TransitionOnAudio {
+                clip_id: clip_id.to_string(),
+            };
+        }
+
+        let (from_idx, to_idx) = if clip_idx + 1 < track.clips.len() {
+            (clip_idx, clip_idx + 1)
+        } else if let Some(prev_idx) = clip_idx.checked_sub(1) {
+            (prev_idx, clip_idx)
+        } else {
+            return ApplyEffectOutcome::TransitionNeedsNeighbor {
+                clip_id: clip_id.to_string(),
+            };
+        };
+
+        let from_clip = &track.clips[from_idx];
+        let to_clip = &track.clips[to_idx];
+        if matches!(from_clip.kind, ClipKind::Audio { .. })
+            || matches!(to_clip.kind, ClipKind::Audio { .. })
+        {
+            return ApplyEffectOutcome::TransitionOnAudio {
+                clip_id: clip_id.to_string(),
+            };
+        }
+
+        let from_id = from_clip.id.clone();
+        let to_id = to_clip.id.clone();
+        let duration = 0.5_f64;
+        let start = (from_clip.end() - duration * 0.5).max(0.0);
+
+        if let Some(existing) = doc.transitions.iter_mut().find(|tr| {
+            (tr.from == from_id && tr.to == to_id) || (tr.from == to_id && tr.to == from_id)
+        }) {
+            existing.from = from_id.clone();
+            existing.to = to_id.clone();
+            existing.transition_type = effect_id.to_string();
+            existing.start = start;
+            existing.duration = duration;
+            existing.params = default_params;
+            return ApplyEffectOutcome::TransitionUpserted {
+                from_clip_id: from_id,
+                to_clip_id: to_id,
+                transition_id: existing.id.clone(),
+            };
+        }
+
+        let existing_ids: HashSet<&str> = doc.transitions.iter().map(|t| t.id.as_str()).collect();
+        let base_id = format!("tr-{from_id}-{to_id}");
+        let mut tr_id = base_id.clone();
+        let mut suffix = 2_usize;
+        while existing_ids.contains(tr_id.as_str()) {
+            tr_id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+
+        doc.transitions.push(TransitionItem {
+            id: tr_id.clone(),
+            from: from_id.clone(),
+            to: to_id.clone(),
+            transition_type: effect_id.to_string(),
+            start,
+            duration,
+            params: default_params,
+            audio: "none".to_string(),
+        });
+
+        return ApplyEffectOutcome::TransitionUpserted {
+            from_clip_id: from_id,
+            to_clip_id: to_id,
+            transition_id: tr_id,
+        };
+    }
+
+    let clip = &mut doc.tracks[track_idx].clips[clip_idx];
+    if matches!(clip.kind, ClipKind::Audio { .. }) && manifest.category != EffectCategory::AudioDsp
+    {
+        return ApplyEffectOutcome::VisualEffectOnAudio {
+            clip_id: clip_id.to_string(),
+        };
+    }
+
+    clip.effects.push(EffectInstance {
+        id: format!("fx-{}", clip.effects.len() + 1),
+        effect_type: effect_id.to_string(),
+        enabled: true,
+        params: default_params,
+    });
+    ApplyEffectOutcome::EffectAdded {
+        clip_id: clip_id.to_string(),
+    }
+}
+
+/// Returns `true` only when a completed background job still belongs to the active generation
+/// and was not cancelled.
+pub fn should_accept_bg_job_completion(
+    current_generation: u64,
+    job_generation: u64,
+    cancelled: bool,
+) -> bool {
+    current_generation == job_generation && !cancelled
+}
+
+/// Persists `media_map` to disk only when `cancel_flag` has not been triggered.
+pub fn save_media_map_if_not_cancelled(
+    workspace_root: &Path,
+    media_map: &MediaMap,
+    cancel_flag: &AtomicBool,
+) -> Result<bool> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    save_media_map(workspace_root, media_map)?;
+    Ok(true)
+}
+
+/// Synchronizes `ChangeCardEntry::restored` flags with the current `revision_cursor` after
+/// undo, redo, or branch truncation.
+pub fn sync_change_cards_restored_for_cursor(
+    change_cards: &mut [crate::ui::chat::ChangeCardEntry],
+    revisions: &[RevisionRecord],
+    cursor_idx: usize,
+) {
+    for card in change_cards {
+        if let Some(ref post_id) = card.post_revision_id {
+            match revisions.iter().position(|r| &r.revision_id == post_id) {
+                Some(post_idx) => {
+                    card.restored = post_idx > cursor_idx;
+                }
+                None => {
+                    card.restored = true;
+                }
+            }
+        } else if let Some(ref pre_id) = card.pre_revision_id {
+            match revisions.iter().position(|r| &r.revision_id == pre_id) {
+                Some(pre_idx) => {
+                    card.restored = pre_idx >= cursor_idx;
+                }
+                None => {
+                    card.restored = true;
+                }
+            }
+        }
+    }
+}
+
 pub struct VivaWorkbench {
     pub(crate) workspace: ProjectWorkspace,
     pub(crate) doc: TimelineDocument,
@@ -1005,16 +1212,22 @@ pub struct VivaWorkbench {
     pub(crate) effect_filter: EffectFilter,
     pub(crate) effect_search_query: String,
     /// Caret UTF-8 byte offset inside `effect_search_query` for macOS CJK IME (Issue #48).
+    #[allow(dead_code)]
     pub(crate) effect_search_cursor: usize,
     /// Active IME preedit span in UTF-8 byte coordinates inside `effect_search_query` (Issue #48).
+    #[allow(dead_code)]
     pub(crate) effect_search_marked_range: Option<Range<usize>>,
     /// Painted bounds of the `#fx-search-input` text canvas for IME popup anchoring.
+    #[allow(dead_code)]
     pub(crate) effect_search_last_bounds: Option<Bounds<Pixels>>,
     /// Last shaped text line of `#fx-search-input`.
+    #[allow(dead_code)]
     pub(crate) effect_search_last_layout: Option<ShapedLine>,
     /// Last horizontal scroll offset of `#fx-search-input`.
+    #[allow(dead_code)]
     pub(crate) effect_search_last_scroll_x: Pixels,
     pub(crate) coreai_group_filter: CoreAiGroupFilter,
+    #[allow(dead_code)]
     pub(crate) show_legacy_coreai_aliases: bool,
     pub(crate) playhead_sec: f64,
     pub(crate) is_playing: bool,
@@ -1037,6 +1250,7 @@ pub struct VivaWorkbench {
     pub(crate) ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) is_scrubbing: bool,
     pub(crate) timeline_drag: Option<TimelineDragState>,
+    #[allow(dead_code)]
     pub(crate) slider_bounds_map: Arc<Mutex<HashMap<String, Bounds<Pixels>>>>,
     pub(crate) active_slider_drag: Option<ParamSliderDragState>,
 
@@ -1047,6 +1261,14 @@ pub struct VivaWorkbench {
     pub(crate) status_banner: String,
     pub(crate) background_job_busy: bool,
     pub(crate) active_coreai_model: Option<String>,
+    pub(crate) ai_job_generation: u64,
+    pub(crate) bg_cancel_flag: Option<Arc<AtomicBool>>,
+    pub(crate) active_bg_task: Option<String>,
+    /// Queued toast notifications `(level: 0=info, 1=success, 2=warning, 3=error, message)`
+    /// flushed on the next render frame.
+    pub(crate) pending_toasts: Vec<(u8, String)>,
+    /// Defers focusing `drawers_ui.effects_input` until the first frame after `⌘F` opens the drawer.
+    pub(crate) pending_focus_effects_search: bool,
 
     pub(crate) acp_agents: Vec<AcpAgentDescriptor>,
     pub(crate) selected_acp_idx: usize,
@@ -1096,12 +1318,22 @@ impl Focusable for VivaWorkbench {
 }
 
 impl VivaWorkbench {
+    #[allow(dead_code)]
     pub fn new(project_root: PathBuf, cx: &mut Context<Self>) -> Self {
-        let workspace = ProjectWorkspace::init_or_open(&project_root, "Viva 原生剪辑演示工程")
+        Self::new_with_options(project_root, false, cx)
+    }
+
+    pub fn new_with_options(
+        project_root: PathBuf,
+        start_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let demo_title = t!("shell.project.demo_title").into_owned();
+        let workspace = ProjectWorkspace::init_or_open(&project_root, &demo_title)
             .expect("Failed to initialize Viva project workspace");
         let doc = workspace
             .load_active_timeline()
-            .unwrap_or_else(|_| TimelineDocument::default_demo("Viva 原生剪辑演示工程"));
+            .unwrap_or_else(|_| TimelineDocument::default_demo(&demo_title));
         let sequences = workspace
             .load_manifest()
             .map(|m| m.sequences)
@@ -1216,6 +1448,11 @@ impl VivaWorkbench {
             status_banner: String::new(),
             background_job_busy: false,
             active_coreai_model: None,
+            ai_job_generation: 0,
+            bg_cancel_flag: None,
+            active_bg_task: None,
+            pending_toasts: Vec::new(),
+            pending_focus_effects_search: false,
             acp_agents,
             selected_acp_idx: 0,
             acp_permission_mode: PermissionMode::AutoApproveWorkspace,
@@ -1233,9 +1470,92 @@ impl VivaWorkbench {
             timeline_ui: crate::ui::timeline::TimelineUiState::default(),
             inspector_ui: crate::ui::inspector::InspectorUiState::default(),
         };
-        wb.playhead_sec = wb.playhead_sec.clamp(0.0, wb.doc.duration);
+        wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
+        if start_empty {
+            for tr in &mut wb.doc.tracks {
+                tr.clips.clear();
+            }
+            wb.doc.transitions.clear();
+            wb.doc.markers.clear();
+            wb.doc.recompute_duration();
+            wb.selected_clip_id = None;
+            wb.playhead_sec = 0.0;
+            wb.commit_doc(&t!("shell.status.new_empty_project"));
+        } else {
+            wb.playhead_sec = wb.playhead_sec.clamp(0.0, wb.doc.duration);
+        }
         wb.refresh_missing_waveforms(cx);
         wb
+    }
+
+    /// Clears clips, transitions, and markers on the active sequence so the empty-project
+    /// onboarding canvas (`render_empty_project_canvas`) is immediately reachable.
+    pub(crate) fn reset_to_empty_project(&mut self, cx: &mut Context<Self>) {
+        self.stop_playback();
+        for tr in &mut self.doc.tracks {
+            tr.clips.clear();
+        }
+        self.doc.transitions.clear();
+        self.doc.markers.clear();
+        self.doc.recompute_duration();
+        self.selected_clip_id = None;
+        self.playhead_sec = 0.0;
+        self.last_qa = None;
+        self.timeline_ui.clear_transcript_selection();
+        let msg = t!("shell.status.new_empty_project").into_owned();
+        self.commit_doc(&msg);
+        self.push_toast(0, msg);
+        cx.notify();
+    }
+
+    /// Queues a toast notification (`0=info, 1=success, 2=warning, 3=error`) to flush on next render.
+    pub(crate) fn push_toast(&mut self, level: u8, msg: impl Into<String>) {
+        self.pending_toasts.push((level, msg.into()));
+    }
+
+    /// Cancels any active export, QA review, or CoreAI background job by flipping its shared
+    /// cancellation flag and advancing `ai_job_generation` so stale completions are discarded.
+    pub(crate) fn cancel_active_background_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.bg_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ai_job_generation = self.ai_job_generation.wrapping_add(1);
+        if let Some(model_id) = self.active_coreai_model.take() {
+            self.drawers_ui.ai_cancelled_model_id = Some(model_id);
+        }
+        let cancelled_task = self.active_bg_task.take();
+        self.background_job_busy = false;
+        let msg = if let Some(task) = cancelled_task {
+            t!("shell.status.task_cancelled", task = task.as_str()).into_owned()
+        } else {
+            t!("common.error.cancelled").into_owned()
+        };
+        self.status_banner = msg.clone();
+        self.push_toast(0, msg);
+        cx.notify();
+    }
+
+    /// Returns `true` when any text input or modal search surface currently owns keyboard focus.
+    pub(crate) fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.palette_ui.is_open
+            || self.chat_ui.composer_focused
+            || self
+                .chat_ui
+                .composer_state
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .drawers_ui
+                .effects_input
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .palette_ui
+                .search_input
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            || self.chat_focus_handle.is_focused(window)
+            || self.effect_search_focus_handle.is_focused(window)
     }
 
     pub(crate) fn refresh_missing_waveforms(&mut self, cx: &mut Context<Self>) {
@@ -1364,6 +1684,15 @@ impl VivaWorkbench {
                     &rev.revision_id,
                     &self.media_map,
                 );
+                if let (Some(cursor_idx), Ok(revs)) =
+                    (self.revision_cursor, self.workspace.list_revisions())
+                {
+                    sync_change_cards_restored_for_cursor(
+                        &mut self.chat_ui.change_cards,
+                        &revs,
+                        cursor_idx,
+                    );
+                }
                 self.status_banner = format!(
                     "{} · {}",
                     if err_count == 1 {
@@ -1412,10 +1741,8 @@ impl VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Never intercept typing when the ACP Chat Input Box or Effect Search holds keyboard focus
-        if self.chat_focus_handle.is_focused(window)
-            || self.effect_search_focus_handle.is_focused(window)
-        {
+        // Never intercept typing when any text input, composer, search box, or palette is active.
+        if self.any_text_input_focused(window, cx) {
             return;
         }
 
@@ -1448,6 +1775,22 @@ impl VivaWorkbench {
         match key {
             "space" => {
                 self.toggle_playback(cx);
+                cx.stop_propagation();
+            }
+            "j" if !mods.shift => {
+                self.step_playhead(-1.0, cx);
+                cx.stop_propagation();
+            }
+            "k" if !mods.shift => {
+                self.stop_playback();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "l" if !mods.shift => {
+                if !self.is_playing {
+                    self.start_playback_from_playhead(cx);
+                    cx.notify();
+                }
                 cx.stop_propagation();
             }
             "left" => {
@@ -1501,7 +1844,13 @@ impl VivaWorkbench {
                 cx.stop_propagation();
             }
             "backspace" | "delete" => {
-                self.delete_selected_clip(cx);
+                if self.timeline_ui.active_tab == crate::ui::timeline::BottomPanelTab::Transcript
+                    && self.timeline_ui.transcript_selection.is_some()
+                {
+                    self.delete_selected_transcript_words(cx);
+                } else {
+                    self.delete_selected_clip(cx);
+                }
                 cx.stop_propagation();
             }
             _ => {}
@@ -1958,44 +2307,72 @@ impl VivaWorkbench {
 
     pub(crate) fn apply_effect_to_selected(&mut self, effect_id: &str, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
-            self.status_banner = t!("shell.status.select_clip_first").into_owned();
+            let msg = t!("shell.status.select_clip_first").into_owned();
+            self.status_banner = msg.clone();
+            self.push_toast(2, msg);
             cx.notify();
             return;
         };
-        let Some(manifest) = global_catalog().get(effect_id) else {
-            return;
-        };
-        let mut default_params = BTreeMap::new();
-        for p in &manifest.params {
-            default_params.insert(p.name.clone(), default_param_value(&p.kind));
-        }
 
-        let mut attached = false;
-        for track in &mut self.doc.tracks {
-            if let Some(clip) = track.clips.iter_mut().find(|c| &c.id == clip_id) {
-                if track.locked {
-                    self.status_banner =
-                        t!("shell.status.track_locked", name = track.name.as_str()).into_owned();
-                    cx.notify();
-                    return;
-                }
-                clip.effects.push(EffectInstance {
-                    id: format!("fx-{}", clip.effects.len() + 1),
-                    effect_type: effect_id.to_string(),
-                    enabled: true,
-                    params: default_params.clone(),
-                });
-                attached = true;
-                break;
+        match apply_effect_or_transition_to_clip(&mut self.doc, clip_id, effect_id) {
+            ApplyEffectOutcome::EffectAdded { clip_id } => {
+                self.commit_doc(&t!(
+                    "shell.status.effect_added",
+                    clip = clip_id.as_str(),
+                    effect = effect_id
+                ));
+                cx.notify();
             }
-        }
-        if attached {
-            self.commit_doc(&t!(
-                "shell.status.effect_added",
-                clip = clip_id.as_str(),
-                effect = effect_id
-            ));
-            cx.notify();
+            ApplyEffectOutcome::TransitionUpserted {
+                from_clip_id,
+                to_clip_id,
+                ..
+            } => {
+                let msg = t!(
+                    "shell.status.transition_added",
+                    effect = effect_id,
+                    from = from_clip_id.as_str(),
+                    to = to_clip_id.as_str()
+                )
+                .into_owned();
+                self.commit_doc(&msg);
+                self.push_toast(1, msg);
+                cx.notify();
+            }
+            ApplyEffectOutcome::TrackLocked(track_name) => {
+                let msg = t!("shell.status.track_locked", name = track_name.as_str()).into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(2, msg);
+                cx.notify();
+            }
+            ApplyEffectOutcome::VisualEffectOnAudio { clip_id } => {
+                let msg = t!(
+                    "shell.status.visual_effect_on_audio",
+                    clip = clip_id.as_str()
+                )
+                .into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(2, msg);
+                cx.notify();
+            }
+            ApplyEffectOutcome::TransitionNeedsNeighbor { clip_id } => {
+                let msg = t!(
+                    "shell.status.transition_needs_neighbor",
+                    clip = clip_id.as_str()
+                )
+                .into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(2, msg);
+                cx.notify();
+            }
+            ApplyEffectOutcome::TransitionOnAudio { clip_id } => {
+                let msg =
+                    t!("shell.status.transition_on_audio", clip = clip_id.as_str()).into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(2, msg);
+                cx.notify();
+            }
+            ApplyEffectOutcome::ClipNotFound | ApplyEffectOutcome::UnknownEffect => {}
         }
     }
 
@@ -2052,6 +2429,13 @@ impl VivaWorkbench {
                 {
                     self.media_map = load_media_map(&self.workspace.root);
                 }
+                if let Ok(revs) = self.workspace.list_revisions() {
+                    sync_change_cards_restored_for_cursor(
+                        &mut self.chat_ui.change_cards,
+                        &revs,
+                        idx,
+                    );
+                }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner = t!(
                     "shell.status.undone",
@@ -2088,6 +2472,13 @@ impl VivaWorkbench {
                 {
                     self.media_map = load_media_map(&self.workspace.root);
                 }
+                if let Ok(revs) = self.workspace.list_revisions() {
+                    sync_change_cards_restored_for_cursor(
+                        &mut self.chat_ui.change_cards,
+                        &revs,
+                        idx,
+                    );
+                }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner = t!(
                     "shell.status.redone",
@@ -2112,14 +2503,21 @@ impl VivaWorkbench {
 
     pub(crate) fn run_export(&mut self, fmt: ExportFormat, rel_out: &str, cx: &mut Context<Self>) {
         if self.background_job_busy {
-            self.status_banner = t!("shell.status.busy").into_owned();
+            let msg = t!("shell.status.busy").into_owned();
+            self.status_banner = msg.clone();
+            self.push_toast(2, msg);
             cx.notify();
             return;
         }
+        self.ai_job_generation = self.ai_job_generation.wrapping_add(1);
+        let job_gen = self.ai_job_generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.bg_cancel_flag = Some(Arc::clone(&cancel_flag));
         self.background_job_busy = true;
         let rel_out_label = rel_out.to_string();
-        self.status_banner =
-            t!("shell.status.exporting", file = rel_out_label.as_str()).into_owned();
+        let task_label = t!("shell.status.exporting", file = rel_out_label.as_str()).into_owned();
+        self.active_bg_task = Some(task_label.clone());
+        self.status_banner = task_label;
         cx.notify();
 
         let compositor = Arc::clone(&self.compositor);
@@ -2134,13 +2532,25 @@ impl VivaWorkbench {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if !should_accept_bg_job_completion(
+                    view.ai_job_generation,
+                    job_gen,
+                    cancel_flag.load(Ordering::Relaxed),
+                ) {
+                    cx.notify();
+                    return;
+                }
                 view.background_job_busy = false;
+                view.active_bg_task = None;
+                view.bg_cancel_flag = None;
                 match outcome {
                     Ok(out) => {
                         let out_path_str = out.output_path.display().to_string();
                         let fmt_str = format!("{:?}", out.format);
-                        view.status_banner =
+                        let banner =
                             t!("shell.status.exported", path = out_path_str.as_str()).into_owned();
+                        view.status_banner = banner.clone();
+                        view.push_toast(1, banner);
                         view.chat.push_system(
                             t!(
                                 "shell.status.export_log",
@@ -2154,6 +2564,7 @@ impl VivaWorkbench {
                         let msg =
                             t!("shell.status.export_failed", error = e.to_string()).into_owned();
                         view.status_banner = msg.clone();
+                        view.push_toast(3, msg.clone());
                         view.chat.push_system(msg);
                     }
                 }
@@ -2165,12 +2576,20 @@ impl VivaWorkbench {
 
     pub(crate) fn run_timeline_qa(&mut self, cx: &mut Context<Self>) {
         if self.background_job_busy {
-            self.status_banner = t!("shell.status.busy").into_owned();
+            let msg = t!("shell.status.busy").into_owned();
+            self.status_banner = msg.clone();
+            self.push_toast(2, msg);
             cx.notify();
             return;
         }
+        self.ai_job_generation = self.ai_job_generation.wrapping_add(1);
+        let job_gen = self.ai_job_generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.bg_cancel_flag = Some(Arc::clone(&cancel_flag));
         self.background_job_busy = true;
-        self.status_banner = t!("shell.status.reviewing").into_owned();
+        let task_label = t!("shell.status.reviewing").into_owned();
+        self.active_bg_task = Some(task_label.clone());
+        self.status_banner = task_label;
         cx.notify();
 
         let compositor = Arc::clone(&self.compositor);
@@ -2186,19 +2605,32 @@ impl VivaWorkbench {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if !should_accept_bg_job_completion(
+                    view.ai_job_generation,
+                    job_gen,
+                    cancel_flag.load(Ordering::Relaxed),
+                ) {
+                    cx.notify();
+                    return;
+                }
                 view.background_job_busy = false;
-                let result_label = if qa.passed {
+                view.active_bg_task = None;
+                view.bg_cancel_flag = None;
+                let passed = qa.passed;
+                let result_label = if passed {
                     t!("shell.status.review_passed").into_owned()
                 } else {
                     t!("shell.status.review_failed").into_owned()
                 };
-                view.status_banner = t!(
+                let summary = t!(
                     "shell.status.review_done",
                     result = result_label.as_str(),
                     frames = qa.frames_sampled,
                     issues = qa.issues.len()
                 )
                 .into_owned();
+                view.status_banner = summary.clone();
+                view.push_toast(if passed { 1 } else { 2 }, summary);
                 view.last_qa = Some(qa);
                 cx.notify();
             });
@@ -2208,7 +2640,9 @@ impl VivaWorkbench {
 
     pub(crate) fn run_coreai_demo(&mut self, model_id: String, cx: &mut Context<Self>) {
         if self.background_job_busy || self.active_coreai_model.is_some() {
-            self.status_banner = t!("shell.status.busy").into_owned();
+            let msg = t!("shell.status.busy").into_owned();
+            self.status_banner = msg.clone();
+            self.push_toast(2, msg);
             cx.notify();
             return;
         }
@@ -2233,17 +2667,26 @@ impl VivaWorkbench {
             None
         };
 
+        self.ai_job_generation = self.ai_job_generation.wrapping_add(1);
+        let job_gen = self.ai_job_generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_bg = Arc::clone(&cancel_flag);
+        self.bg_cancel_flag = Some(Arc::clone(&cancel_flag));
         self.background_job_busy = true;
         self.active_coreai_model = Some(model_id.clone());
         if self.drawers_ui.ai_cancelled_model_id.as_deref() == Some(model_id.as_str()) {
             self.drawers_ui.ai_cancelled_model_id = None;
         }
-        self.status_banner = t!("shell.status.ai_running", model = model_id.as_str()).into_owned();
+        let task_label = t!("shell.status.ai_running", model = model_id.as_str()).into_owned();
+        self.active_bg_task = Some(task_label.clone());
+        self.status_banner = task_label;
         cx.notify();
 
         let root = self.workspace.root.clone();
         let mut map_clone = self.media_map.clone();
         let run_model_id = model_id.clone();
+        let locale_code = crate::ui::i18n::current_locale().code().to_string();
+        let sample_tts_prompt = t!("shell.ai.sample_tts_prompt").into_owned();
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -2265,8 +2708,8 @@ impl VivaWorkbench {
                         model_id: run_model_id.clone(),
                         input_path: target.as_ref().map(|(_, p, _)| p.clone()),
                         output_path: Some(out_path),
-                        text_prompt: Some("Viva 原生 Apple CoreAI 神经引擎推理测试".into()),
-                        language: Some("zh-CN".into()),
+                        text_prompt: Some(sample_tts_prompt),
+                        language: Some(locale_code),
                         custom_coreai_bundle: None,
                     };
 
@@ -2297,7 +2740,8 @@ impl VivaWorkbench {
                             &req,
                             Some(&root),
                         )?;
-                        save_media_map(&root, &map_clone)?;
+                        let _ =
+                            save_media_map_if_not_cancelled(&root, &map_clone, &cancel_flag_bg)?;
                         Ok::<
                             (
                                 viva_coreai::CoreAiExecutionOutput,
@@ -2313,13 +2757,28 @@ impl VivaWorkbench {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if !should_accept_bg_job_completion(
+                    view.ai_job_generation,
+                    job_gen,
+                    cancel_flag.load(Ordering::Relaxed),
+                ) {
+                    if view.drawers_ui.ai_cancelled_model_id.as_deref() == Some(model_id.as_str()) {
+                        view.drawers_ui.ai_cancelled_model_id = None;
+                    }
+                    cx.notify();
+                    return;
+                }
                 if view.drawers_ui.ai_cancelled_model_id.as_deref() == Some(model_id.as_str()) {
                     view.drawers_ui.ai_cancelled_model_id = None;
+                    view.active_bg_task = None;
+                    view.bg_cancel_flag = None;
                     cx.notify();
                     return;
                 }
                 view.background_job_busy = false;
                 view.active_coreai_model = None;
+                view.active_bg_task = None;
+                view.bg_cancel_flag = None;
                 match outcome {
                     Ok((res, maybe_updated)) => {
                         let summary = serde_json::to_string(&res).unwrap_or_default();
@@ -2327,12 +2786,14 @@ impl VivaWorkbench {
                         if let Some((asset_id, updated_map)) = maybe_updated {
                             view.media_map = updated_map;
                             view.sync_current_revision_media_map_snapshot();
-                            view.status_banner = t!(
+                            let banner = t!(
                                 "shell.status.ai_done_with_asset",
                                 model = model_id.as_str(),
                                 asset = asset_id.as_str()
                             )
                             .into_owned();
+                            view.status_banner = banner.clone();
+                            view.push_toast(1, banner);
                             view.chat.push_system(
                                 t!(
                                     "shell.status.ai_log_with_asset",
@@ -2343,8 +2804,10 @@ impl VivaWorkbench {
                                 .into_owned(),
                             );
                         } else {
-                            view.status_banner =
+                            let banner =
                                 t!("shell.status.ai_done", model = model_id.as_str()).into_owned();
+                            view.status_banner = banner.clone();
+                            view.push_toast(1, banner);
                             view.chat.push_system(
                                 t!(
                                     "shell.status.ai_log",
@@ -2363,6 +2826,7 @@ impl VivaWorkbench {
                         )
                         .into_owned();
                         view.status_banner = msg.clone();
+                        view.push_toast(3, msg.clone());
                         view.chat.push_system(msg);
                     }
                 }
@@ -2492,14 +2956,39 @@ pub fn resolve_coreai_target_for_doc(
 
 impl Render for VivaWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        VivaTheme::sync_from_window(window, cx);
         if let Some(old_img) = self.pending_old_image.take() {
             let _ = window.drop_image(old_img);
+        }
+
+        // Sync cancellation if another surface (e.g. AI drawer TaskProgress) cleared busy state.
+        if !self.background_job_busy && self.active_bg_task.is_some() {
+            if let Some(flag) = self.bg_cancel_flag.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.ai_job_generation = self.ai_job_generation.wrapping_add(1);
+            self.active_bg_task = None;
+        }
+
+        // Flush queued toast notifications into the GPUI notification host.
+        for (level, msg) in self.pending_toasts.drain(..) {
+            match level {
+                1 => crate::ui::components::toast_success(msg, window, cx),
+                2 => crate::ui::components::toast_warning(msg, window, cx),
+                3 => crate::ui::components::toast_error(msg, window, cx),
+                _ => crate::ui::components::toast_info(msg, window, cx),
+            }
         }
 
         let theme = cx.viva_theme().clone();
         let header = self.render_shell_header(cx);
         let body = self.render_app_shell_body(window, cx);
+        if self.pending_focus_effects_search
+            && let Some(ref input) = self.drawers_ui.effects_input
+        {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            self.pending_focus_effects_search = false;
+        }
         let footer = self.render_shell_footer(cx);
         let palette_overlay = self.render_command_palette(window, cx);
 
@@ -2515,8 +3004,27 @@ impl Render for VivaWorkbench {
             .bg(theme.colors.bg.window)
             .text_color(theme.colors.text.primary)
             .text_size(theme.typography.body)
+            .on_action(cx.listener(|this, _: &NewEmptyProject, _, cx| {
+                this.reset_to_empty_project(cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAssetsDrawer, _, cx| {
+                this.toggle_drawer(crate::ui::shell::DrawerKind::Assets);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleEffectsDrawer, _, cx| {
+                this.toggle_drawer(crate::ui::shell::DrawerKind::Effects);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAiDrawer, _, cx| {
+                this.toggle_drawer(crate::ui::shell::DrawerKind::AiModels);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTimelinePanel, _, cx| {
+                this.toggle_bottom_panel();
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
                 this.undo_revision(cx);
@@ -2531,7 +3039,13 @@ impl Render for VivaWorkbench {
                 this.split_selected_at_playhead(cx);
             }))
             .on_action(cx.listener(|this, _: &DeleteClip, _, cx| {
-                this.delete_selected_clip(cx);
+                if this.timeline_ui.active_tab == crate::ui::timeline::BottomPanelTab::Transcript
+                    && this.timeline_ui.transcript_selection.is_some()
+                {
+                    this.delete_selected_transcript_words(cx);
+                } else {
+                    this.delete_selected_clip(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleSafeZones, _, cx| {
                 this.show_safe_zones = !this.show_safe_zones;
@@ -2557,22 +3071,20 @@ impl Render for VivaWorkbench {
             }))
             .on_action(cx.listener(|this, _: &FocusEffectSearch, window, cx| {
                 this.open_drawer(LeftTab::Effects328);
-                window.focus(&this.effect_search_focus_handle, cx);
+                if let Some(ref input) = this.drawers_ui.effects_input {
+                    let fh = input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
+                this.pending_focus_effects_search = true;
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.handle_palette_key_down(event, window, cx) {
+                if this.palette_ui.is_open {
+                    let _ = this.handle_palette_key_down(event, window, cx);
                     return;
                 }
                 this.handle_stage_key_down(event, window, cx);
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.handle_global_mouse_move(event, cx);
             }))
@@ -5165,5 +5677,272 @@ while True:
         assert_eq!(chat.messages.len(), 2);
         chat.clear_messages();
         assert!(chat.messages.is_empty());
+    }
+
+    #[test]
+    fn issue87_transition_two_input_inserts_and_upserts_in_doc_transitions() {
+        let mut doc = TimelineDocument::default_demo("Transition Test");
+        let cat = global_catalog();
+        let tr_effect = cat
+            .all()
+            .iter()
+            .find(|m| {
+                m.category == EffectCategory::TransitionTwoInput && m.id != "builtin.dissolve@1"
+            })
+            .expect("catalog must include a TransitionTwoInput effect");
+        let tr_id_str = tr_effect.id.as_str();
+
+        // Applying TransitionTwoInput to shot-b (middle clip) inserts transition shot-b -> shot-c
+        let out = apply_effect_or_transition_to_clip(&mut doc, "shot-b", tr_id_str);
+        match out {
+            ApplyEffectOutcome::TransitionUpserted {
+                from_clip_id,
+                to_clip_id,
+                ..
+            } => {
+                assert_eq!(from_clip_id, "shot-b");
+                assert_eq!(to_clip_id, "shot-c");
+            }
+            other => panic!("expected TransitionUpserted, got {other:?}"),
+        }
+        let inserted = doc
+            .transitions
+            .iter()
+            .find(|t| t.from == "shot-b" && t.to == "shot-c")
+            .expect("transition must be inserted into doc.transitions");
+        assert_eq!(inserted.transition_type, tr_id_str);
+        assert!((inserted.duration - 0.5).abs() < 1e-6);
+
+        // Must NOT push the two-input transition into shot-b.effects
+        let shot_b = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == "shot-b")
+            .unwrap();
+        assert!(!shot_b.effects.iter().any(|e| e.effect_type == tr_id_str));
+
+        // Applying to the last clip (shot-c) picks previous neighbor (shot-b) and upserts in place
+        let before_count = doc.transitions.len();
+        let upsert_out =
+            apply_effect_or_transition_to_clip(&mut doc, "shot-c", "builtin.dissolve@1");
+        assert!(matches!(
+            upsert_out,
+            ApplyEffectOutcome::TransitionUpserted {
+                ref from_clip_id,
+                ref to_clip_id,
+                ..
+            } if from_clip_id == "shot-b" && to_clip_id == "shot-c"
+        ));
+        assert_eq!(
+            doc.transitions.len(),
+            before_count,
+            "upserting transition on same clip pair must not duplicate entry"
+        );
+        let updated = doc
+            .transitions
+            .iter()
+            .find(|t| t.from == "shot-b" && t.to == "shot-c")
+            .unwrap();
+        assert_eq!(updated.transition_type, "builtin.dissolve@1");
+
+        // Resulting document must validate with zero errors
+        let errs: Vec<_> = doc
+            .validate(|id| cat.contains(id))
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errs.is_empty(), "unexpected transition errors: {errs:?}");
+
+        // Solo clip on a track cleanly reports TransitionNeedsNeighbor
+        let v1 = doc.tracks.iter_mut().find(|t| t.id == "video-1").unwrap();
+        v1.clips.truncate(1);
+        let solo_out = apply_effect_or_transition_to_clip(&mut doc, "shot-a", tr_id_str);
+        assert_eq!(
+            solo_out,
+            ApplyEffectOutcome::TransitionNeedsNeighbor {
+                clip_id: "shot-a".into()
+            }
+        );
+    }
+
+    #[test]
+    fn issue87_visual_effect_rejected_on_audio_clip_preventing_fc2305() {
+        let mut doc = TimelineDocument::default_demo("FC2305 Guard Test");
+        let cat = global_catalog();
+
+        let audio_clip_id = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| matches!(c.kind, ClipKind::Audio { .. }))
+            .expect("demo doc has an audio clip")
+            .id
+            .clone();
+
+        // Pick a visual effect (non-AudioDsp, non-TransitionTwoInput)
+        let visual_fx = cat
+            .all()
+            .iter()
+            .find(|m| m.category == EffectCategory::BlurAndSharpen)
+            .expect("catalog has blur effect");
+
+        let rejected = apply_effect_or_transition_to_clip(&mut doc, &audio_clip_id, &visual_fx.id);
+        assert_eq!(
+            rejected,
+            ApplyEffectOutcome::VisualEffectOnAudio {
+                clip_id: audio_clip_id.clone()
+            }
+        );
+
+        // Verify audio clip effects were NOT mutated and zero FC2305 errors exist
+        let audio_clip = doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == audio_clip_id)
+            .unwrap();
+        assert!(
+            !audio_clip
+                .effects
+                .iter()
+                .any(|e| e.effect_type == visual_fx.id)
+        );
+        let fc2305_count = doc
+            .validate(|id| cat.contains(id))
+            .iter()
+            .filter(|d| d.code == "FC2305")
+            .count();
+        assert_eq!(fc2305_count, 0, "FC2305 must never be emitted");
+
+        // AudioDsp effect on the same audio clip must succeed cleanly
+        let audio_fx = cat
+            .all()
+            .iter()
+            .find(|m| m.category == EffectCategory::AudioDsp)
+            .expect("catalog has AudioDsp effect");
+        let accepted = apply_effect_or_transition_to_clip(&mut doc, &audio_clip_id, &audio_fx.id);
+        assert_eq!(
+            accepted,
+            ApplyEffectOutcome::EffectAdded {
+                clip_id: audio_clip_id.clone()
+            }
+        );
+        let errs: Vec<_> = doc
+            .validate(|id| cat.contains(id))
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errs.is_empty(), "AudioDsp on audio clip errors: {errs:?}");
+    }
+
+    #[test]
+    fn issue87_bg_job_generation_cancellation_and_change_card_cursor_sync() {
+        // Generation & cancellation gate semantics
+        assert!(should_accept_bg_job_completion(5, 5, false));
+        assert!(!should_accept_bg_job_completion(6, 5, false));
+        assert!(!should_accept_bg_job_completion(5, 5, true));
+        assert!(!should_accept_bg_job_completion(6, 5, true));
+
+        // Cancelled job must NOT overwrite .viva/media-map.json on disk
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("viva-cancel-guard-{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let map = MediaMap::demo_populated();
+        let cancelled = AtomicBool::new(true);
+        let wrote = save_media_map_if_not_cancelled(&tmp, &map, &cancelled)
+            .expect("cancelled guard returns Ok(false)");
+        assert!(!wrote);
+        assert!(!tmp.join(".viva").join("media-map.json").exists());
+
+        let active = AtomicBool::new(false);
+        let wrote_active = save_media_map_if_not_cancelled(&tmp, &map, &active)
+            .expect("active guard returns Ok(true)");
+        assert!(wrote_active);
+        assert!(tmp.join(".viva").join("media-map.json").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // ChangeCardEntry::restored stays in sync across undo / redo / branch truncation
+        let revs = vec![
+            RevisionRecord {
+                revision_id: "rev_0".into(),
+                message: "init".into(),
+                timestamp_unix: 0,
+                bundle_hash: "h0".into(),
+                timeline_html: String::new(),
+            },
+            RevisionRecord {
+                revision_id: "rev_1".into(),
+                message: "agent-1".into(),
+                timestamp_unix: 1,
+                bundle_hash: "h1".into(),
+                timeline_html: String::new(),
+            },
+            RevisionRecord {
+                revision_id: "rev_2".into(),
+                message: "agent-2".into(),
+                timestamp_unix: 2,
+                bundle_hash: "h2".into(),
+                timeline_html: String::new(),
+            },
+        ];
+        let mut cards = vec![
+            crate::ui::chat::ChangeCardEntry {
+                id: 1,
+                anchor_msg_id: 1,
+                pre_revision_id: Some("rev_0".into()),
+                post_revision_id: Some("rev_1".into()),
+                title: "turn-1".into(),
+                summary: Default::default(),
+                highlight: Default::default(),
+                restored: false,
+            },
+            crate::ui::chat::ChangeCardEntry {
+                id: 2,
+                anchor_msg_id: 2,
+                pre_revision_id: Some("rev_1".into()),
+                post_revision_id: Some("rev_2".into()),
+                title: "turn-2".into(),
+                summary: Default::default(),
+                highlight: Default::default(),
+                restored: false,
+            },
+        ];
+
+        // Undo from rev_2 -> rev_1 marks turn-2 restored while keeping turn-1 active
+        sync_change_cards_restored_for_cursor(&mut cards, &revs, 1);
+        assert!(!cards[0].restored);
+        assert!(cards[1].restored);
+
+        // Undo to rev_0 marks both restored
+        sync_change_cards_restored_for_cursor(&mut cards, &revs, 0);
+        assert!(cards[0].restored);
+        assert!(cards[1].restored);
+
+        // Redo to rev_2 restores both to active
+        sync_change_cards_restored_for_cursor(&mut cards, &revs, 2);
+        assert!(!cards[0].restored);
+        assert!(!cards[1].restored);
+
+        // Branch truncation removing rev_2 marks turn-2 permanently restored
+        sync_change_cards_restored_for_cursor(&mut cards, &revs[..2], 1);
+        assert!(!cards[0].restored);
+        assert!(cards[1].restored);
+
+        // Verify new shortcuts (cmd-n, cmd-1..4) are registered in macOS keybindings
+        let bindings = build_macos_keybindings();
+        for combo in ["cmd-n", "cmd-1", "cmd-2", "cmd-3", "cmd-4"] {
+            let parsed = gpui::Keystroke::parse(combo).expect("valid keystroke");
+            assert!(
+                bindings
+                    .iter()
+                    .any(|b| b.match_keystrokes(std::slice::from_ref(&parsed)).is_some()),
+                "missing macOS keybinding '{combo}'"
+            );
+        }
     }
 }

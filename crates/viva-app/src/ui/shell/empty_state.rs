@@ -32,17 +32,41 @@ impl VivaWorkbench {
         })
     }
 
-    /// Imports external files dropped onto the empty-project drop zone.
+    /// Imports supported external media files dropped onto the empty-project canvas or preview stage.
     pub(crate) fn import_external_paths(
         &mut self,
         paths: &[std::path::PathBuf],
         cx: &mut Context<Self>,
     ) {
+        let mut supported = Vec::new();
+        let mut skipped = 0_usize;
+        for path in paths {
+            if crate::ui::drawers::is_supported_media_file(path) {
+                supported.push(path);
+            } else {
+                skipped += 1;
+            }
+        }
+
+        if supported.is_empty() {
+            if skipped > 0 {
+                let warn = if skipped == 1 {
+                    t!("shell.status.unsupported_drop_one").into_owned()
+                } else {
+                    t!("shell.status.unsupported_drop_other", count = skipped).into_owned()
+                };
+                self.status_banner = warn.clone();
+                self.push_toast(2, warn);
+                cx.notify();
+            }
+            return;
+        }
+
         let mut imported = 0_usize;
         let mut last_clip_id: Option<String> = None;
         let mut last_error: Option<String> = None;
 
-        for path in paths {
+        for path in supported {
             match crate::browser_view::import_local_media_file(
                 &self.workspace.root,
                 &mut self.doc,
@@ -69,9 +93,20 @@ impl VivaWorkbench {
                 t!("shell.status.imported_count_other", count = imported).into_owned()
             };
             self.commit_doc(&summary);
+            self.push_toast(1, summary);
+            if skipped > 0 {
+                let warn = if skipped == 1 {
+                    t!("shell.status.unsupported_drop_one").into_owned()
+                } else {
+                    t!("shell.status.unsupported_drop_other", count = skipped).into_owned()
+                };
+                self.push_toast(2, warn);
+            }
             self.refresh_missing_waveforms(cx);
         } else if let Some(error) = last_error {
-            self.status_banner = t!("shell.status.import_failed", error = error).into_owned();
+            let msg = t!("shell.status.import_failed", error = error).into_owned();
+            self.status_banner = msg.clone();
+            self.push_toast(3, msg);
         }
         cx.notify();
     }

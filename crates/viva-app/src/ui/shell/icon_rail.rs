@@ -142,7 +142,7 @@ impl VivaWorkbench {
             .flex_col()
             .items_center()
             .justify_between()
-            .bg(theme.colors.bg.sidebar)
+            .bg(crate::ui::theme::sidebar_vibrancy_bg(&theme))
             .border_r_1()
             .border_color(theme.colors.border.subtle)
             .child(top_group)
