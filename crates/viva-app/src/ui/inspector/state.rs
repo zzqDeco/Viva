@@ -1,6 +1,10 @@
 //! State types for the contextual clip Inspector.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+use gpui::{Entity, Subscription};
+use gpui_component::input::InputState;
 
 /// Collapsible section identifiers inside the contextual Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,7 +34,6 @@ impl InspectorSection {
 }
 
 /// UI state stored on `VivaWorkbench` for the contextual Inspector panel.
-#[derive(Debug, Clone)]
 pub struct InspectorUiState {
     /// When the user closes the Inspector, we remember which clip was dismissed so selecting
     /// a different clip automatically re-opens the panel.
@@ -41,6 +44,23 @@ pub struct InspectorUiState {
     pub last_seen_clip_id: Option<String>,
     /// Optional per-effect card collapse set keyed by `"<clip_id>:<fx_idx>"`.
     pub collapsed_effects: BTreeSet<String>,
+    /// Cached live-editable string inputs for `EffectParamKind::String` and `<component>` variables.
+    pub string_inputs: HashMap<String, Entity<InputState>>,
+    /// Subscriptions committing edits from `string_inputs` on Enter or Blur.
+    pub string_input_subs: HashMap<String, Subscription>,
+}
+
+impl fmt::Debug for InspectorUiState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InspectorUiState")
+            .field("dismissed_for_clip_id", &self.dismissed_for_clip_id)
+            .field("collapsed_sections", &self.collapsed_sections)
+            .field("last_seen_clip_id", &self.last_seen_clip_id)
+            .field("collapsed_effects", &self.collapsed_effects)
+            .field("string_inputs_count", &self.string_inputs.len())
+            .field("string_input_subs_count", &self.string_input_subs.len())
+            .finish()
+    }
 }
 
 impl Default for InspectorUiState {
@@ -54,6 +74,8 @@ impl Default for InspectorUiState {
             collapsed_sections,
             last_seen_clip_id: None,
             collapsed_effects: BTreeSet::new(),
+            string_inputs: HashMap::new(),
+            string_input_subs: HashMap::new(),
         }
     }
 }
@@ -67,6 +89,8 @@ impl InspectorUiState {
             {
                 self.dismissed_for_clip_id = None;
             }
+            self.string_inputs.clear();
+            self.string_input_subs.clear();
             self.last_seen_clip_id = selected_clip_id.map(str::to_string);
         }
     }

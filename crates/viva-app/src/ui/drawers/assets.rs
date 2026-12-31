@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use gpui::{
     AppContext as _, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Size, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, size,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Size,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, size,
 };
-use gpui_component::{Icon as GpuiIcon, Sizable, Size as ComponentSize, v_virtual_list};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::v_virtual_list;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use viva_coreai::MediaAssetEntry;
@@ -17,12 +18,13 @@ use viva_coreai::MediaAssetEntry;
 use crate::browser_view::import_local_media_file;
 use crate::ui::components::badge::{Badge, BadgeVariant};
 use crate::ui::components::button::{Button, ButtonSize, ButtonVariant, IconButton};
-use crate::ui::components::icon::{IconName as CompIconName, IconSize};
+use crate::ui::components::icon::{Icon, IconName as CompIconName, IconSize};
 use crate::ui::components::panel_header::PanelHeader;
 use crate::ui::components::states::EmptyState;
 use crate::ui::drawers::DraggedAsset;
 use crate::ui::drawers::catalog::{
-    AssetKind, AssetViewMode, classify_asset_kind, format_duration_compact, is_supported_media_file,
+    AssetKind, AssetViewMode, asset_matches_query, classify_asset_kind, format_duration_compact,
+    is_supported_media_file,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::VivaWorkbench;
@@ -49,11 +51,7 @@ impl Render for AssetDragPreview {
             .shadow_md()
             .text_size(t.typography.label)
             .text_color(t.colors.text.primary)
-            .child(
-                GpuiIcon::new(self.icon)
-                    .with_size(ComponentSize::Size(t.icons.sm))
-                    .text_color(t.colors.accent_text),
-            )
+            .child(Icon::new(self.icon).sm().color(t.colors.accent_text))
             .child(self.label.clone())
     }
 }
@@ -88,10 +86,8 @@ fn asset_count_label(count: usize) -> String {
     }
 }
 
-fn lucide_icon(name: IconName, size: gpui::Pixels, color: gpui::Hsla) -> GpuiIcon {
-    GpuiIcon::new(name)
-        .with_size(ComponentSize::Size(size))
-        .text_color(color)
+fn lucide_icon(name: IconName, size: IconSize, color: gpui::Hsla) -> Icon {
+    Icon::new(name).size(size).color(color)
 }
 
 fn render_asset_list_row(
@@ -155,7 +151,7 @@ fn render_asset_list_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(lucide_icon(kind.icon(), theme.icons.md, accent)),
+                        .child(lucide_icon(kind.icon(), IconSize::Md, accent)),
                 )
                 .child(
                     div()
@@ -293,7 +289,7 @@ fn render_asset_grid_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(lucide_icon(kind.icon(), theme.icons.lg, accent))
+                .child(lucide_icon(kind.icon(), IconSize::Lg, accent))
                 .child(
                     div()
                         .absolute()
@@ -386,20 +382,63 @@ impl VivaWorkbench {
         cx.notify();
     }
 
+    fn ensure_assets_search_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<InputState> {
+        if let Some(existing) = self.drawers_ui.assets_input.clone() {
+            return existing;
+        }
+        let placeholder = t!("drawers.assets.search_placeholder").into_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.drawers_ui.assets_search_query = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        self.drawers_ui.assets_input = Some(input.clone());
+        self.drawers_ui.assets_input_sub = Some(sub);
+        input
+    }
+
     /// Renders the Assets drawer (`Media library`).
     pub(crate) fn render_assets_drawer(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let input_entity = self.ensure_assets_search_input(window, cx);
         let theme = cx.viva_theme().clone();
         let asset_count = self.media_map.assets.len();
+        let query = self.drawers_ui.assets_search_query.clone();
+        let filtered_keys: Rc<Vec<String>> = Rc::new(
+            self.media_map
+                .assets
+                .iter()
+                .filter(|(_, asset)| asset_matches_query(asset, &query))
+                .map(|(k, _)| k.clone())
+                .collect(),
+        );
+        let shown_count = filtered_keys.len();
         let view_mode = self.drawers_ui.asset_view_mode;
         let is_drag_over = self.drawers_ui.asset_drag_over;
         let scroll_handle = self.drawers_ui.assets_scroll_handle.clone();
 
+        let subtitle = if query.trim().is_empty() {
+            asset_count_label(asset_count)
+        } else {
+            t!(
+                "drawers.assets.match_count",
+                shown = shown_count,
+                total = asset_count
+            )
+            .into_owned()
+        };
+
         let header = PanelHeader::new(t!("drawers.assets.title").into_owned())
-            .subtitle(asset_count_label(asset_count))
+            .subtitle(subtitle)
             .icon(CompIconName::Folder)
             .action(
                 IconButton::new("drawer-assets-view-list", CompIconName::LayoutList)
@@ -426,6 +465,30 @@ impl VivaWorkbench {
                     })),
             );
 
+        let search_bar = div()
+            .key_context("EffectSearch")
+            .flex_shrink_0()
+            .px(theme.spacing.sm)
+            .pt(theme.spacing.sm)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(|ev: &KeyDownEvent, _, cx| {
+                let mods = ev.keystroke.modifiers;
+                if !(mods.platform && matches!(ev.keystroke.key.as_str(), "k" | "q" | "f")) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                Input::new(&input_entity)
+                    .prefix(lucide_icon(
+                        IconName::Search,
+                        IconSize::Sm,
+                        theme.colors.text.tertiary,
+                    ))
+                    .cleanable(true),
+            );
+
         let toolbar = div()
             .flex_shrink_0()
             .px(theme.spacing.sm)
@@ -445,7 +508,7 @@ impl VivaWorkbench {
                     .gap(theme.spacing.xs)
                     .child(lucide_icon(
                         IconName::Info,
-                        theme.icons.sm,
+                        IconSize::Sm,
                         theme.colors.text.tertiary,
                     ))
                     .child(
@@ -517,22 +580,52 @@ impl VivaWorkbench {
                         ),
                 )
                 .into_any_element()
+        } else if shown_count == 0 {
+            let input_for_clear = input_entity.clone();
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(search_bar)
+                .child(toolbar)
+                .child(
+                    EmptyState::new(t!("drawers.assets.no_matches_title").into_owned())
+                        .icon(CompIconName::Search)
+                        .description(t!("drawers.assets.no_matches_description").into_owned())
+                        .compact(true)
+                        .action(
+                            Button::new("drawer-assets-clear-search")
+                                .label(t!("drawers.assets.clear_search").into_owned())
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.drawers_ui.assets_search_query.clear();
+                                    input_for_clear.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
         } else {
             let list_el: gpui::AnyElement = match view_mode {
                 AssetViewMode::List => {
                     let row_h = theme.spacing.xxl * 2.0 + theme.spacing.xl;
                     let sizes: Rc<Vec<Size<gpui::Pixels>>> =
-                        Rc::new(vec![size(gpui::Pixels::ZERO, row_h); asset_count]);
+                        Rc::new(vec![size(gpui::Pixels::ZERO, row_h); shown_count]);
+                    let keys_for_list = Rc::clone(&filtered_keys);
                     let theme_for_row = theme.clone();
                     v_virtual_list(
                         cx.entity(),
                         "drawer-assets-vlist",
                         sizes,
                         move |this, range, _window, cx| {
-                            let keys: Vec<String> = this.media_map.assets.keys().cloned().collect();
                             range
                                 .filter_map(|idx| {
-                                    let key = keys.get(idx)?;
+                                    let key = keys_for_list.get(idx)?;
                                     let asset = this.media_map.assets.get(key)?.clone();
                                     Some(render_asset_list_row(&asset, &theme_for_row, cx))
                                 })
@@ -544,26 +637,26 @@ impl VivaWorkbench {
                     .into_any_element()
                 }
                 AssetViewMode::Grid => {
-                    let row_count = asset_count.div_ceil(2);
+                    let row_count = shown_count.div_ceil(2);
                     let row_h = theme.spacing.xxl * 4.0 + theme.spacing.md;
                     let sizes: Rc<Vec<Size<gpui::Pixels>>> =
                         Rc::new(vec![size(gpui::Pixels::ZERO, row_h); row_count]);
+                    let keys_for_grid = Rc::clone(&filtered_keys);
                     let theme_for_grid = theme.clone();
                     v_virtual_list(
                         cx.entity(),
                         "drawer-assets-vgrid",
                         sizes,
                         move |this, range, _window, cx| {
-                            let keys: Vec<String> = this.media_map.assets.keys().cloned().collect();
                             range
                                 .map(|row_idx| {
                                     let left_idx = row_idx * 2;
                                     let right_idx = left_idx + 1;
-                                    let left = keys
+                                    let left = keys_for_grid
                                         .get(left_idx)
                                         .and_then(|k| this.media_map.assets.get(k))
                                         .cloned();
-                                    let right = keys
+                                    let right = keys_for_grid
                                         .get(right_idx)
                                         .and_then(|k| this.media_map.assets.get(k))
                                         .cloned();
@@ -603,6 +696,7 @@ impl VivaWorkbench {
                 .w_full()
                 .flex()
                 .flex_col()
+                .child(search_bar)
                 .child(toolbar)
                 .child(list_el)
                 .when(is_drag_over, |el| {

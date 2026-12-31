@@ -6,9 +6,10 @@ use std::path::Path;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use viva_apple_sys::CoreAiHardwareStatus;
-use viva_coreai::{CoreAiCapability, CoreAiModelSpec};
-use viva_effects::{EffectCategory, EffectManifest};
+use viva_coreai::{CoreAiCapability, CoreAiModelSpec, MediaAssetEntry};
+use viva_effects::{EffectCategory, EffectManifest, EffectParamKind};
 
+use crate::ui::i18n::{AppLocale, current_locale};
 use crate::workbench::{CoreAiGroupFilter, EffectFilter};
 
 /// Active drawer panel opened from the left `IconRail`.
@@ -227,34 +228,287 @@ pub fn effect_category_icon(cat: EffectCategory) -> IconName {
     }
 }
 
-/// Returns `true` when an effect matches both the category filter and the search query.
-/// Matches effect ID, display name, summary, Chinese category label, and localized category label.
-/// Whitespace splits AND tokens; `|` splits OR alternatives within a token.
-pub fn effect_matches_query(manifest: &EffectManifest, filter: EffectFilter, query: &str) -> bool {
-    if !filter.matches(manifest.category) {
-        return false;
+/// Maps common built-in effect IDs to bilingual title keys in `locales/drawers.yml`.
+pub fn effect_title_i18n_key(effect_id: &str) -> Option<&'static str> {
+    match effect_id {
+        "builtin.apply-color-lut@1" => Some("drawers.effects.title_map.apply_color_lut"),
+        "builtin.lumetri-basic@1" => Some("drawers.effects.title_map.lumetri_basic"),
+        "builtin.brightness-contrast@1" => Some("drawers.effects.title_map.brightness_contrast"),
+        "builtin.brightness@1" => Some("drawers.effects.title_map.brightness"),
+        "builtin.exposure@1" => Some("drawers.effects.title_map.exposure"),
+        "builtin.hue-saturation@1" => Some("drawers.effects.title_map.hue_saturation"),
+        "builtin.vibrance@1" => Some("drawers.effects.title_map.vibrance"),
+        "builtin.saturate@1" => Some("drawers.effects.title_map.saturate"),
+        "builtin.curves@1" => Some("drawers.effects.title_map.curves"),
+        "builtin.levels@1" => Some("drawers.effects.title_map.levels"),
+        "builtin.color-balance@1" => Some("drawers.effects.title_map.color_balance"),
+        "builtin.shadow-highlight@1" => Some("drawers.effects.title_map.shadow_highlight"),
+        "builtin.black-white@1" => Some("drawers.effects.title_map.black_white"),
+        "builtin.tint@1" => Some("drawers.effects.title_map.tint"),
+        "builtin.photo-filter@1" => Some("drawers.effects.title_map.photo_filter"),
+        "builtin.ocio-file@1" => Some("drawers.effects.title_map.ocio_file"),
+        "builtin.ocio-color-space@1" => Some("drawers.effects.title_map.ocio_color_space"),
+        "builtin.hdr-tonemap@1" => Some("drawers.effects.title_map.hdr_tonemap"),
+        "builtin.gaussian-blur@1" => Some("drawers.effects.title_map.gaussian_blur"),
+        "builtin.blur@1" => Some("drawers.effects.title_map.blur"),
+        "builtin.box-blur@1" => Some("drawers.effects.title_map.box_blur"),
+        "builtin.directional-blur@1" => Some("drawers.effects.title_map.directional_blur"),
+        "builtin.radial-blur@1" => Some("drawers.effects.title_map.radial_blur"),
+        "builtin.camera-lens-blur@1" => Some("drawers.effects.title_map.camera_lens_blur"),
+        "builtin.bilateral-blur@1" => Some("drawers.effects.title_map.bilateral_blur"),
+        "builtin.sharpen@1" => Some("drawers.effects.title_map.sharpen"),
+        "builtin.unsharp-mask@1" => Some("drawers.effects.title_map.unsharp_mask"),
+        "builtin.add-grain@1" => Some("drawers.effects.title_map.add_grain"),
+        "builtin.remove-grain@1" => Some("drawers.effects.title_map.remove_grain"),
+        "builtin.noise@1" => Some("drawers.effects.title_map.noise"),
+        "builtin.glow@1" => Some("drawers.effects.title_map.glow"),
+        "builtin.cc-vignette@1" => Some("drawers.effects.title_map.cc_vignette"),
+        "builtin.drop-shadow@1" => Some("drawers.effects.title_map.drop_shadow"),
+        "builtin.mosaic@1" => Some("drawers.effects.title_map.mosaic"),
+        "builtin.mirror@1" => Some("drawers.effects.title_map.mirror"),
+        "builtin.transform@1" => Some("drawers.effects.title_map.transform"),
+        "builtin.zoom@1" => Some("drawers.effects.title_map.zoom"),
+        "builtin.warp-stabilizer@1" => Some("drawers.effects.title_map.warp_stabilizer"),
+        "builtin.color-key@1" => Some("drawers.effects.title_map.color_key"),
+        "builtin.screen-key@1" => Some("drawers.effects.title_map.screen_key"),
+        "builtin.luma-key@1" => Some("drawers.effects.title_map.luma_key"),
+        "builtin.linear-color-key@1" => Some("drawers.effects.title_map.linear_color_key"),
+        "builtin.spill-suppressor@1" => Some("drawers.effects.title_map.spill_suppressor"),
+        "builtin.basic-text@1" => Some("drawers.effects.title_map.basic_text"),
+        "builtin.path-text@1" => Some("drawers.effects.title_map.path_text"),
+        "builtin.timecode@1" => Some("drawers.effects.title_map.timecode"),
+        "builtin.dissolve@1" => Some("drawers.effects.title_map.dissolve"),
+        "builtin.linear-dissolve@1" => Some("drawers.effects.title_map.linear_dissolve"),
+        "builtin.wipe@1" => Some("drawers.effects.title_map.wipe"),
+        "builtin.linear-wipe@1" => Some("drawers.effects.title_map.linear_wipe"),
+        "builtin.radial-wipe@1" => Some("drawers.effects.title_map.radial_wipe"),
+        "builtin.push@1" => Some("drawers.effects.title_map.push"),
+        "builtin.audio-compressor@1" => Some("drawers.effects.title_map.audio_compressor"),
+        "builtin.audio-reverb@1" => Some("drawers.effects.title_map.audio_reverb"),
+        "builtin.audio-delay@1" => Some("drawers.effects.title_map.audio_delay"),
+        "builtin.audio-gate@1" => Some("drawers.effects.title_map.audio_gate"),
+        "builtin.audio-deesser@1" => Some("drawers.effects.title_map.audio_deesser"),
+        "builtin.parametric-eq@1" => Some("drawers.effects.title_map.parametric_eq"),
+        "builtin.bass-treble@1" => Some("drawers.effects.title_map.bass_treble"),
+        "builtin.stereo-mixer@1" => Some("drawers.effects.title_map.stereo_mixer"),
+        "builtin.upscale@1" => Some("drawers.effects.title_map.upscale"),
+        _ => None,
     }
+}
+
+/// Returns the localized display title for an effect manifest.
+/// In `zh-CN`, common built-in effects resolve to natural Chinese creator titles;
+/// all other effects preserve their manifest name.
+pub fn localized_effect_title(manifest: &EffectManifest) -> String {
+    if current_locale() == AppLocale::ZhCn
+        && let Some(key) = effect_title_i18n_key(&manifest.id)
+    {
+        return t!(key).into_owned();
+    }
+    manifest.name.clone()
+}
+
+/// Common Chinese search keywords mapped to matching English effect stems.
+const CHINESE_EFFECT_KEYWORDS: &[(&str, &[&str])] = &[
+    ("高斯", &["gaussian"]),
+    ("模糊", &["blur"]),
+    ("锐化", &["sharpen", "unsharp"]),
+    ("颗粒", &["grain", "noise"]),
+    (
+        "色度键",
+        &[
+            "color-key",
+            "screen-key",
+            "linear-color-key",
+            "color-difference-key",
+            "inner-outer-key",
+            "luma-key",
+            "key-cleaner",
+            "cryptomatte",
+        ],
+    ),
+    (
+        "绿幕",
+        &[
+            "screen-key",
+            "color-key",
+            "linear-color-key",
+            "color-difference-key",
+            "spill-suppressor",
+            "key-cleaner",
+        ],
+    ),
+    ("辉光", &["glow", "light-burst", "light-rays", "lens-flare"]),
+    ("暗角", &["vignette"]),
+    (
+        "字幕",
+        &["basic-text", "path-text", "timecode", "numbers", "text"],
+    ),
+    ("叠化", &["dissolve"]),
+    ("擦除", &["wipe"]),
+    (
+        "缩放",
+        &["zoom", "scale", "magnify", "upscale", "transform"],
+    ),
+    ("压缩", &["compressor", "compander"]),
+    (
+        "降噪",
+        &[
+            "denoise",
+            "remove-grain",
+            "dust-scratches",
+            "audio-gate",
+            "deesser",
+        ],
+    ),
+    (
+        "均衡",
+        &["parametric-eq", "equalize", "bass-treble", "high-low-pass"],
+    ),
+    ("混响", &["reverb"]),
+];
+
+fn camera_log_search_aliases(opt: &str) -> &'static str {
+    match opt {
+        "sdr-apple" => "apple log apple-log applelog",
+        "sdr-apple2" => "apple log 2 apple-log2 applelog2",
+        "sdr-sony" => "sony slog slog3 s-log s-log3",
+        "sdr-sony-cine" => "sony cine s-cine s-cinetone",
+        "sdr-clog2" => "canon clog clog2 c-log c-log2",
+        "sdr-clog3" => "canon clog clog3 c-log c-log3",
+        "sdr-dlog" => "dji dlog d-log",
+        "sdr-dlog2" => "dji dlog2 d-log2",
+        "sdr-dlog-pocket4" => "dji dlog pocket4",
+        "sdr-dlogm-pocket3" => "dji dlogm d-log-m pocket3",
+        "sdr-dlogm-avata2" => "dji dlogm d-log-m avata2",
+        "sdr-flog" => "fuji fujifilm flog f-log",
+        "sdr-flog2" => "fuji fujifilm flog2 f-log2",
+        "sdr-vlog" => "panasonic vlog v-log",
+        "sdr-ilog-luna" => "insta360 ilog i-log luna",
+        _ => "",
+    }
+}
+
+fn tokens_match_haystack(haystack: &str, query: &str) -> bool {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let localized_cat = t!(effect_category_i18n_key(manifest.category));
-    let haystack = format!(
-        "{} {} {} {} {}",
-        manifest.id,
-        manifest.name,
-        manifest.summary,
-        manifest.category.display_zh(),
-        localized_cat
-    )
-    .to_lowercase();
-
     trimmed.split_whitespace().all(|token| {
         token
             .split('|')
             .filter(|alt| !alt.is_empty())
             .any(|alt| haystack.contains(&alt.to_lowercase()))
     })
+}
+
+/// Returns `true` when an effect matches both the category filter and the search query.
+/// Matches effect ID, display name, summary, localized titles/categories, enum parameter options
+/// (including Camera Log synonyms like `slog3`/`clog3`/`dlog`/`flog2`/`vlog`/`logc`), and common
+/// Chinese effect keywords (`高斯`, `模糊`, `绿幕`, `混响`, etc.).
+/// Whitespace splits AND tokens; `|` splits OR alternatives within a token.
+pub fn effect_matches_query(manifest: &EffectManifest, filter: EffectFilter, query: &str) -> bool {
+    if !filter.matches(manifest.category) {
+        return false;
+    }
+    if query.trim().is_empty() {
+        return true;
+    }
+    let cat_key = effect_category_i18n_key(manifest.category);
+    let localized_cat_en = t!(cat_key, locale = "en");
+    let localized_cat_zh = t!(cat_key, locale = "zh-CN");
+    let mut haystack = format!(
+        "{} {} {} {} {} {}",
+        manifest.id,
+        manifest.name,
+        manifest.summary,
+        manifest.category.display_zh(),
+        localized_cat_en,
+        localized_cat_zh
+    );
+
+    if let Some(title_key) = effect_title_i18n_key(&manifest.id) {
+        haystack.push(' ');
+        haystack.push_str(&t!(title_key, locale = "en"));
+        haystack.push(' ');
+        haystack.push_str(&t!(title_key, locale = "zh-CN"));
+    }
+
+    for spec in &manifest.params {
+        haystack.push(' ');
+        haystack.push_str(&spec.name);
+        haystack.push(' ');
+        haystack.push_str(&spec.label);
+        if let EffectParamKind::Enum { options, .. } = &spec.kind {
+            for opt in options {
+                haystack.push(' ');
+                haystack.push_str(opt);
+                let aliases = camera_log_search_aliases(opt);
+                if !aliases.is_empty() {
+                    haystack.push(' ');
+                    haystack.push_str(aliases);
+                }
+            }
+        }
+    }
+
+    if matches!(
+        manifest.id.as_str(),
+        "builtin.apply-color-lut@1" | "builtin.ocio-file@1"
+    ) {
+        haystack.push_str(" logc logc3 logc4 arri red log3g10 bmd cube lut 调色 相机 色彩 还原");
+    }
+
+    let base_lower = haystack.to_lowercase();
+    let mut enriched = base_lower.clone();
+    for &(zh_kw, en_stems) in CHINESE_EFFECT_KEYWORDS {
+        if en_stems.iter().any(|stem| base_lower.contains(stem)) {
+            enriched.push(' ');
+            enriched.push_str(zh_kw);
+        }
+    }
+
+    tokens_match_haystack(&enriched, query)
+}
+
+/// Returns `true` when a media library asset matches the Assets drawer search query.
+pub fn asset_matches_query(asset: &MediaAssetEntry, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let kind = classify_asset_kind(&asset.media_path, &asset.display_name);
+    let kind_en = t!(kind.label_key(), locale = "en");
+    let kind_zh = t!(kind.label_key(), locale = "zh-CN");
+    let haystack = format!(
+        "{} {} {} {} {}",
+        asset.display_name, asset.asset_id, asset.media_path, kind_en, kind_zh
+    )
+    .to_lowercase();
+    tokens_match_haystack(&haystack, query)
+}
+
+/// Returns `true` when a CoreAI model operator matches the AI Tools drawer search query.
+pub fn ai_operator_matches_query(spec: &CoreAiModelSpec, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let (title, description) = localized_operator_copy(spec);
+    let cap_key = ai_capability_i18n_key(spec.capability);
+    let cap_en = t!(cap_key, locale = "en");
+    let cap_zh = t!(cap_key, locale = "zh-CN");
+    let haystack = format!(
+        "{} {} {} {} {} {} {} {}",
+        spec.id,
+        spec.display_name,
+        spec.apple_framework,
+        spec.summary_zh,
+        title,
+        description,
+        cap_en,
+        cap_zh
+    )
+    .to_lowercase();
+    tokens_match_haystack(&haystack, query)
 }
 
 pub const AI_GROUP_FILTERS: &[CoreAiGroupFilter] = &[
@@ -424,25 +678,75 @@ pub fn check_operator_availability(
     }
 }
 
-/// Returns creator-facing title and description for an AI operator.
+pub fn ai_capability_desc_i18n_key(cap: CoreAiCapability) -> &'static str {
+    match cap {
+        CoreAiCapability::Transcribe => "drawers.ai.cap_desc.transcribe",
+        CoreAiCapability::WordAlignment => "drawers.ai.cap_desc.word_alignment",
+        CoreAiCapability::VoiceActivity => "drawers.ai.cap_desc.voice_activity",
+        CoreAiCapability::SpeakerDiarization => "drawers.ai.cap_desc.speaker_diarization",
+        CoreAiCapability::SpeechSynthesis => "drawers.ai.cap_desc.speech_synthesis",
+        CoreAiCapability::VoiceCloning => "drawers.ai.cap_desc.voice_cloning",
+        CoreAiCapability::AudioUnderstanding => "drawers.ai.cap_desc.audio_understanding",
+        CoreAiCapability::MusicTagging => "drawers.ai.cap_desc.music_tagging",
+        CoreAiCapability::BeatTracking => "drawers.ai.cap_desc.beat_tracking",
+        CoreAiCapability::SpeechDenoise => "drawers.ai.cap_desc.speech_denoise",
+        CoreAiCapability::VocalSeparation => "drawers.ai.cap_desc.vocal_separation",
+        CoreAiCapability::VisualDecision => "drawers.ai.cap_desc.visual_decision",
+        CoreAiCapability::VisualDescription => "drawers.ai.cap_desc.visual_description",
+        CoreAiCapability::ImageTextEmbedding => "drawers.ai.cap_desc.image_text_embedding",
+        CoreAiCapability::Ocr => "drawers.ai.cap_desc.ocr",
+        CoreAiCapability::FaceDetection => "drawers.ai.cap_desc.face_detection",
+        CoreAiCapability::FaceRecognition => "drawers.ai.cap_desc.face_recognition",
+        CoreAiCapability::Matting => "drawers.ai.cap_desc.matting",
+        CoreAiCapability::SuperResolution => "drawers.ai.cap_desc.super_resolution",
+        CoreAiCapability::NativeSystemRuntime => "drawers.ai.cap_desc.native_system_runtime",
+    }
+}
+
+/// Returns creator-facing title and description for an AI operator in the active UI locale.
 /// Primary operators use glossary-aligned localized strings from `locales/drawers.yml`;
-/// legacy compatibility entries fall back to their catalog metadata.
+/// unmapped legacy entries use capability-based English descriptions in `AppLocale::En`
+/// so Chinese `summary_zh` never leaks into the English UI.
 pub fn localized_operator_copy(spec: &CoreAiModelSpec) -> (String, String) {
+    localized_operator_copy_for_locale(spec, current_locale())
+}
+
+/// Locale-explicit helper backing [`localized_operator_copy`].
+pub fn localized_operator_copy_for_locale(
+    spec: &CoreAiModelSpec,
+    locale: AppLocale,
+) -> (String, String) {
+    let loc = locale.code();
     if !spec.is_legacy_alias
         && let Some((name_key, desc_key)) = ai_operator_i18n_keys(&spec.id)
     {
-        return (t!(name_key).into_owned(), t!(desc_key).into_owned());
+        return (
+            t!(name_key, locale = loc).into_owned(),
+            t!(desc_key, locale = loc).into_owned(),
+        );
     }
     if let Some(canon) = spec.canonical_operator_id.as_deref()
         && let Some((name_key, desc_key)) = ai_operator_i18n_keys(canon)
     {
         let suffix = spec.id.clone();
         return (
-            format!("{} ({suffix})", t!(name_key)),
-            t!(desc_key).into_owned(),
+            format!("{} ({suffix})", t!(name_key, locale = loc)),
+            t!(desc_key, locale = loc).into_owned(),
         );
     }
-    (spec.display_name.clone(), spec.summary_zh.clone())
+    match locale {
+        AppLocale::En => {
+            let cap_title = t!(ai_capability_i18n_key(spec.capability), locale = loc).into_owned();
+            let desc = t!(
+                ai_capability_desc_i18n_key(spec.capability),
+                locale = loc,
+                framework = spec.apple_framework.as_str()
+            )
+            .into_owned();
+            (format!("{cap_title} ({})", spec.id), desc)
+        }
+        AppLocale::ZhCn => (spec.display_name.clone(), spec.summary_zh.clone()),
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +821,108 @@ mod tests {
             .collect();
         assert!(!gaussian.is_empty());
         assert!(gaussian.len() < 15);
+    }
+
+    #[test]
+    fn effect_matches_query_covers_camera_luts_and_chinese_keywords() {
+        let cat = global_catalog();
+        let lut = cat
+            .get("builtin.apply-color-lut@1")
+            .expect("apply-color-lut manifest");
+        for kw in ["slog3", "clog3", "dlog", "flog2", "vlog", "logc"] {
+            assert!(
+                effect_matches_query(lut, EffectFilter::All, kw),
+                "expected builtin.apply-color-lut@1 to match '{kw}'"
+            );
+        }
+
+        let gaussian = cat
+            .get("builtin.gaussian-blur@1")
+            .expect("gaussian-blur manifest");
+        assert!(effect_matches_query(gaussian, EffectFilter::All, "高斯"));
+        assert!(effect_matches_query(gaussian, EffectFilter::All, "模糊"));
+
+        for zh_kw in [
+            "高斯",
+            "模糊",
+            "锐化",
+            "颗粒",
+            "色度键",
+            "绿幕",
+            "辉光",
+            "暗角",
+            "字幕",
+            "叠化",
+            "擦除",
+            "缩放",
+            "压缩",
+            "降噪",
+            "均衡",
+            "混响",
+        ] {
+            let matches: Vec<_> = cat
+                .all()
+                .iter()
+                .filter(|m| effect_matches_query(m, EffectFilter::All, zh_kw))
+                .collect();
+            assert!(
+                !matches.is_empty(),
+                "expected at least one effect matching Chinese keyword '{zh_kw}'"
+            );
+        }
+    }
+
+    #[test]
+    fn localized_operator_copy_returns_english_for_all_46_models() {
+        let model_cat = global_model_catalog();
+        assert_eq!(model_cat.all().len(), 46);
+        for spec in model_cat.all() {
+            let (title, desc) = localized_operator_copy_for_locale(spec, AppLocale::En);
+            assert!(
+                !title.is_empty() && !desc.is_empty(),
+                "empty localized copy for model '{}'",
+                spec.id
+            );
+            assert!(
+                !title
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "English title for '{}' leaked CJK characters: '{title}'",
+                spec.id
+            );
+            assert!(
+                !desc.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "English description for '{}' leaked CJK characters: '{desc}'",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn asset_and_ai_search_helpers_filter_cleanly() {
+        let asset = MediaAssetEntry {
+            asset_id: "local-interview".into(),
+            display_name: "Interview_Take01.mp4".into(),
+            media_path: "@project/media/Interview_Take01.mp4".into(),
+            duration_sec: 12.0,
+            width: Some(1920),
+            height: Some(1080),
+            words: vec![],
+            analyzed_spans: vec![],
+            issued_receipts: std::collections::HashSet::new(),
+        };
+        assert!(asset_matches_query(&asset, ""));
+        assert!(asset_matches_query(&asset, "interview"));
+        assert!(asset_matches_query(&asset, "video"));
+        assert!(asset_matches_query(&asset, "视频"));
+        assert!(!asset_matches_query(&asset, "audio"));
+
+        let model_cat = global_model_catalog();
+        let ocr = model_cat.get("ocr").expect("ocr operator");
+        assert!(ai_operator_matches_query(ocr, "ocr"));
+        assert!(ai_operator_matches_query(ocr, "text"));
+        assert!(ai_operator_matches_query(ocr, "文字"));
+        assert!(!ai_operator_matches_query(ocr, "beats"));
     }
 
     #[test]

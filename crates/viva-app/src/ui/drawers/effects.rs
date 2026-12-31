@@ -5,25 +5,26 @@
 use std::rc::Rc;
 
 use gpui::{
-    AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Size, StatefulInteractiveElement, Styled, Window, div, size,
+    AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, SharedString, Size, StatefulInteractiveElement, Styled,
+    Window, div, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon as GpuiIcon, Sizable, Size as ComponentSize, v_virtual_list};
+use gpui_component::v_virtual_list;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use viva_effects::{EffectManifest, global_catalog};
 
 use crate::ui::components::badge::{Badge, BadgeVariant, Chip};
 use crate::ui::components::button::{Button, ButtonSize, ButtonVariant, IconButton};
-use crate::ui::components::icon::{IconName as CompIconName, IconSize};
+use crate::ui::components::icon::{Icon, IconName as CompIconName, IconSize};
 use crate::ui::components::panel_header::PanelHeader;
 use crate::ui::components::states::EmptyState;
 use crate::ui::drawers::DraggedEffect;
 use crate::ui::drawers::catalog::{
     EFFECT_FILTERS, EFFECT_QUICK_PRESETS, effect_category_i18n_key, effect_category_icon,
-    effect_filter_i18n_key, effect_matches_query,
+    effect_filter_i18n_key, effect_matches_query, localized_effect_title,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::{EffectFilter, VivaWorkbench};
@@ -49,19 +50,13 @@ impl Render for EffectDragPreview {
             .shadow_md()
             .text_size(t.typography.label)
             .text_color(t.colors.text.primary)
-            .child(
-                GpuiIcon::new(self.icon)
-                    .with_size(ComponentSize::Size(t.icons.sm))
-                    .text_color(t.colors.accent_text),
-            )
+            .child(Icon::new(self.icon).sm().color(t.colors.accent_text))
             .child(self.name.clone())
     }
 }
 
-fn lucide_icon(name: IconName, icon_px: gpui::Pixels, color: gpui::Hsla) -> GpuiIcon {
-    GpuiIcon::new(name)
-        .with_size(ComponentSize::Size(icon_px))
-        .text_color(color)
+fn lucide_icon(name: IconName, size: IconSize, color: gpui::Hsla) -> Icon {
+    Icon::new(name).size(size).color(color)
 }
 
 fn render_effect_row(
@@ -77,9 +72,10 @@ fn render_effect_row(
     let fx_id_tip = SharedString::from(manifest.id.clone());
     let cat_icon = effect_category_icon(manifest.category);
     let cat_label = t!(effect_category_i18n_key(manifest.category)).into_owned();
+    let display_title = localized_effect_title(manifest);
     let drag_payload = DraggedEffect {
         effect_id: manifest.id.clone(),
-        name: manifest.name.clone(),
+        name: display_title.clone(),
     };
     let drag_icon = cat_icon;
     let icon_box = theme.spacing.xl + theme.spacing.xs;
@@ -144,7 +140,7 @@ fn render_effect_row(
                         .justify_center()
                         .child(lucide_icon(
                             cat_icon,
-                            theme.icons.sm,
+                            IconSize::Sm,
                             theme.colors.accent_text,
                         )),
                 )
@@ -161,7 +157,7 @@ fn render_effect_row(
                                 .text_size(theme.typography.label)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.colors.text.primary)
-                                .child(SharedString::from(manifest.name.clone())),
+                                .child(SharedString::from(display_title)),
                         )
                         .child(
                             div()
@@ -243,14 +239,24 @@ impl VivaWorkbench {
             .icon(CompIconName::Sparkles);
 
         let search_bar = div()
+            .key_context("EffectSearch")
             .flex_shrink_0()
             .px(theme.spacing.sm)
             .pt(theme.spacing.sm)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(|ev: &KeyDownEvent, _, cx| {
+                let mods = ev.keystroke.modifiers;
+                if !(mods.platform && matches!(ev.keystroke.key.as_str(), "k" | "q" | "f")) {
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 Input::new(&input_entity)
                     .prefix(lucide_icon(
                         IconName::Search,
-                        theme.icons.sm,
+                        IconSize::Sm,
                         theme.colors.text.tertiary,
                     ))
                     .cleanable(true),
@@ -386,7 +392,7 @@ impl VivaWorkbench {
                                 .text_size(theme.typography.label)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.colors.text.primary)
-                                .child(SharedString::from(m.name.clone())),
+                                .child(SharedString::from(localized_effect_title(m))),
                         )
                         .child(Badge::new(cat_label).variant(BadgeVariant::Accent)),
                 )
@@ -425,7 +431,7 @@ impl VivaWorkbench {
                 .gap(theme.spacing.xs)
                 .child(lucide_icon(
                     IconName::Info,
-                    theme.icons.sm,
+                    IconSize::Sm,
                     theme.colors.text.tertiary,
                 ))
                 .child(
