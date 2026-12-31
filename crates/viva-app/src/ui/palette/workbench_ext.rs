@@ -340,12 +340,7 @@ impl VivaWorkbench {
         match id {
             AppActionId::OpenCommandPalette => self.toggle_command_palette(window, cx),
             AppActionId::OpenAgentManager => {
-                self.focus_right_dock_tab(RightDockTab::Assistant, cx);
-                let msg = t!("shell.status.agent_manager_ready").into_owned();
-                self.status_banner = msg.clone();
-                self.push_toast(0, msg);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
+                self.open_agent_manager_modal(window, cx);
             }
             AppActionId::SetThemeDark => {
                 VivaTheme::set_mode(Some(ThemeMode::Dark), Some(window), cx);
