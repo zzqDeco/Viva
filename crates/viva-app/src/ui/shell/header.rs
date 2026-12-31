@@ -477,6 +477,13 @@ impl VivaWorkbench {
             .bg(theme.colors.bg.window)
             .border_b_1()
             .border_color(theme.colors.border.subtle)
+            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
+                if ev.click_count == 2 {
+                    window.titlebar_double_click();
+                } else if ev.click_count == 1 {
+                    window.start_window_move();
+                }
+            })
             .child(
                 div()
                     .flex_1()
@@ -531,6 +538,9 @@ impl VivaWorkbench {
                     .flex()
                     .items_center()
                     .gap(theme.spacing.sm)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         IconButton::new("btn-toggle-right-dock", IconName::PanelRight)
                             .sm()

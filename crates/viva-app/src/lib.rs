@@ -24,6 +24,9 @@ actions!(
     viva_app,
     [
         QuitApp,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
         OpenAgentManager,
         SetThemeDark,
         SetThemeLight,
@@ -40,6 +43,10 @@ actions!(
         ExportJianying,
         UndoEdit,
         RedoEdit,
+        CutText,
+        CopyText,
+        PasteText,
+        SelectAllText,
         SplitClip,
         DeleteClip,
         OpenCommandPalette,
@@ -60,6 +67,9 @@ actions!(
         ToggleRightDock,
         FocusInspectorTab,
         FocusAssistantTab,
+        ToggleFullScreen,
+        MinimizeWindow,
+        ZoomWindow,
     ]
 );
 
@@ -102,6 +112,10 @@ pub fn build_macos_menus() -> Vec<Menu> {
                     SystemMenuType::Services,
                 ),
                 MenuItem::separator(),
+                MenuItem::action(t!("theme.menu.hide_app").into_owned(), HideApp),
+                MenuItem::action(t!("theme.menu.hide_others").into_owned(), HideOtherApps),
+                MenuItem::action(t!("theme.menu.show_all").into_owned(), ShowAllApps),
+                MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.quit").into_owned(), QuitApp),
             ],
             disabled: false,
@@ -139,6 +153,19 @@ pub fn build_macos_menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::os_action(t!("theme.menu.undo").into_owned(), UndoEdit, OsAction::Undo),
                 MenuItem::os_action(t!("theme.menu.redo").into_owned(), RedoEdit, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action(t!("theme.menu.cut").into_owned(), CutText, OsAction::Cut),
+                MenuItem::os_action(t!("theme.menu.copy").into_owned(), CopyText, OsAction::Copy),
+                MenuItem::os_action(
+                    t!("theme.menu.paste").into_owned(),
+                    PasteText,
+                    OsAction::Paste,
+                ),
+                MenuItem::os_action(
+                    t!("theme.menu.select_all").into_owned(),
+                    SelectAllText,
+                    OsAction::SelectAll,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.split_clip").into_owned(), SplitClip),
                 MenuItem::action(t!("theme.menu.delete_clip").into_owned(), DeleteClip),
@@ -213,6 +240,24 @@ pub fn build_macos_menus() -> Vec<Menu> {
                     t!("theme.menu.assistant_tab").into_owned(),
                     FocusAssistantTab,
                 ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t!("theme.menu.toggle_full_screen").into_owned(),
+                    ToggleFullScreen,
+                ),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: t!("theme.menu.window").into_owned().into(),
+            items: vec![
+                MenuItem::action(t!("theme.menu.minimize").into_owned(), MinimizeWindow),
+                MenuItem::action(t!("theme.menu.zoom").into_owned(), ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t!("theme.menu.toggle_full_screen").into_owned(),
+                    ToggleFullScreen,
+                ),
             ],
             disabled: false,
         },
@@ -222,6 +267,9 @@ pub fn build_macos_menus() -> Vec<Menu> {
 pub fn build_macos_keybindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-alt-h", HideOtherApps, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-,", OpenAgentManager, None),
         KeyBinding::new("cmd-shift-n", NewProjectInFolder, None),
         KeyBinding::new("cmd-n", NewEmptyProject, None),
@@ -419,6 +467,15 @@ pub fn run_main() -> ExitCode {
                     cx.on_action(|_: &QuitApp, cx| {
                         let _ = viva_apple_sys::audio_player_stop();
                         cx.quit();
+                    });
+                    cx.on_action(|_: &HideApp, cx| {
+                        cx.hide();
+                    });
+                    cx.on_action(|_: &HideOtherApps, cx| {
+                        cx.hide_other_apps();
+                    });
+                    cx.on_action(|_: &ShowAllApps, cx| {
+                        cx.unhide_other_apps();
                     });
                     cx.bind_keys(build_macos_keybindings());
                     cx.set_menus(build_macos_menus());

@@ -144,6 +144,8 @@ pub enum AppActionId {
     ToggleRightDock,
     FocusInspectorTab,
     FocusAssistantTab,
+    ToggleFullScreen,
+    ZoomWindow,
     QuitApp,
 }
 
@@ -176,6 +178,8 @@ impl AppActionId {
             Self::ToggleRightDock => "toggle_right_dock",
             Self::FocusInspectorTab => "focus_inspector_tab",
             Self::FocusAssistantTab => "focus_assistant_tab",
+            Self::ToggleFullScreen => "toggle_full_screen",
+            Self::ZoomWindow => "zoom_window",
             Self::QuitApp => "quit_app",
         }
     }
@@ -1508,6 +1512,39 @@ fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
             CatalogIcon::Search,
             Some("⌘F"),
             &["search", "find", "effects", "搜索", "特效"],
+        ),
+        (
+            AppActionId::ToggleFullScreen,
+            "palette.app_action.toggle_full_screen.title",
+            "palette.app_action.toggle_full_screen.subtitle",
+            CatalogIcon::Layers,
+            Some("⌃⌘F"),
+            &[
+                "fullscreen",
+                "full screen",
+                "window",
+                "maximize",
+                "全屏",
+                "全屏幕",
+                "窗口",
+            ],
+        ),
+        (
+            AppActionId::ZoomWindow,
+            "palette.app_action.zoom_window.title",
+            "palette.app_action.zoom_window.subtitle",
+            CatalogIcon::ZoomIn,
+            None,
+            &[
+                "zoom",
+                "window",
+                "fill",
+                "maximize",
+                "fit",
+                "缩放",
+                "最大化",
+                "窗口",
+            ],
         ),
         (
             AppActionId::QuitApp,
@@ -3008,5 +3045,31 @@ mod tests {
         let results = cat.search("", PaletteFilter::All, &project, &[], 5);
         assert_eq!(results[0].entry.id, "slash:remove-pauses");
         assert_eq!(results[1].entry.id, "slash:add-captions");
+    }
+
+    #[test]
+    fn window_actions_are_indexed_in_en_and_zh() {
+        let project = ProjectContext::default();
+        for (locale, fs_query, zoom_query) in [
+            (CatalogLocale::En, "full screen", "zoom window"),
+            (CatalogLocale::ZhCn, "全屏", "缩放窗口"),
+        ] {
+            let cat = StaticCatalog::build(locale);
+            let fs_hits = cat.search(fs_query, PaletteFilter::Actions, &project, &[], 10);
+            assert!(
+                fs_hits
+                    .iter()
+                    .any(|h| h.entry.payload
+                        == CatalogPayload::Action(AppActionId::ToggleFullScreen)),
+                "missing ToggleFullScreen for locale={locale:?} query={fs_query:?}"
+            );
+            let zoom_hits = cat.search(zoom_query, PaletteFilter::Actions, &project, &[], 10);
+            assert!(
+                zoom_hits
+                    .iter()
+                    .any(|h| h.entry.payload == CatalogPayload::Action(AppActionId::ZoomWindow)),
+                "missing ZoomWindow for locale={locale:?} query={zoom_query:?}"
+            );
+        }
     }
 }

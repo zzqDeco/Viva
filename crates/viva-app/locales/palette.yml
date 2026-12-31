@@ -289,6 +289,20 @@ palette:
       subtitle:
         en: "Open the assistant panel to select or manage connected agents"
         zh-CN: "打开右侧面板管理与切换已连接的 AI 助手"
+    toggle_full_screen:
+      title:
+        en: "Enter / Exit Full Screen"
+        zh-CN: "进入 / 退出全屏幕"
+      subtitle:
+        en: "Toggle macOS native full-screen window mode"
+        zh-CN: "切换 macOS 原生全屏幕窗口模式"
+    zoom_window:
+      title:
+        en: "Zoom Window"
+        zh-CN: "缩放窗口"
+      subtitle:
+        en: "Resize the window to fit or restore its frame"
+        zh-CN: "缩放窗口以填满屏幕或还原原始尺寸"
     quit_app:
       title:
         en: "Quit Viva"

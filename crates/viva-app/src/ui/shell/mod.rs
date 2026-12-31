@@ -329,8 +329,6 @@ impl VivaWorkbench {
                                     .size_full()
                                     .overflow_hidden()
                                     .bg(theme.colors.bg.panel)
-                                    .border_t_1()
-                                    .border_color(theme.colors.border.subtle)
                                     .child(bottom_el),
                             ),
                     )

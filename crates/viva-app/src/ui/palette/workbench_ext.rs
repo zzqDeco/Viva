@@ -472,6 +472,16 @@ impl VivaWorkbench {
                 }
                 cx.notify();
             }
+            AppActionId::ToggleFullScreen => {
+                window.toggle_fullscreen();
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::ZoomWindow => {
+                window.zoom_window();
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
             AppActionId::QuitApp => {
                 let _ = viva_apple_sys::audio_player_stop();
                 cx.quit();
