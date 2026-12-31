@@ -1,12 +1,12 @@
 //! Slim macOS-native header / title-bar chrome using `ui::components`, `ui::theme`, and `t!()`.
 
 use gpui::{
-    Anchor, App, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Styled, WindowControlArea, div, px,
+    Anchor, App, ClickEvent, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, Styled, WindowControlArea, div, px,
 };
-use gpui_component::Sizable as _;
 use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
 use gpui_component::popover::Popover;
+use gpui_component::{Disableable as _, Sizable as _};
 use rust_i18n::t;
 use viva_render::ExportFormat;
 
@@ -23,10 +23,19 @@ const HAIRLINE_PX: f32 = 1.0;
 /// Width of the Export dropdown popover menu.
 const EXPORT_MENU_WIDTH_PX: f32 = 228.0;
 
+/// Cycles appearance override: Follow System (`None`) -> Light -> Dark -> Follow System.
+pub(crate) fn next_theme_override(current: Option<ThemeMode>) -> Option<ThemeMode> {
+    match current {
+        None => Some(ThemeMode::Light),
+        Some(ThemeMode::Light) => Some(ThemeMode::Dark),
+        Some(ThemeMode::Dark) => None,
+    }
+}
+
 impl VivaWorkbench {
     pub(crate) fn render_shell_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
-        let is_dark = theme.mode == ThemeMode::Dark;
+        let bg_busy = self.background_job_busy;
         let wb_entity = cx.entity();
         let export_label = t!("shell.header.export_menu").into_owned();
         let export_menu_theme = theme.clone();
@@ -34,6 +43,8 @@ impl VivaWorkbench {
         let export_trigger = GpuiButton::new("btn-export-menu")
             .primary()
             .small()
+            .loading(bg_busy)
+            .disabled(bg_busy)
             .rounded(theme.radii.md)
             .text_size(theme.typography.label)
             .gap(theme.spacing.xs)
@@ -52,7 +63,7 @@ impl VivaWorkbench {
         let export_popover = Popover::new("shell-export-popover")
             .anchor(Anchor::TopRight)
             .trigger(export_trigger)
-            .content(move |popover_state, _window, cx| {
+            .content(move |popover_state, window, cx| {
                 let state_entity = cx.entity();
                 let items = [
                     (
@@ -102,7 +113,17 @@ impl VivaWorkbench {
 
                 for (id, icon, title, hint, fmt, out_name, is_primary) in items {
                     let wb = wb_entity.clone();
+                    let wb_key = wb_entity.clone();
                     let st = state_entity.clone();
+                    let st_key = state_entity.clone();
+                    let item_focus = window
+                        .use_keyed_state(SharedString::from(format!("{id}-focus")), cx, |_, cx| {
+                            cx.focus_handle()
+                        })
+                        .read(cx)
+                        .clone();
+                    let is_focused = item_focus.is_focused(window);
+                    let focus_border = export_menu_theme.colors.border.focus;
                     let hover_bg = export_menu_theme.colors.bg.hover;
                     let fg = export_menu_theme.colors.text.primary;
                     let sub_fg = export_menu_theme.colors.text.secondary;
@@ -121,9 +142,17 @@ impl VivaWorkbench {
                     menu = menu.child(
                         div()
                             .id(id)
+                            .track_focus(&item_focus)
+                            .tab_index(0)
                             .px(pad_x)
                             .py(pad_y)
                             .rounded(radius)
+                            .border_1()
+                            .border_color(if is_focused {
+                                focus_border
+                            } else {
+                                gpui::transparent_black()
+                            })
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -139,6 +168,15 @@ impl VivaWorkbench {
                                     cx.stop_propagation();
                                 },
                             )
+                            .on_key_down(move |ev: &KeyDownEvent, window, cx: &mut App| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    st_key.update(cx, |p, cx| p.dismiss(window, cx));
+                                    wb_key.update(cx, |this, cx| {
+                                        this.run_export(fmt, out_name, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            })
                             .child(Icon::new(icon).size(IconSize::Sm).color(icon_fg))
                             .child(
                                 div()
@@ -164,6 +202,15 @@ impl VivaWorkbench {
                 let _ = popover_state;
                 menu
             });
+
+        let (theme_icon, theme_tip) = match theme.appearance_override {
+            None => (
+                IconName::Monitor,
+                t!("shell.header.theme_system").into_owned(),
+            ),
+            Some(ThemeMode::Light) => (IconName::Sun, t!("shell.header.theme_light").into_owned()),
+            Some(ThemeMode::Dark) => (IconName::Moon, t!("shell.header.theme_dark").into_owned()),
+        };
 
         div()
             .id("shell-header")
@@ -228,6 +275,8 @@ impl VivaWorkbench {
                             .icon(IconName::ShieldCheck)
                             .label(t!("shell.header.review_video").into_owned())
                             .tooltip(t!("shell.header.review_video").into_owned())
+                            .loading(bg_busy)
+                            .disabled(bg_busy)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.run_timeline_qa(cx);
                             })),
@@ -273,32 +322,21 @@ impl VivaWorkbench {
                             .accessibility_label(t!("shell.header.toggle_locale").into_owned())
                             .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
                                 crate::ui::i18n::toggle_locale();
+                                cx.set_menus(crate::build_macos_menus());
                                 cx.notify();
                             })),
                     )
                     .child(
-                        IconButton::new(
-                            "btn-toggle-theme",
-                            if is_dark {
-                                IconName::Sun
-                            } else {
-                                IconName::Moon
-                            },
-                        )
-                        .sm()
-                        .variant(ButtonVariant::Secondary)
-                        .tooltip(t!("shell.header.toggle_theme").into_owned())
-                        .accessibility_label(t!("shell.header.toggle_theme").into_owned())
-                        .on_click(cx.listener(
-                            |_this, _: &ClickEvent, window, cx| {
-                                let next = match cx.viva_theme().mode {
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                    ThemeMode::Light => ThemeMode::Dark,
-                                };
-                                VivaTheme::set_mode(Some(next), Some(window), cx);
+                        IconButton::new("btn-toggle-theme", theme_icon)
+                            .sm()
+                            .variant(ButtonVariant::Secondary)
+                            .tooltip(theme_tip.clone())
+                            .accessibility_label(theme_tip)
+                            .on_click(cx.listener(|_this, _: &ClickEvent, window, cx| {
+                                let next = next_theme_override(cx.viva_theme().appearance_override);
+                                VivaTheme::set_mode(next, Some(window), cx);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
     }

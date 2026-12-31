@@ -61,7 +61,7 @@ impl Default for ShellLayoutState {
             inspector_width: DEFAULT_INSPECTOR_WIDTH_PX,
             inspector_closed: false,
             chat_width: DEFAULT_CHAT_WIDTH_PX,
-            bottom_expanded: false,
+            bottom_expanded: true,
             bottom_height: DEFAULT_BOTTOM_HEIGHT_PX,
         }
     }

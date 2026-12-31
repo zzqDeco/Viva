@@ -5,6 +5,30 @@ shell:
     name:
       en: "Viva"
       zh-CN: "Viva"
+  project:
+    demo_title:
+      en: "Viva Demo Project"
+      zh-CN: "Viva 原生剪辑演示项目"
+  menu:
+    new_empty_project:
+      en: "New Empty Project"
+      zh-CN: "新建空白项目"
+    toggle_assets_drawer:
+      en: "Toggle Assets Drawer"
+      zh-CN: "切换素材抽屉"
+    toggle_effects_drawer:
+      en: "Toggle Effects Drawer"
+      zh-CN: "切换特效抽屉"
+    toggle_ai_drawer:
+      en: "Toggle AI Drawer"
+      zh-CN: "切换 AI 抽屉"
+    toggle_timeline_panel:
+      en: "Toggle Timeline Panel"
+      zh-CN: "切换时间线面板"
+  ai:
+    sample_tts_prompt:
+      en: "Viva native on-device voice synthesis preview."
+      zh-CN: "Viva 原生本地语音合成试听预览。"
   header:
     auto_close_gaps:
       en: "Magnetic"
@@ -44,7 +68,7 @@ shell:
       zh-CN: "OpenTimelineIO 通用格式"
     export_jianying_hint:
       en: "Jianying / CapCut draft"
-      zh-CN: "剪映草稿工程"
+      zh-CN: "剪映草稿项目"
     commands:
       en: "Commands"
       zh-CN: "命令面板"
@@ -57,6 +81,15 @@ shell:
     toggle_theme:
       en: "Switch appearance"
       zh-CN: "切换外观"
+    theme_system:
+      en: "Appearance: System"
+      zh-CN: "外观：跟随系统"
+    theme_light:
+      en: "Appearance: Light"
+      zh-CN: "外观：浅色"
+    theme_dark:
+      en: "Appearance: Dark"
+      zh-CN: "外观：深色"
     toggle_locale:
       en: "Switch language"
       zh-CN: "切换语言"
@@ -328,3 +361,27 @@ shell:
     init_cli_ready:
       en: "Viva CLI ready: %{path}"
       zh-CN: "Viva CLI 就绪：%{path}"
+    new_empty_project:
+      en: "Started a new empty project"
+      zh-CN: "已创建空白项目"
+    unsupported_drop_one:
+      en: "Skipped 1 unsupported file (drop video, audio, or image media)"
+      zh-CN: "已跳过 1 个不支持的文件（请拖入视频、音频或图片素材）"
+    unsupported_drop_other:
+      en: "Skipped %{count} unsupported files (drop video, audio, or image media)"
+      zh-CN: "已跳过 %{count} 个不支持的文件（请拖入视频、音频或图片素材）"
+    task_cancelled:
+      en: "Cancelled: %{task}"
+      zh-CN: "已取消：%{task}"
+    visual_effect_on_audio:
+      en: "Visual effects cannot be applied to audio clip '%{clip}'"
+      zh-CN: "无法对纯音频片段「%{clip}」应用画面特效"
+    transition_added:
+      en: "Applied transition %{effect} between '%{from}' and '%{to}'"
+      zh-CN: "已在片段「%{from}」与「%{to}」之间应用转场 %{effect}"
+    transition_needs_neighbor:
+      en: "Add an adjacent clip on the same track to apply a transition to '%{clip}'"
+      zh-CN: "需要在同一轨道上有相邻片段，才能为「%{clip}」添加转场"
+    transition_on_audio:
+      en: "Visual transitions cannot be applied to audio-only clip '%{clip}'"
+      zh-CN: "无法对纯音频片段「%{clip}」应用画面转场"

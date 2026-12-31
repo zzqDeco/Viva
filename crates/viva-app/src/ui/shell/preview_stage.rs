@@ -1,8 +1,8 @@
 //! Canvas preview monitor, sequence switcher bar, and transport controls.
 
 use gpui::{
-    ClickEvent, Context, IntoElement, ObjectFit, ParentElement, SharedString, Styled, div, img,
-    prelude::*, px,
+    ClickEvent, Context, ExternalPaths, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement, SharedString, Styled, div, img, prelude::*, px,
 };
 use rust_i18n::t;
 use std::sync::Arc;
@@ -16,14 +16,14 @@ use crate::workbench::{VivaWorkbench, preview_dimensions_for_doc};
 const SEQ_BAR_HEIGHT_PX: f32 = 34.0;
 
 impl VivaWorkbench {
-    pub(crate) fn render_preview_stage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Renders the multi-sequence switcher bar (used above both the preview monitor and
+    /// empty-sequence onboarding canvas so creating a new sequence never strands the user).
+    pub(crate) fn render_sequence_switcher_bar(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
-        let tc = format_smpte(self.playhead_sec, self.doc.fps);
-        let total_tc = format_smpte(self.doc.duration, self.doc.fps);
-        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
-        let bottom_expanded = self.shell.layout.bottom_expanded;
 
-        // Multi-sequence switcher header bar
         let mut seq_tabs = div()
             .id("seq-tabs-scroll")
             .flex_1()
@@ -60,7 +60,7 @@ impl VivaWorkbench {
             );
         }
 
-        let seq_bar = div()
+        div()
             .h(px(SEQ_BAR_HEIGHT_PX))
             .px(theme.spacing.md)
             .flex()
@@ -99,7 +99,19 @@ impl VivaWorkbench {
                                 this.create_quick_sequence(false, cx);
                             })),
                     ),
-            );
+            )
+    }
+
+    pub(crate) fn render_preview_stage(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.viva_theme().clone();
+        let tc = format_smpte(self.playhead_sec, self.doc.fps);
+        let total_tc = format_smpte(self.doc.duration, self.doc.fps);
+        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
+        let bottom_expanded = self.shell.layout.bottom_expanded;
+        let accent = theme.colors.accent;
+        let accent_muted = theme.colors.accent_muted;
+
+        let seq_bar = self.render_sequence_switcher_bar(cx);
 
         let bottom_tip = if bottom_expanded {
             t!("shell.transport.collapse_bottom").into_owned()
@@ -117,10 +129,27 @@ impl VivaWorkbench {
             .child(seq_bar)
             .child(
                 div()
+                    .id("preview-stage-canvas")
                     .flex_1()
                     .min_h_0()
                     .p(theme.spacing.sm)
                     .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.colors.bg.canvas)
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.bg(accent_muted).border_color(accent)
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.import_external_paths(paths.paths(), cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            if !window.default_prevented() {
+                                window.focus(&this.focus_handle, cx);
+                            }
+                        }),
+                    )
                     .flex()
                     .flex_col()
                     .items_center()

@@ -56,6 +56,7 @@ impl ShellState {
     }
 
     /// Computes whether the contextual Inspector column should currently be shown.
+    #[allow(dead_code)]
     pub fn should_show_inspector(
         &mut self,
         selected_clip_id: Option<&str>,
@@ -132,6 +133,7 @@ impl VivaWorkbench {
 
     pub(crate) fn toggle_bottom_panel(&mut self) {
         self.shell.toggle_bottom_panel();
+        self.timeline_ui.expanded = self.shell.layout.bottom_expanded;
         self.shell.layout.save_default();
     }
 
@@ -165,8 +167,21 @@ impl VivaWorkbench {
         };
         let drawer_el = self.render_drawer(active_drawer_tab, window, cx);
         let canvas_el = if show_empty_canvas {
-            self.render_empty_project_canvas(!has_chat_activity, window, cx)
-                .into_any_element()
+            let empty_el = self.render_empty_project_canvas(!has_chat_activity, window, cx);
+            if self.sequences.len() > 1 {
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(theme.colors.bg.canvas)
+                    .child(self.render_sequence_switcher_bar(cx))
+                    .child(div().flex_1().min_h_0().w_full().child(empty_el))
+                    .into_any_element()
+            } else {
+                empty_el.into_any_element()
+            }
         } else {
             let preview_el = self.render_preview_stage(cx);
             let bottom_el = self.render_bottom_panel(window, cx);
@@ -301,7 +316,7 @@ impl VivaWorkbench {
                                     div()
                                         .size_full()
                                         .overflow_hidden()
-                                        .bg(theme.colors.bg.sidebar)
+                                        .bg(crate::ui::theme::sidebar_vibrancy_bg(&theme))
                                         .border_r_1()
                                         .border_color(theme.colors.border.subtle)
                                         .child(drawer_el),
@@ -408,5 +423,19 @@ mod tests {
         // Diagnostics attach cleanly for the footer details popover.
         let diag_state = ShellState::load_with_diagnostics(vec!["Timeline source: /tmp".into()]);
         assert_eq!(diag_state.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn shell_layout_defaults_timeline_expanded_and_theme_cycles_three_way() {
+        use crate::ui::shell::header::next_theme_override;
+        use crate::ui::theme::ThemeMode;
+
+        assert!(ShellLayoutState::default().bottom_expanded);
+        assert_eq!(next_theme_override(None), Some(ThemeMode::Light));
+        assert_eq!(
+            next_theme_override(Some(ThemeMode::Light)),
+            Some(ThemeMode::Dark)
+        );
+        assert_eq!(next_theme_override(Some(ThemeMode::Dark)), None);
     }
 }
