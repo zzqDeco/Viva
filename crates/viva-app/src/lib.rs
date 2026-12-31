@@ -16,7 +16,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use rust_i18n::t;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use workbench::{VivaWorkbench, run_smoke_test};
 
@@ -209,6 +209,45 @@ enum CliAction {
     },
 }
 
+fn is_inside_macos_app_bundle(exe: &Path) -> bool {
+    let comps: Vec<String> = exe
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    comps.windows(3).any(|w| {
+        w[0].ends_with(".app")
+            && w[1].eq_ignore_ascii_case("Contents")
+            && w[2].eq_ignore_ascii_case("MacOS")
+    })
+}
+
+fn resolve_default_project_dir_with(
+    cwd: Option<&Path>,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    let bundled = current_exe.is_some_and(is_inside_macos_app_bundle);
+    let at_root = cwd.is_none_or(|p| p == Path::new("/"));
+    if bundled || at_root {
+        if let Some(h) = home {
+            return h
+                .join("Library")
+                .join("Application Support")
+                .join("Viva")
+                .join("demo-project");
+        }
+        return std::env::temp_dir().join("viva-demo-project");
+    }
+    cwd.unwrap_or_else(|| Path::new(".")).join("demo-project")
+}
+
+fn default_project_dir() -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_default_project_dir_with(cwd.as_deref(), exe.as_deref(), home.as_deref())
+}
+
 fn parse_cli_args<I>(args: I) -> CliAction
 where
     I: IntoIterator<Item = String>,
@@ -228,11 +267,7 @@ where
             _ => {}
         }
     }
-    let resolved = project_dir.unwrap_or_else(|| {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("demo-project")
-    });
+    let resolved = project_dir.unwrap_or_else(default_project_dir);
     CliAction::LaunchGui {
         project_dir: resolved,
         start_empty,
@@ -373,6 +408,55 @@ mod tests {
                 project_dir: PathBuf::from("/tmp/my-proj"),
                 start_empty: true,
             }
+        );
+    }
+
+    #[test]
+    fn default_project_dir_uses_application_support_for_app_bundle_and_root_cwd() {
+        let home = Path::new("/Users/tester");
+        let expected_app_support =
+            PathBuf::from("/Users/tester/Library/Application Support/Viva/demo-project");
+
+        // LaunchServices .app bundle launch (cwd=/, exe inside Viva.app/Contents/MacOS)
+        assert_eq!(
+            resolve_default_project_dir_with(
+                Some(Path::new("/")),
+                Some(Path::new("/Applications/Viva.app/Contents/MacOS/viva-app")),
+                Some(home),
+            ),
+            expected_app_support
+        );
+
+        // Bundled .app launched from any directory still avoids polluting repo/cwd
+        assert_eq!(
+            resolve_default_project_dir_with(
+                Some(Path::new("/Users/tester/viva")),
+                Some(Path::new(
+                    "/Users/tester/viva/target/release/Viva.app/Contents/MacOS/viva-app"
+                )),
+                Some(home),
+            ),
+            expected_app_support
+        );
+
+        // Raw CLI launch at read-only root falls back safely to Application Support
+        assert_eq!(
+            resolve_default_project_dir_with(
+                Some(Path::new("/")),
+                Some(Path::new("/usr/local/bin/viva-app")),
+                Some(home),
+            ),
+            expected_app_support
+        );
+
+        // Regular CLI launch inside a writable workspace keeps cwd/demo-project
+        assert_eq!(
+            resolve_default_project_dir_with(
+                Some(Path::new("/Users/tester/work")),
+                Some(Path::new("/Users/tester/viva/target/release/viva-app")),
+                Some(home),
+            ),
+            PathBuf::from("/Users/tester/work/demo-project")
         );
     }
 }
