@@ -412,3 +412,233 @@ chat:
     session_channel_closed:
       en: "Editing session closed unexpectedly"
       zh-CN: "对话会话意外中断"
+  sessions:
+    new_session:
+      en: "New session"
+      zh-CN: "新会话"
+    untitled:
+      en: "New conversation"
+      zh-CN: "新对话"
+    all_sessions:
+      en: "All sessions"
+      zh-CN: "全部会话"
+    recent_sessions:
+      en: "Recent sessions"
+      zh-CN: "最近会话"
+    view_all:
+      en: "View all (%{count})"
+      zh-CN: "查看全部 (%{count})"
+    search_placeholder:
+      en: "Search sessions by title or message…"
+      zh-CN: "按标题或内容搜索会话…"
+    empty_list:
+      en: "No saved sessions in this project yet."
+      zh-CN: "当前项目还没有已保存的会话。"
+    no_matches:
+      en: "No sessions match your search."
+      zh-CN: "没有找到匹配的会话。"
+    rename_tooltip:
+      en: "Rename session"
+      zh-CN: "重命名会话"
+    rename_placeholder:
+      en: "Session title…"
+      zh-CN: "输入会话标题…"
+    delete_tooltip:
+      en: "Delete session"
+      zh-CN: "删除会话"
+    switch_tooltip:
+      en: "Switch session"
+      zh-CN: "切换会话"
+    switch_busy:
+      en: "Stop the current response before switching sessions."
+      zh-CN: "请先停止当前回复后再切换会话。"
+    switched:
+      en: "Switched session: %{title}"
+      zh-CN: "已切换会话：%{title}"
+    renamed:
+      en: "Session renamed: %{title}"
+      zh-CN: "会话已重命名：%{title}"
+    deleted:
+      en: "Session deleted."
+      zh-CN: "会话已删除。"
+    msg_count_one:
+      en: "%{count} message"
+      zh-CN: "%{count} 条消息"
+    msg_count_other:
+      en: "%{count} messages"
+      zh-CN: "%{count} 条消息"
+    edit_count_one:
+      en: "%{count} edit"
+      zh-CN: "%{count} 次修改"
+    edit_count_other:
+      en: "%{count} edits"
+      zh-CN: "%{count} 次修改"
+    time_just_now:
+      en: "Just now"
+      zh-CN: "刚刚"
+    time_minutes_ago:
+      en: "%{count}m ago"
+      zh-CN: "%{count} 分钟前"
+    time_hours_ago:
+      en: "%{count}h ago"
+      zh-CN: "%{count} 小时前"
+    time_days_ago:
+      en: "%{count}d ago"
+      zh-CN: "%{count} 天前"
+  agents:
+    manage_title:
+      en: "Manage ACP Agents"
+      zh-CN: "管理 ACP Agents"
+    manage_description:
+      en: "Configure local or custom ACP agents, environment variables, and default selection."
+      zh-CN: "配置本地或自定义 ACP Agent、环境变量以及默认使用的助手。"
+    manage_menu_item:
+      en: "Manage ACP Agents…"
+      zh-CN: "管理 ACP Agents…"
+    add_agent_button:
+      en: "Add ACP Agent…"
+      zh-CN: "添加 ACP Agent…"
+    add_custom_menu_item:
+      en: "Add custom Agent…"
+      zh-CN: "添加自定义 Agent…"
+    rescan_menu_item:
+      en: "Rescan installed agents"
+      zh-CN: "重新扫描"
+    rescan_reload:
+      en: "Rescan / Reload"
+      zh-CN: "重新扫描 / 重载"
+    open_config_file:
+      en: "Open agents.json"
+      zh-CN: "打开 agents.json"
+    source_custom:
+      en: "Custom"
+      zh-CN: "自定义"
+    source_discovered:
+      en: "Discovered"
+      zh-CN: "自动发现"
+    badge_default:
+      en: "Default"
+      zh-CN: "默认"
+    set_default:
+      en: "Set default"
+      zh-CN: "设为默认"
+    test_connection:
+      en: "Test"
+      zh-CN: "测试连接"
+    test_form_connection:
+      en: "Test form connection"
+      zh-CN: "测试表单连接"
+    probing:
+      en: "Testing…"
+      zh-CN: "测试中…"
+    probe_ok:
+      en: "%{name} v%{version} · %{ms}ms"
+      zh-CN: "%{name} v%{version} · %{ms}ms"
+    probe_ok_load_session:
+      en: "%{name} v%{version} · %{ms}ms · session/load"
+      zh-CN: "%{name} v%{version} · %{ms}ms · session/load"
+    probe_failed:
+      en: "Failed: %{error}"
+      zh-CN: "连接失败：%{error}"
+    edit_action:
+      en: "Edit"
+      zh-CN: "编辑"
+    copy_custom_action:
+      en: "Copy as custom"
+      zh-CN: "复制为自定义"
+    delete_action:
+      en: "Delete"
+      zh-CN: "删除"
+    section_configured:
+      en: "Available Agents (%{count})"
+      zh-CN: "可用 Agents (%{count})"
+    no_agents_card_title:
+      en: "Connect an ACP Agent"
+      zh-CN: "连接你的 ACP Agent"
+    no_agents_card_body:
+      en: "No ACP agent was found on PATH yet. Add Claude Code, Codex, Gemini, OpenCode, or any custom command to start editing."
+      zh-CN: "尚未在 PATH 检测到 ACP Agent。添加 Claude Code、Codex、Gemini、OpenCode 或任意自定义命令即可开始对话剪辑。"
+    no_agents_in_modal:
+      en: "No agents configured or discovered yet. Pick a preset below or enter a command to add one."
+      zh-CN: "尚未配置或发现任何 Agent。可直接点选下方预设模板，或手动填写命令添加。"
+    form_title_add:
+      en: "Add Custom Agent"
+      zh-CN: "添加自定义 Agent"
+    form_title_edit:
+      en: "Edit Agent · %{name}"
+      zh-CN: "编辑 Agent · %{name}"
+    form_cancel_edit:
+      en: "New instead"
+      zh-CN: "改为新建"
+    presets_label:
+      en: "Quick presets"
+      zh-CN: "快捷预设模板"
+    preset_claude_code:
+      en: "Claude Code ACP"
+      zh-CN: "Claude Code ACP"
+    preset_codex:
+      en: "Codex CLI"
+      zh-CN: "Codex CLI"
+    preset_gemini:
+      en: "Gemini CLI"
+      zh-CN: "Gemini CLI"
+    preset_opencode:
+      en: "OpenCode"
+      zh-CN: "OpenCode"
+    preset_custom_npx:
+      en: "Custom npx"
+      zh-CN: "自定义 npx"
+    field_name:
+      en: "Display Name"
+      zh-CN: "显示名称"
+    field_name_placeholder:
+      en: "e.g. Claude Code ACP"
+      zh-CN: "例如：Claude Code ACP"
+    field_command:
+      en: "Command / Binary Path"
+      zh-CN: "命令 / 可执行文件路径"
+    field_command_placeholder:
+      en: "e.g. npx or /opt/homebrew/bin/codex"
+      zh-CN: "例如：npx 或 /opt/homebrew/bin/codex"
+    field_args:
+      en: "Arguments"
+      zh-CN: "启动参数"
+    field_args_placeholder:
+      en: "e.g. -y @zed-industries/claude-code-acp"
+      zh-CN: "例如：-y @zed-industries/claude-code-acp"
+    field_env:
+      en: "Environment Variables (KEY=VALUE per line)"
+      zh-CN: "环境变量（每行 KEY=VALUE）"
+    field_env_placeholder:
+      en: "ANTHROPIC_API_KEY=sk-..."
+      zh-CN: "ANTHROPIC_API_KEY=sk-..."
+    save_agent:
+      en: "Save Agent"
+      zh-CN: "保存 Agent"
+    validation_name_required:
+      en: "Please enter a display name."
+      zh-CN: "请填写显示名称。"
+    validation_command_required:
+      en: "Please enter a command or binary path."
+      zh-CN: "请填写命令或可执行文件路径。"
+    saved_banner:
+      en: "Saved agent: %{name}"
+      zh-CN: "已保存 Agent：%{name}"
+    deleted_banner:
+      en: "Removed custom agent: %{name}"
+      zh-CN: "已移除自定义 Agent：%{name}"
+    default_updated:
+      en: "Default agent set to %{name}"
+      zh-CN: "默认 Agent 已切换为 %{name}"
+    rescanned_banner:
+      en: "Reloaded agents: %{count} available"
+      zh-CN: "已重新扫描 Agent：共 %{count} 个可用"
+    opened_config_banner:
+      en: "Opened agents.json: %{path}"
+      zh-CN: "已打开 agents.json：%{path}"
+    open_config_failed:
+      en: "Could not open agents.json: %{error}"
+      zh-CN: "无法打开 agents.json：%{error}"
+    save_failed:
+      en: "Could not save agents.json: %{error}"
+      zh-CN: "保存 agents.json 失败：%{error}"

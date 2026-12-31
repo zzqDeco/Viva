@@ -1,12 +1,27 @@
 //! Mutable UI state owned by the chat column and centered empty-project composer.
 
 use gpui::{Entity, ScrollHandle, Subscription};
-use gpui_component::input::TextareaState;
-use std::collections::HashSet;
+use gpui_component::input::{InputState, TextareaState};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use viva_timeline::TimelineDocument;
 
 use super::changes::{ChangeCardEntry, TimelineChangeHighlight};
 use super::mentions::{ActiveTrigger, ContextChipItem};
+use super::sessions::{SavedChatSession, new_local_session_id, now_epoch_sec};
+
+/// Live handshake test status displayed inside the Agent Manager modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentProbeStatus {
+    Probing,
+    Connected {
+        agent_name: String,
+        agent_version: String,
+        latency_ms: u64,
+        supports_load_session: bool,
+    },
+    Failed(String),
+}
 
 /// Active composer layout variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,6 +98,66 @@ pub struct ChatUiState {
     pub show_agent_picker: bool,
     /// Scroll handle for auto-scrolling the chat thread.
     pub thread_scroll: ScrollHandle,
+    /// Tracks whether `reload_acp_agents_from_registry()` has executed on startup.
+    pub agents_registry_initialized: bool,
+    /// Project root whose `.viva/sessions/` directory is currently loaded into `saved_sessions`.
+    pub loaded_project_root: Option<PathBuf>,
+    /// Cached saved chat sessions for the active project (sorted by `updated_at_epoch_sec` desc).
+    pub saved_sessions: Vec<SavedChatSession>,
+    /// Local session identifier for the currently displayed conversation.
+    pub active_session_id: String,
+    /// Display title for the currently active session (empty until derived or customized).
+    pub active_session_title: String,
+    /// Whether the user explicitly customized `active_session_title`.
+    pub active_session_title_is_custom: bool,
+    /// Creation timestamp (UNIX epoch seconds) for the active session.
+    pub active_session_created_at: u64,
+    /// Set to `true` after switching to a saved session so the next turn attempts `session/load`
+    /// and passes a `<conversation_history>` preamble fallback.
+    pub needs_remote_resume: bool,
+    /// Whether the searchable "All sessions" drawer is expanded above the chat thread.
+    pub show_session_list: bool,
+    /// Active search filter text for the sessions drawer.
+    pub session_search_query: String,
+    /// Input state for the sessions drawer search box.
+    pub session_search_input: Option<Entity<InputState>>,
+    /// Change subscription for `session_search_input`.
+    pub session_search_sub: Option<Subscription>,
+    /// Session ID currently being renamed inline (in header or sessions drawer).
+    pub renaming_session_id: Option<String>,
+    /// Input state for inline session renaming.
+    pub rename_input: Option<Entity<InputState>>,
+    /// Event subscription for `rename_input`.
+    pub rename_sub: Option<Subscription>,
+    /// Scroll handle for the sessions list drawer.
+    pub session_list_scroll: ScrollHandle,
+    /// Set to `true` by the root shell once `render_agent_manager_modal` is mounted at window root;
+    /// when `false`, `render_chat_column` and `render_empty_composer` mount the modal standalone.
+    pub mounted_agent_modal_at_root: bool,
+    /// Whether the visual "Manage ACP Agents" modal is open.
+    pub agent_manager_open: bool,
+    /// Scroll handle for the Agent Manager modal body.
+    pub agent_manager_scroll: ScrollHandle,
+    /// Existing custom agent ID currently being edited in the Agent Manager form (`None` = add new).
+    pub agent_editing_id: Option<String>,
+    /// Display Name input in the Agent Manager form.
+    pub agent_form_name_input: Option<Entity<InputState>>,
+    /// Command / Binary Path input in the Agent Manager form.
+    pub agent_form_cmd_input: Option<Entity<InputState>>,
+    /// Arguments input in the Agent Manager form.
+    pub agent_form_args_input: Option<Entity<InputState>>,
+    /// Multiline `KEY=VALUE` environment variables textarea in the Agent Manager form.
+    pub agent_form_env_input: Option<Entity<TextareaState>>,
+    /// Subscriptions for Agent Manager form inputs.
+    pub agent_form_subs: Vec<Subscription>,
+    /// Validation or persistence error displayed inside the Agent Manager form.
+    pub agent_form_error: Option<String>,
+    /// Handshake test status for the current Agent Manager form values.
+    pub agent_form_probe: Option<AgentProbeStatus>,
+    /// Per-agent handshake probe results keyed by `agent.id`.
+    pub agent_probe_statuses: HashMap<String, AgentProbeStatus>,
+    /// Resolved path to Viva's `agents.json` file for display in the Agent Manager modal.
+    pub agent_manager_config_path: Option<PathBuf>,
     next_card_id: usize,
 }
 
@@ -112,6 +187,35 @@ impl ChatUiState {
             expanded_system_groups: HashSet::new(),
             show_agent_picker: false,
             thread_scroll: ScrollHandle::new(),
+            agents_registry_initialized: false,
+            loaded_project_root: None,
+            saved_sessions: Vec::new(),
+            active_session_id: new_local_session_id(),
+            active_session_title: String::new(),
+            active_session_title_is_custom: false,
+            active_session_created_at: now_epoch_sec(),
+            needs_remote_resume: false,
+            show_session_list: false,
+            session_search_query: String::new(),
+            session_search_input: None,
+            session_search_sub: None,
+            renaming_session_id: None,
+            rename_input: None,
+            rename_sub: None,
+            session_list_scroll: ScrollHandle::new(),
+            mounted_agent_modal_at_root: false,
+            agent_manager_open: false,
+            agent_manager_scroll: ScrollHandle::new(),
+            agent_editing_id: None,
+            agent_form_name_input: None,
+            agent_form_cmd_input: None,
+            agent_form_args_input: None,
+            agent_form_env_input: None,
+            agent_form_subs: Vec::new(),
+            agent_form_error: None,
+            agent_form_probe: None,
+            agent_probe_statuses: HashMap::new(),
+            agent_manager_config_path: None,
             next_card_id: 1,
         }
     }
@@ -120,6 +224,14 @@ impl ChatUiState {
         let id = self.next_card_id;
         self.next_card_id += 1;
         id
+    }
+
+    /// Replaces the ChangeCard list (e.g. when switching to a saved session) and recomputes
+    /// `next_card_id` safely so future cards never collide with restored IDs.
+    pub fn set_change_cards(&mut self, cards: Vec<ChangeCardEntry>) {
+        self.next_card_id = cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        self.change_cards = cards;
+        self.active_highlight_card_id = None;
     }
 
     /// Returns the ID of the ChangeCard currently driving timeline highlights, if any.

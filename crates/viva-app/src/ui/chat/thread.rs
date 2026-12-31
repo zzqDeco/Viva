@@ -16,7 +16,11 @@ use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::VivaWorkbench;
 
 use super::changes::ChangeCardEntry;
+use super::sessions::{format_relative_time, now_epoch_sec};
 use super::state::ThinkingStage;
+
+/// Maximum number of recent sessions shown in the compact empty-thread state.
+const RECENT_SESSIONS_LIMIT: usize = 4;
 
 /// A logical display item in the chat thread after collapsing consecutive tool-activity
 /// and system/diagnostic entries.
@@ -139,6 +143,205 @@ impl VivaWorkbench {
     }
 
     fn render_welcome_state(&self, theme: &VivaTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
+            .id("chat-welcome-state")
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_stretch()
+            .gap(theme.spacing.md);
+
+        // 1. Onboarding card when no ACP agent is configured or discovered yet
+        if self.acp_agents.is_empty() {
+            let entity = cx.entity();
+            root = root.child(
+                div()
+                    .id("chat-no-agent-onboarding")
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(theme.spacing.sm)
+                    .p(theme.spacing.md)
+                    .rounded(theme.radii.lg)
+                    .bg(theme.colors.bg.elevated)
+                    .border_1()
+                    .border_color(theme.colors.border.strong)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.sm)
+                            .child(
+                                div()
+                                    .p(theme.spacing.xs)
+                                    .rounded(theme.radii.md)
+                                    .bg(theme.colors.accent_muted)
+                                    .child(
+                                        Icon::new(IconName::Bot)
+                                            .size(IconSize::Md)
+                                            .color(theme.colors.accent_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.typography.body)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.colors.text.primary)
+                                    .child(t!("chat.agents.no_agents_card_title").into_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.typography.label)
+                            .text_color(theme.colors.text.secondary)
+                            .child(t!("chat.agents.no_agents_card_body").into_owned()),
+                    )
+                    .child(
+                        Button::new("chat-onboarding-add-agent")
+                            .label(t!("chat.agents.add_agent_button").into_owned())
+                            .icon(IconName::Plus)
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Sm)
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.open_agent_manager_modal(window, cx);
+                                });
+                            }),
+                    ),
+            );
+        }
+
+        // 2. Compact Recent Sessions section (up to 4 most recent + "View all (N)")
+        if !self.chat_ui.saved_sessions.is_empty() {
+            let total = self.chat_ui.saved_sessions.len();
+            let now_sec = now_epoch_sec();
+
+            let mut rows = div().flex().flex_col().gap(theme.spacing.xs).w_full();
+            for sess in self
+                .chat_ui
+                .saved_sessions
+                .iter()
+                .take(RECENT_SESSIONS_LIMIT)
+            {
+                let sess_id = sess.id.clone();
+                let edit_count = sess.change_cards.len();
+                let edit_label = if edit_count == 1 {
+                    t!("chat.sessions.edit_count_one", count = edit_count).into_owned()
+                } else {
+                    t!("chat.sessions.edit_count_other", count = edit_count).into_owned()
+                };
+                let rel_time = format_relative_time(sess.updated_at_epoch_sec, now_sec);
+
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("chat-recent-sess-{}", sess.id)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.spacing.sm)
+                        .px(theme.spacing.sm)
+                        .py(theme.spacing.xs)
+                        .rounded(theme.radii.md)
+                        .bg(theme.colors.bg.elevated)
+                        .border_1()
+                        .border_color(theme.colors.border.subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.colors.bg.hover))
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                            this.switch_to_saved_session(&sess_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme.spacing.xs)
+                                .child(
+                                    Icon::new(IconName::MessageSquare)
+                                        .size(IconSize::Sm)
+                                        .color(theme.colors.text.tertiary),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(theme.typography.label)
+                                        .text_color(theme.colors.text.primary)
+                                        .child(SharedString::from(sess.title.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme.spacing.xs)
+                                .when(edit_count > 0, |row| {
+                                    row.child(
+                                        Badge::new(SharedString::from(edit_label.clone()))
+                                            .variant(BadgeVariant::Accent),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(theme.typography.caption)
+                                        .text_color(theme.colors.text.tertiary)
+                                        .child(SharedString::from(rel_time)),
+                                ),
+                        ),
+                );
+            }
+
+            root = root.child(
+                div()
+                    .id("chat-recent-sessions")
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.spacing.xs)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.spacing.xs)
+                                    .child(
+                                        Icon::new(IconName::Clock)
+                                            .size(IconSize::Sm)
+                                            .color(theme.colors.text.tertiary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.typography.caption)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.colors.text.secondary)
+                                            .child(
+                                                t!("chat.sessions.recent_sessions").into_owned(),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new("chat-recent-view-all")
+                                    .label(t!("chat.sessions.view_all", count = total).into_owned())
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                        this.chat_ui.show_session_list = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(rows),
+            );
+        }
+
+        // 3. Compact starter prompt pills
         let examples = [
             (
                 "chat-welcome-ex-1",
@@ -166,81 +369,44 @@ impl VivaWorkbench {
             ),
         ];
 
-        let mut cards = div().flex().flex_col().gap(theme.spacing.xs).w_full();
+        let mut pills = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .w_full();
         for (id, icon, title, prompt) in examples {
             let entity = cx.entity();
-            cards = cards.child(
-                div().w_full().child(
-                    Button::new(id)
-                        .label(title)
-                        .icon(icon)
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Sm)
-                        .tooltip(prompt.clone())
-                        .on_click(move |_, window, cx| {
-                            let prompt = prompt.clone();
-                            entity.update(cx, |this, cx| {
-                                this.set_composer_prompt_and_focus(&prompt, window, cx);
-                            });
-                        }),
-                ),
+            pills = pills.child(
+                Button::new(id)
+                    .label(title)
+                    .icon(icon)
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Sm)
+                    .tooltip(prompt.clone())
+                    .on_click(move |_, window, cx| {
+                        let prompt = prompt.clone();
+                        entity.update(cx, |this, cx| {
+                            this.set_composer_prompt_and_focus(&prompt, window, cx);
+                        });
+                    }),
             );
         }
 
-        div()
-            .id("chat-welcome-state")
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(theme.spacing.md)
-            .p(theme.spacing.md)
-            .rounded(theme.radii.lg)
-            .bg(theme.colors.bg.elevated)
-            .border_1()
-            .border_color(theme.colors.border.subtle)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.spacing.xs)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.xs)
-                            .child(
-                                Icon::new(IconName::Sparkles)
-                                    .size(IconSize::Md)
-                                    .color(theme.colors.accent_text),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.typography.title)
-                                    .text_color(theme.colors.text.primary)
-                                    .child(t!("chat.welcome.title").into_owned()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.typography.label)
-                            .text_color(theme.colors.text.secondary)
-                            .child(t!("chat.welcome.subtitle").into_owned()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.spacing.xs)
-                    .w_full()
-                    .child(
-                        div()
-                            .text_size(theme.typography.caption)
-                            .text_color(theme.colors.text.tertiary)
-                            .child(t!("chat.welcome.try_label").into_owned()),
-                    )
-                    .child(cards),
-            )
+        root.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs)
+                .child(
+                    div()
+                        .text_size(theme.typography.caption)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.colors.text.tertiary)
+                        .child(t!("chat.welcome.try_label").into_owned()),
+                )
+                .child(pills),
+        )
     }
 
     fn render_system_details_group(
