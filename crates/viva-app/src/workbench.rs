@@ -39,16 +39,20 @@ use viva_timeline::{
     slice_clip_curves_for_subspan,
 };
 
+use crate::browser_view::pick_folder_via_osascript;
 use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
 use crate::inspector_view::{ParamSliderDragState, default_param_value};
 use crate::timeline_view::TimelineDragState;
-use crate::ui::shell::ShellState;
-use crate::ui::theme::ActiveVivaTheme;
+use crate::ui::shell::{RightDockTab, ShellState};
+use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use crate::{
-    AddMarker, DeleteClip, ExportMp4, FocusEffectSearch, ImportMedia, NewEmptyProject,
-    OpenCommandPalette, RedoEdit, SplitClip, ToggleAiDrawer, ToggleAssetsDrawer,
-    ToggleEffectsDrawer, TogglePlay, ToggleSafeZones, ToggleTimelinePanel, UndoEdit,
-    ZoomInTimeline, ZoomOutTimeline,
+    AddMarker, AutoCloseGaps, DeleteClip, ExportFcpxml, ExportJianying, ExportMp4, ExportOtio,
+    FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, ImportMedia, NewEmptyProject,
+    NewLandscapeSequence, NewPortraitSequence, NewProjectInFolder, OpenAgentManager,
+    OpenCommandPalette, OpenProjectFolder, RedoEdit, ReviewTimelineQa, SetLocaleEn, SetLocaleZhCn,
+    SetThemeDark, SetThemeLight, SetThemeSystem, SplitClip, ToggleAiDrawer, ToggleAssetsDrawer,
+    ToggleEffectsDrawer, TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel,
+    UndoEdit, ZoomInTimeline, ZoomOutTimeline,
 };
 use rust_i18n::t;
 
@@ -430,20 +434,51 @@ pub fn frame_aligned_tick_interval(fps: u32) -> Duration {
     Duration::from_secs_f64(1.0 / (clamped * 2.0))
 }
 
-/// Computes preview canvas dimensions preserving the active sequence aspect ratio inside the
-/// `640×360` preview monitor (e.g. `1920×1080 -> 640×360`, `1080×1920 -> 202×360`).
+/// Computes preview canvas dimensions preserving the active sequence aspect ratio up to a
+/// `960px` max edge (e.g. `1920×1080 -> 960×540`, `1080×1920 -> 540×960`).
 pub fn preview_dimensions_for_doc(doc: &TimelineDocument) -> (u32, u32) {
     let w = doc.width.max(1) as f64;
     let h = doc.height.max(1) as f64;
     let aspect = w / h;
-    let (pw, ph) = if aspect >= 16.0 / 9.0 {
-        (640.0, (640.0 / aspect).round())
+    let (pw, ph) = if aspect >= 1.0 {
+        (960.0, (960.0 / aspect).round())
     } else {
-        ((360.0 * aspect).round(), 360.0)
+        ((960.0 * aspect).round(), 960.0)
     };
-    let even_w = ((pw as u32).clamp(128, 640) / 2) * 2;
-    let even_h = ((ph as u32).clamp(128, 360) / 2) * 2;
-    (even_w.max(128), even_h.max(128))
+    let even_w = ((pw as u32).clamp(256, 960) / 2) * 2;
+    let even_h = ((ph as u32).clamp(256, 960) / 2) * 2;
+    (even_w.max(256), even_h.max(256))
+}
+
+/// Resolves the target workspace directory for `NewProjectInFolder`:
+/// if `chosen_dir` already contains `source/flova.html` or any entries, creates a clean
+/// `viva-project-<timestamp>` subfolder so existing user files are never overwritten;
+/// otherwise initializes directly inside `chosen_dir`.
+pub fn resolve_new_project_target_dir(chosen_dir: &Path) -> PathBuf {
+    let has_flova = chosen_dir.join("source").join("flova.html").exists();
+    let has_entries = std::fs::read_dir(chosen_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some();
+    if has_flova || has_entries {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let base = chosen_dir.join(format!("viva-project-{ts}"));
+        if !base.exists() {
+            return base;
+        }
+        for suffix in 2..1000 {
+            let cand = chosen_dir.join(format!("viva-project-{ts}-{suffix}"));
+            if !cand.exists() {
+                return cand;
+            }
+        }
+        base
+    } else {
+        chosen_dir.to_path_buf()
+    }
 }
 
 /// Deterministic lightweight procedural 24-bucket waveform peak fallback when a media file is
@@ -1468,6 +1503,196 @@ impl VivaWorkbench {
         let msg = t!("shell.status.new_empty_project").into_owned();
         self.commit_doc(&msg);
         self.push_toast(0, msg);
+        cx.notify();
+    }
+
+    /// Prompts for a local project folder via native macOS picker (`⌘O`) and switches workspaces.
+    pub(crate) fn trigger_open_project_folder(&mut self, cx: &mut Context<Self>) {
+        let prompt = t!("shell.project.open_folder_prompt").into_owned();
+        self.status_banner = t!("shell.status.opening_folder_picker").into_owned();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { pick_folder_via_osascript(&prompt) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match picked {
+                Ok(Some(chosen_dir)) => {
+                    view.switch_project_workspace(chosen_dir, false, cx);
+                }
+                Ok(None) => {
+                    view.status_banner = t!("shell.status.project_folder_cancelled").into_owned();
+                    cx.notify();
+                }
+                Err(e) => {
+                    let msg = t!(
+                        "shell.status.project_folder_picker_failed",
+                        error = e.to_string()
+                    )
+                    .into_owned();
+                    view.status_banner = msg.clone();
+                    view.push_toast(3, msg);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Prompts for a parent folder (`⇧⌘N`), creates a clean project directory (using a
+    /// `viva-project-<ts>` subfolder if non-empty), and opens it as an empty project.
+    pub(crate) fn trigger_new_project_in_folder(&mut self, cx: &mut Context<Self>) {
+        let prompt = t!("shell.project.new_folder_prompt").into_owned();
+        self.status_banner = t!("shell.status.opening_folder_picker").into_owned();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let chosen = pick_folder_via_osascript(&prompt)?;
+                    Ok::<Option<PathBuf>, anyhow::Error>(
+                        chosen.map(|dir| resolve_new_project_target_dir(&dir)),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match picked {
+                Ok(Some(target_dir)) => {
+                    view.switch_project_workspace(target_dir, true, cx);
+                }
+                Ok(None) => {
+                    view.status_banner = t!("shell.status.project_folder_cancelled").into_owned();
+                    cx.notify();
+                }
+                Err(e) => {
+                    let msg = t!(
+                        "shell.status.project_folder_picker_failed",
+                        error = e.to_string()
+                    )
+                    .into_owned();
+                    view.status_banner = msg.clone();
+                    view.push_toast(3, msg);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Switches the active workbench to the project workspace at `dir`, optionally clearing the
+    /// initial sequence for a clean new-project workflow.
+    pub(crate) fn switch_project_workspace(
+        &mut self,
+        dir: PathBuf,
+        start_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_playback();
+        let fallback_title = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| t!("shell.project.untitled").into_owned());
+
+        let workspace = match ProjectWorkspace::init_or_open(&dir, &fallback_title) {
+            Ok(ws) => ws,
+            Err(e) => {
+                let msg =
+                    t!("shell.status.project_open_failed", error = e.to_string()).into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(3, msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        let mut doc = match workspace.load_active_timeline() {
+            Ok(d) => d,
+            Err(e) => {
+                let msg =
+                    t!("shell.status.project_open_failed", error = e.to_string()).into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(3, msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        let sequences = workspace
+            .load_manifest()
+            .map(|m| m.sequences)
+            .unwrap_or_default();
+        let media_map = load_media_map(&workspace.root);
+        let _ = ensure_baseline_media_map_snapshot(&workspace, Some(&media_map));
+        let revision_cursor = workspace
+            .list_revisions()
+            .ok()
+            .and_then(|r| r.len().checked_sub(1));
+
+        if start_empty {
+            for tr in &mut doc.tracks {
+                tr.clips.clear();
+            }
+            doc.transitions.clear();
+            doc.markers.clear();
+            doc.recompute_duration();
+        }
+
+        self.workspace = workspace;
+        self.doc = doc;
+        self.sequences = sequences;
+        self.media_map = media_map;
+        self.revision_cursor = revision_cursor;
+        self.last_param_edit = None;
+        self.waveform_cache.clear();
+        self.waveform_pending.clear();
+        self.last_qa = None;
+        self.timeline_ui.clear_transcript_selection();
+        self.inspector_ui.string_inputs.clear();
+        self.inspector_ui.string_input_subs.clear();
+        self.active_acp_session_id = None;
+        self.playhead_sec = 0.0;
+        self.selected_clip_id = if start_empty {
+            None
+        } else {
+            self.doc
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .next()
+                .map(|c| c.id.clone())
+        };
+
+        if start_empty {
+            let commit_msg = t!("shell.status.new_empty_project").into_owned();
+            self.commit_doc(&commit_msg);
+        } else {
+            self.refresh_preview();
+        }
+        self.refresh_missing_waveforms(cx);
+
+        let path_str = self.workspace.root.display().to_string();
+        let banner = if start_empty {
+            t!(
+                "shell.status.project_created",
+                title = self.doc.title.as_str(),
+                path = path_str.as_str()
+            )
+            .into_owned()
+        } else {
+            t!(
+                "shell.status.project_opened",
+                title = self.doc.title.as_str(),
+                path = path_str.as_str()
+            )
+            .into_owned()
+        };
+        self.status_banner = banner.clone();
+        self.push_toast(1, banner);
         cx.notify();
     }
 
@@ -2608,7 +2833,7 @@ impl VivaWorkbench {
                 view.status_banner = summary.clone();
                 view.push_toast(if passed { 1 } else { 2 }, summary);
                 view.last_qa = Some(qa);
-                cx.notify();
+                view.focus_right_dock_tab(RightDockTab::Inspector, cx);
             });
         })
         .detach();
@@ -2980,8 +3205,43 @@ impl Render for VivaWorkbench {
             .bg(theme.colors.bg.window)
             .text_color(theme.colors.text.primary)
             .text_size(theme.typography.body)
+            .on_action(cx.listener(|this, _: &OpenAgentManager, _, cx| {
+                this.focus_right_dock_tab(RightDockTab::Assistant, cx);
+                let msg = t!("shell.status.agent_manager_ready").into_owned();
+                this.status_banner = msg.clone();
+                this.push_toast(0, msg);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &SetThemeDark, window, cx| {
+                VivaTheme::set_mode(Some(ThemeMode::Dark), Some(window), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &SetThemeLight, window, cx| {
+                VivaTheme::set_mode(Some(ThemeMode::Light), Some(window), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &SetThemeSystem, window, cx| {
+                VivaTheme::set_mode(None, Some(window), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &SetLocaleZhCn, _, cx| {
+                crate::ui::i18n::set_locale(crate::ui::i18n::AppLocale::ZhCn);
+                cx.set_menus(crate::build_macos_menus());
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &SetLocaleEn, _, cx| {
+                crate::ui::i18n::set_locale(crate::ui::i18n::AppLocale::En);
+                cx.set_menus(crate::build_macos_menus());
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NewProjectInFolder, _, cx| {
+                this.trigger_new_project_in_folder(cx);
+            }))
             .on_action(cx.listener(|this, _: &NewEmptyProject, _, cx| {
                 this.reset_to_empty_project(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenProjectFolder, _, cx| {
+                this.trigger_open_project_folder(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx);
@@ -3001,6 +3261,29 @@ impl Render for VivaWorkbench {
             .on_action(cx.listener(|this, _: &ToggleTimelinePanel, _, cx| {
                 this.toggle_bottom_panel();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| {
+                this.toggle_right_dock(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusInspectorTab, _, cx| {
+                this.focus_right_dock_tab(RightDockTab::Inspector, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusAssistantTab, _, cx| {
+                this.focus_right_dock_tab(RightDockTab::Assistant, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AutoCloseGaps, _, cx| {
+                this.doc.apply_main_track_magnet();
+                this.commit_doc(&t!("shell.status.magnet_done"));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ReviewTimelineQa, _, cx| {
+                this.run_timeline_qa(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewPortraitSequence, _, cx| {
+                this.create_quick_sequence(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewLandscapeSequence, _, cx| {
+                this.create_quick_sequence(false, cx);
             }))
             .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
                 this.undo_revision(cx);
@@ -3030,6 +3313,15 @@ impl Render for VivaWorkbench {
             }))
             .on_action(cx.listener(|this, _: &ExportMp4, _, cx| {
                 this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportFcpxml, _, cx| {
+                this.run_export(ExportFormat::Fcpxml, "viva-sequence.fcpxml", cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportOtio, _, cx| {
+                this.run_export(ExportFormat::Otio, "viva-sequence.otio", cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportJianying, _, cx| {
+                this.run_export(ExportFormat::Jianying, "viva-jianying-draft", cx);
             }))
             .on_action(cx.listener(|this, _: &ImportMedia, _, cx| {
                 this.trigger_local_media_import(cx);
@@ -4275,15 +4567,16 @@ while True:
             "alias collapse should reduce duplicate legacy entries ({collapsed_total} < {expanded_total})"
         );
 
-        // Native macOS application menus contain all 4 required top-level menus (en or zh-CN).
+        // Native macOS application menus contain all 5 required top-level menus (en or zh-CN).
         let menus = build_macos_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
         assert_eq!(names[0], "Viva");
         assert!(
             matches!(names[1], "File" | "文件")
                 && matches!(names[2], "Edit" | "编辑")
-                && matches!(names[3], "View" | "视图"),
+                && matches!(names[3], "Timeline" | "时间线")
+                && matches!(names[4], "View" | "视图"),
             "unexpected localized menu names: {names:?}"
         );
         assert!(!build_macos_keybindings().is_empty());
@@ -5834,7 +6127,21 @@ while True:
 
         // Verify new shortcuts (cmd-n, cmd-1..4) are registered in macOS keybindings
         let bindings = build_macos_keybindings();
-        for combo in ["cmd-n", "cmd-1", "cmd-2", "cmd-3", "cmd-4"] {
+        for combo in [
+            "cmd-,",
+            "cmd-o",
+            "cmd-shift-n",
+            "cmd-n",
+            "cmd-shift-i",
+            "cmd-e",
+            "cmd-l",
+            "cmd-i",
+            "cmd-shift-l",
+            "cmd-1",
+            "cmd-2",
+            "cmd-3",
+            "cmd-4",
+        ] {
             let parsed = gpui::Keystroke::parse(combo).expect("valid keystroke");
             assert!(
                 bindings
@@ -5843,5 +6150,61 @@ while True:
                 "missing macOS keybinding '{combo}'"
             );
         }
+    }
+
+    #[test]
+    fn issue104_preview_dimensions_960_max_edge_and_new_project_target_dir() {
+        let mut doc = TimelineDocument::default_demo("Aspect Check");
+        doc.width = 1920;
+        doc.height = 1080;
+        assert_eq!(preview_dimensions_for_doc(&doc), (960, 540));
+
+        doc.width = 1080;
+        doc.height = 1920;
+        assert_eq!(preview_dimensions_for_doc(&doc), (540, 960));
+
+        doc.width = 1080;
+        doc.height = 1080;
+        assert_eq!(preview_dimensions_for_doc(&doc), (960, 960));
+
+        // Empty folder is initialized directly; non-empty folder gets a clean viva-project-<ts> subfolder
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let empty_dir = std::env::temp_dir().join(format!("viva-issue104-empty-{nanos}"));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(resolve_new_project_target_dir(&empty_dir), empty_dir);
+
+        std::fs::write(empty_dir.join("existing.txt"), b"hello").unwrap();
+        let nested = resolve_new_project_target_dir(&empty_dir);
+        assert_ne!(nested, empty_dir);
+        assert_eq!(nested.parent(), Some(empty_dir.as_path()));
+        assert!(
+            nested
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("viva-project-")),
+            "expected viva-project-<ts> subfolder, got {}",
+            nested.display()
+        );
+        let _ = std::fs::remove_dir_all(&empty_dir);
+
+        // Verify 5-menu structure includes Appearance and Language submenus
+        let menus = build_macos_menus();
+        assert_eq!(menus.len(), 5);
+        let app_submenus: Vec<&str> = menus[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                gpui::MenuItem::Submenu(sub) => Some(sub.name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            app_submenus.len(),
+            2,
+            "expected Appearance and Language submenus, got {app_submenus:?}"
+        );
     }
 }

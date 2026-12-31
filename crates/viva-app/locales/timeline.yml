@@ -34,9 +34,18 @@ timeline:
     add_marker:
       en: "Add marker"
       zh-CN: "添加标记"
+    marker_tooltip:
+      en: "Add marker at playhead (⌘M)"
+      zh-CN: "在播放头添加标记 (⌘M)"
     split:
       en: "Split"
       zh-CN: "分割"
+    split_tooltip:
+      en: "Split selected clip at playhead (⌘B)"
+      zh-CN: "在播放头分割选中片段 (⌘B)"
+    magnet_tooltip:
+      en: "Auto-close gaps on main track"
+      zh-CN: "主轨磁吸对齐"
     nudge_start_earlier:
       en: "Move clip start earlier (-0.2s)"
       zh-CN: "将片段起点前移 (-0.2s)"
@@ -52,9 +61,15 @@ timeline:
     zoom_out:
       en: "Zoom out"
       zh-CN: "缩小"
+    zoom_out_tooltip:
+      en: "Zoom out timeline (⌘-)"
+      zh-CN: "缩小时间线 (⌘-)"
     zoom_in:
       en: "Zoom in"
       zh-CN: "放大"
+    zoom_in_tooltip:
+      en: "Zoom in timeline (⌘=)"
+      zh-CN: "放大时间线 (⌘=)"
     playhead:
       en: "Playhead %{time}"
       zh-CN: "播放头 %{time}"

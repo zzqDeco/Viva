@@ -4,16 +4,21 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Default left slide-out drawer width (logical pixels).
-pub const DEFAULT_DRAWER_WIDTH_PX: f32 = 280.0;
+pub const DEFAULT_DRAWER_WIDTH_PX: f32 = 256.0;
 pub const MIN_DRAWER_WIDTH_PX: f32 = 220.0;
 pub const MAX_DRAWER_WIDTH_PX: f32 = 420.0;
 
-/// Default contextual Inspector width (logical pixels).
+/// Default unified right dock width (`Assistant ⇄ Inspector`, logical pixels).
+pub const DEFAULT_RIGHT_DOCK_WIDTH_PX: f32 = 340.0;
+pub const MIN_RIGHT_DOCK_WIDTH_PX: f32 = 288.0;
+pub const MAX_RIGHT_DOCK_WIDTH_PX: f32 = 560.0;
+
+/// Legacy contextual Inspector width bounds (retained for JSON backwards compatibility).
 pub const DEFAULT_INSPECTOR_WIDTH_PX: f32 = 296.0;
 pub const MIN_INSPECTOR_WIDTH_PX: f32 = 240.0;
 pub const MAX_INSPECTOR_WIDTH_PX: f32 = 440.0;
 
-/// Default right chat column width per design brief (~420px).
+/// Legacy right chat column width bounds (retained for JSON backwards compatibility).
 pub const DEFAULT_CHAT_WIDTH_PX: f32 = 420.0;
 pub const MIN_CHAT_WIDTH_PX: f32 = 300.0;
 pub const MAX_CHAT_WIDTH_PX: f32 = 640.0;
@@ -38,6 +43,31 @@ pub enum DrawerKind {
     AiModels,
 }
 
+/// Active tab inside the unified collapsible Right Dock (`AI Assistant ⇄ Inspector`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RightDockTab {
+    #[default]
+    Assistant,
+    Inspector,
+}
+
+impl RightDockTab {
+    pub const fn as_index(self) -> usize {
+        match self {
+            Self::Assistant => 0,
+            Self::Inspector => 1,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Inspector,
+            _ => Self::Assistant,
+        }
+    }
+}
+
 /// Serializable layout state persisted under the user's Application Support directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,6 +75,9 @@ pub struct ShellLayoutState {
     pub drawer_open: bool,
     pub active_drawer: DrawerKind,
     pub drawer_width: f32,
+    pub right_dock_open: bool,
+    pub right_dock_tab: RightDockTab,
+    pub right_dock_width: f32,
     pub inspector_width: f32,
     pub inspector_closed: bool,
     pub chat_width: f32,
@@ -58,6 +91,9 @@ impl Default for ShellLayoutState {
             drawer_open: false,
             active_drawer: DrawerKind::Effects,
             drawer_width: DEFAULT_DRAWER_WIDTH_PX,
+            right_dock_open: true,
+            right_dock_tab: RightDockTab::Assistant,
+            right_dock_width: DEFAULT_RIGHT_DOCK_WIDTH_PX,
             inspector_width: DEFAULT_INSPECTOR_WIDTH_PX,
             inspector_closed: false,
             chat_width: DEFAULT_CHAT_WIDTH_PX,
@@ -75,6 +111,12 @@ impl ShellLayoutState {
             DEFAULT_DRAWER_WIDTH_PX,
             MIN_DRAWER_WIDTH_PX,
             MAX_DRAWER_WIDTH_PX,
+        );
+        self.right_dock_width = sanitize_dim(
+            self.right_dock_width,
+            DEFAULT_RIGHT_DOCK_WIDTH_PX,
+            MIN_RIGHT_DOCK_WIDTH_PX,
+            MAX_RIGHT_DOCK_WIDTH_PX,
         );
         self.inspector_width = sanitize_dim(
             self.inspector_width,

@@ -9,6 +9,15 @@ shell:
     demo_title:
       en: "Viva Demo Project"
       zh-CN: "Viva 原生剪辑演示项目"
+    untitled:
+      en: "Untitled Project"
+      zh-CN: "未命名项目"
+    open_folder_prompt:
+      en: "Choose a Viva project folder to open"
+      zh-CN: "选择要打开的 Viva 项目文件夹"
+    new_folder_prompt:
+      en: "Choose a folder for the new Viva project"
+      zh-CN: "选择新建 Viva 项目的存放文件夹"
   menu:
     new_empty_project:
       en: "New Empty Project"
@@ -102,16 +111,31 @@ shell:
     commands_tooltip:
       en: "Command palette (⌘K)"
       zh-CN: "命令面板 (⌘K)"
+    toggle_right_dock:
+      en: "Toggle right panel"
+      zh-CN: "切换右侧面板"
+    toggle_right_dock_tooltip:
+      en: "Toggle right panel (⌘L)"
+      zh-CN: "切换右侧面板 (⌘L)"
   rail:
     assets:
       en: "Assets"
       zh-CN: "素材"
+    assets_tooltip:
+      en: "Assets (⌘1)"
+      zh-CN: "素材 (⌘1)"
     effects:
       en: "Effects"
       zh-CN: "特效"
+    effects_tooltip:
+      en: "Effects (⌘2)"
+      zh-CN: "特效 (⌘2)"
     ai_models:
       en: "AI"
       zh-CN: "AI"
+    ai_models_tooltip:
+      en: "AI Tools (⌘3)"
+      zh-CN: "AI 工具 (⌘3)"
     toggle_bottom:
       en: "Timeline"
       zh-CN: "时间线"
@@ -124,6 +148,22 @@ shell:
     close_drawer:
       en: "Close drawer"
       zh-CN: "收起侧栏"
+  dock:
+    assistant:
+      en: "Assistant"
+      zh-CN: "AI 助手"
+    inspector:
+      en: "Inspector"
+      zh-CN: "检查器"
+    tab_switch_label:
+      en: "Right panel view"
+      zh-CN: "右侧面板切换"
+    qa_indicator_tooltip:
+      en: "Video review report ready"
+      zh-CN: "有新的成片检查报告"
+    clip_indicator_tooltip:
+      en: "Clip selected — open Inspector to edit"
+      zh-CN: "已选中片段 — 打开检查器调整参数"
   inspector:
     title:
       en: "Inspector"
@@ -132,12 +172,27 @@ shell:
       en: "Close inspector"
       zh-CN: "关闭检查器"
   sequence:
+    switcher_title:
+      en: "Sequences"
+      zh-CN: "项目序列"
+    switcher_tooltip:
+      en: "Switch or create sequence"
+      zh-CN: "切换或新建序列"
+    main_default:
+      en: "Main Sequence"
+      zh-CN: "主序列"
     new_portrait:
       en: "9:16"
       zh-CN: "9:16"
     new_landscape:
       en: "16:9"
       zh-CN: "16:9"
+    new_portrait_item:
+      en: "New 9:16 Portrait Sequence"
+      zh-CN: "新建 9:16 竖屏序列"
+    new_landscape_item:
+      en: "New 16:9 Landscape Sequence"
+      zh-CN: "新建 16:9 横屏序列"
     new_tooltip_portrait:
       en: "New 9:16 sequence"
       zh-CN: "新建 9:16 序列"
@@ -157,6 +212,12 @@ shell:
     pause:
       en: "Pause"
       zh-CN: "暂停"
+    play_tooltip:
+      en: "Play (Space)"
+      zh-CN: "播放 (Space)"
+    pause_tooltip:
+      en: "Pause (Space)"
+      zh-CN: "暂停 (Space)"
     frame_forward:
       en: "Next frame"
       zh-CN: "下一帧"
@@ -169,6 +230,9 @@ shell:
     safe_zones:
       en: "Safe zones"
       zh-CN: "安全区参考线"
+    safe_zones_tooltip:
+      en: "Toggle safe zones (⇧⌘S)"
+      zh-CN: "切换安全区参考线 (⇧⌘S)"
     collapse_bottom:
       en: "Hide timeline"
       zh-CN: "收起时间线"
@@ -385,3 +449,24 @@ shell:
     transition_on_audio:
       en: "Visual transitions cannot be applied to audio-only clip '%{clip}'"
       zh-CN: "无法对纯音频片段「%{clip}」应用画面转场"
+    agent_manager_ready:
+      en: "AI Assistant panel opened — select or manage agents from the right dock"
+      zh-CN: "已打开 AI 助手面板 — 可在右侧切换与管理助手"
+    opening_folder_picker:
+      en: "Opening folder picker…"
+      zh-CN: "正在打开文件夹选择器…"
+    project_folder_cancelled:
+      en: "Folder selection cancelled"
+      zh-CN: "已取消选择文件夹"
+    project_folder_picker_failed:
+      en: "Folder picker failed: %{error}"
+      zh-CN: "文件夹选择器打开失败：%{error}"
+    project_opened:
+      en: "Opened project '%{title}' (%{path})"
+      zh-CN: "已打开项目「%{title}」（%{path}）"
+    project_created:
+      en: "Created project '%{title}' (%{path})"
+      zh-CN: "已新建项目「%{title}」（%{path}）"
+    project_open_failed:
+      en: "Failed to open project folder: %{error}"
+      zh-CN: "打开项目文件夹失败：%{error}"

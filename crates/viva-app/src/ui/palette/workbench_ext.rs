@@ -4,6 +4,8 @@ use super::catalog::{AppActionId, CatalogLocale, ProjectContext, SlashCommandId}
 use super::state::PaletteAction;
 use super::view::{PaletteCallbacks, render_command_palette_overlay};
 use crate::ui::i18n::{AppLocale, current_locale};
+use crate::ui::shell::RightDockTab;
+use crate::ui::theme::{ThemeMode, VivaTheme};
 use crate::workbench::{LeftTab, VivaWorkbench};
 use gpui::{AnyElement, Context, Entity, Focusable, KeyDownEvent, Window, div, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
@@ -323,6 +325,7 @@ impl VivaWorkbench {
                 } else {
                     prompt
                 };
+                self.focus_right_dock_tab(RightDockTab::Assistant, cx);
                 self.insert_text_into_chat_and_focus(&payload, window, cx);
             }
         }
@@ -336,6 +339,49 @@ impl VivaWorkbench {
     ) {
         match id {
             AppActionId::OpenCommandPalette => self.toggle_command_palette(window, cx),
+            AppActionId::OpenAgentManager => {
+                self.focus_right_dock_tab(RightDockTab::Assistant, cx);
+                let msg = t!("shell.status.agent_manager_ready").into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(0, msg);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::SetThemeDark => {
+                VivaTheme::set_mode(Some(ThemeMode::Dark), Some(window), cx);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::SetThemeLight => {
+                VivaTheme::set_mode(Some(ThemeMode::Light), Some(window), cx);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::SetThemeSystem => {
+                VivaTheme::set_mode(None, Some(window), cx);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::SetLocaleZhCn => {
+                crate::ui::i18n::set_locale(AppLocale::ZhCn);
+                cx.set_menus(crate::build_macos_menus());
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::SetLocaleEn => {
+                crate::ui::i18n::set_locale(AppLocale::En);
+                cx.set_menus(crate::build_macos_menus());
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::NewProjectInFolder => {
+                self.trigger_new_project_in_folder(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::OpenProjectFolder => {
+                self.trigger_open_project_folder(cx);
+                window.focus(&self.focus_handle, cx);
+            }
             AppActionId::UndoEdit => {
                 self.undo_revision(cx);
                 window.focus(&self.focus_handle, cx);
@@ -354,6 +400,28 @@ impl VivaWorkbench {
             }
             AppActionId::DeleteClip => {
                 self.delete_selected_clip(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::AutoCloseGaps => {
+                self.doc.apply_main_track_magnet();
+                self.commit_doc(&t!("shell.status.magnet_done"));
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            AppActionId::ReviewTimelineQa => {
+                self.run_timeline_qa(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::ToggleRightDock => {
+                self.toggle_right_dock(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::FocusInspectorTab => {
+                self.focus_right_dock_tab(RightDockTab::Inspector, cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::FocusAssistantTab => {
+                self.focus_right_dock_tab(RightDockTab::Assistant, cx);
                 window.focus(&self.focus_handle, cx);
             }
             AppActionId::ToggleSafeZones => {
@@ -486,6 +554,7 @@ impl VivaWorkbench {
             }
             SlashCommandId::SummarizeTimeline => {
                 let prompt = self.slash_prompt_template(cmd);
+                self.focus_right_dock_tab(RightDockTab::Assistant, cx);
                 self.insert_text_into_chat_and_focus(&prompt, window, cx);
             }
             // All editorial slash commands are handled via `editorial_slash_fallback_operator`.

@@ -11,10 +11,6 @@ use crate::ui::components::{Icon, IconName, IconSize};
 use crate::ui::theme::{VivaTheme, readable_on};
 use crate::ui::timeline::state::TrackColorCategory;
 
-/// Subtle inset padding inside compact pills and tab switcher frame.
-pub const COMPACT_INSET_PX: f32 = 2.0;
-/// Expanded timeline action toolbar height.
-pub const TOOLBAR_HEIGHT_PX: f32 = 34.0;
 /// Subtle vertical divider width between toolbar icon groups.
 pub const TOOLBAR_DIVIDER_W_PX: f32 = 1.0;
 /// Timecode ruler height (top band for marker flags, bottom band for second ticks).
@@ -25,6 +21,8 @@ pub const RULER_TICK_ROW_PX: f32 = 18.0;
 pub const TRACK_HEADER_WIDTH_PX: f32 = 212.0;
 /// Track lane row height (sized so 4 tracks fit cleanly inside 308px expanded height).
 pub const LANE_HEIGHT_PX: f32 = 38.0;
+/// Fixed visual height of a clip card inside its `38px` track lane.
+pub const CLIP_CARD_HEIGHT_PX: f32 = 32.0;
 /// Vertical offset of a clip card inside its track lane.
 pub const CLIP_TOP_PX: f32 = 3.0;
 /// Wide trim handle width for clips wider than `42px`.
@@ -41,10 +39,8 @@ pub const MARKER_FLAG_MAX_W_PX: f32 = 128.0;
 pub const DUCK_MIN_H_PX: f32 = 6.0;
 /// Waveform peak bar geometry.
 pub const WAVEFORM_MAX_BAR_H_PX: f32 = 13.0;
-pub const WAVEFORM_MIN_BAR_H_PX: f32 = 2.0;
 pub const WAVEFORM_BAR_MIN_W_PX: f32 = 1.0;
 pub const WAVEFORM_GAP_PX: f32 = 1.0;
-pub const WAVEFORM_INSET_PX: f32 = 2.0;
 /// Minimum visual width of a segment in the collapsed simplified strip.
 pub const STRIP_SEGMENT_MIN_W_PX: f32 = 3.0;
 /// Diff highlight indicator stripe thickness on the ruler and track lanes.

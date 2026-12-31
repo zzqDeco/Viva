@@ -1,4 +1,5 @@
-//! Canvas bottom panel: collapsible `Timeline ⇄ Transcript` switcher with simplified strip.
+//! Canvas bottom panel: single unified `32px` NLE transport & timeline control bar
+//! paired with collapsible `Timeline ⇄ Transcript` views.
 
 pub mod state;
 pub mod style;
@@ -9,14 +10,19 @@ pub use state::{
     regions_for_track, total_change_region_count, total_clip_count,
 };
 
-use gpui::{ClickEvent, Context, ExternalPaths, Window, div, prelude::*};
+use gpui::{ClickEvent, Context, ExternalPaths, SharedString, Window, div, prelude::*, px};
 use rust_i18n::t;
 
+use crate::timeline_view::format_smpte;
 use crate::ui::components::{
     Button, ButtonSize, ButtonVariant, IconButton, IconName, SegmentItem, SegmentedControl,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::timeline::style::TOOLBAR_DIVIDER_W_PX;
 use crate::workbench::VivaWorkbench;
+
+/// Height of the single unified NLE transport and timeline control bar.
+pub const CONTROL_BAR_HEIGHT_PX: f32 = 32.0;
 
 impl VivaWorkbench {
     /// Returns whether the canvas bottom area is currently expanded (`false` = slim strip).
@@ -35,10 +41,10 @@ impl VivaWorkbench {
 
     /// Unified canvas bottom slot mounted by `AppShell`.
     ///
-    /// Renders a compact header bar with the `SegmentedControl` (`Timeline ⇄ Transcript`),
-    /// optional assistant change-highlight toggle pill, and expand/collapse toggle. When
-    /// collapsed (default for creators), displays a slim simplified overview strip; when
-    /// expanded, renders the full interactive multi-track timeline or word-level transcript editor.
+    /// Renders ONE unified `32px` NLE transport & timeline control bar (`Timeline ⇄ Transcript`
+    /// switch + AI change highlight toggle on the left; playback transport + SMPTE timecode in the
+    /// center; Split / Marker / Magnet / Zoom / Collapse controls on the right), followed by either
+    /// the expanded multi-track timeline / transcript editor or the slim collapsed overview strip.
     pub(crate) fn render_bottom_panel(
         &mut self,
         _window: &mut Window,
@@ -48,13 +54,20 @@ impl VivaWorkbench {
         let expanded = self.is_bottom_panel_expanded();
         let active_tab = self.timeline_ui.active_tab;
         let change_count = total_change_region_count(self.latest_change_highlight());
+        let timecode_display = format!(
+            "{} / {}",
+            format_smpte(self.playhead_sec, self.doc.fps),
+            format_smpte(self.doc.duration, self.doc.fps)
+        );
 
-        let header = render_bottom_panel_header(
+        let control_bar = render_unified_control_bar(
             &theme,
             active_tab,
             expanded,
             change_count,
             self.timeline_ui.show_change_highlights,
+            self.is_playing,
+            timecode_display,
             cx,
         );
 
@@ -97,8 +110,6 @@ impl VivaWorkbench {
             .flex()
             .flex_col()
             .bg(theme.colors.bg.panel)
-            .border_t_1()
-            .border_color(theme.colors.border.subtle)
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(accent_muted).border_color(accent))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let valid_paths: Vec<std::path::PathBuf> = paths
@@ -114,17 +125,20 @@ impl VivaWorkbench {
                     this.import_external_paths(&valid_paths, cx);
                 }
             }))
-            .child(header)
+            .child(control_bar)
             .child(body)
     }
 }
 
-fn render_bottom_panel_header(
+#[allow(clippy::too_many_arguments)]
+fn render_unified_control_bar(
     theme: &VivaTheme,
     active_tab: BottomPanelTab,
     expanded: bool,
     change_count: usize,
     show_changes: bool,
+    is_playing: bool,
+    timecode_display: String,
     cx: &mut Context<VivaWorkbench>,
 ) -> gpui::Div {
     let items = vec![
@@ -148,11 +162,12 @@ fn render_bottom_panel_header(
             });
         });
 
-    let mut right_controls = div()
+    let mut left_group = div()
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(theme.spacing.xs);
+        .gap(theme.spacing.xs)
+        .child(tab_switch);
 
     if change_count > 0 {
         let key = if change_count == 1 {
@@ -161,7 +176,7 @@ fn render_bottom_panel_header(
             "timeline.strip.changes_badge_other"
         };
         let label = t!(key, count = change_count).into_owned();
-        right_controls = right_controls.child(
+        left_group = left_group.child(
             Button::new("bottom-diff-toggle")
                 .variant(if show_changes {
                     ButtonVariant::Secondary
@@ -181,30 +196,183 @@ fn render_bottom_panel_header(
         );
     }
 
+    let play_tip = if is_playing {
+        t!("shell.transport.pause_tooltip").into_owned()
+    } else {
+        t!("shell.transport.play_tooltip").into_owned()
+    };
+    let play_label = if is_playing {
+        t!("shell.transport.pause").into_owned()
+    } else {
+        t!("shell.transport.play").into_owned()
+    };
+
+    let center_transport = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(theme.spacing.xs)
+        .child(
+            IconButton::new("tr-zero", IconName::SkipBack)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("shell.transport.jump_start").into_owned())
+                .accessibility_label(t!("shell.transport.jump_start").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.stop_playback();
+                    this.playhead_sec = 0.0;
+                    this.refresh_preview();
+                    cx.notify();
+                })),
+        )
+        .child(
+            IconButton::new("tr-frame-b", IconName::ChevronLeft)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("shell.transport.frame_back").into_owned())
+                .accessibility_label(t!("shell.transport.frame_back").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let step = -1.0 / this.doc.fps.max(1) as f64;
+                    this.step_playhead(step, cx);
+                })),
+        )
+        .child(
+            IconButton::new(
+                "tr-play",
+                if is_playing {
+                    IconName::Pause
+                } else {
+                    IconName::Play
+                },
+            )
+            .size(ButtonSize::Sm)
+            .variant(if is_playing {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            })
+            .tooltip(play_tip)
+            .accessibility_label(play_label)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_playback(cx);
+            })),
+        )
+        .child(
+            IconButton::new("tr-frame-f", IconName::ChevronRight)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("shell.transport.frame_forward").into_owned())
+                .accessibility_label(t!("shell.transport.frame_forward").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let step = 1.0 / this.doc.fps.max(1) as f64;
+                    this.step_playhead(step, cx);
+                })),
+        )
+        .child(
+            div()
+                .ml(theme.spacing.sm)
+                .flex_shrink_0()
+                .font_family("Menlo")
+                .text_size(theme.typography.caption)
+                .text_color(theme.colors.text.primary)
+                .child(SharedString::from(timecode_display)),
+        );
+
+    let bar_divider = || {
+        div()
+            .w(px(TOOLBAR_DIVIDER_W_PX))
+            .h(theme.icons.sm)
+            .flex_shrink_0()
+            .bg(theme.colors.border.subtle)
+    };
+
     let expand_tip = if expanded {
         t!("timeline.strip.collapse").into_owned()
     } else {
         t!("timeline.strip.expand").into_owned()
     };
-    right_controls = right_controls.child(
-        IconButton::new(
-            "bottom-panel-expand-toggle",
-            if expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronUp
-            },
+
+    let right_controls = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(theme.spacing.xs)
+        .child(
+            IconButton::new("btn-tl-split", IconName::Scissors)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("timeline.toolbar.split_tooltip").into_owned())
+                .accessibility_label(t!("timeline.toolbar.split").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.split_selected_at_playhead(cx);
+                })),
         )
-        .variant(ButtonVariant::Ghost)
-        .size(ButtonSize::Sm)
-        .tooltip(expand_tip)
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.toggle_bottom_panel_expanded(cx);
-        })),
-    );
+        .child(
+            IconButton::new("btn-tl-marker", IconName::Bookmark)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("timeline.toolbar.marker_tooltip").into_owned())
+                .accessibility_label(t!("timeline.toolbar.add_marker").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.add_marker_at_playhead(cx);
+                })),
+        )
+        .child(
+            IconButton::new("btn-tl-magnet", IconName::Magnet)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("timeline.toolbar.magnet_tooltip").into_owned())
+                .accessibility_label(t!("shell.header.auto_close_gaps").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.doc.apply_main_track_magnet();
+                    this.commit_doc(&t!("shell.status.magnet_done"));
+                    cx.notify();
+                })),
+        )
+        .child(bar_divider())
+        .child(
+            IconButton::new("zm-out", IconName::ZoomOut)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("timeline.toolbar.zoom_out_tooltip").into_owned())
+                .accessibility_label(t!("timeline.toolbar.zoom_out").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.timeline_px_per_sec = (this.timeline_px_per_sec - 12.0).max(24.0);
+                    cx.notify();
+                })),
+        )
+        .child(
+            IconButton::new("zm-in", IconName::ZoomIn)
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(t!("timeline.toolbar.zoom_in_tooltip").into_owned())
+                .accessibility_label(t!("timeline.toolbar.zoom_in").into_owned())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.timeline_px_per_sec = (this.timeline_px_per_sec + 12.0).min(140.0);
+                    cx.notify();
+                })),
+        )
+        .child(bar_divider())
+        .child(
+            IconButton::new(
+                "bottom-panel-expand-toggle",
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                },
+            )
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .tooltip(expand_tip.clone())
+            .accessibility_label(expand_tip)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_bottom_panel_expanded(cx);
+            })),
+        );
 
     div()
-        .h(theme.spacing.xxl)
+        .h(px(CONTROL_BAR_HEIGHT_PX))
         .flex_shrink_0()
         .px(theme.spacing.sm)
         .bg(theme.colors.bg.sidebar)
@@ -214,6 +382,7 @@ fn render_bottom_panel_header(
         .items_center()
         .justify_between()
         .gap(theme.spacing.sm)
-        .child(tab_switch)
+        .child(left_group)
+        .child(center_transport)
         .child(right_controls)
 }
