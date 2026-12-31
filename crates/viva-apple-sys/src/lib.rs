@@ -16,6 +16,7 @@ unsafe extern "C" {
         out_a: *mut f32,
     ) -> i32;
     fn viva_apple_reduce_motion_enabled() -> i32;
+    fn viva_apple_preferred_languages_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     fn viva_apple_set_app_appearance(mode: i32);
     fn viva_apple_coreai_status_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
     fn viva_apple_coreai_inspect_asset_json(
@@ -1816,6 +1817,23 @@ pub fn reduce_motion_enabled() -> bool {
     unsafe { viva_apple_reduce_motion_enabled() != 0 }
 }
 
+/// Query macOS preferred UI languages via `Locale.preferredLanguages` (`CFLocaleCopyPreferredLanguages`)
+/// without spawning any external subprocess.
+pub fn preferred_languages() -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Wrap {
+        #[serde(default)]
+        languages: Vec<String>,
+    }
+    let (bytes, code) = call_ffi(|p, l| unsafe { viva_apple_preferred_languages_json(p, l) });
+    if code != 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Wrap>(&bytes)
+        .map(|w| w.languages)
+        .unwrap_or_default()
+}
+
 /// Set the macOS `NSApplication.appearance` so native window chrome, vibrancy,
 /// menus, and dialogs match the active in-app theme mode.
 /// `None` restores following the system appearance (`NSApp.appearance = nil`).
@@ -3423,5 +3441,27 @@ mod tests {
             }
         }
         let _ = reduce_motion_enabled();
+        let langs = preferred_languages();
+        assert!(
+            !langs.is_empty(),
+            "Locale.preferredLanguages should return at least one language tag on macOS"
+        );
+        assert!(
+            langs.iter().all(|l| !l.trim().is_empty()),
+            "language tags must be non-empty: {langs:?}"
+        );
+
+        // Verify calling from a worker thread without NSApp degrades cleanly without panicking.
+        let handle = std::thread::spawn(|| {
+            if let Some([r, g, b, a]) = system_accent_color_rgba() {
+                for c in [r, g, b, a] {
+                    assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+                }
+            }
+            let _ = reduce_motion_enabled();
+            let worker_langs = preferred_languages();
+            assert!(!worker_langs.is_empty());
+        });
+        handle.join().expect("worker thread FFI check panicked");
     }
 }

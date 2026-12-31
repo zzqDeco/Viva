@@ -6436,22 +6436,69 @@ public func viva_apple_system_accent_rgba(
     _ outA: UnsafeMutablePointer<Float>?
 ) -> Int32 {
     guard let outR, let outG, let outB, let outA else { return -1 }
-    guard let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return -2 }
-    var r: CGFloat = 0
-    var g: CGFloat = 0
-    var b: CGFloat = 0
-    var a: CGFloat = 1
-    srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
-    outR.pointee = Float(r)
-    outG.pointee = Float(g)
-    outB.pointee = Float(b)
-    outA.pointee = Float(a)
+
+    let resolve: () -> (Int32, Float, Float, Float, Float) = {
+        var code: Int32 = -2
+        var fr: Float = 0
+        var fg: Float = 0
+        var fb: Float = 0
+        var fa: Float = 1
+        let appearance = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+        appearance.performAsCurrentDrawingAppearance {
+            if let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+                var r: CGFloat = 0
+                var g: CGFloat = 0
+                var b: CGFloat = 0
+                var a: CGFloat = 1
+                srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+                fr = Float(r)
+                fg = Float(g)
+                fb = Float(b)
+                fa = Float(a)
+                code = 0
+            }
+        }
+        return (code, fr, fg, fb, fa)
+    }
+
+    let (code, r, g, b, a): (Int32, Float, Float, Float, Float)
+    if Thread.isMainThread {
+        (code, r, g, b, a) = resolve()
+    } else if NSApp != nil {
+        (code, r, g, b, a) = DispatchQueue.main.sync(execute: resolve)
+    } else {
+        return -2
+    }
+
+    guard code == 0 else { return code }
+    outR.pointee = r
+    outG.pointee = g
+    outB.pointee = b
+    outA.pointee = a
     return 0
 }
 
 @_cdecl("viva_apple_reduce_motion_enabled")
 public func viva_apple_reduce_motion_enabled() -> Int32 {
-    return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
+    let read: () -> Int32 = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
+    }
+    if Thread.isMainThread {
+        return read()
+    } else if NSApp != nil {
+        return DispatchQueue.main.sync(execute: read)
+    } else {
+        return 0
+    }
+}
+
+@_cdecl("viva_apple_preferred_languages_json")
+public func viva_apple_preferred_languages_json(
+    _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+    _ outLen: UnsafeMutablePointer<Int>
+) -> Int32 {
+    let languages = Locale.preferredLanguages
+    return writeJsonOut(["languages": languages], code: 0, outPtr, outLen)
 }
 
 @_cdecl("viva_apple_set_app_appearance")

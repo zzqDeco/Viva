@@ -9,8 +9,9 @@ pub use bridge::{
 };
 pub use tokens::{
     BgColors, BorderColors, ColorTokens, DiffColors, IconSizeTokens, MotionTokens, RadiiTokens,
-    SpacingTokens, TextColors, ThemeMode, TrackColors, TypographyTokens, contrast_ratio,
-    ensure_contrast, fallback_accent, neutral, readable_on, relative_luminance, rgba_hex,
+    SpacingTokens, TextColors, ThemeMode, TrackColors, TypographyTokens, composite_over,
+    contrast_ratio, ensure_contrast, fallback_accent, neutral, readable_on, relative_luminance,
+    rgba_hex,
 };
 
 use gpui::{App, Global, Hsla, Rgba, Subscription, Window, WindowAppearance};
@@ -34,6 +35,8 @@ pub fn system_reduce_motion() -> bool {
 pub struct VivaTheme {
     pub mode: ThemeMode,
     pub appearance_override: Option<ThemeMode>,
+    pub accent_override: Option<Hsla>,
+    pub reduce_motion_override: Option<bool>,
     pub accent: Hsla,
     pub colors: ColorTokens,
     pub typography: TypographyTokens,
@@ -56,6 +59,8 @@ impl VivaTheme {
         Self {
             mode: ThemeMode::Light,
             appearance_override: None,
+            accent_override: None,
+            reduce_motion_override: None,
             accent,
             colors: ColorTokens::light(accent),
             typography: TypographyTokens::default(),
@@ -70,6 +75,8 @@ impl VivaTheme {
         Self {
             mode: ThemeMode::Dark,
             appearance_override: None,
+            accent_override: None,
+            reduce_motion_override: None,
             accent,
             colors: ColorTokens::dark(accent),
             typography: TypographyTokens::default(),
@@ -101,60 +108,104 @@ impl VivaTheme {
 
     /// Set an explicit mode override (`None` resumes following system appearance).
     pub fn set_mode(mode: Option<ThemeMode>, window: Option<&mut Window>, cx: &mut App) {
+        sync_native_window_appearance(mode);
         let system_mode = window
             .as_deref()
             .map(|w| ThemeMode::from(w.appearance()))
             .unwrap_or_else(|| ThemeMode::from(cx.window_appearance()));
         let resolved = mode.unwrap_or(system_mode);
-        let (accent, reduce_motion) = cx
-            .try_global::<Self>()
-            .map(|t| (t.accent, t.motion.reduce_motion))
-            .unwrap_or_else(|| (fallback_accent(), false));
+        let current = cx.try_global::<Self>().cloned().unwrap_or_default();
+        let accent = current
+            .accent_override
+            .unwrap_or_else(system_accent_or_fallback);
+        let reduce_motion = current
+            .reduce_motion_override
+            .unwrap_or_else(system_reduce_motion);
         let mut next = Self::for_mode(resolved, accent, reduce_motion);
         next.appearance_override = mode;
-        sync_native_window_appearance(mode);
+        next.accent_override = current.accent_override;
+        next.reduce_motion_override = current.reduce_motion_override;
         sync_gpui_component_theme(&next, window, cx);
         cx.set_global(next);
         cx.refresh_windows();
     }
 
-    /// Update the Reduce Motion flag globally and sync `gpui-component`.
+    /// Update the Reduce Motion flag globally (pinning an explicit override) and sync `gpui-component`.
     pub fn set_reduce_motion(reduce_motion: bool, cx: &mut App) {
+        Self::set_reduce_motion_override(Some(reduce_motion), cx);
+    }
+
+    /// Set an explicit Reduce Motion override (`None` resumes following macOS system accessibility).
+    pub fn set_reduce_motion_override(override_val: Option<bool>, cx: &mut App) {
         let current = cx.try_global::<Self>().cloned().unwrap_or_default();
-        let mut next = Self::for_mode(current.mode, current.accent, reduce_motion);
+        let accent = current.accent_override.unwrap_or(current.accent);
+        let reduce_motion = override_val.unwrap_or_else(system_reduce_motion);
+        let mut next = Self::for_mode(current.mode, accent, reduce_motion);
         next.appearance_override = current.appearance_override;
+        next.accent_override = current.accent_override;
+        next.reduce_motion_override = override_val;
         sync_gpui_component_theme(&next, None, cx);
         cx.set_global(next);
         cx.refresh_windows();
     }
 
-    /// Re-read macOS system accent color and Reduce Motion preference and update if changed.
+    /// Set an explicit accent color override (`None` resumes following macOS `controlAccentColor`).
+    pub fn set_accent_override(override_val: Option<Hsla>, cx: &mut App) {
+        let current = cx.try_global::<Self>().cloned().unwrap_or_default();
+        let accent = override_val.unwrap_or_else(system_accent_or_fallback);
+        let reduce_motion = current
+            .reduce_motion_override
+            .unwrap_or(current.motion.reduce_motion);
+        let mut next = Self::for_mode(current.mode, accent, reduce_motion);
+        next.appearance_override = current.appearance_override;
+        next.accent_override = override_val;
+        next.reduce_motion_override = current.reduce_motion_override;
+        sync_gpui_component_theme(&next, None, cx);
+        cx.set_global(next);
+        cx.refresh_windows();
+    }
+
+    /// Re-read macOS system accent color and Reduce Motion preference and update if changed,
+    /// preserving any active explicit overrides.
     pub fn refresh_system_preferences(window: Option<&mut Window>, cx: &mut App) {
         let current = cx.try_global::<Self>().cloned().unwrap_or_default();
-        let accent = system_accent_or_fallback();
-        let reduce_motion = system_reduce_motion();
+        let accent = current
+            .accent_override
+            .unwrap_or_else(system_accent_or_fallback);
+        let reduce_motion = current
+            .reduce_motion_override
+            .unwrap_or_else(system_reduce_motion);
         if accent != current.accent || reduce_motion != current.motion.reduce_motion {
             let mut next = Self::for_mode(current.mode, accent, reduce_motion);
             next.appearance_override = current.appearance_override;
+            next.accent_override = current.accent_override;
+            next.reduce_motion_override = current.reduce_motion_override;
             sync_gpui_component_theme(&next, window, cx);
             cx.set_global(next);
             cx.refresh_windows();
         }
     }
 
-    /// Synchronize theme mode (plus system accent and Reduce Motion) from `window`.
+    /// Synchronize theme mode (plus system accent and Reduce Motion) from `window`,
+    /// preserving any active explicit overrides.
     pub fn sync_from_window(window: &mut Window, cx: &mut App) {
         let current = cx.try_global::<Self>().cloned().unwrap_or_default();
         let system_mode = ThemeMode::from(window.appearance());
         let resolved_mode = current.appearance_override.unwrap_or(system_mode);
-        let accent = system_accent_or_fallback();
-        let reduce_motion = system_reduce_motion();
+        let accent = current
+            .accent_override
+            .unwrap_or_else(system_accent_or_fallback);
+        let reduce_motion = current
+            .reduce_motion_override
+            .unwrap_or_else(system_reduce_motion);
         if resolved_mode != current.mode
             || accent != current.accent
             || reduce_motion != current.motion.reduce_motion
         {
             let mut next = Self::for_mode(resolved_mode, accent, reduce_motion);
             next.appearance_override = current.appearance_override;
+            next.accent_override = current.accent_override;
+            next.reduce_motion_override = current.reduce_motion_override;
             sync_gpui_component_theme(&next, Some(window), cx);
             cx.set_global(next);
             cx.refresh_windows();
@@ -194,4 +245,23 @@ impl ActiveVivaTheme for App {
 #[inline]
 pub fn theme(cx: &App) -> &VivaTheme {
     cx.global::<VivaTheme>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_constructors_initialize_overrides_to_none() {
+        let light = VivaTheme::light(fallback_accent(), false);
+        assert_eq!(light.appearance_override, None);
+        assert_eq!(light.accent_override, None);
+        assert_eq!(light.reduce_motion_override, None);
+
+        let dark = VivaTheme::dark(fallback_accent(), true);
+        assert_eq!(dark.appearance_override, None);
+        assert_eq!(dark.accent_override, None);
+        assert_eq!(dark.reduce_motion_override, None);
+        assert!(dark.motion.reduce_motion);
+    }
 }

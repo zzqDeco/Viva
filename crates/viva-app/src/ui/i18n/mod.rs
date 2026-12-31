@@ -82,7 +82,7 @@ impl fmt::Display for AppLocale {
 ///
 /// Precedence:
 /// 1. `VIVA_LOCALE` environment variable (explicit override for debugging/snapshots).
-/// 2. macOS preferred languages (`defaults read -g AppleLanguages`, first matching tag).
+/// 2. macOS preferred languages (`CFLocaleCopyPreferredLanguages` via `viva-apple-sys`, first matching tag).
 /// 3. POSIX locale env vars (`LC_ALL`, `LC_MESSAGES`, `LANG`).
 /// 4. [`AppLocale::En`] fallback.
 pub fn detect_system_locale() -> AppLocale {
@@ -110,22 +110,14 @@ pub fn detect_system_locale() -> AppLocale {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_preferred_locale() -> Option<AppLocale> {
-    let output = std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleLanguages"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    parse_apple_languages(&text)
+    let languages = viva_apple_sys::preferred_languages();
+    pick_preferred_locale(&languages)
 }
 
-/// Parse the stdout of `defaults read -g AppleLanguages` into the first supported locale.
-pub fn parse_apple_languages(raw: &str) -> Option<AppLocale> {
-    for line in raw.lines() {
-        let trimmed = line.trim().trim_matches([',', '(', ')']).trim();
-        let tag = trimmed.trim_matches('"').trim();
+/// Pick the first supported [`AppLocale`] from an ordered slice of BCP-47 / POSIX language tags.
+pub fn pick_preferred_locale<S: AsRef<str>>(languages: &[S]) -> Option<AppLocale> {
+    for raw in languages {
+        let tag = raw.as_ref().trim();
         if tag.is_empty() {
             continue;
         }
@@ -138,6 +130,22 @@ pub fn parse_apple_languages(raw: &str) -> Option<AppLocale> {
         }
     }
     None
+}
+
+/// Parse the stdout of `defaults read -g AppleLanguages` into the first supported locale.
+pub fn parse_apple_languages(raw: &str) -> Option<AppLocale> {
+    let tags: Vec<&str> = raw
+        .lines()
+        .map(|line| {
+            line.trim()
+                .trim_matches([',', '(', ')'])
+                .trim()
+                .trim_matches('"')
+                .trim()
+        })
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    pick_preferred_locale(&tags)
 }
 
 /// Detect the system locale and apply it to `rust-i18n`. Call once at app startup.
@@ -202,6 +210,20 @@ mod tests {
 
         let none_supported = "(\n    \"fr-FR\",\n    \"de-DE\"\n)\n";
         assert_eq!(parse_apple_languages(none_supported), None);
+    }
+
+    #[test]
+    fn pick_preferred_locale_handles_bcp47_lists() {
+        assert_eq!(
+            pick_preferred_locale(&["ja-JP", "zh-Hans-CN", "en-US"]),
+            Some(AppLocale::ZhCn)
+        );
+        assert_eq!(
+            pick_preferred_locale(&["en-GB", "zh-CN"]),
+            Some(AppLocale::En)
+        );
+        assert_eq!(pick_preferred_locale(&["fr-FR", "de-DE"]), None);
+        assert_eq!(pick_preferred_locale::<&str>(&[]), None);
     }
 
     #[test]
