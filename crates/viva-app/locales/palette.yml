@@ -5,8 +5,8 @@ palette:
     en: "Command Palette"
     zh-CN: "命令面板"
   placeholder:
-    en: "Search actions, effects, AI tools, clips, or type / commands…"
-    zh-CN: "搜索操作、特效、AI 工具、片段，或输入 / 命令…"
+    en: "Search actions, effects, LUTs, AI tools, transcript, or / commands…"
+    zh-CN: "搜索操作、特效、LUT、AI 工具、文字稿或 / 命令…"
   empty:
     title:
       en: "No matching items"
@@ -43,6 +43,9 @@ palette:
     transition:
       en: "Transition"
       zh-CN: "转场"
+    lut:
+      en: "LUT"
+      zh-CN: "LUT"
     ai:
       en: "AI"
       zh-CN: "AI"
@@ -58,6 +61,9 @@ palette:
     marker:
       en: "Marker"
       zh-CN: "标记"
+    transcript:
+      en: "Transcript"
+      zh-CN: "文字稿"
     time:
       en: "Time"
       zh-CN: "时间"
@@ -103,3 +109,855 @@ palette:
     esc:
       en: "Esc"
       zh-CN: "Esc"
+
+  app_action:
+    prompt:
+      en: "Please run: %{title}"
+      zh-CN: "请帮我执行：%{title}"
+    toggle_play:
+      title:
+        en: "Play / Pause"
+        zh-CN: "播放 / 暂停"
+      subtitle:
+        en: "Toggle timeline preview playback"
+        zh-CN: "切换时间线预览播放"
+    undo_edit:
+      title:
+        en: "Undo"
+        zh-CN: "撤销"
+      subtitle:
+        en: "Revert the most recent edit"
+        zh-CN: "撤销上一步编辑"
+    redo_edit:
+      title:
+        en: "Redo"
+        zh-CN: "重做"
+      subtitle:
+        en: "Reapply the undone edit"
+        zh-CN: "重做已撤销的编辑"
+    split_clip:
+      title:
+        en: "Split clip at playhead"
+        zh-CN: "在播放头分割片段"
+      subtitle:
+        en: "Cut the selected clip at the current playhead time"
+        zh-CN: "在当前播放头位置切分选中片段"
+    delete_clip:
+      title:
+        en: "Ripple delete clip"
+        zh-CN: "波纹删除片段"
+      subtitle:
+        en: "Delete the selected clip and close the gap"
+        zh-CN: "波纹删除当前选中的片段并自动合拢空隙"
+    import_media:
+      title:
+        en: "Import media…"
+        zh-CN: "导入素材…"
+      subtitle:
+        en: "Add video, audio, or image files to the project"
+        zh-CN: "向项目添加视频、音频或图片文件"
+    export_mp4:
+      title:
+        en: "Export MP4"
+        zh-CN: "导出 MP4"
+      subtitle:
+        en: "Render and export the sequence with hardware encoding"
+        zh-CN: "使用硬件编码渲染并导出序列"
+    add_marker:
+      title:
+        en: "Add marker at playhead"
+        zh-CN: "在播放头添加标记"
+      subtitle:
+        en: "Place a timeline marker at the current time"
+        zh-CN: "在当前播放位置添加时间线标记"
+    toggle_safe_zones:
+      title:
+        en: "Toggle safe zones"
+        zh-CN: "切换安全区参考线"
+      subtitle:
+        en: "Show or hide title and action safe area guides"
+        zh-CN: "显示或隐藏字幕与画面安全区参考线"
+    zoom_in_timeline:
+      title:
+        en: "Zoom in timeline"
+        zh-CN: "放大时间线"
+      subtitle:
+        en: "Increase horizontal zoom on the timeline"
+        zh-CN: "增大时间线横向缩放比例"
+    zoom_out_timeline:
+      title:
+        en: "Zoom out timeline"
+        zh-CN: "缩小时间线"
+      subtitle:
+        en: "Decrease horizontal zoom on the timeline"
+        zh-CN: "减小时间线横向缩放比例"
+    focus_effect_search:
+      title:
+        en: "Search effects"
+        zh-CN: "搜索特效库"
+      subtitle:
+        en: "Open and focus the effects search input"
+        zh-CN: "打开并聚焦特效库搜索框"
+    quit_app:
+      title:
+        en: "Quit Viva"
+        zh-CN: "退出 Viva"
+      subtitle:
+        en: "Stop playback and close the application"
+        zh-CN: "停止播放并退出应用"
+
+  slash:
+    remove_pauses:
+      title:
+        en: "Remove silences"
+        zh-CN: "智能去停顿"
+      subtitle:
+        en: "Automatically tighten long silences and pauses in speech"
+        zh-CN: "自动裁剪口播中的长停顿与空白间隙"
+      prompt:
+        en: "Remove long pauses and silences from the timeline while keeping natural breathing room."
+        zh-CN: "帮我裁剪时间线上的长停顿与空白间隙，保留自然的说话节奏。"
+    add_captions:
+      title:
+        en: "Add captions"
+        zh-CN: "生成字幕"
+      subtitle:
+        en: "Transcribe speech and place synced captions on the timeline"
+        zh-CN: "转写人声并在时间线上生成同步字幕"
+      prompt:
+        en: "Transcribe the main spoken audio and add synced, well-timed captions to the timeline."
+        zh-CN: "转写主音轨人声并在时间线上生成同步字幕。"
+    clean_audio:
+      title:
+        en: "Clean up voice"
+        zh-CN: "人声降噪"
+      subtitle:
+        en: "Reduce background noise and clarify voices"
+        zh-CN: "降低背景噪音并提升人声清晰度"
+      prompt:
+        en: "Clean up background noise and enhance voice clarity on the active audio clips."
+        zh-CN: "对当前音轨进行人声降噪并提升清晰度。"
+    detect_beats:
+      title:
+        en: "Detect beats"
+        zh-CN: "音乐节拍卡点"
+      subtitle:
+        en: "Find music beats and downbeats for rhythm cuts"
+        zh-CN: "检测节奏与小节重拍，便于卡点剪辑"
+      prompt:
+        en: "Detect beats and downbeats on the music track and add beat markers for rhythmic cuts."
+        zh-CN: "检测背景音乐的节拍和重拍，并添加节拍标记。"
+    auto_color:
+      title:
+        en: "Auto color balance"
+        zh-CN: "自动调色"
+      subtitle:
+        en: "Balance exposure, contrast, and white balance on the clip"
+        zh-CN: "自动平衡选中片段的曝光、对比度与白平衡"
+      prompt:
+        en: "Apply balanced auto color correction (exposure, contrast, and saturation) to the selected clip."
+        zh-CN: "对当前选中片段执行自动调色，平衡曝光、对比度与色彩。"
+    export:
+      title:
+        en: "Export MP4"
+        zh-CN: "导出 MP4"
+      subtitle:
+        en: "Render and export the sequence as MP4"
+        zh-CN: "将当前序列渲染导出为 MP4"
+      prompt:
+        en: "Export the current sequence as a high-quality MP4 video."
+        zh-CN: "将当前序列导出为高质量 MP4 视频。"
+    split:
+      title:
+        en: "Split at playhead"
+        zh-CN: "在播放头分割"
+      subtitle:
+        en: "Cut the selected clip at the current playhead position"
+        zh-CN: "在当前播放头位置切开选中片段"
+      prompt:
+        en: "Split the selected clip at the current playhead position."
+        zh-CN: "在当前播放头位置分割选中片段。"
+    marker:
+      title:
+        en: "Add marker"
+        zh-CN: "添加标记"
+      subtitle:
+        en: "Drop a review marker at the current time"
+        zh-CN: "在当前播放位置添加标记"
+      prompt:
+        en: "Add a marker at the current playhead position."
+        zh-CN: "在当前播放头位置添加一个标记。"
+    import:
+      title:
+        en: "Import media…"
+        zh-CN: "导入素材…"
+      subtitle:
+        en: "Open the file picker to add footage or audio"
+        zh-CN: "打开文件选择器导入视频或音频"
+      prompt:
+        en: "Import media files into the project."
+        zh-CN: "导入素材到当前项目。"
+    undo:
+      title:
+        en: "Undo"
+        zh-CN: "撤销"
+      subtitle:
+        en: "Restore the timeline to the previous revision"
+        zh-CN: "将时间线恢复到上一个版本"
+      prompt:
+        en: "Undo the most recent timeline edit."
+        zh-CN: "撤销上一步时间线修改。"
+    redo:
+      title:
+        en: "Redo"
+        zh-CN: "重做"
+      subtitle:
+        en: "Reapply the last undone edit"
+        zh-CN: "重新应用刚刚撤销的修改"
+      prompt:
+        en: "Redo the previously undone timeline edit."
+        zh-CN: "重做上一步已撤销的修改。"
+    ocr:
+      title:
+        en: "Read text on screen"
+        zh-CN: "提取画面文字"
+      subtitle:
+        en: "Extract visible text from video frames"
+        zh-CN: "提取画面中的中英文与多语种文字"
+      prompt:
+        en: "Recognize on-screen text from the selected clip and summarize what appears."
+        zh-CN: "识别选中片段画面中的文字并汇总。"
+    cutout:
+      title:
+        en: "Remove background"
+        zh-CN: "智能人像抠像"
+      subtitle:
+        en: "Isolate the main person or foreground object"
+        zh-CN: "自动分割人像或前景主体"
+      prompt:
+        en: "Create a clean subject cutout mask for the selected clip."
+        zh-CN: "为选中片段抠出人像或前景主体。"
+    upscale:
+      title:
+        en: "Enhance resolution (4×)"
+        zh-CN: "画质超分（4×）"
+      subtitle:
+        en: "Upscale low-resolution footage using hardware acceleration"
+        zh-CN: "使用硬件加速将低分辨率画面放大 4 倍"
+      prompt:
+        en: "Upscale the selected clip 4× with MetalFX spatial scaling."
+        zh-CN: "使用 MetalFX 对选中片段进行 4 倍超分辨率放大。"
+    speakers:
+      title:
+        en: "Identify speakers"
+        zh-CN: "区分说话人"
+      subtitle:
+        en: "Group spoken segments by speaker (S1, S2…)"
+        zh-CN: "按声纹聚类区分访谈中的不同发言者"
+      prompt:
+        en: "Identify and label different speakers across the selected dialogue clip."
+        zh-CN: "识别并标注选中对话片段中的不同说话人。"
+    voiceover:
+      title:
+        en: "Text to speech"
+        zh-CN: "文字转语音"
+      subtitle:
+        en: "Create a temporary draft voiceover for timing edits"
+        zh-CN: "生成用于粗剪占位的本地草稿配音"
+      prompt:
+        en: "Generate a draft voiceover matching the current timeline script and place it on an audio track."
+        zh-CN: "为当前时间线文稿生成草稿配音并放到音频轨。"
+    summarize:
+      title:
+        en: "Review video"
+        zh-CN: "检查成片"
+      subtitle:
+        en: "Review pacing, duration, tracks, and suggested next edits"
+        zh-CN: "分析当前节奏、时长、轨道并给出下一步建议"
+      prompt:
+        en: "Summarize the current timeline structure, pacing, and suggest the highest-impact next edits."
+        zh-CN: "总结当前时间线的结构与节奏，并给出下一步优化建议。"
+
+  ai:
+    prompt:
+      en: "Run \"%{title}\" on the selected clip."
+      zh-CN: "请运行「%{title}」分析当前选中片段。"
+    primary:
+      transcribe:
+        title:
+          en: "Transcribe speech"
+          zh-CN: "语音转文字"
+        subtitle:
+          en: "Word-timed transcript using built-in SpeechAnalyzer"
+          zh-CN: "使用系统原生 SpeechAnalyzer 生成逐词时间轴"
+      vad:
+        title:
+          en: "Remove silences"
+          zh-CN: "智能去停顿 / 静音检测"
+        subtitle:
+          en: "Find spoken spans and quiet gaps for tighter pacing"
+          zh-CN: "区分有效人声与空白停顿，用于紧凑剪辑节奏"
+      diarization:
+        title:
+          en: "Identify speakers"
+          zh-CN: "区分说话人"
+        subtitle:
+          en: "Cluster dialogue into distinct speakers (S1, S2…)"
+          zh-CN: "按声音特征区分访谈中的不同说话人"
+      beats:
+        title:
+          en: "Detect beats"
+          zh-CN: "音乐节拍卡点"
+        subtitle:
+          en: "Locate tempo, beats, and bar downbeats for rhythm cuts"
+          zh-CN: "识别速度、拍点与小节重拍，便于卡点"
+      audio_clean:
+        title:
+          en: "Clean up voice"
+          zh-CN: "人声降噪"
+        subtitle:
+          en: "Reduce background noise or separate voice & music"
+          zh-CN: "降低背景噪音或分离人声与伴奏"
+      ocr:
+        title:
+          en: "Read text on screen"
+          zh-CN: "提取画面文字"
+        subtitle:
+          en: "Extract visible multilingual text from images and frames"
+          zh-CN: "识别画面中的多语种文字"
+      faces:
+        title:
+          en: "Track faces"
+          zh-CN: "人脸追踪"
+        subtitle:
+          en: "Detect faces and follow recurring people in the project"
+          zh-CN: "检测人脸并在当前项目中按人物自动分组跟随"
+      matte:
+        title:
+          en: "Remove background"
+          zh-CN: "智能人像抠像"
+        subtitle:
+          en: "Create a clean person or foreground mask"
+          zh-CN: "自动提取人像或前景主体遮罩"
+      upscale:
+        title:
+          en: "Enhance resolution (4×)"
+          zh-CN: "画质超分（4×）"
+        subtitle:
+          en: "Sharpen and enlarge low-resolution footage on MetalFX"
+          zh-CN: "在 MetalFX 硬件管线上进行 4 倍清晰放大"
+      scratch_tts:
+        title:
+          en: "Text to speech"
+          zh-CN: "文字转语音"
+        subtitle:
+          en: "Generate temporary local narration for rough cuts"
+          zh-CN: "生成用于粗剪占位的本地临时配音"
+    model:
+      align_en:
+        title:
+          en: "Sync words to audio (English)"
+          zh-CN: "逐词时间对齐（英文）"
+        subtitle:
+          en: "Legacy compatibility · Calibrate English word timestamps"
+          zh-CN: "兼容旧版 · 校准英文逐词时间戳"
+      align_zh:
+        title:
+          en: "Sync words to audio (Chinese)"
+          zh-CN: "逐词时间对齐（中文）"
+        subtitle:
+          en: "Legacy compatibility · Align Chinese character timing for captions"
+          zh-CN: "兼容旧版 · 校准中文逐字落点与高亮字幕"
+      align_multi:
+        title:
+          en: "Sync words to audio (11 languages)"
+          zh-CN: "逐词时间对齐（多语种）"
+        subtitle:
+          en: "Legacy compatibility · Multilingual word-level timing alignment"
+          zh-CN: "兼容旧版 · 支持 11 种语言的逐词时间对齐"
+      transcribe_fast:
+        title:
+          en: "Transcribe speech (Fast multilingual)"
+          zh-CN: "语音转文字（多语种极速）"
+        subtitle:
+          en: "Legacy compatibility · Fast on-device multilingual transcription"
+          zh-CN: "兼容旧版 · 本机极速多语种语音转文字"
+      transcribe_mandarin:
+        title:
+          en: "Transcribe speech (Mandarin)"
+          zh-CN: "语音转文字（普通话轻量）"
+        subtitle:
+          en: "Legacy compatibility · Low-latency Mandarin speech recognition"
+          zh-CN: "兼容旧版 · 专注普通话口播的低延迟转文字"
+      transcribe_verbatim:
+        title:
+          en: "Transcribe speech (Verbatim)"
+          zh-CN: "语音转文字（原话保留）"
+        subtitle:
+          en: "Legacy compatibility · Preserve filler words for rough-cut review"
+          zh-CN: "兼容旧版 · 保留语气词与口癖便于精剪剔除"
+      transcribe_high_accuracy:
+        title:
+          en: "Transcribe speech (High accuracy)"
+          zh-CN: "语音转文字（高精度 99 语种）"
+        subtitle:
+          en: "Legacy compatibility · High-accuracy 99-language transcription"
+          zh-CN: "兼容旧版 · 面向多语种与专业词汇的高精度转文字"
+      transcribe_draft:
+        title:
+          en: "Transcribe speech (Draft)"
+          zh-CN: "语音转文字（轻量草稿）"
+        subtitle:
+          en: "Legacy compatibility · Lightweight multilingual draft transcription"
+          zh-CN: "兼容旧版 · 快速草稿级多语种转文字与英译"
+      silero_vad:
+        title:
+          en: "Remove silences (Legacy)"
+          zh-CN: "智能去停顿（兼容旧版）"
+        subtitle:
+          en: "Legacy compatibility · Detect spoken spans and quiet gaps"
+          zh-CN: "兼容旧版 · 精准切分有效人声区间与空白停顿"
+      speaker_diarization:
+        title:
+          en: "Identify speakers (Legacy)"
+          zh-CN: "区分说话人（兼容旧版）"
+        subtitle:
+          en: "Legacy compatibility · Group dialogue by speaker voice"
+          zh-CN: "兼容旧版 · 按声纹聚类区分访谈中的不同说话人"
+      sound_events:
+        title:
+          en: "Detect sound events"
+          zh-CN: "识别环境音"
+        subtitle:
+          en: "Built-in on Mac · Classify 300+ sounds including applause and ambience"
+          zh-CN: "Mac 本地原生 · 识别掌声、笑声、乐器等 300+ 声音类别"
+      sound_search:
+        title:
+          en: "Search audio by description"
+          zh-CN: "以文搜环境音"
+        subtitle:
+          en: "Built-in on Mac · Find ambient sounds and effects by natural description"
+          zh-CN: "Mac 本地原生 · 按自然语言描述检索项目中的环境声与音效"
+      music_style:
+        title:
+          en: "Tag music style"
+          zh-CN: "识别音乐风格"
+        subtitle:
+          en: "Built-in on Mac · Identify genre, mood, and instruments locally"
+          zh-CN: "Mac 本地原生 · 本机自动识别配乐曲风、情绪与主奏乐器"
+      beat_legacy:
+        title:
+          en: "Detect beats (Legacy)"
+          zh-CN: "音乐节拍卡点（兼容旧版）"
+        subtitle:
+          en: "Legacy compatibility · Detect tempo, beats, and downbeats"
+          zh-CN: "兼容旧版 · 识别节奏速度、节拍与小节重拍"
+      denoise_48k:
+        title:
+          en: "Clean up voice (48 kHz)"
+          zh-CN: "人声降噪（48 kHz）"
+        subtitle:
+          en: "Legacy compatibility · Suppress background noise into a clean vocal track"
+          zh-CN: "兼容旧版 · 抑制背景噪声并输出干净人声音轨"
+      separate_stems:
+        title:
+          en: "Separate voice & music"
+          zh-CN: "分离人声与伴奏"
+        subtitle:
+          en: "Legacy compatibility · Split mixed audio into voice and instrumental stems"
+          zh-CN: "兼容旧版 · 将混合音轨拆分为独立人声轨与伴奏轨"
+      tts_multilingual:
+        title:
+          en: "Text to speech (Multilingual)"
+          zh-CN: "文字转语音（多语种）"
+        subtitle:
+          en: "Legacy compatibility · Offline 10-language narration synthesis"
+          zh-CN: "兼容旧版 · 支持 10 种语言的本地离线旁白合成"
+      voice_clone:
+        title:
+          en: "Voice cloning"
+          zh-CN: "声音克隆"
+        subtitle:
+          en: "Built-in on Mac · Synthesize narration matching a reference voice"
+          zh-CN: "Mac 本地原生 · 基于授权参考人声在本地生成同音色旁白"
+      highlights_hq:
+        title:
+          en: "Find highlights"
+          zh-CN: "挑选高光镜头"
+        subtitle:
+          en: "Built-in on Mac · Score shot quality and pick highlight moments"
+          zh-CN: "Mac 本地原生 · 评估镜头画质、挑选高光并分类素材"
+      highlights_fast:
+        title:
+          en: "Find highlights (Fast scan)"
+          zh-CN: "挑选高光镜头（快速初筛）"
+        subtitle:
+          en: "Built-in on Mac · Low-memory batch keyframe screening"
+          zh-CN: "Mac 本地原生 · 低内存占用的批量关键帧初筛"
+      describe_scenes:
+        title:
+          en: "Describe scenes"
+          zh-CN: "描述画面内容"
+        subtitle:
+          en: "Built-in on Mac · Generate on-device scene descriptions for your media library"
+          zh-CN: "Mac 本地原生 · 本机生成画面内容描述并写入素材库"
+      visual_search_text:
+        title:
+          en: "Visual search (Feature index)"
+          zh-CN: "以文搜画面（特征索引）"
+        subtitle:
+          en: "Built-in on Mac · Extract visual and text embeddings locally"
+          zh-CN: "Mac 本地原生 · 本地提取画面特征与文本语义向量"
+      visual_search:
+        title:
+          en: "Visual search"
+          zh-CN: "以文搜画面"
+        subtitle:
+          en: "Built-in on Mac · Index visual fingerprints across footage"
+          zh-CN: "Mac 本地原生 · 为项目画面建立视觉特征索引"
+      ocr_legacy:
+        title:
+          en: "Read text on screen (Legacy)"
+          zh-CN: "提取画面文字（兼容旧版）"
+        subtitle:
+          en: "Legacy compatibility · Extract multilingual text from video frames"
+          zh-CN: "兼容旧版 · 高精度提取画面中的多语种文字"
+      face_landmarks:
+        title:
+          en: "Track faces (Landmarks)"
+          zh-CN: "人脸追踪（关键点）"
+        subtitle:
+          en: "Legacy compatibility · Detect facial landmarks and head pose for framing"
+          zh-CN: "兼容旧版 · 检测五官关键点与朝向，辅助智能构图"
+      face_fast:
+        title:
+          en: "Track faces (Fast scan)"
+          zh-CN: "人脸追踪（极速扫描）"
+        subtitle:
+          en: "Legacy compatibility · Lightweight face region detection"
+          zh-CN: "兼容旧版 · 轻量级人脸区域快速扫描"
+      follow_people:
+        title:
+          en: "Follow people"
+          zh-CN: "人物跟随"
+        subtitle:
+          en: "Built-in on Mac · Identify and follow the same person across shots"
+          zh-CN: "Mac 本地原生 · 在多镜头间识别并持续锁定同一人物主体"
+      matte_legacy:
+        title:
+          en: "Remove background (Legacy)"
+          zh-CN: "智能人像抠像（兼容旧版）"
+        subtitle:
+          en: "Legacy compatibility · Segment people or foreground subjects"
+          zh-CN: "兼容旧版 · 自动分割人像与前景主体"
+      upscale_legacy:
+        title:
+          en: "Enhance resolution (4× · Legacy)"
+          zh-CN: "画质超分（4× · 兼容旧版）"
+        subtitle:
+          en: "Legacy compatibility · Hardware 4× spatial upscaling on MetalFX"
+          zh-CN: "兼容旧版 · 基于 MetalFX 硬件管线进行 4 倍画质放大"
+      runtime_coreai:
+        title:
+          en: "Built-in on Mac (CoreAI runtime)"
+          zh-CN: "Mac 本地原生（CoreAI 运行时）"
+        subtitle:
+          en: "Legacy compatibility · Native CoreAI execution without external runtime"
+          zh-CN: "兼容旧版 · 由 macOS 原生 CoreAI 直接接管推理"
+      runtime_async:
+        title:
+          en: "Built-in on Mac (Native engine)"
+          zh-CN: "Mac 本地原生（异步引擎）"
+        subtitle:
+          en: "Legacy compatibility · Single-process native engine"
+          zh-CN: "兼容旧版 · 原生单进程异步引擎"
+      runtime_webkit:
+        title:
+          en: "Built-in on Mac (Overlay renderer)"
+          zh-CN: "Mac 本地原生（叠加动效渲染）"
+        subtitle:
+          en: "Legacy compatibility · System WebKit offscreen renderer for overlays"
+          zh-CN: "兼容旧版 · 使用系统 WebKit 离屏渲染叠加动效"
+      runtime_agent_host:
+        title:
+          en: "Built-in on Mac (Assistant bridge)"
+          zh-CN: "Mac 本地原生（AI 助手桥接）"
+        subtitle:
+          en: "Legacy compatibility · Standard assistant protocol host"
+          zh-CN: "兼容旧版 · 通过标准协议连接外部 AI 助手"
+      runtime_screen:
+        title:
+          en: "Built-in on Mac (Screen capture)"
+          zh-CN: "Mac 本地原生（系统录屏集成）"
+        subtitle:
+          en: "Legacy compatibility · Native macOS accessibility and screen capture"
+          zh-CN: "兼容旧版 · macOS 原生窗口与录屏集成"
+      runtime_media:
+        title:
+          en: "Built-in on Mac (Hardware codec)"
+          zh-CN: "Mac 本地原生（硬件编解码）"
+        subtitle:
+          en: "Legacy compatibility · Apple Silicon hardware video encode and decode"
+          zh-CN: "兼容旧版 · Apple Silicon 硬件视频编解码引擎"
+      runtime_import:
+        title:
+          en: "Built-in on Mac (Media importer)"
+          zh-CN: "Mac 本地原生（素材导入管线）"
+        subtitle:
+          en: "Legacy compatibility · Local and remote media source importer"
+          zh-CN: "兼容旧版 · 授权本地与远程素材导入管线"
+      fallback:
+        title:
+          en: "Built-in on Mac"
+          zh-CN: "Mac 本地原生"
+        subtitle:
+          en: "Legacy compatibility · Built-in CoreAI capability"
+          zh-CN: "兼容旧版 · CoreAI 本地原生能力"
+
+  effect_prompt:
+    en: "Apply the \"%{title}\" effect to the selected clip."
+    zh-CN: "请为当前选中片段应用「%{title}」特效。"
+
+  effect_title:
+    ocio_cdl:
+      en: "Color CDL"
+      zh-CN: "色彩 CDL 调色"
+    ocio_color_space:
+      en: "Color Space Transform"
+      zh-CN: "色彩空间转换"
+    ocio_display:
+      en: "Display Color Transform"
+      zh-CN: "显示色彩转换"
+    ocio_file:
+      en: "Color LUT File"
+      zh-CN: "色彩配置文件"
+    ocio_look:
+      en: "Color Look Transform"
+      zh-CN: "色彩风格转换"
+
+  effect_category:
+    color_correction:
+      en: "Color"
+      zh-CN: "色彩校正"
+    color_management_ocio:
+      en: "Color & LUT"
+      zh-CN: "调色 / LUT"
+    blur_and_sharpen:
+      en: "Blur & Sharpen"
+      zh-CN: "模糊与锐化"
+    distort_and_transform:
+      en: "Distort & Transform"
+      zh-CN: "扭曲与变换"
+    keying_and_matte:
+      en: "Chroma key / Cutout"
+      zh-CN: "抠像 / 遮罩"
+    channel_and_composite:
+      en: "Channels & Blend"
+      zh-CN: "通道与混合"
+    perspective_and_3d:
+      en: "Perspective & 3D"
+      zh-CN: "透视与 3D"
+    stylize_and_grain:
+      en: "Stylize & Film Grain"
+      zh-CN: "风格化与胶片颗粒"
+    generate_and_text:
+      en: "Generate & Text"
+      zh-CN: "生成与文字"
+    simulation_and_particles:
+      en: "Particle & 3D"
+      zh-CN: "粒子与 3D"
+    time_and_tracking:
+      en: "Time & Tracking"
+      zh-CN: "时间与追踪"
+    immersive_vr_360:
+      en: "360° & VR"
+      zh-CN: "VR 360 全景"
+    transition_two_input:
+      en: "Transition"
+      zh-CN: "转场"
+    clip_wipe_reveal:
+      en: "Wipe & Reveal"
+      zh-CN: "擦除与显露"
+    audio_dsp:
+      en: "Audio effects"
+      zh-CN: "音频处理"
+    utility_and_controls:
+      en: "Utility & Controls"
+      zh-CN: "工具与控制"
+
+  lut:
+    prompt:
+      en: "Apply the \"%{title}\" Camera Log LUT to the selected clip."
+      zh-CN: "请为当前选中片段应用「%{title}」相机 Log LUT。"
+    sdr_apple:
+      title:
+        en: "Apple Log LUT"
+        zh-CN: "Apple Log LUT"
+      subtitle:
+        en: "Color & LUT · Apple Log to Rec.709"
+        zh-CN: "调色 / LUT · Apple Log 转 Rec.709"
+    sdr_apple2:
+      title:
+        en: "Apple Log 2 LUT"
+        zh-CN: "Apple Log 2 LUT"
+      subtitle:
+        en: "Color & LUT · Apple Log 2 to Rec.709"
+        zh-CN: "调色 / LUT · Apple Log 2 转 Rec.709"
+    sdr_sony:
+      title:
+        en: "Sony S-Log3 LUT"
+        zh-CN: "Sony S-Log3 LUT"
+      subtitle:
+        en: "Color & LUT · Sony S-Log3 to Rec.709"
+        zh-CN: "调色 / LUT · 索尼 S-Log3 转 Rec.709"
+    sdr_sony_cine:
+      title:
+        en: "Sony S-Log3.Cine LUT"
+        zh-CN: "Sony S-Log3.Cine LUT"
+      subtitle:
+        en: "Color & LUT · Sony S-Gamut3.Cine to Rec.709"
+        zh-CN: "调色 / LUT · 索尼 S-Log3 电影感转 Rec.709"
+    sdr_clog2:
+      title:
+        en: "Canon C-Log2 LUT"
+        zh-CN: "Canon C-Log2 LUT"
+      subtitle:
+        en: "Color & LUT · Canon Log 2 to Rec.709"
+        zh-CN: "调色 / LUT · 佳能 C-Log2 转 Rec.709"
+    sdr_clog3:
+      title:
+        en: "Canon C-Log3 LUT"
+        zh-CN: "Canon C-Log3 LUT"
+      subtitle:
+        en: "Color & LUT · Canon Log 3 to Rec.709"
+        zh-CN: "调色 / LUT · 佳能 C-Log3 转 Rec.709"
+    sdr_dlog:
+      title:
+        en: "DJI D-Log LUT"
+        zh-CN: "DJI D-Log LUT"
+      subtitle:
+        en: "Color & LUT · DJI D-Log to Rec.709"
+        zh-CN: "调色 / LUT · 大疆 D-Log 转 Rec.709"
+    sdr_dlog2:
+      title:
+        en: "DJI D-Log 2 LUT"
+        zh-CN: "DJI D-Log 2 LUT"
+      subtitle:
+        en: "Color & LUT · DJI D-Log 2 to Rec.709"
+        zh-CN: "调色 / LUT · 大疆 D-Log 2 转 Rec.709"
+    sdr_dlog_pocket4:
+      title:
+        en: "DJI D-Log (Osmo Pocket 4) LUT"
+        zh-CN: "DJI D-Log (Osmo Pocket 4) LUT"
+      subtitle:
+        en: "Color & LUT · DJI Pocket 4 D-Log to Rec.709"
+        zh-CN: "调色 / LUT · 大疆 Pocket 4 D-Log 转 Rec.709"
+    sdr_dlogm_pocket3:
+      title:
+        en: "DJI D-Log M (Osmo Pocket 3) LUT"
+        zh-CN: "DJI D-Log M (Osmo Pocket 3) LUT"
+      subtitle:
+        en: "Color & LUT · DJI Pocket 3 D-Log M to Rec.709"
+        zh-CN: "调色 / LUT · 大疆 Pocket 3 D-Log M 转 Rec.709"
+    sdr_dlogm_avata2:
+      title:
+        en: "DJI D-Log M (Avata 2) LUT"
+        zh-CN: "DJI D-Log M (Avata 2) LUT"
+      subtitle:
+        en: "Color & LUT · DJI Avata 2 D-Log M to Rec.709"
+        zh-CN: "调色 / LUT · 大疆 Avata 2 D-Log M 转 Rec.709"
+    sdr_flog:
+      title:
+        en: "Fujifilm F-Log LUT"
+        zh-CN: "Fujifilm F-Log LUT"
+      subtitle:
+        en: "Color & LUT · Fujifilm F-Log to Rec.709"
+        zh-CN: "调色 / LUT · 富士 F-Log 转 Rec.709"
+    sdr_flog2:
+      title:
+        en: "Fujifilm F-Log2 LUT"
+        zh-CN: "Fujifilm F-Log2 LUT"
+      subtitle:
+        en: "Color & LUT · Fujifilm F-Log2 to Rec.709"
+        zh-CN: "调色 / LUT · 富士 F-Log2 转 Rec.709"
+    sdr_vlog:
+      title:
+        en: "Panasonic V-Log LUT"
+        zh-CN: "Panasonic V-Log LUT"
+      subtitle:
+        en: "Color & LUT · Panasonic V-Log to Rec.709"
+        zh-CN: "调色 / LUT · 松下 V-Log 转 Rec.709"
+    sdr_ilog_luna:
+      title:
+        en: "I-Log Luna LUT"
+        zh-CN: "I-Log Luna LUT"
+      subtitle:
+        en: "Color & LUT · I-Log Luna to Rec.709"
+        zh-CN: "调色 / LUT · I-Log Luna 转 Rec.709"
+    display_linear:
+      title:
+        en: "Display to Linear LUT"
+        zh-CN: "显示空间转线性 LUT"
+      subtitle:
+        en: "Color & LUT · Rec.709 display to scene linear"
+        zh-CN: "调色 / LUT · Rec.709 显示空间转场景线性"
+    graphics_linear:
+      title:
+        en: "Graphics to Linear LUT"
+        zh-CN: "图形空间转线性 LUT"
+      subtitle:
+        en: "Color & LUT · sRGB graphics to linear light"
+        zh-CN: "调色 / LUT · sRGB 图形空间转线性光"
+    linear_display:
+      title:
+        en: "Linear to Display LUT"
+        zh-CN: "线性转显示空间 LUT"
+      subtitle:
+        en: "Color & LUT · Scene linear to Rec.709 display"
+        zh-CN: "调色 / LUT · 场景线性转 Rec.709 显示空间"
+    sdr_legal:
+      title:
+        en: "SDR Broadcast Legal LUT"
+        zh-CN: "SDR 广播合法范围 LUT"
+      subtitle:
+        en: "Color & LUT · Full range to broadcast legal levels"
+        zh-CN: "调色 / LUT · 全范围转广播合法电平范围"
+    sdr_srgb:
+      title:
+        en: "SDR sRGB Standard LUT"
+        zh-CN: "SDR sRGB 标准 LUT"
+      subtitle:
+        en: "Color & LUT · Standard sRGB display gamma curve"
+        zh-CN: "调色 / LUT · 标准 sRGB 显示曲线"
+
+  dynamic:
+    clip_prompt:
+      en: "Regarding clip \"%{title}\" (%{range}): "
+      zh-CN: "针对片段「%{title}」（%{range}）："
+    asset_prompt:
+      en: "Using media asset \"%{name}\": "
+      zh-CN: "使用素材「%{name}」："
+    marker_subtitle:
+      en: "Marker at %{time}"
+      zh-CN: "标记 · %{time}"
+    marker_prompt:
+      en: "At marker \"%{label}\" (%{time}): "
+      zh-CN: "在标记「%{label}」（%{time}）处："
+    transcript_subtitle:
+      en: "Transcript · %{time} · %{asset}"
+      zh-CN: "文字稿 · %{time} · %{asset}"
+    transcript_subtitle_speaker:
+      en: "%{speaker} · %{time} · %{asset}"
+      zh-CN: "%{speaker} · %{time} · %{asset}"
+    transcript_prompt:
+      en: "At %{time} (\"%{text}\"): "
+      zh-CN: "在 %{time}（「%{text}」）："
+    time_title:
+      en: "Jump to %{time}"
+      zh-CN: "跳转到 %{time}"
+    time_subtitle:
+      en: "%{sec} seconds"
+      zh-CN: "%{sec} 秒"
+    time_prompt:
+      en: "At %{time}: "
+      zh-CN: "在 %{time} 处："

@@ -26,6 +26,7 @@ pub const fn to_lucide_icon(icon: CatalogIcon) -> IconName {
         CatalogIcon::Film => IconName::Film,
         CatalogIcon::FileVideo => IconName::FileVideoCamera,
         CatalogIcon::FileAudio => IconName::FileMusic,
+        CatalogIcon::FileText => IconName::FileText,
         CatalogIcon::Image => IconName::Image,
         CatalogIcon::Type => IconName::Type,
         CatalogIcon::Clock => IconName::Clock,

@@ -12,11 +12,12 @@ use gpui_component::input::InputState;
 const MAX_RECENT_IDS: usize = 12;
 const DEFAULT_RESULT_LIMIT: usize = 60;
 
-/// Action emitted when the user activates an entry or triggers "Send to Agent".
+/// Action emitted when the user activates an entry or triggers "Send to Assistant".
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaletteAction {
     RunAppAction(AppActionId),
     ApplyEffect(String),
+    ApplyLutPreset(String),
     RunCoreAi(String),
     RunSlashCommand(SlashCommandId),
     JumpToTime(f64),
@@ -198,12 +199,12 @@ impl PaletteState {
         Some(primary_action_for(&entry))
     }
 
-    /// Triggers the secondary "Send to Agent" action on the currently selected entry.
+    /// Triggers the secondary "Send to Assistant" action on the currently selected entry.
     pub fn send_selected_to_agent(&mut self) -> Option<PaletteAction> {
         self.send_index_to_agent(self.selected_idx)
     }
 
-    /// Triggers the secondary "Send to Agent" action on the entry at `idx`.
+    /// Triggers the secondary "Send to Assistant" action on the entry at `idx`.
     pub fn send_index_to_agent(&mut self, idx: usize) -> Option<PaletteAction> {
         let entry = self.results.get(idx)?.entry.clone();
         self.record_recent(&entry.id);
@@ -235,21 +236,23 @@ fn primary_action_for(entry: &CatalogEntry) -> PaletteAction {
         CatalogPayload::Effect { effect_id } | CatalogPayload::Transition { effect_id } => {
             PaletteAction::ApplyEffect(effect_id.clone())
         }
+        CatalogPayload::LutPreset(preset) => PaletteAction::ApplyLutPreset(preset.clone()),
         CatalogPayload::AiCapability { operator_id } => {
             PaletteAction::RunCoreAi(operator_id.clone())
         }
         CatalogPayload::SlashCommand(id) => PaletteAction::RunSlashCommand(*id),
         CatalogPayload::Clip { clip_id, .. } => PaletteAction::SelectClip(clip_id.clone()),
         CatalogPayload::Asset { asset_id, .. } => PaletteAction::SelectAsset(asset_id.clone()),
-        CatalogPayload::Marker { time_sec, .. } | CatalogPayload::Time { time_sec } => {
-            PaletteAction::JumpToTime(*time_sec)
-        }
+        CatalogPayload::Marker { time_sec, .. }
+        | CatalogPayload::Transcript { time_sec, .. }
+        | CatalogPayload::Time { time_sec } => PaletteAction::JumpToTime(*time_sec),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::palette::catalog::ProjectTranscriptRef;
 
     #[test]
     fn open_navigate_activate_and_recents() {
@@ -308,5 +311,64 @@ mod tests {
         assert_eq!(state.filter, PaletteFilter::Commands);
         state.cycle_filter(true, &project);
         assert_eq!(state.filter, PaletteFilter::All);
+    }
+
+    #[test]
+    fn activating_transcript_jumps_to_spoken_timestamp() {
+        let project = ProjectContext {
+            transcripts: vec![ProjectTranscriptRef {
+                id: "obs_42".into(),
+                asset_id: "aroll-01".into(),
+                asset_name: "opening-aroll.mp4".into(),
+                text: "Release Metal 120Hz performance".into(),
+                start_sec: 7.25,
+                end_sec: 10.0,
+                speaker: Some("S1".into()),
+            }],
+            ..ProjectContext::default()
+        };
+        let mut state = PaletteState::new(CatalogLocale::En);
+        state.open(&project);
+        state.set_query("120Hz".into(), &project);
+        let action = state
+            .activate_selected()
+            .expect("activates matching transcript line");
+        assert_eq!(action, PaletteAction::JumpToTime(7.25));
+    }
+
+    #[test]
+    fn activating_lut_preset_emits_apply_lut_preset() {
+        let project = ProjectContext::default();
+        let mut state = PaletteState::new(CatalogLocale::En);
+        state.open(&project);
+        state.set_query("slog3".into(), &project);
+        let action = state.activate_selected().expect("activates Sony S-Log3");
+        assert_eq!(action, PaletteAction::ApplyLutPreset("sdr-sony".into()));
+
+        state.open(&project);
+        state.set_query("flog2".into(), &project);
+        let action2 = state
+            .activate_selected()
+            .expect("activates Fujifilm F-Log2");
+        assert_eq!(action2, PaletteAction::ApplyLutPreset("sdr-flog2".into()));
+    }
+
+    #[test]
+    fn chinese_effect_query_activates_gaussian_blur() {
+        let project = ProjectContext::default();
+        let mut state = PaletteState::new(CatalogLocale::ZhCn);
+        state.open(&project);
+        state.set_filter(PaletteFilter::Effects, &project);
+        state.set_query("高斯".into(), &project);
+        let idx = state
+            .results
+            .iter()
+            .position(|r| r.entry.id == "effect:builtin.gaussian-blur@1")
+            .expect("gaussian blur appears for 高斯");
+        let action = state.activate_index(idx).expect("activates gaussian blur");
+        assert_eq!(
+            action,
+            PaletteAction::ApplyEffect("builtin.gaussian-blur@1".into())
+        );
     }
 }

@@ -22,8 +22,24 @@ fn active_catalog_locale() -> CatalogLocale {
     }
 }
 
+/// Maps editorial slash commands to their offline CoreAI fallback operator IDs.
+const fn editorial_slash_fallback_operator(cmd: SlashCommandId) -> Option<&'static str> {
+    match cmd {
+        SlashCommandId::RemovePauses => Some("vad"),
+        SlashCommandId::AddCaptions => Some("transcribe"),
+        SlashCommandId::CleanAudio => Some("audio_clean"),
+        SlashCommandId::DetectBeats => Some("beats"),
+        SlashCommandId::OcrText => Some("ocr"),
+        SlashCommandId::CutoutSubject => Some("matte"),
+        SlashCommandId::UpscaleClip => Some("upscale"),
+        SlashCommandId::SeparateSpeakers => Some("diarization"),
+        SlashCommandId::DraftVoiceover => Some("scratch_tts"),
+        _ => None,
+    }
+}
+
 impl VivaWorkbench {
-    /// Builds the live [`ProjectContext`] snapshot from the current timeline doc and media map.
+    /// Builds the live [`ProjectContext`] snapshot from the current timeline doc and media library.
     pub(crate) fn palette_project_context(&self) -> ProjectContext {
         ProjectContext::from_doc_and_media(&self.doc, &self.media_map)
     }
@@ -118,10 +134,9 @@ impl VivaWorkbench {
         }
     }
 
-    /// Handles keyboard navigation, filter cycling, and escape while the palette is open.
-    /// Text input, backspace, IME preedit/commit, and Enter are delegated to the focused
-    /// `gpui-component` `Input` when initialized.
-    pub(crate) fn handle_palette_key_down(
+    /// Capture-phase handler for navigation, filter cycling, and escape inside the overlay.
+    /// Returns `true` only for keys that should be intercepted before the focused `Input` sees them.
+    fn handle_palette_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -165,11 +180,38 @@ impl VivaWorkbench {
             cx.notify();
             return true;
         }
-        // When the native Input is active, let it own typing, backspace, IME composition, and
-        // Enter (`InputEvent::PressEnter`) so CJK preedit/commit never triggers early.
-        if self.palette_ui.search_input.is_some() {
+        false
+    }
+
+    /// Bubble-phase keyboard gate called from `VivaWorkbench`'s root `on_key_down` before
+    /// `handle_stage_key_down`.
+    ///
+    /// When the palette is open and backed by the native `gpui-component` `Input`, this returns
+    /// `true` without stopping propagation so printable keys (`Space`, `s`, `m`, `-`, `=`, `+`,
+    /// etc.) still flow to macOS `NSTextInputClient` / IME while never firing timeline stage
+    /// shortcuts.
+    pub(crate) fn handle_palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.palette_ui.is_open {
             return false;
         }
+        if self.handle_palette_capture_key_down(event, window, cx) {
+            return true;
+        }
+        // When the native Input is active, keep propagation intact for IME/character delivery
+        // while returning `true` to prevent timeline stage shortcuts from firing underneath.
+        if self.palette_ui.search_input.is_some() {
+            return true;
+        }
+
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let mods = &ks.modifiers;
+
         if key == "enter" {
             let action = if mods.shift {
                 self.palette_ui.send_selected_to_agent()
@@ -193,9 +235,9 @@ impl VivaWorkbench {
             cx.notify();
             return true;
         }
-        // Ignore command-modified shortcuts so global keys like Cmd+K / Cmd+Q behave normally.
         if mods.platform || mods.control || mods.alt {
-            return false;
+            // Block Cmd+Z / Cmd+Shift+Z / Cmd+Y stage fallbacks while the palette is open.
+            return true;
         }
         if let Some(key_char) = &ks.key_char
             && !key_char.is_empty()
@@ -212,7 +254,8 @@ impl VivaWorkbench {
             cx.notify();
             return true;
         }
-        false
+        // Swallow remaining non-shortcut keys so stage handlers never trigger underneath.
+        true
     }
 
     /// Executes a resolved [`PaletteAction`] against the live workbench.
@@ -226,6 +269,15 @@ impl VivaWorkbench {
             PaletteAction::RunAppAction(id) => self.run_palette_app_action(id, window, cx),
             PaletteAction::ApplyEffect(effect_id) => {
                 self.apply_effect_to_selected(&effect_id, cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            PaletteAction::ApplyLutPreset(preset) => {
+                if self.selected_clip_id.is_none() {
+                    self.status_banner = t!("drawers.effects.no_clip_selected").into_owned();
+                    cx.notify();
+                } else {
+                    self.set_selected_lut_preset(&preset, cx);
+                }
                 window.focus(&self.focus_handle, cx);
             }
             PaletteAction::RunCoreAi(operator_id) => {
@@ -255,8 +307,9 @@ impl VivaWorkbench {
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
-            PaletteAction::SelectAsset(_asset_id) => {
+            PaletteAction::SelectAsset(asset_id) => {
                 self.open_drawer(LeftTab::Assets);
+                self.append_existing_asset_to_timeline(&asset_id, cx);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -283,34 +336,77 @@ impl VivaWorkbench {
     ) {
         match id {
             AppActionId::OpenCommandPalette => self.toggle_command_palette(window, cx),
-            AppActionId::UndoEdit => self.undo_revision(cx),
-            AppActionId::RedoEdit => self.redo_revision(cx),
-            AppActionId::TogglePlay => self.toggle_playback(cx),
-            AppActionId::SplitClip => self.split_selected_at_playhead(cx),
-            AppActionId::DeleteClip => self.delete_selected_clip(cx),
+            AppActionId::UndoEdit => {
+                self.undo_revision(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::RedoEdit => {
+                self.redo_revision(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::TogglePlay => {
+                self.toggle_playback(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::SplitClip => {
+                self.split_selected_at_playhead(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::DeleteClip => {
+                self.delete_selected_clip(cx);
+                window.focus(&self.focus_handle, cx);
+            }
             AppActionId::ToggleSafeZones => {
                 self.show_safe_zones = !self.show_safe_zones;
                 self.refresh_preview();
+                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
-            AppActionId::ExportMp4 => self.run_export(ExportFormat::Mp4, "viva-master.mp4", cx),
-            AppActionId::ImportMedia => self.trigger_local_media_import(cx),
-            AppActionId::AddMarker => self.add_marker_at_playhead(cx),
+            AppActionId::ExportMp4 => {
+                self.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::ImportMedia => {
+                self.trigger_local_media_import(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            AppActionId::AddMarker => {
+                self.add_marker_at_playhead(cx);
+                window.focus(&self.focus_handle, cx);
+            }
             AppActionId::ZoomInTimeline => {
                 self.timeline_px_per_sec = (self.timeline_px_per_sec
                     + PALETTE_ZOOM_STEP_PX_PER_SEC)
                     .min(PALETTE_ZOOM_MAX_PX_PER_SEC);
+                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             AppActionId::ZoomOutTimeline => {
                 self.timeline_px_per_sec = (self.timeline_px_per_sec
                     - PALETTE_ZOOM_STEP_PX_PER_SEC)
                     .max(PALETTE_ZOOM_MIN_PX_PER_SEC);
+                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             AppActionId::FocusEffectSearch => {
                 self.open_drawer(LeftTab::Effects328);
-                window.focus(&self.effect_search_focus_handle, cx);
+                if let Some(ref input) = self.drawers_ui.effects_input {
+                    let fh = input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                } else {
+                    // The Effects drawer lazily initializes `drawers_ui.effects_input` on its
+                    // first render; focus it once mounted on the next frame.
+                    let entity = cx.entity();
+                    window.on_next_frame(move |window, cx| {
+                        entity.update(cx, |this, cx| {
+                            if let Some(ref input) = this.drawers_ui.effects_input {
+                                let fh = input.read(cx).focus_handle(cx);
+                                window.focus(&fh, cx);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
                 cx.notify();
             }
             AppActionId::QuitApp => {
@@ -320,40 +416,88 @@ impl VivaWorkbench {
         }
     }
 
+    fn slash_prompt_template(&self, cmd: SlashCommandId) -> String {
+        let entry_id = format!("slash:{}", cmd.as_str());
+        self.palette_ui
+            .catalog()
+            .entries()
+            .iter()
+            .find(|e| e.id == entry_id)
+            .and_then(|e| e.prompt_template.clone())
+            .unwrap_or_else(|| format!("/{}", cmd.as_str()))
+    }
+
     fn run_palette_slash_command(
         &mut self,
         cmd: SlashCommandId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(fallback_operator) = editorial_slash_fallback_operator(cmd) {
+            if !self.acp_agents.is_empty() {
+                let prompt = self.slash_prompt_template(cmd);
+                if !self.acp_busy {
+                    let full_prompt = if let Some(ref clip_id) = self.selected_clip_id {
+                        format!("[Context: @clip:{clip_id}]\n{prompt}")
+                    } else {
+                        prompt.clone()
+                    };
+                    let display_prompt = format!("/{} · {prompt}", cmd.as_str());
+                    self.dispatch_tracked_acp_prompt(full_prompt, display_prompt, cx);
+                    window.focus(&self.focus_handle, cx);
+                } else {
+                    self.insert_text_into_chat_and_focus(&prompt, window, cx);
+                }
+            } else {
+                self.run_coreai_demo(fallback_operator.to_string(), cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            return;
+        }
+
         match cmd {
-            SlashCommandId::Export => self.run_export(ExportFormat::Mp4, "viva-master.mp4", cx),
-            SlashCommandId::SplitAtPlayhead => self.split_selected_at_playhead(cx),
-            SlashCommandId::AddMarker => self.add_marker_at_playhead(cx),
-            SlashCommandId::ImportMedia => self.trigger_local_media_import(cx),
-            SlashCommandId::Undo => self.undo_revision(cx),
-            SlashCommandId::Redo => self.redo_revision(cx),
-            SlashCommandId::RemovePauses => self.run_coreai_demo("vad".to_string(), cx),
-            SlashCommandId::AddCaptions => self.run_coreai_demo("transcribe".to_string(), cx),
-            SlashCommandId::CleanAudio => self.run_coreai_demo("audio_clean".to_string(), cx),
-            SlashCommandId::DetectBeats => self.run_coreai_demo("beats".to_string(), cx),
-            SlashCommandId::OcrText => self.run_coreai_demo("ocr".to_string(), cx),
-            SlashCommandId::CutoutSubject => self.run_coreai_demo("matte".to_string(), cx),
-            SlashCommandId::UpscaleClip => self.run_coreai_demo("upscale".to_string(), cx),
-            SlashCommandId::SeparateSpeakers => self.run_coreai_demo("diarization".to_string(), cx),
-            SlashCommandId::DraftVoiceover => self.run_coreai_demo("scratch_tts".to_string(), cx),
-            SlashCommandId::AutoColor => self.apply_effect_to_selected("builtin.auto-color@1", cx),
+            SlashCommandId::Export => {
+                self.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            SlashCommandId::SplitAtPlayhead => {
+                self.split_selected_at_playhead(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            SlashCommandId::AddMarker => {
+                self.add_marker_at_playhead(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            SlashCommandId::ImportMedia => {
+                self.trigger_local_media_import(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            SlashCommandId::Undo => {
+                self.undo_revision(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            SlashCommandId::Redo => {
+                self.redo_revision(cx);
+                window.focus(&self.focus_handle, cx);
+            }
+            SlashCommandId::AutoColor => {
+                self.apply_effect_to_selected("builtin.auto-color@1", cx);
+                window.focus(&self.focus_handle, cx);
+            }
             SlashCommandId::SummarizeTimeline => {
-                let prompt = self
-                    .palette_ui
-                    .catalog()
-                    .entries()
-                    .iter()
-                    .find(|e| e.id == "slash:summarize")
-                    .and_then(|e| e.prompt_template.clone())
-                    .unwrap_or_else(|| "/summarize".to_string());
+                let prompt = self.slash_prompt_template(cmd);
                 self.insert_text_into_chat_and_focus(&prompt, window, cx);
             }
+            // All editorial slash commands are handled via `editorial_slash_fallback_operator`.
+            SlashCommandId::RemovePauses
+            | SlashCommandId::AddCaptions
+            | SlashCommandId::CleanAudio
+            | SlashCommandId::DetectBeats
+            | SlashCommandId::OcrText
+            | SlashCommandId::CutoutSubject
+            | SlashCommandId::UpscaleClip
+            | SlashCommandId::SeparateSpeakers
+            | SlashCommandId::DraftVoiceover => {}
         }
     }
 
@@ -419,18 +563,75 @@ impl VivaWorkbench {
             },
         );
 
-        // Capture Up/Down/Tab/Esc before the focused `Input` consumes them, while letting the
-        // `Input` handle typing, backspace, IME composition, and Enter commits natively.
+        // Capture Up/Down/PageUp/PageDown/Tab/Esc before the focused `Input` consumes them,
+        // while letting the `Input` handle typing, backspace, IME composition, and Enter commits.
         div()
             .id("command-palette-capture")
             .absolute()
             .inset_0()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.handle_palette_key_down(event, window, cx) {
+                if this.handle_palette_capture_key_down(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
             .child(overlay)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editorial_slash_commands_map_to_expected_fallback_operators() {
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::RemovePauses),
+            Some("vad")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::AddCaptions),
+            Some("transcribe")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::CleanAudio),
+            Some("audio_clean")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::DetectBeats),
+            Some("beats")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::OcrText),
+            Some("ocr")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::CutoutSubject),
+            Some("matte")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::UpscaleClip),
+            Some("upscale")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::SeparateSpeakers),
+            Some("diarization")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::DraftVoiceover),
+            Some("scratch_tts")
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::Export),
+            None
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::AutoColor),
+            None
+        );
+        assert_eq!(
+            editorial_slash_fallback_operator(SlashCommandId::SummarizeTimeline),
+            None
+        );
     }
 }

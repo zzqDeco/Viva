@@ -4,20 +4,27 @@
 //! Contains zero GPUI/window dependencies so it can be unit-tested headlessly.
 
 use super::fuzzy::fuzzy_match_entry;
-use viva_coreai::{CoreAiCapability, CoreAiModelSpec, MediaMap, global_model_catalog};
+use rust_i18n::t;
+use viva_coreai::{
+    CoreAiCapability, CoreAiModelSpec, MediaMap, PRIMARY_NATIVE_OPERATOR_IDS, WordTimestamp,
+    global_model_catalog,
+};
+use viva_effects::luts::CameraLogPreset;
 use viva_effects::{EffectCategory, EffectManifest, global_catalog};
 use viva_timeline::{ClipKind, TimelineDocument};
 
 /// High-level entry category inside the searchable catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CatalogKind {
-    /// Native app action wired to `actions!` in `main.rs`.
+    /// Native app action wired to `actions!` in `lib.rs`.
     Action,
     /// Built-in video/audio effect (`builtin.*@1`).
     Effect,
     /// Built-in transition or clip wipe (`builtin.*-transition@1`, etc.).
     Transition,
-    /// Apple native on-device CoreAI perception/DSP operator.
+    /// Built-in Camera Log / SDR / Linear LUT preset (`CameraLogPreset`).
+    LutPreset,
+    /// Apple native on-device CoreAI perception/audio/vision operator.
     AiCapability,
     /// Composer `/` slash command.
     SlashCommand,
@@ -27,6 +34,8 @@ pub enum CatalogKind {
     Asset,
     /// Project timeline marker supplied at query time.
     Marker,
+    /// Spoken transcript line or word phrase from the media library.
+    Transcript,
     /// Synthetic `@time` reference parsed from the user's query (e.g. `1:23` or `12.5s`).
     Time,
 }
@@ -40,8 +49,10 @@ impl CatalogKind {
             Self::Clip => 180,
             Self::Asset => 170,
             Self::Marker => 165,
+            Self::Transcript => 160,
             Self::Time => 250,
             Self::AiCapability => 150,
+            Self::LutPreset => 130,
             Self::Effect => 120,
             Self::Transition => 115,
         }
@@ -59,9 +70,9 @@ pub enum CatalogTrigger {
     MentionAsset,
     /// `@effect` mentions (effects + transitions).
     MentionEffect,
-    /// `@time` mentions (markers + parsed timecodes).
+    /// `@time` mentions (markers + transcript lines + parsed timecodes).
     MentionTime,
-    /// Unqualified `@` mention (clips, assets, effects, transitions, markers, time).
+    /// Unqualified `@` mention (clips, assets, markers, transcript, effects, transitions, time).
     AnyMention,
 }
 
@@ -88,6 +99,7 @@ pub enum CatalogIcon {
     Film,
     FileVideo,
     FileAudio,
+    FileText,
     Image,
     Type,
     Clock,
@@ -103,7 +115,7 @@ pub enum CatalogIcon {
     Power,
 }
 
-/// Stable identifier for app actions declared via `actions!` in `main.rs`.
+/// Stable identifier for app actions declared via `actions!` in `lib.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppActionId {
     OpenCommandPalette,
@@ -199,6 +211,7 @@ pub enum CatalogPayload {
     Transition {
         effect_id: String,
     },
+    LutPreset(String),
     AiCapability {
         operator_id: String,
     },
@@ -213,6 +226,11 @@ pub enum CatalogPayload {
     },
     Marker {
         marker_id: String,
+        time_sec: f64,
+    },
+    Transcript {
+        transcript_id: String,
+        asset_id: String,
         time_sec: f64,
     },
     Time {
@@ -232,7 +250,7 @@ pub struct CatalogEntry {
     pub shortcut: Option<String>,
     /// Short token inserted directly into the chat composer (e.g. `@clip:c1`, `/remove-pauses`).
     pub insert_text: String,
-    /// Optional fuller prompt template used by "Send to Agent" or slash expansion.
+    /// Optional fuller prompt template used by "Send to Assistant" or slash dispatch.
     pub prompt_template: Option<String>,
     pub payload: CatalogPayload,
 }
@@ -244,8 +262,12 @@ impl CatalogEntry {
             CatalogKind::SlashCommand => CatalogTrigger::Slash,
             CatalogKind::Clip => CatalogTrigger::MentionClip,
             CatalogKind::Asset => CatalogTrigger::MentionAsset,
-            CatalogKind::Effect | CatalogKind::Transition => CatalogTrigger::MentionEffect,
-            CatalogKind::Marker | CatalogKind::Time => CatalogTrigger::MentionTime,
+            CatalogKind::Effect | CatalogKind::Transition | CatalogKind::LutPreset => {
+                CatalogTrigger::MentionEffect
+            }
+            CatalogKind::Marker | CatalogKind::Transcript | CatalogKind::Time => {
+                CatalogTrigger::MentionTime
+            }
             CatalogKind::Action | CatalogKind::AiCapability => CatalogTrigger::AnyMention,
         }
     }
@@ -301,16 +323,30 @@ pub struct ProjectMarkerRef {
     pub kind: String,
 }
 
+/// Lightweight project-scoped spoken transcript line or word phrase supplied at query time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectTranscriptRef {
+    pub id: String,
+    pub asset_id: String,
+    pub asset_name: String,
+    pub text: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub speaker: Option<String>,
+}
+
 /// Project-specific entities injected into catalog queries at runtime.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectContext {
     pub clips: Vec<ProjectClipRef>,
     pub assets: Vec<ProjectAssetRef>,
     pub markers: Vec<ProjectMarkerRef>,
+    pub transcripts: Vec<ProjectTranscriptRef>,
 }
 
 impl ProjectContext {
-    /// Extracts clips, assets, and markers from the live timeline document and media map.
+    /// Extracts clips, assets, markers, and spoken transcript lines from the live timeline
+    /// document and media library.
     pub fn from_doc_and_media(doc: &TimelineDocument, media_map: &MediaMap) -> Self {
         let mut clips = Vec::new();
         for track in &doc.tracks {
@@ -391,12 +427,213 @@ impl ProjectContext {
             })
             .collect();
 
+        let transcripts = extract_transcript_refs(media_map);
+
         Self {
             clips,
             assets,
             markers,
+            transcripts,
         }
     }
+}
+
+fn is_transcript_analysis_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "speech.transcript"
+            | "speech.alignment"
+            | "speech.dialogue"
+            | "speech.captions"
+            | "speech.subtitles"
+    ) || lower.contains("transcript")
+        || lower.contains("dialogue")
+        || lower.contains("caption")
+        || lower.contains("subtitle")
+}
+
+fn normalize_compact_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn extract_transcript_refs(media_map: &MediaMap) -> Vec<ProjectTranscriptRef> {
+    let mut out = Vec::new();
+    let mut covered: Vec<(String, f64, f64, String)> = Vec::new();
+
+    for obs in &media_map.observations {
+        if !is_transcript_analysis_key(&obs.analysis_key) {
+            continue;
+        }
+        let text = obs.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let asset_name = media_map
+            .assets
+            .get(&obs.asset_id)
+            .map(|a| {
+                if a.display_name.trim().is_empty() {
+                    file_stem_fallback(&a.media_path, &a.asset_id)
+                } else {
+                    a.display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| obs.asset_id.clone());
+        let start_sec = obs.start_sec.max(0.0);
+        let end_sec = obs.end_sec.max(start_sec);
+        covered.push((
+            obs.asset_id.clone(),
+            start_sec,
+            end_sec,
+            normalize_compact_text(text),
+        ));
+        out.push(ProjectTranscriptRef {
+            id: obs.id.clone(),
+            asset_id: obs.asset_id.clone(),
+            asset_name,
+            text: text.to_string(),
+            start_sec,
+            end_sec,
+            speaker: obs.speaker.clone().filter(|s| !s.trim().is_empty()),
+        });
+    }
+
+    for asset in media_map.assets.values() {
+        if asset.words.is_empty() {
+            continue;
+        }
+        let asset_name = if asset.display_name.trim().is_empty() {
+            file_stem_fallback(&asset.media_path, &asset.asset_id)
+        } else {
+            asset.display_name.clone()
+        };
+        let uncovered_words: Vec<&WordTimestamp> = asset
+            .words
+            .iter()
+            .filter(|w| {
+                let compact = normalize_compact_text(&w.text);
+                if compact.is_empty() {
+                    return false;
+                }
+                let mid = 0.5 * (w.start_sec + w.end_sec);
+                !covered.iter().any(|(aid, s, e, norm_obs)| {
+                    aid == &asset.asset_id
+                        && mid >= *s - 0.05
+                        && mid <= *e + 0.05
+                        && norm_obs.contains(&compact)
+                })
+            })
+            .collect();
+
+        append_grouped_word_phrases(&mut out, &asset.asset_id, &asset_name, &uncovered_words);
+    }
+
+    out.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    out
+}
+
+const TRANSCRIPT_PHRASE_PAUSE_SEC: f64 = 0.8;
+const TRANSCRIPT_PHRASE_MAX_WORDS: usize = 10;
+const TRANSCRIPT_PHRASE_MAX_CHARS: usize = 64;
+
+fn is_sentence_terminator(text: &str) -> bool {
+    text.trim_end()
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '.' | '!' | '?' | ';' | '。' | '！' | '？' | '；' | '…'))
+}
+
+fn needs_space_between(prev: &str, next: &str) -> bool {
+    let Some(last_prev) = prev.chars().last() else {
+        return false;
+    };
+    let Some(first_next) = next.chars().next() else {
+        return false;
+    };
+    last_prev.is_ascii_alphanumeric() && first_next.is_ascii_alphanumeric()
+}
+
+fn append_grouped_word_phrases(
+    out: &mut Vec<ProjectTranscriptRef>,
+    asset_id: &str,
+    asset_name: &str,
+    words: &[&WordTimestamp],
+) {
+    if words.is_empty() {
+        return;
+    }
+    let mut phrase_idx: usize = 0;
+    let mut buf = String::new();
+    let mut word_count: usize = 0;
+    let mut start_sec: f64 = 0.0;
+    let mut end_sec: f64 = 0.0;
+
+    let flush = |out: &mut Vec<ProjectTranscriptRef>,
+                 phrase_idx: &mut usize,
+                 buf: &mut String,
+                 word_count: &mut usize,
+                 start_sec: f64,
+                 end_sec: f64| {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            out.push(ProjectTranscriptRef {
+                id: format!("words:{asset_id}:{phrase_idx}"),
+                asset_id: asset_id.to_string(),
+                asset_name: asset_name.to_string(),
+                text: trimmed.to_string(),
+                start_sec: start_sec.max(0.0),
+                end_sec: end_sec.max(start_sec.max(0.0)),
+                speaker: None,
+            });
+            *phrase_idx += 1;
+        }
+        buf.clear();
+        *word_count = 0;
+    };
+
+    for &w in words {
+        let token = w.text.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let should_break = word_count > 0
+            && (w.start_sec - end_sec > TRANSCRIPT_PHRASE_PAUSE_SEC
+                || word_count >= TRANSCRIPT_PHRASE_MAX_WORDS
+                || buf.chars().count() + token.chars().count() > TRANSCRIPT_PHRASE_MAX_CHARS
+                || is_sentence_terminator(&buf));
+
+        if should_break {
+            flush(
+                out,
+                &mut phrase_idx,
+                &mut buf,
+                &mut word_count,
+                start_sec,
+                end_sec,
+            );
+        }
+        if word_count == 0 {
+            start_sec = w.start_sec;
+        } else if needs_space_between(&buf, token) {
+            buf.push(' ');
+        }
+        buf.push_str(token);
+        end_sec = w.end_sec.max(w.start_sec);
+        word_count += 1;
+    }
+
+    flush(
+        out,
+        &mut phrase_idx,
+        &mut buf,
+        &mut word_count,
+        start_sec,
+        end_sec,
+    );
 }
 
 /// Optional category filter applied inside the ⌘K Command Palette UI.
@@ -425,11 +662,18 @@ impl PaletteFilter {
         match self {
             Self::All => true,
             Self::Actions => matches!(kind, CatalogKind::Action),
-            Self::Effects => matches!(kind, CatalogKind::Effect | CatalogKind::Transition),
+            Self::Effects => matches!(
+                kind,
+                CatalogKind::Effect | CatalogKind::Transition | CatalogKind::LutPreset
+            ),
             Self::Ai => matches!(kind, CatalogKind::AiCapability),
             Self::Project => matches!(
                 kind,
-                CatalogKind::Clip | CatalogKind::Asset | CatalogKind::Marker | CatalogKind::Time
+                CatalogKind::Clip
+                    | CatalogKind::Asset
+                    | CatalogKind::Marker
+                    | CatalogKind::Transcript
+                    | CatalogKind::Time
             ),
             Self::Commands => matches!(kind, CatalogKind::SlashCommand),
         }
@@ -445,6 +689,14 @@ pub enum CatalogLocale {
 }
 
 impl CatalogLocale {
+    /// Canonical BCP-47 locale tag matching `crates/viva-app/locales/palette.yml`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+
     /// Detects the active locale from a BCP-47 tag (defaults to English).
     pub fn from_tag(tag: &str) -> Self {
         let lower = tag.trim().to_ascii_lowercase();
@@ -456,8 +708,11 @@ impl CatalogLocale {
     }
 }
 
-/// Localizer callback injected by the UI crate (`rust_i18n::t!`).
-/// The default headless catalog uses clean bilingual strings so tests work without global state.
+fn tr(key: &str, locale: CatalogLocale) -> String {
+    t!(key, locale = locale.code()).into_owned()
+}
+
+/// Static catalog materialized for a given locale (`rust_i18n::t!`-backed).
 #[derive(Debug, Clone)]
 pub struct StaticCatalog {
     entries: Vec<CatalogEntry>,
@@ -466,18 +721,19 @@ pub struct StaticCatalog {
 
 impl StaticCatalog {
     /// Builds the full static catalog for the given locale:
-    /// app actions + all 328 `viva-effects` effects/transitions + all primary `viva-coreai`
-    /// capabilities + `/` slash commands.
+    /// app actions + `/` slash commands + all 10 primary & 46 extended `viva-coreai`
+    /// capabilities + all 20 Camera Log LUT presets + all 328 `viva-effects` effects/transitions.
     pub fn build(locale: CatalogLocale) -> Self {
-        let mut entries = Vec::with_capacity(380);
+        let mut entries = Vec::with_capacity(440);
         entries.extend(build_app_actions(locale));
         entries.extend(build_slash_commands(locale));
         entries.extend(build_coreai_entries(locale));
+        entries.extend(build_lut_entries(locale));
         entries.extend(build_effect_entries(locale));
         Self { entries, locale }
     }
 
-    /// Returns all static entries (actions, slash commands, AI capabilities, effects, transitions).
+    /// Returns all static entries (actions, slash commands, AI capabilities, LUTs, effects, transitions).
     pub fn entries(&self) -> &[CatalogEntry] {
         &self.entries
     }
@@ -496,7 +752,9 @@ impl StaticCatalog {
         recent_ids: &[String],
         limit: usize,
     ) -> Vec<ScoredCatalogEntry> {
-        let mut candidates = Vec::with_capacity(self.entries.len() + project.clips.len() + 16);
+        let mut candidates = Vec::with_capacity(
+            self.entries.len() + project.clips.len() + project.transcripts.len() + 16,
+        );
         for entry in &self.entries {
             if filter.matches(entry.kind) {
                 candidates.push(entry.clone());
@@ -554,6 +812,7 @@ impl StaticCatalog {
             }
             CatalogTrigger::MentionTime => {
                 append_marker_entries(&mut candidates, project, self.locale);
+                append_transcript_entries(&mut candidates, project, self.locale);
                 if let Some(time_entry) = parse_time_entry(clean, self.locale) {
                     candidates.push(time_entry);
                 }
@@ -615,7 +874,16 @@ fn score_and_rank(
             .position(|id| id == &entry.id)
             .map(|idx| (300 - (idx as i32 * 25)).max(40))
             .unwrap_or(0);
-        let total = m.score + entry.kind.priority_bonus() + recent_boost;
+        // Keep the 10 primary native operators ranked above the 46 legacy compatibility aliases.
+        let ai_tier_adjust = match &entry.payload {
+            CatalogPayload::AiCapability { operator_id }
+                if !PRIMARY_NATIVE_OPERATOR_IDS.contains(&operator_id.as_str()) =>
+            {
+                -55
+            }
+            _ => 0,
+        };
+        let total = m.score + entry.kind.priority_bonus() + recent_boost + ai_tier_adjust;
         scored.push((
             orig_idx,
             ScoredCatalogEntry {
@@ -652,6 +920,7 @@ fn append_project_entries(
     append_clip_entries(out, project, locale);
     append_asset_entries(out, project, locale);
     append_marker_entries(out, project, locale);
+    append_transcript_entries(out, project, locale);
     if let Some(time_entry) = parse_time_entry(query, locale) {
         out.push(time_entry);
     }
@@ -662,6 +931,7 @@ fn append_clip_entries(
     project: &ProjectContext,
     locale: CatalogLocale,
 ) {
+    let loc = locale.code();
     for clip in &project.clips {
         let icon = match clip.kind_label.as_str() {
             "audio" => CatalogIcon::FileAudio,
@@ -695,10 +965,15 @@ fn append_clip_entries(
             icon,
             shortcut: None,
             insert_text: format!("@clip:{}", clip.id),
-            prompt_template: Some(match locale {
-                CatalogLocale::En => format!("Regarding clip \"{title}\" ({range_label}): "),
-                CatalogLocale::ZhCn => format!("针对片段「{title}」（{range_label}）："),
-            }),
+            prompt_template: Some(
+                t!(
+                    "palette.dynamic.clip_prompt",
+                    locale = loc,
+                    title = title,
+                    range = range_label
+                )
+                .into_owned(),
+            ),
             payload: CatalogPayload::Clip {
                 clip_id: clip.id.clone(),
                 start_sec: clip.start_sec,
@@ -712,6 +987,7 @@ fn append_asset_entries(
     project: &ProjectContext,
     locale: CatalogLocale,
 ) {
+    let loc = locale.code();
     for asset in &project.assets {
         let icon = if asset.is_audio_only {
             CatalogIcon::FileAudio
@@ -740,10 +1016,14 @@ fn append_asset_entries(
             icon,
             shortcut: None,
             insert_text: format!("@asset:{}", asset.id),
-            prompt_template: Some(match locale {
-                CatalogLocale::En => format!("Using media asset \"{}\": ", asset.name),
-                CatalogLocale::ZhCn => format!("使用素材「{}」：", asset.name),
-            }),
+            prompt_template: Some(
+                t!(
+                    "palette.dynamic.asset_prompt",
+                    locale = loc,
+                    name = asset.name
+                )
+                .into_owned(),
+            ),
             payload: CatalogPayload::Asset {
                 asset_id: asset.id.clone(),
                 media_path: asset.path.clone(),
@@ -757,16 +1037,16 @@ fn append_marker_entries(
     project: &ProjectContext,
     locale: CatalogLocale,
 ) {
+    let loc = locale.code();
     for marker in &project.markers {
         let tc = format_time_short(marker.time_sec);
         out.push(CatalogEntry {
             id: format!("marker:{}", marker.id),
             kind: CatalogKind::Marker,
             title: marker.label.clone(),
-            subtitle: Some(match locale {
-                CatalogLocale::En => format!("Marker at {tc}"),
-                CatalogLocale::ZhCn => format!("标记 · {tc}"),
-            }),
+            subtitle: Some(
+                t!("palette.dynamic.marker_subtitle", locale = loc, time = tc).into_owned(),
+            ),
             keywords: vec![
                 marker.id.clone(),
                 marker.kind.clone(),
@@ -779,15 +1059,88 @@ fn append_marker_entries(
             icon: CatalogIcon::Flag,
             shortcut: None,
             insert_text: format!("@time:{tc}"),
-            prompt_template: Some(match locale {
-                CatalogLocale::En => {
-                    format!("At marker \"{}\" ({tc}): ", marker.label)
-                }
-                CatalogLocale::ZhCn => format!("在标记「{}」（{tc}）处：", marker.label),
-            }),
+            prompt_template: Some(
+                t!(
+                    "palette.dynamic.marker_prompt",
+                    locale = loc,
+                    label = marker.label,
+                    time = tc
+                )
+                .into_owned(),
+            ),
             payload: CatalogPayload::Marker {
                 marker_id: marker.id.clone(),
                 time_sec: marker.time_sec,
+            },
+        });
+    }
+}
+
+fn append_transcript_entries(
+    out: &mut Vec<CatalogEntry>,
+    project: &ProjectContext,
+    locale: CatalogLocale,
+) {
+    let loc = locale.code();
+    for line in &project.transcripts {
+        let tc = format_time_short(line.start_sec);
+        let subtitle = if let Some(ref speaker) = line.speaker {
+            t!(
+                "palette.dynamic.transcript_subtitle_speaker",
+                locale = loc,
+                speaker = speaker,
+                time = tc,
+                asset = line.asset_name
+            )
+            .into_owned()
+        } else {
+            t!(
+                "palette.dynamic.transcript_subtitle",
+                locale = loc,
+                time = tc,
+                asset = line.asset_name
+            )
+            .into_owned()
+        };
+        let mut keywords = vec![
+            line.id.clone(),
+            line.asset_id.clone(),
+            line.asset_name.clone(),
+            tc.clone(),
+            "transcript".into(),
+            "speech".into(),
+            "dialogue".into(),
+            "spoken".into(),
+            "文字稿".into(),
+            "口播".into(),
+            "台词".into(),
+            "语音".into(),
+        ];
+        if let Some(ref speaker) = line.speaker {
+            keywords.push(speaker.clone());
+        }
+        out.push(CatalogEntry {
+            id: format!("transcript:{}", line.id),
+            kind: CatalogKind::Transcript,
+            title: line.text.clone(),
+            subtitle: Some(subtitle),
+            keywords,
+            icon: CatalogIcon::FileText,
+            shortcut: None,
+            insert_text: format!("@time:{tc}"),
+            prompt_template: Some(
+                t!(
+                    "palette.dynamic.transcript_prompt",
+                    locale = loc,
+                    time = tc,
+                    text = line.text
+                )
+                .into_owned(),
+            ),
+            payload: CatalogPayload::Transcript {
+                transcript_id: line.id.clone(),
+                asset_id: line.asset_id.clone(),
+                time_sec: line.start_sec,
             },
         });
     }
@@ -836,17 +1189,15 @@ pub fn parse_time_query(raw: &str) -> Option<f64> {
 fn parse_time_entry(raw: &str, locale: CatalogLocale) -> Option<CatalogEntry> {
     let sec = parse_time_query(raw)?;
     let tc = format_time_short(sec);
+    let loc = locale.code();
+    let sec_fmt = format!("{sec:.2}");
     Some(CatalogEntry {
         id: format!("time:{sec:.3}"),
         kind: CatalogKind::Time,
-        title: match locale {
-            CatalogLocale::En => format!("Jump to {tc}"),
-            CatalogLocale::ZhCn => format!("跳转到 {tc}"),
-        },
-        subtitle: Some(match locale {
-            CatalogLocale::En => format!("{sec:.2} seconds"),
-            CatalogLocale::ZhCn => format!("{sec:.2} 秒"),
-        }),
+        title: t!("palette.dynamic.time_title", locale = loc, time = tc).into_owned(),
+        subtitle: Some(
+            t!("palette.dynamic.time_subtitle", locale = loc, sec = sec_fmt).into_owned(),
+        ),
         keywords: vec![
             tc.clone(),
             raw.trim().to_string(),
@@ -856,10 +1207,9 @@ fn parse_time_entry(raw: &str, locale: CatalogLocale) -> Option<CatalogEntry> {
         icon: CatalogIcon::Clock,
         shortcut: None,
         insert_text: format!("@time:{tc}"),
-        prompt_template: Some(match locale {
-            CatalogLocale::En => format!("At {tc}: "),
-            CatalogLocale::ZhCn => format!("在 {tc} 处："),
-        }),
+        prompt_template: Some(
+            t!("palette.dynamic.time_prompt", locale = loc, time = tc).into_owned(),
+        ),
         payload: CatalogPayload::Time { time_sec: sec },
     })
 }
@@ -891,155 +1241,127 @@ type AppActionSpec<'a> = (
     AppActionId,
     &'a str,
     &'a str,
-    &'a str,
-    &'a str,
     CatalogIcon,
     Option<&'a str>,
     &'a [&'a str],
 );
 
 fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
-    let zh = locale == CatalogLocale::ZhCn;
-    let mut out = Vec::new();
+    let loc = locale.code();
     let specs: &[AppActionSpec<'_>] = &[
         (
             AppActionId::TogglePlay,
-            "Play / Pause",
-            "播放 / 暂停",
-            "Toggle timeline preview playback",
-            "切换时间线预览播放",
+            "palette.app_action.toggle_play.title",
+            "palette.app_action.toggle_play.subtitle",
             CatalogIcon::Play,
             Some("⌘P"),
             &["play", "pause", "playback", "播放", "暂停"],
         ),
         (
             AppActionId::UndoEdit,
-            "Undo",
-            "撤销",
-            "Revert the most recent edit",
-            "撤销上一步编辑",
+            "palette.app_action.undo_edit.title",
+            "palette.app_action.undo_edit.subtitle",
             CatalogIcon::Undo,
             Some("⌘Z"),
             &["undo", "revert", "撤销", "还原"],
         ),
         (
             AppActionId::RedoEdit,
-            "Redo",
-            "重做",
-            "Reapply the undone edit",
-            "重做已撤销的编辑",
+            "palette.app_action.redo_edit.title",
+            "palette.app_action.redo_edit.subtitle",
             CatalogIcon::Redo,
             Some("⌘⇧Z"),
             &["redo", "重做"],
         ),
         (
             AppActionId::SplitClip,
-            "Split Clip at Playhead",
-            "在播放头分割片段",
-            "Cut the selected clip at the current playhead time",
-            "在当前播放头位置切分选中片段",
+            "palette.app_action.split_clip.title",
+            "palette.app_action.split_clip.subtitle",
             CatalogIcon::Scissors,
             Some("⌘B"),
             &["split", "cut", "razor", "分割", "切开"],
         ),
         (
             AppActionId::DeleteClip,
-            "Delete Selected Clip",
-            "删除选中片段",
-            "Ripple delete the currently selected clip",
-            "波纹删除当前选中的片段",
+            "palette.app_action.delete_clip.title",
+            "palette.app_action.delete_clip.subtitle",
             CatalogIcon::Trash,
             Some("⌘⌫"),
             &["delete", "remove", "ripple", "删除", "波纹"],
         ),
         (
             AppActionId::ImportMedia,
-            "Import Media…",
-            "导入本地素材…",
-            "Add video, audio, or image files to the project",
-            "向工程添加视频、音频或图片文件",
+            "palette.app_action.import_media.title",
+            "palette.app_action.import_media.subtitle",
             CatalogIcon::Upload,
             Some("⌘I"),
-            &["import", "open", "add media", "导入", "素材"],
+            &["import", "open", "add media", "导入", "素材", "导入素材"],
         ),
         (
             AppActionId::ExportMp4,
-            "Export Video (MP4)",
-            "导出视频 (MP4)",
-            "Render and export the sequence with hardware encoding",
-            "使用硬件编码渲染并导出序列",
+            "palette.app_action.export_mp4.title",
+            "palette.app_action.export_mp4.subtitle",
             CatalogIcon::Download,
             Some("⌘E"),
-            &["export", "render", "mp4", "导出", "渲染"],
+            &["export", "export video", "render", "mp4", "导出", "渲染"],
         ),
         (
             AppActionId::AddMarker,
-            "Add Marker at Playhead",
-            "在播放头添加标记",
-            "Place a timeline marker at the current time",
-            "在当前播放位置添加时间线标记",
+            "palette.app_action.add_marker.title",
+            "palette.app_action.add_marker.subtitle",
             CatalogIcon::Flag,
             Some("⌘M"),
             &["marker", "bookmark", "标记", "书签"],
         ),
         (
             AppActionId::ToggleSafeZones,
-            "Toggle Safe Zones",
-            "切换安全区参考线",
-            "Show or hide title and action safe area guides",
-            "显示或隐藏字幕与画面安全区参考线",
+            "palette.app_action.toggle_safe_zones.title",
+            "palette.app_action.toggle_safe_zones.subtitle",
             CatalogIcon::Grid,
             Some("⌘⇧S"),
             &["safe", "guides", "overlay", "安全区", "参考线"],
         ),
         (
             AppActionId::ZoomInTimeline,
-            "Zoom In Timeline",
-            "放大时间线",
-            "Increase horizontal zoom on the timeline",
-            "增大时间线横向缩放比例",
+            "palette.app_action.zoom_in_timeline.title",
+            "palette.app_action.zoom_in_timeline.subtitle",
             CatalogIcon::ZoomIn,
             Some("⌘="),
             &["zoom in", "expand", "放大", "时间线"],
         ),
         (
             AppActionId::ZoomOutTimeline,
-            "Zoom Out Timeline",
-            "缩小时间线",
-            "Decrease horizontal zoom on the timeline",
-            "减小时间线横向缩放比例",
+            "palette.app_action.zoom_out_timeline.title",
+            "palette.app_action.zoom_out_timeline.subtitle",
             CatalogIcon::ZoomOut,
             Some("⌘-"),
             &["zoom out", "shrink", "缩小", "时间线"],
         ),
         (
             AppActionId::FocusEffectSearch,
-            "Search Effects",
-            "搜索特效库",
-            "Open and focus the effects search input",
-            "打开并聚焦特效库搜索框",
+            "palette.app_action.focus_effect_search.title",
+            "palette.app_action.focus_effect_search.subtitle",
             CatalogIcon::Search,
             Some("⌘F"),
             &["search", "find", "effects", "搜索", "特效"],
         ),
         (
             AppActionId::QuitApp,
-            "Quit Viva",
-            "退出 Viva",
-            "Stop playback and close the application",
-            "停止播放并退出应用",
+            "palette.app_action.quit_app.title",
+            "palette.app_action.quit_app.subtitle",
             CatalogIcon::Power,
             Some("⌘Q"),
             &["quit", "exit", "close", "退出"],
         ),
     ];
 
-    for &(id, en_title, zh_title, en_sub, zh_sub, icon, shortcut, kws) in specs {
-        let title = if zh { zh_title } else { en_title }.to_string();
-        let subtitle = if zh { zh_sub } else { en_sub }.to_string();
+    let mut out = Vec::with_capacity(specs.len());
+    for &(id, title_key, sub_key, icon, shortcut, kws) in specs {
+        let title = tr(title_key, locale);
+        let subtitle = tr(sub_key, locale);
         let mut keywords: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
-        keywords.push(en_title.to_string());
-        keywords.push(zh_title.to_string());
+        keywords.push(t!(title_key, locale = "en").into_owned());
+        keywords.push(t!(title_key, locale = "zh-CN").into_owned());
         out.push(CatalogEntry {
             id: format!("action:{}", id.as_str()),
             kind: CatalogKind::Action,
@@ -1049,11 +1371,9 @@ fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
             icon,
             shortcut: shortcut.map(str::to_string),
             insert_text: title.clone(),
-            prompt_template: Some(if zh {
-                format!("请帮我执行：{zh_title}")
-            } else {
-                format!("Please run: {en_title}")
-            }),
+            prompt_template: Some(
+                t!("palette.app_action.prompt", locale = loc, title = title).into_owned(),
+            ),
             payload: CatalogPayload::Action(id),
         });
     }
@@ -1065,224 +1385,179 @@ type SlashCommandSpec<'a> = (
     &'a str,
     &'a str,
     &'a str,
-    &'a str,
-    &'a str,
-    &'a str,
     CatalogIcon,
     &'a [&'a str],
 );
 
 fn build_slash_commands(locale: CatalogLocale) -> Vec<CatalogEntry> {
-    let zh = locale == CatalogLocale::ZhCn;
     let specs: &[SlashCommandSpec<'_>] = &[
         (
             SlashCommandId::RemovePauses,
-            "Remove Pauses",
-            "去除气口静音",
-            "Automatically tighten long silences and pauses in speech",
-            "自动裁剪演讲中的长停顿与空白气口",
-            "Remove long pauses and silences from the timeline while keeping natural breathing room.",
-            "帮我裁剪时间线上的长停顿与无效气口，保留自然的说话节奏。",
+            "palette.slash.remove_pauses.title",
+            "palette.slash.remove_pauses.subtitle",
+            "palette.slash.remove_pauses.prompt",
             CatalogIcon::Scissors,
             &[
-                "silence", "pause", "jump cut", "vad", "气口", "静音", "精剪",
+                "silence",
+                "pause",
+                "jump cut",
+                "vad",
+                "气口",
+                "静音",
+                "去停顿",
+                "精剪",
             ],
         ),
         (
             SlashCommandId::AddCaptions,
-            "Add Captions",
-            "生成字幕",
-            "Transcribe speech and place synced captions on the timeline",
-            "转写人声并在时间线上生成同步字幕",
-            "Transcribe the main spoken audio and add synced, well-timed captions to the timeline.",
-            "转写主音轨人声并在时间线上生成同步字幕。",
+            "palette.slash.add_captions.title",
+            "palette.slash.add_captions.subtitle",
+            "palette.slash.add_captions.prompt",
             CatalogIcon::Type,
-            &["captions", "subtitles", "transcribe", "字幕", "转写"],
+            &["captions", "subtitles", "transcribe", "asr", "字幕", "转写"],
         ),
         (
             SlashCommandId::CleanAudio,
-            "Clean Audio",
-            "音频降噪",
-            "Reduce background noise and clarify voices",
-            "降低背景噪音并提升人声清晰度",
-            "Clean up background noise and enhance voice clarity on the active audio clips.",
-            "对当前音轨进行降噪并提升人声清晰度。",
+            "palette.slash.clean_audio.title",
+            "palette.slash.clean_audio.subtitle",
+            "palette.slash.clean_audio.prompt",
             CatalogIcon::AudioLines,
-            &["denoise", "noise", "voice", "降噪", "净化"],
+            &["denoise", "noise", "voice", "降噪", "人声", "净化"],
         ),
         (
             SlashCommandId::DetectBeats,
-            "Detect Beats",
-            "识别音乐节拍",
-            "Find music beats and downbeats for rhythm cuts",
-            "检测 BPM 与小节重拍，便于卡点剪辑",
-            "Detect beats and downbeats on the music track and add beat markers for rhythmic cuts.",
-            "检测背景音乐的节拍和重拍，并添加节拍标记。",
+            "palette.slash.detect_beats.title",
+            "palette.slash.detect_beats.subtitle",
+            "palette.slash.detect_beats.prompt",
             CatalogIcon::AudioLines,
             &["beats", "bpm", "music", "rhythm", "节拍", "卡点"],
         ),
         (
             SlashCommandId::AutoColor,
-            "Auto Color Balance",
-            "自动调色",
-            "Balance exposure, contrast, and white balance on the clip",
-            "自动平衡选中片段的曝光、对比度与白平衡",
-            "Apply balanced auto color correction (exposure, contrast, and saturation) to the selected clip.",
-            "对当前选中片段执行自动调色，平衡曝光、对比度与色彩。",
+            "palette.slash.auto_color.title",
+            "palette.slash.auto_color.subtitle",
+            "palette.slash.auto_color.prompt",
             CatalogIcon::Palette,
             &["color", "grade", "lut", "balance", "调色", "曝光"],
         ),
         (
             SlashCommandId::Export,
-            "Export Video",
-            "导出视频",
-            "Render and export the sequence as MP4",
-            "将当前序列渲染导出为 MP4",
-            "Export the current sequence as a high-quality MP4 video.",
-            "将当前序列导出为高质量 MP4 视频。",
+            "palette.slash.export.title",
+            "palette.slash.export.subtitle",
+            "palette.slash.export.prompt",
             CatalogIcon::Download,
             &["export", "render", "mp4", "导出"],
         ),
         (
             SlashCommandId::SplitAtPlayhead,
-            "Split at Playhead",
-            "在播放头分割",
-            "Cut the selected clip at the current playhead position",
-            "在当前播放头位置切开选中片段",
-            "Split the selected clip at the current playhead position.",
-            "在当前播放头位置分割选中片段。",
+            "palette.slash.split.title",
+            "palette.slash.split.subtitle",
+            "palette.slash.split.prompt",
             CatalogIcon::Scissors,
             &["split", "cut", "分割"],
         ),
         (
             SlashCommandId::AddMarker,
-            "Add Marker",
-            "添加标记",
-            "Drop a review marker at the current time",
-            "在当前播放位置添加审片标记",
-            "Add a marker at the current playhead position.",
-            "在当前播放头位置添加一个标记。",
+            "palette.slash.marker.title",
+            "palette.slash.marker.subtitle",
+            "palette.slash.marker.prompt",
             CatalogIcon::Flag,
             &["marker", "note", "标记"],
         ),
         (
             SlashCommandId::ImportMedia,
-            "Import Media",
-            "导入素材",
-            "Open the file picker to add footage or audio",
-            "打开文件选择器导入视频或音频",
-            "Import local media files into the project.",
-            "导入本地素材到当前工程。",
+            "palette.slash.import.title",
+            "palette.slash.import.subtitle",
+            "palette.slash.import.prompt",
             CatalogIcon::Upload,
             &["import", "media", "素材", "导入"],
         ),
         (
             SlashCommandId::Undo,
-            "Undo Last Edit",
-            "撤销上一步",
-            "Restore the timeline to the previous revision",
-            "将时间线恢复到上一个版本",
-            "Undo the most recent timeline edit.",
-            "撤销上一步时间线修改。",
+            "palette.slash.undo.title",
+            "palette.slash.undo.subtitle",
+            "palette.slash.undo.prompt",
             CatalogIcon::Undo,
             &["undo", "revert", "撤销"],
         ),
         (
             SlashCommandId::Redo,
-            "Redo Edit",
-            "重做",
-            "Reapply the last undone edit",
-            "重新应用刚刚撤销的修改",
-            "Redo the previously undone timeline edit.",
-            "重做上一步已撤销的修改。",
+            "palette.slash.redo.title",
+            "palette.slash.redo.subtitle",
+            "palette.slash.redo.prompt",
             CatalogIcon::Redo,
             &["redo", "重做"],
         ),
         (
             SlashCommandId::OcrText,
-            "Read On-Screen Text",
-            "识别画面文字",
-            "Extract visible text from video frames",
-            "提取画面中的中英文与多语种文字",
-            "Recognize on-screen text from the selected clip and summarize what appears.",
-            "识别选中片段画面中的文字并汇总。",
+            "palette.slash.ocr.title",
+            "palette.slash.ocr.subtitle",
+            "palette.slash.ocr.prompt",
             CatalogIcon::ScanText,
-            &["ocr", "text", "read", "识别文字", "取字"],
+            &["ocr", "text", "read", "识别文字", "提取文字", "取字"],
         ),
         (
             SlashCommandId::CutoutSubject,
-            "Cut Out Subject",
-            "抠出画面主体",
-            "Isolate the main person or foreground object",
-            "自动分割人像或前景主体",
-            "Create a clean subject cutout mask for the selected clip.",
-            "为选中片段抠出人像或前景主体。",
+            "palette.slash.cutout.title",
+            "palette.slash.cutout.subtitle",
+            "palette.slash.cutout.prompt",
             CatalogIcon::Layers,
             &["matte", "cutout", "background", "remove bg", "抠像", "主体"],
         ),
         (
             SlashCommandId::UpscaleClip,
-            "Enhance Resolution 4×",
-            "4× 超清放大",
-            "Upscale low-resolution footage using hardware acceleration",
-            "使用硬件加速将低分辨率画面放大 4 倍",
-            "Upscale the selected clip 4× with MetalFX spatial scaling.",
-            "使用 MetalFX 对选中片段进行 4 倍超分辨率放大。",
+            "palette.slash.upscale.title",
+            "palette.slash.upscale.subtitle",
+            "palette.slash.upscale.prompt",
             CatalogIcon::Sparkles,
             &["upscale", "4k", "sharp", "超分", "放大"],
         ),
         (
             SlashCommandId::SeparateSpeakers,
-            "Label Speakers",
-            "区分说话人",
-            "Group spoken segments by speaker (S1, S2…)",
-            "按说话人声纹聚类区分访谈中的不同发言者",
-            "Identify and label different speakers across the selected dialogue clip.",
-            "识别并标注选中对话片段中的不同说话人。",
+            "palette.slash.speakers.title",
+            "palette.slash.speakers.subtitle",
+            "palette.slash.speakers.prompt",
             CatalogIcon::UserRound,
             &["speaker", "diarization", "interview", "说话人", "访谈"],
         ),
         (
             SlashCommandId::DraftVoiceover,
-            "Generate Draft Voiceover",
-            "生成草稿配音",
-            "Create a temporary scratch voiceover for timing edits",
-            "生成用于粗剪占位的本地草稿配音",
-            "Generate a draft scratch voiceover for the timeline script: ",
-            "为当前文稿生成草稿占位配音：",
+            "palette.slash.voiceover.title",
+            "palette.slash.voiceover.subtitle",
+            "palette.slash.voiceover.prompt",
             CatalogIcon::Mic,
             &["tts", "voiceover", "scratch", "配音", "草稿"],
         ),
         (
             SlashCommandId::SummarizeTimeline,
-            "Summarize Edit",
-            "总结当前剪辑",
-            "Review pacing, duration, tracks, and suggested next edits",
-            "分析当前节奏、时长、轨道并给出下一步建议",
-            "Summarize the current timeline structure, pacing, and suggest the highest-impact next edits.",
-            "总结当前时间线的结构与节奏，并给出下一步优化建议。",
+            "palette.slash.summarize.title",
+            "palette.slash.summarize.subtitle",
+            "palette.slash.summarize.prompt",
             CatalogIcon::MessageSquare,
-            &["summary", "review", "feedback", "总结", "审片"],
+            &["summary", "review", "feedback", "总结", "检查成片", "审片"],
         ),
     ];
 
     let mut out = Vec::with_capacity(specs.len());
-    for &(id, en_title, zh_title, en_sub, zh_sub, en_prompt, zh_prompt, icon, kws) in specs {
+    for &(id, title_key, sub_key, prompt_key, icon, kws) in specs {
         let slug = id.as_str();
+        let title_label = tr(title_key, locale);
+        let subtitle = tr(sub_key, locale);
+        let prompt = tr(prompt_key, locale);
         let mut keywords: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
         keywords.push(slug.to_string());
-        keywords.push(en_title.to_string());
-        keywords.push(zh_title.to_string());
+        keywords.push(t!(title_key, locale = "en").into_owned());
+        keywords.push(t!(title_key, locale = "zh-CN").into_owned());
         out.push(CatalogEntry {
             id: format!("slash:{slug}"),
             kind: CatalogKind::SlashCommand,
-            title: format!("/{slug} · {}", if zh { zh_title } else { en_title }),
-            subtitle: Some(if zh { zh_sub } else { en_sub }.to_string()),
+            title: format!("/{slug} · {title_label}"),
+            subtitle: Some(subtitle),
             keywords,
             icon,
             shortcut: None,
             insert_text: format!("/{slug} "),
-            prompt_template: Some(if zh { zh_prompt } else { en_prompt }.to_string()),
+            prompt_template: Some(prompt),
             payload: CatalogPayload::SlashCommand(id),
         });
     }
@@ -1290,136 +1565,341 @@ fn build_slash_commands(locale: CatalogLocale) -> Vec<CatalogEntry> {
 }
 
 fn build_coreai_entries(locale: CatalogLocale) -> Vec<CatalogEntry> {
-    let zh = locale == CatalogLocale::ZhCn;
     let catalog = global_model_catalog();
-    catalog
-        .primary_operators()
-        .iter()
-        .map(|spec| coreai_entry_from_spec(spec, zh))
-        .collect()
+    let mut entries = Vec::with_capacity(catalog.primary_operators().len() + catalog.all().len());
+    for spec in catalog.primary_operators() {
+        entries.push(primary_coreai_entry(spec, locale));
+    }
+    for spec in catalog.all() {
+        entries.push(extended_coreai_entry(spec, locale));
+    }
+    entries
 }
 
-fn coreai_entry_from_spec(spec: &CoreAiModelSpec, zh: bool) -> CatalogEntry {
-    // Creator-friendly titles avoiding raw jargon like "VAD" or "ASR".
-    let (en_title, zh_title, en_sub, zh_sub, icon, extra_kws): (
-        &str,
-        &str,
-        &str,
-        &str,
-        CatalogIcon,
-        &[&str],
-    ) = match spec.id.as_str() {
-        "transcribe" => (
-            "Transcribe speech",
-            "语音转文字",
-            "Word-timed transcript using on-device Speech engine",
-            "本地原生语音引擎生成逐字时间轴",
-            CatalogIcon::Type,
-            &["transcribe", "captions", "asr", "subtitle", "转写", "字幕"],
+fn primary_coreai_entry(spec: &CoreAiModelSpec, locale: CatalogLocale) -> CatalogEntry {
+    let loc = locale.code();
+    let (title_key, sub_key, icon, extra_kws): (&str, &str, CatalogIcon, &[&str]) =
+        match spec.id.as_str() {
+            "transcribe" => (
+                "palette.ai.primary.transcribe.title",
+                "palette.ai.primary.transcribe.subtitle",
+                CatalogIcon::Type,
+                &["transcribe", "captions", "asr", "subtitle", "转写", "字幕"],
+            ),
+            "vad" => (
+                "palette.ai.primary.vad.title",
+                "palette.ai.primary.vad.subtitle",
+                CatalogIcon::Scissors,
+                &["silence", "pause", "vad", "trim", "静音", "气口", "去停顿"],
+            ),
+            "diarization" => (
+                "palette.ai.primary.diarization.title",
+                "palette.ai.primary.diarization.subtitle",
+                CatalogIcon::UserRound,
+                &["speaker", "diarization", "podcast", "说话人"],
+            ),
+            "beats" => (
+                "palette.ai.primary.beats.title",
+                "palette.ai.primary.beats.subtitle",
+                CatalogIcon::AudioLines,
+                &["beats", "bpm", "music", "tempo", "节拍", "卡点"],
+            ),
+            "audio_clean" => (
+                "palette.ai.primary.audio_clean.title",
+                "palette.ai.primary.audio_clean.subtitle",
+                CatalogIcon::AudioLines,
+                &["denoise", "vocal", "clean", "stems", "降噪", "分轨"],
+            ),
+            "ocr" => (
+                "palette.ai.primary.ocr.title",
+                "palette.ai.primary.ocr.subtitle",
+                CatalogIcon::ScanText,
+                &["ocr", "text", "vision", "文字", "取字"],
+            ),
+            "faces" => (
+                "palette.ai.primary.faces.title",
+                "palette.ai.primary.faces.subtitle",
+                CatalogIcon::UserRound,
+                &["face", "person", "cluster", "人脸", "人物"],
+            ),
+            "matte" => (
+                "palette.ai.primary.matte.title",
+                "palette.ai.primary.matte.subtitle",
+                CatalogIcon::Layers,
+                &["matte", "cutout", "mask", "segment", "抠像", "遮罩"],
+            ),
+            "upscale" => (
+                "palette.ai.primary.upscale.title",
+                "palette.ai.primary.upscale.subtitle",
+                CatalogIcon::Sparkles,
+                &["upscale", "sr", "metalfx", "4x", "超分", "放大"],
+            ),
+            "scratch_tts" => (
+                "palette.ai.primary.scratch_tts.title",
+                "palette.ai.primary.scratch_tts.subtitle",
+                CatalogIcon::Mic,
+                &["tts", "voiceover", "speech", "配音", "草稿"],
+            ),
+            _ => (
+                "palette.ai.model.fallback.title",
+                "palette.ai.model.fallback.subtitle",
+                icon_for_coreai_capability(spec.capability),
+                &["ai", "coreai"],
+            ),
+        };
+
+    let title = tr(title_key, locale);
+    let subtitle = tr(sub_key, locale);
+    let mut keywords: Vec<String> = extra_kws.iter().map(|s| (*s).to_string()).collect();
+    keywords.push(spec.id.clone());
+    keywords.push(spec.display_name.clone());
+    keywords.push(spec.apple_framework.clone());
+    keywords.push(t!(title_key, locale = "en").into_owned());
+    keywords.push(t!(title_key, locale = "zh-CN").into_owned());
+    keywords.push("ai".into());
+
+    CatalogEntry {
+        id: format!("ai:{}", spec.id),
+        kind: CatalogKind::AiCapability,
+        title: title.clone(),
+        subtitle: Some(subtitle),
+        keywords,
+        icon,
+        shortcut: None,
+        insert_text: format!("@ai:{}", spec.id),
+        prompt_template: Some(t!("palette.ai.prompt", locale = loc, title = title).into_owned()),
+        payload: CatalogPayload::AiCapability {
+            operator_id: spec.id.clone(),
+        },
+    }
+}
+
+fn extended_coreai_entry(spec: &CoreAiModelSpec, locale: CatalogLocale) -> CatalogEntry {
+    let loc = locale.code();
+    let (key_prefix, extra_kws): (&str, &[&str]) = match spec.id.as_str() {
+        "align-en-wav2vec2" | "align-en-wav2vec2-onnx" => (
+            "palette.ai.model.align_en",
+            &["align", "wav2vec2", "english", "sync", "对齐", "英文"],
         ),
-        "vad" => (
-            "Remove silences",
-            "智能去停顿 / 静音检测",
-            "Find spoken spans vs. quiet gaps for auto-trimming",
-            "区分有效人声与空白停顿，用于自动精剪",
-            CatalogIcon::Scissors,
-            &["silence", "pause", "vad", "trim", "静音", "气口"],
+        "align-zh-wav2vec2" | "align-zh-wav2vec2-onnx" => (
+            "palette.ai.model.align_zh",
+            &["align", "wav2vec2", "chinese", "sync", "对齐", "中文"],
         ),
-        "diarization" => (
-            "Identify speakers",
-            "区分说话人",
-            "Cluster dialogue into distinct speakers (S1, S2…)",
-            "按声音特征区分访谈中的不同说话人",
-            CatalogIcon::UserRound,
-            &["speaker", "diarization", "podcast", "说话人"],
+        "align-multilingual-qwen3" | "align-multilingual-qwen3-onnx" => (
+            "palette.ai.model.align_multi",
+            &["align", "qwen3", "multilingual", "forced", "对齐", "多语种"],
         ),
-        "beats" => (
-            "Detect beats",
-            "音乐节拍卡点",
-            "Locate BPM, beats, and bar downbeats for rhythm cuts",
-            "识别 BPM、拍点与小节重拍，便于卡点",
-            CatalogIcon::AudioLines,
-            &["beats", "bpm", "music", "tempo", "节拍", "卡点"],
+        "sensevoice-small-int8" => (
+            "palette.ai.model.transcribe_fast",
+            &["sensevoice", "asr", "transcribe", "语音转文字", "转写"],
         ),
-        "audio_clean" => (
-            "Clean up voice",
-            "人声降噪",
-            "Reduce background noise or separate voice & music",
-            "降低背景噪音或分离人声与伴奏",
-            CatalogIcon::AudioLines,
-            &["denoise", "vocal", "clean", "stems", "降噪", "分轨"],
+        "funasr-nano-int8" => (
+            "palette.ai.model.transcribe_mandarin",
+            &["funasr", "asr", "mandarin", "普通话", "转写"],
         ),
-        "ocr" => (
-            "Read text on screen",
-            "提取画面文字",
-            "Extract visible multilingual text from images and frames",
-            "识别画面中的多语种文字",
-            CatalogIcon::ScanText,
-            &["ocr", "text", "vision", "文字", "取字"],
+        "cohere-transcribe-2-nano-onnx" => (
+            "palette.ai.model.transcribe_verbatim",
+            &["cohere", "verbatim", "filler", "原话", "口癖", "转写"],
         ),
-        "faces" => (
-            "Track faces",
-            "人脸追踪",
-            "Detect faces and follow recurring people in the project",
-            "检测人脸并按人物聚类跟随",
-            CatalogIcon::UserRound,
-            &["face", "person", "cluster", "人脸", "人物"],
+        "whisper-large-v3-turbo-int8" => (
+            "palette.ai.model.transcribe_high_accuracy",
+            &["whisper", "large", "turbo", "asr", "高精度", "转写"],
         ),
-        "matte" => (
-            "Remove background",
-            "智能人像抠像",
-            "Create a clean person or foreground mask",
-            "自动提取人像或前景主体遮罩",
-            CatalogIcon::Layers,
-            &["matte", "cutout", "mask", "segment", "抠像", "遮罩"],
+        "whisper-small-int8" => (
+            "palette.ai.model.transcribe_draft",
+            &["whisper", "small", "draft", "asr", "轻量", "转写"],
         ),
-        "upscale" => (
-            "Enhance resolution (4×)",
-            "画质超分（4×）",
-            "Sharpen and enlarge low-res footage on GPU",
-            "在 GPU 上进行 4 倍硬件超分放大",
-            CatalogIcon::Sparkles,
-            &["upscale", "sr", "metalfx", "4x", "超分", "放大"],
+        "silero-vad" => (
+            "palette.ai.model.silero_vad",
+            &["silero", "vad", "silence", "pause", "静音", "去停顿"],
         ),
-        "scratch_tts" => (
-            "Text to speech",
-            "文字转语音",
-            "Generate temporary local narration for rough cuts",
-            "生成用于粗剪占位的本地临时配音",
-            CatalogIcon::Mic,
-            &["tts", "voiceover", "speech", "配音", "草稿"],
+        "speaker-diarization" => (
+            "palette.ai.model.speaker_diarization",
+            &["diarization", "speaker", "说话人", "声纹"],
         ),
-        _ => (
-            &spec.display_name,
-            &spec.display_name,
-            &spec.apple_framework,
-            &spec.summary_zh,
-            icon_for_coreai_capability(spec.capability),
-            &["ai", "coreai"],
+        "ast-audioset" => (
+            "palette.ai.model.sound_events",
+            &[
+                "ast",
+                "audioset",
+                "sound",
+                "applause",
+                "sfx",
+                "环境音",
+                "声音事件",
+            ],
         ),
+        "clap-general" => (
+            "palette.ai.model.sound_search",
+            &["clap", "audio search", "sfx", "环境音", "音效检索"],
+        ),
+        "clap-music" => (
+            "palette.ai.model.music_style",
+            &["clap", "music", "genre", "mood", "bgm", "音乐风格", "曲风"],
+        ),
+        "beat-this" => (
+            "palette.ai.model.beat_legacy",
+            &["beat-this", "beats", "bpm", "downbeat", "节拍", "卡点"],
+        ),
+        "dpdfnet2-48k" => (
+            "palette.ai.model.denoise_48k",
+            &["dpdfnet2", "denoise", "voice isolation", "48k", "降噪"],
+        ),
+        "uvr-mdx-voc-ft" => (
+            "palette.ai.model.separate_stems",
+            &["uvr", "mdx", "stems", "vocal", "伴奏", "分轨", "人声分离"],
+        ),
+        "qwen3-tts-0-6b-mlx8" | "qwen3-tts-0-6b-onnx-int4" => (
+            "palette.ai.model.tts_multilingual",
+            &["qwen3", "tts", "voiceover", "speech", "配音", "文字转语音"],
+        ),
+        "qwen3-tts-0-6b-base-mlx8" => (
+            "palette.ai.model.voice_clone",
+            &[
+                "qwen3",
+                "tts",
+                "clone",
+                "voice clone",
+                "声音克隆",
+                "音色克隆",
+            ],
+        ),
+        "intern-decision-2b-mlx4" | "intern-decision-2b-onnx-q4" => (
+            "palette.ai.model.highlights_hq",
+            &[
+                "intern",
+                "vlm",
+                "highlights",
+                "decision",
+                "高光",
+                "镜头筛选",
+            ],
+        ),
+        "intern-decision-0-8b-mlx8" | "intern-decision-0-8b-onnx-q8" => (
+            "palette.ai.model.highlights_fast",
+            &["intern", "vlm", "keyframe", "highlights", "初筛", "高光"],
+        ),
+        "qwen3-5-2b-mlx4" | "qwen3-5-2b-onnx-q4" => (
+            "palette.ai.model.describe_scenes",
+            &["qwen3", "vlm", "describe", "scene", "画面描述"],
+        ),
+        "embeddinggemma-2-740m-litert" => (
+            "palette.ai.model.visual_search_text",
+            &[
+                "embeddinggemma",
+                "embedding",
+                "search",
+                "向量",
+                "以文搜画面",
+            ],
+        ),
+        "siglip2-base-mlx8" | "siglip2-base-onnx" => (
+            "palette.ai.model.visual_search",
+            &[
+                "siglip2",
+                "embedding",
+                "visual search",
+                "以文搜画面",
+                "视觉检索",
+            ],
+        ),
+        "ppocr-v4" => (
+            "palette.ai.model.ocr_legacy",
+            &["ppocr", "ocr", "text", "画面文字", "取字"],
+        ),
+        "yunet" => (
+            "palette.ai.model.face_landmarks",
+            &["yunet", "face", "landmarks", "pose", "人脸", "关键点"],
+        ),
+        "ultraface" => (
+            "palette.ai.model.face_fast",
+            &["ultraface", "face", "detect", "人脸"],
+        ),
+        "sface" => (
+            "palette.ai.model.follow_people",
+            &[
+                "sface",
+                "person",
+                "cluster",
+                "follow",
+                "人物跟随",
+                "人脸聚类",
+            ],
+        ),
+        "mediapipe-selfie" => (
+            "palette.ai.model.matte_legacy",
+            &["mediapipe", "selfie", "matte", "cutout", "抠像", "人像分割"],
+        ),
+        "real-esrgan-x4" | "realesr-general-x4v3" => (
+            "palette.ai.model.upscale_legacy",
+            &["esrgan", "upscale", "4x", "sr", "metalfx", "超分", "放大"],
+        ),
+        "mlx-python" | "litert-python" => (
+            "palette.ai.model.runtime_coreai",
+            &["mlx", "litert", "coreai", "runtime", "原生引擎"],
+        ),
+        "node" => (
+            "palette.ai.model.runtime_async",
+            &["node", "tokio", "runtime", "引擎"],
+        ),
+        "chrome-headless-shell" => (
+            "palette.ai.model.runtime_webkit",
+            &["chrome", "webkit", "overlay", "html", "动效渲染"],
+        ),
+        "claude-agent-sdk" => (
+            "palette.ai.model.runtime_agent_host",
+            &["claude", "acp", "agent", "assistant", "AI 助手"],
+        ),
+        "cua-driver" => (
+            "palette.ai.model.runtime_screen",
+            &["cua", "screen", "accessibility", "录屏"],
+        ),
+        "ffmpeg" => (
+            "palette.ai.model.runtime_media",
+            &[
+                "ffmpeg",
+                "videotoolbox",
+                "codec",
+                "prores",
+                "hevc",
+                "编解码",
+            ],
+        ),
+        "yt-dlp" => (
+            "palette.ai.model.runtime_import",
+            &["yt-dlp", "import", "media", "素材导入"],
+        ),
+        _ => ("palette.ai.model.fallback", &["ai", "coreai"]),
     };
+
+    let title_key = format!("{key_prefix}.title");
+    let sub_key = format!("{key_prefix}.subtitle");
+    let title = tr(&title_key, locale);
+    let subtitle = tr(&sub_key, locale);
 
     let mut keywords: Vec<String> = extra_kws.iter().map(|s| (*s).to_string()).collect();
     keywords.push(spec.id.clone());
     keywords.push(spec.display_name.clone());
     keywords.push(spec.apple_framework.clone());
+    keywords.push(spec.summary_zh.clone());
+    if let Some(ref canonical) = spec.canonical_operator_id {
+        keywords.push(canonical.clone());
+    }
+    keywords.push(t!(title_key.as_str(), locale = "en").into_owned());
+    keywords.push(t!(title_key.as_str(), locale = "zh-CN").into_owned());
     keywords.push("ai".into());
+    keywords.push("legacy".into());
 
-    let title = if zh { zh_title } else { en_title }.to_string();
     CatalogEntry {
         id: format!("ai:{}", spec.id),
         kind: CatalogKind::AiCapability,
         title: title.clone(),
-        subtitle: Some(if zh { zh_sub } else { en_sub }.to_string()),
+        subtitle: Some(subtitle),
         keywords,
-        icon,
+        icon: icon_for_coreai_capability(spec.capability),
         shortcut: None,
         insert_text: format!("@ai:{}", spec.id),
-        prompt_template: Some(if zh {
-            format!("请运行「{zh_title}」分析当前选中片段。")
-        } else {
-            format!("Run \"{en_title}\" on the selected clip.")
-        }),
+        prompt_template: Some(t!("palette.ai.prompt", locale = loc, title = title).into_owned()),
         payload: CatalogPayload::AiCapability {
             operator_id: spec.id.clone(),
         },
@@ -1446,16 +1926,392 @@ fn icon_for_coreai_capability(cap: CoreAiCapability) -> CatalogIcon {
     }
 }
 
-fn build_effect_entries(locale: CatalogLocale) -> Vec<CatalogEntry> {
-    let zh = locale == CatalogLocale::ZhCn;
-    global_catalog()
-        .all()
+fn build_lut_entries(locale: CatalogLocale) -> Vec<CatalogEntry> {
+    CameraLogPreset::ALL
         .iter()
-        .map(|manifest| effect_entry_from_manifest(manifest, zh))
+        .copied()
+        .map(|preset| lut_entry_from_preset(preset, locale))
         .collect()
 }
 
-fn effect_entry_from_manifest(manifest: &EffectManifest, zh: bool) -> CatalogEntry {
+fn lut_entry_from_preset(preset: CameraLogPreset, locale: CatalogLocale) -> CatalogEntry {
+    let loc = locale.code();
+    let preset_id = preset.id();
+    let (key_slug, extra_kws): (&str, &[&str]) = match preset {
+        CameraLogPreset::SdrAppleLog => (
+            "sdr_apple",
+            &[
+                "apple",
+                "apple log",
+                "iphone",
+                "prores",
+                "log",
+                "lut",
+                "color",
+                "苹果",
+                "调色",
+            ],
+        ),
+        CameraLogPreset::SdrAppleLog2 => (
+            "sdr_apple2",
+            &[
+                "apple",
+                "apple log 2",
+                "apple2",
+                "iphone",
+                "prores",
+                "log",
+                "lut",
+                "color",
+                "苹果",
+                "调色",
+            ],
+        ),
+        CameraLogPreset::SdrSonySLog3 => (
+            "sdr_sony",
+            &[
+                "sony", "slog3", "s-log3", "slog", "s-log", "sgamut3", "fx3", "a7s3", "log", "lut",
+                "color", "索尼", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrSonyCine => (
+            "sdr_sony_cine",
+            &[
+                "sony",
+                "slog3",
+                "slog3 cine",
+                "s-log3.cine",
+                "cine",
+                "fx6",
+                "log",
+                "lut",
+                "color",
+                "索尼",
+                "电影",
+                "调色",
+            ],
+        ),
+        CameraLogPreset::SdrCanonCLog2 => (
+            "sdr_clog2",
+            &[
+                "canon", "clog2", "c-log2", "clog", "c-log", "log", "lut", "color", "佳能", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrCanonCLog3 => (
+            "sdr_clog3",
+            &[
+                "canon", "clog3", "c-log3", "clog", "c-log", "r5", "c70", "log", "lut", "color",
+                "佳能", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrDjiDLog => (
+            "sdr_dlog",
+            &[
+                "dji", "dlog", "d-log", "mavic", "drone", "log", "lut", "color", "大疆", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrDjiDLog2 => (
+            "sdr_dlog2",
+            &[
+                "dji", "dlog2", "d-log2", "dlog", "drone", "log", "lut", "color", "大疆", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrDjiDLogPocket4 => (
+            "sdr_dlog_pocket4",
+            &[
+                "dji", "dlog", "d-log", "pocket4", "pocket 4", "osmo", "log", "lut", "color",
+                "大疆", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrDjiDLogMPocket3 => (
+            "sdr_dlogm_pocket3",
+            &[
+                "dji", "dlog", "dlogm", "d-log m", "pocket3", "pocket 3", "osmo", "log", "lut",
+                "color", "大疆", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrDjiDLogMAvata2 => (
+            "sdr_dlogm_avata2",
+            &[
+                "dji", "dlog", "dlogm", "d-log m", "avata2", "avata 2", "fpv", "log", "lut",
+                "color", "大疆", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrFujiFLog => (
+            "sdr_flog",
+            &[
+                "fuji", "fujifilm", "flog", "f-log", "xt5", "xh2s", "log", "lut", "color", "富士",
+                "调色",
+            ],
+        ),
+        CameraLogPreset::SdrFujiFLog2 => (
+            "sdr_flog2",
+            &[
+                "fuji", "fujifilm", "flog2", "f-log2", "flog", "xh2s", "gfx", "log", "lut",
+                "color", "富士", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrPanasonicVLog => (
+            "sdr_vlog",
+            &[
+                "panasonic",
+                "lumix",
+                "vlog",
+                "v-log",
+                "gh6",
+                "s5ii",
+                "log",
+                "lut",
+                "color",
+                "松下",
+                "调色",
+            ],
+        ),
+        CameraLogPreset::SdrILogLuna => (
+            "sdr_ilog_luna",
+            &[
+                "ilog", "i-log", "luna", "insta360", "log", "lut", "color", "调色",
+            ],
+        ),
+        CameraLogPreset::DisplayLinear => (
+            "display_linear",
+            &[
+                "linear", "display", "rec709", "logc", "arri", "red", "bmd", "nlog", "lut",
+                "color", "线性", "调色",
+            ],
+        ),
+        CameraLogPreset::GraphicsLinear => (
+            "graphics_linear",
+            &["linear", "graphics", "srgb", "lut", "color", "线性", "调色"],
+        ),
+        CameraLogPreset::LinearDisplay => (
+            "linear_display",
+            &[
+                "linear", "display", "rec709", "logc", "arri", "red", "bmd", "nlog", "lut",
+                "color", "线性", "调色",
+            ],
+        ),
+        CameraLogPreset::SdrLegal => (
+            "sdr_legal",
+            &[
+                "sdr",
+                "legal",
+                "broadcast",
+                "rec709",
+                "lut",
+                "color",
+                "广播",
+                "调色",
+            ],
+        ),
+        CameraLogPreset::SdrSrgb => (
+            "sdr_srgb",
+            &[
+                "sdr", "srgb", "rec709", "standard", "lut", "color", "标准", "调色",
+            ],
+        ),
+    };
+
+    let title_key = format!("palette.lut.{key_slug}.title");
+    let sub_key = format!("palette.lut.{key_slug}.subtitle");
+    let title = tr(&title_key, locale);
+    let subtitle = tr(&sub_key, locale);
+
+    let mut keywords: Vec<String> = extra_kws.iter().map(|s| (*s).to_string()).collect();
+    keywords.push(preset_id.to_string());
+    keywords.push(t!(title_key.as_str(), locale = "en").into_owned());
+    keywords.push(t!(title_key.as_str(), locale = "zh-CN").into_owned());
+    keywords.push("camera lut".into());
+    keywords.push("相机调色".into());
+
+    CatalogEntry {
+        id: format!("lut:{preset_id}"),
+        kind: CatalogKind::LutPreset,
+        title: title.clone(),
+        subtitle: Some(subtitle),
+        keywords,
+        icon: CatalogIcon::Palette,
+        shortcut: None,
+        insert_text: format!("@effect:builtin.apply-color-lut@1({preset_id})"),
+        prompt_template: Some(t!("palette.lut.prompt", locale = loc, title = title).into_owned()),
+        payload: CatalogPayload::LutPreset(preset_id.to_string()),
+    }
+}
+
+fn build_effect_entries(locale: CatalogLocale) -> Vec<CatalogEntry> {
+    global_catalog()
+        .all()
+        .iter()
+        .map(|manifest| effect_entry_from_manifest(manifest, locale))
+        .collect()
+}
+
+fn effect_category_i18n_key(cat: EffectCategory) -> &'static str {
+    match cat {
+        EffectCategory::ColorCorrection => "palette.effect_category.color_correction",
+        EffectCategory::ColorManagementOcio => "palette.effect_category.color_management_ocio",
+        EffectCategory::BlurAndSharpen => "palette.effect_category.blur_and_sharpen",
+        EffectCategory::DistortAndTransform => "palette.effect_category.distort_and_transform",
+        EffectCategory::KeyingAndMatte => "palette.effect_category.keying_and_matte",
+        EffectCategory::ChannelAndComposite => "palette.effect_category.channel_and_composite",
+        EffectCategory::PerspectiveAnd3D => "palette.effect_category.perspective_and_3d",
+        EffectCategory::StylizeAndGrain => "palette.effect_category.stylize_and_grain",
+        EffectCategory::GenerateAndText => "palette.effect_category.generate_and_text",
+        EffectCategory::SimulationAndParticles => {
+            "palette.effect_category.simulation_and_particles"
+        }
+        EffectCategory::TimeAndTracking => "palette.effect_category.time_and_tracking",
+        EffectCategory::ImmersiveVr360 => "palette.effect_category.immersive_vr_360",
+        EffectCategory::TransitionTwoInput => "palette.effect_category.transition_two_input",
+        EffectCategory::ClipWipeReveal => "palette.effect_category.clip_wipe_reveal",
+        EffectCategory::AudioDsp => "palette.effect_category.audio_dsp",
+        EffectCategory::UtilityAndControls => "palette.effect_category.utility_and_controls",
+    }
+}
+
+fn localized_effect_title(manifest: &EffectManifest, locale: CatalogLocale) -> String {
+    let key = match manifest.id.as_str() {
+        "builtin.ocio-cdl@1" => Some("palette.effect_title.ocio_cdl"),
+        "builtin.ocio-color-space@1" => Some("palette.effect_title.ocio_color_space"),
+        "builtin.ocio-display@1" => Some("palette.effect_title.ocio_display"),
+        "builtin.ocio-file@1" => Some("palette.effect_title.ocio_file"),
+        "builtin.ocio-look@1" => Some("palette.effect_title.ocio_look"),
+        _ => None,
+    };
+    key.map(|k| tr(k, locale))
+        .unwrap_or_else(|| manifest.name.clone())
+}
+
+fn chinese_effect_aliases(slug: &str, category: EffectCategory) -> Vec<&'static str> {
+    let mut aliases = Vec::new();
+    if slug.contains("gaussian") {
+        aliases.extend(["高斯", "高斯模糊"]);
+    }
+    if slug.contains("blur")
+        || slug.contains("deblur")
+        || category == EffectCategory::BlurAndSharpen
+    {
+        aliases.push("模糊");
+    }
+    if slug.contains("sharpen") || slug.contains("unsharp") {
+        aliases.extend(["锐化", "清晰"]);
+    }
+    if slug.contains("key")
+        || slug.contains("matte")
+        || slug.contains("spill")
+        || slug.contains("choker")
+        || category == EffectCategory::KeyingAndMatte
+    {
+        aliases.extend(["色度键", "绿幕", "抠像", "遮罩"]);
+    }
+    if slug.contains("grain") || slug.contains("noise") {
+        aliases.extend(["颗粒", "胶片颗粒", "噪点"]);
+    }
+    if slug.contains("glow")
+        || slug.contains("light")
+        || slug.contains("flare")
+        || slug.contains("beam")
+    {
+        aliases.extend(["辉光", "发光", "光效"]);
+    }
+    if slug.contains("vignette") {
+        aliases.extend(["暗角", "晕影"]);
+    }
+    if slug.contains("text") || slug.contains("numbers") || slug.contains("timecode") {
+        aliases.extend(["字幕", "文字", "标题"]);
+    }
+    if slug.contains("dissolve") || slug.contains("blend") {
+        aliases.extend(["叠化", "溶解", "淡入淡出"]);
+    }
+    if slug.contains("wipe")
+        || slug.contains("sweep")
+        || slug.contains("blinds")
+        || category == EffectCategory::ClipWipeReveal
+    {
+        aliases.extend(["擦除", "划像"]);
+    }
+    if slug.contains("scale")
+        || slug.contains("zoom")
+        || slug.contains("magnify")
+        || slug.contains("transform")
+        || slug.contains("upscale")
+    {
+        aliases.extend(["缩放", "放大", "变换"]);
+    }
+    if slug.contains("compressor") || slug.contains("compander") || slug.contains("limiter") {
+        aliases.extend(["压缩", "压缩器"]);
+    }
+    if slug.contains("denoise")
+        || slug.contains("remove-grain")
+        || slug.contains("dust")
+        || slug.contains("gate")
+        || slug.contains("deesser")
+    {
+        aliases.extend(["降噪", "去噪"]);
+    }
+    if slug.contains("eq")
+        || slug.contains("equalize")
+        || slug.contains("bass-treble")
+        || slug.contains("high-low-pass")
+    {
+        aliases.extend(["均衡", "均衡器", "滤波"]);
+    }
+    if slug.contains("reverb") || slug.contains("delay") || slug.contains("echo") {
+        aliases.extend(["混响", "回声", "延迟"]);
+    }
+    if slug.contains("color")
+        || slug.contains("lut")
+        || slug.contains("curves")
+        || slug.contains("levels")
+        || slug.contains("exposure")
+        || slug.contains("hue")
+        || slug.contains("saturate")
+        || slug.contains("vibrance")
+        || slug.contains("tint")
+        || slug.contains("lumetri")
+        || slug.contains("ocio")
+        || matches!(
+            category,
+            EffectCategory::ColorCorrection | EffectCategory::ColorManagementOcio
+        )
+    {
+        aliases.extend(["调色", "色彩"]);
+    }
+    if slug.contains("shadow") || slug.contains("bevel") {
+        aliases.extend(["阴影", "投影"]);
+    }
+    if slug.contains("warp")
+        || slug.contains("twirl")
+        || slug.contains("ripple")
+        || slug.contains("bulge")
+        || slug.contains("liquify")
+        || slug.contains("mirror")
+    {
+        aliases.extend(["变形", "扭曲"]);
+    }
+    if slug.contains("stabilizer") || slug.contains("tracker") {
+        aliases.extend(["防抖", "稳定", "追踪"]);
+    }
+    if slug.contains("particle")
+        || slug.contains("rain")
+        || slug.contains("snow")
+        || slug.contains("bubble")
+        || slug.contains("foam")
+        || slug.contains("star")
+    {
+        aliases.push("粒子");
+    }
+    if slug.contains("mosaic") || slug.contains("posterize") || slug.contains("cartoon") {
+        aliases.extend(["马赛克", "风格化"]);
+    }
+    if slug.contains("audio") || category == EffectCategory::AudioDsp {
+        aliases.extend(["音频", "声音"]);
+    }
+    aliases
+}
+
+fn effect_entry_from_manifest(manifest: &EffectManifest, locale: CatalogLocale) -> CatalogEntry {
+    let loc = locale.code();
     let is_transition = matches!(
         manifest.category,
         EffectCategory::TransitionTwoInput | EffectCategory::ClipWipeReveal
@@ -1465,24 +2321,14 @@ fn effect_entry_from_manifest(manifest: &EffectManifest, zh: bool) -> CatalogEnt
     } else {
         CatalogKind::Effect
     };
-    let category_label = if zh {
-        manifest.category.display_zh()
-    } else {
-        effect_category_en(manifest.category)
-    };
+    let cat_key = effect_category_i18n_key(manifest.category);
+    let category_label = tr(cat_key, locale);
     let icon = if is_transition {
         CatalogIcon::ArrowLeftRight
     } else {
         icon_for_effect_category(manifest.category)
     };
 
-    let mut keywords = vec![
-        manifest.id.clone(),
-        manifest.name.clone(),
-        category_label.to_string(),
-        effect_category_en(manifest.category).to_string(),
-    ];
-    // Include stripped slug without `builtin.` and `@1` for effortless search (e.g. "blur").
     let slug = manifest
         .id
         .strip_prefix("builtin.")
@@ -1490,7 +2336,43 @@ fn effect_entry_from_manifest(manifest: &EffectManifest, zh: bool) -> CatalogEnt
         .split('@')
         .next()
         .unwrap_or(&manifest.id);
-    keywords.push(slug.to_string());
+
+    let mut keywords = vec![
+        manifest.id.clone(),
+        manifest.name.clone(),
+        manifest.summary.clone(),
+        slug.to_string(),
+        t!(cat_key, locale = "en").into_owned(),
+        t!(cat_key, locale = "zh-CN").into_owned(),
+    ];
+    for alias in chinese_effect_aliases(slug, manifest.category) {
+        keywords.push(alias.to_string());
+    }
+    if manifest.id == "builtin.apply-color-lut@1" {
+        keywords.extend(
+            [
+                "slog3",
+                "sony",
+                "clog3",
+                "canon",
+                "dlog",
+                "dji",
+                "flog2",
+                "fuji",
+                "vlog",
+                "panasonic",
+                "logc",
+                "arri",
+                "red",
+                "bmd",
+                "nlog",
+                "apple",
+                "lut",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+    }
     if is_transition {
         keywords.push("transition".into());
         keywords.push("转场".into());
@@ -1499,21 +2381,19 @@ fn effect_entry_from_manifest(manifest: &EffectManifest, zh: bool) -> CatalogEnt
         keywords.push("特效".into());
     }
 
-    let title = manifest.name.clone();
+    let title = localized_effect_title(manifest, locale);
     CatalogEntry {
         id: format!("effect:{}", manifest.id),
         kind,
         title: title.clone(),
-        subtitle: Some(category_label.to_string()),
+        subtitle: Some(category_label),
         keywords,
         icon,
         shortcut: None,
         insert_text: format!("@effect:{}", manifest.id),
-        prompt_template: Some(if zh {
-            format!("请为当前选中片段应用「{title}」特效。")
-        } else {
-            format!("Apply the \"{title}\" effect to the selected clip.")
-        }),
+        prompt_template: Some(
+            t!("palette.effect_prompt", locale = loc, title = title).into_owned(),
+        ),
         payload: if is_transition {
             CatalogPayload::Transition {
                 effect_id: manifest.id.clone(),
@@ -1523,27 +2403,6 @@ fn effect_entry_from_manifest(manifest: &EffectManifest, zh: bool) -> CatalogEnt
                 effect_id: manifest.id.clone(),
             }
         },
-    }
-}
-
-const fn effect_category_en(cat: EffectCategory) -> &'static str {
-    match cat {
-        EffectCategory::ColorCorrection => "Color Correction",
-        EffectCategory::ColorManagementOcio => "Color Management / LUT",
-        EffectCategory::BlurAndSharpen => "Blur & Sharpen",
-        EffectCategory::DistortAndTransform => "Distort & Transform",
-        EffectCategory::KeyingAndMatte => "Keying & Matte",
-        EffectCategory::ChannelAndComposite => "Channel & Composite",
-        EffectCategory::PerspectiveAnd3D => "Perspective & 3D",
-        EffectCategory::StylizeAndGrain => "Stylize & Grain",
-        EffectCategory::GenerateAndText => "Generate & Text",
-        EffectCategory::SimulationAndParticles => "Simulation & Particles",
-        EffectCategory::TimeAndTracking => "Time & Tracking",
-        EffectCategory::ImmersiveVr360 => "Immersive VR 360",
-        EffectCategory::TransitionTwoInput => "Transition",
-        EffectCategory::ClipWipeReveal => "Wipe & Reveal",
-        EffectCategory::AudioDsp => "Audio Effects",
-        EffectCategory::UtilityAndControls => "Utility & Controls",
     }
 }
 
@@ -1567,6 +2426,8 @@ const fn icon_for_effect_category(cat: EffectCategory) -> CatalogIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use viva_coreai::{MediaAssetEntry, MediaObservation};
     use viva_effects::ALL_328_EFFECT_IDS;
 
     fn sample_project() -> ProjectContext {
@@ -1594,11 +2455,20 @@ mod tests {
                 time_sec: 32.0,
                 kind: "beat".into(),
             }],
+            transcripts: vec![ProjectTranscriptRef {
+                id: "obs-1".into(),
+                asset_id: "aroll-01".into(),
+                asset_name: "opening-aroll.mp4".into(),
+                text: "Welcome to Viva native Metal editing".into(),
+                start_sec: 4.2,
+                end_sec: 7.8,
+                speaker: Some("S1".into()),
+            }],
         }
     }
 
     #[test]
-    fn catalog_contains_all_effects_and_primary_ai_operators() {
+    fn catalog_contains_all_effects_luts_and_coreai_models() {
         let cat = StaticCatalog::build(CatalogLocale::En);
         let effect_count = cat
             .entries()
@@ -1607,12 +2477,39 @@ mod tests {
             .count();
         assert_eq!(effect_count, ALL_328_EFFECT_IDS.len());
 
+        let lut_count = cat
+            .entries()
+            .iter()
+            .filter(|e| e.kind == CatalogKind::LutPreset)
+            .count();
+        assert_eq!(lut_count, CameraLogPreset::ALL.len());
+        assert_eq!(lut_count, 20);
+
+        let model_catalog = global_model_catalog();
         let ai_count = cat
             .entries()
             .iter()
             .filter(|e| e.kind == CatalogKind::AiCapability)
             .count();
-        assert_eq!(ai_count, global_model_catalog().primary_operators().len());
+        assert_eq!(
+            ai_count,
+            model_catalog.primary_operators().len() + model_catalog.all().len()
+        );
+
+        // Primary 10 must rank ahead of legacy aliases when searching AI capabilities.
+        let project = ProjectContext::default();
+        let ai_results = cat.search("", PaletteFilter::Ai, &project, &[], 60);
+        for item in ai_results.iter().take(PRIMARY_NATIVE_OPERATOR_IDS.len()) {
+            match &item.entry.payload {
+                CatalogPayload::AiCapability { operator_id } => {
+                    assert!(
+                        PRIMARY_NATIVE_OPERATOR_IDS.contains(&operator_id.as_str()),
+                        "expected primary operator in top 10, got {operator_id}"
+                    );
+                }
+                other => panic!("unexpected payload in AI filter: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1690,6 +2587,244 @@ mod tests {
             .expect("vad operator present");
         assert!(!vad.title.contains("VAD"));
         assert!(vad.title.contains("静音"));
+    }
+
+    #[test]
+    fn no_forbidden_glossary_jargon_in_titles_or_subtitles() {
+        let forbidden = [
+            "OCIO",
+            "DSP",
+            "工程",
+            "VAD",
+            "ASR",
+            "VLM",
+            "TTS",
+            "ANE",
+            "NPU",
+            "ONNX",
+            "MLX",
+            "去除气口静音",
+            "导入本地素材",
+        ];
+        let project = sample_project();
+        for locale in [CatalogLocale::En, CatalogLocale::ZhCn] {
+            let cat = StaticCatalog::build(locale);
+            let all_entries = cat.search("", PaletteFilter::All, &project, &[], 0);
+            assert!(!all_entries.is_empty());
+            for scored in &all_entries {
+                let entry = &scored.entry;
+                for term in forbidden {
+                    assert!(
+                        !entry.title.contains(term),
+                        "locale={locale:?} entry={} title {:?} contains forbidden term {term:?}",
+                        entry.id,
+                        entry.title
+                    );
+                    if let Some(ref sub) = entry.subtitle {
+                        assert!(
+                            !sub.contains(term),
+                            "locale={locale:?} entry={} subtitle {:?} contains forbidden term {term:?}",
+                            entry.id,
+                            sub
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_catalog_i18n_keys_resolve_in_en_and_zh() {
+        let project = sample_project();
+        for locale in [CatalogLocale::En, CatalogLocale::ZhCn] {
+            let cat = StaticCatalog::build(locale);
+            let mut entries = cat.search("", PaletteFilter::All, &project, &[], 0);
+            entries.extend(cat.search("01:15", PaletteFilter::Project, &project, &[], 5));
+            assert!(!entries.is_empty());
+            for scored in &entries {
+                let e = &scored.entry;
+                assert!(
+                    !e.title.contains("palette."),
+                    "unresolved title key in {locale:?}: {} -> {}",
+                    e.id,
+                    e.title
+                );
+                if let Some(ref sub) = e.subtitle {
+                    assert!(
+                        !sub.contains("palette."),
+                        "unresolved subtitle key in {locale:?}: {} -> {sub}",
+                        e.id
+                    );
+                }
+                if let Some(ref prompt) = e.prompt_template {
+                    assert!(
+                        !prompt.contains("palette."),
+                        "unresolved prompt key in {locale:?}: {} -> {prompt}",
+                        e.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_46_coreai_models_are_searchable_by_model_and_capability_keywords() {
+        let cat = StaticCatalog::build(CatalogLocale::En);
+        let project = ProjectContext::default();
+        for spec in global_model_catalog().all() {
+            let expected_id = format!("ai:{}", spec.id);
+            assert!(
+                cat.entries().iter().any(|e| e.id == expected_id),
+                "missing extended CoreAI entry {expected_id}"
+            );
+        }
+        let whisper = cat.search("whisper", PaletteFilter::Ai, &project, &[], 10);
+        assert!(
+            whisper
+                .iter()
+                .any(|e| e.entry.id == "ai:whisper-large-v3-turbo-int8")
+        );
+        let ast = cat.search("ast-audioset", PaletteFilter::Ai, &project, &[], 10);
+        assert!(!ast.is_empty() && ast[0].entry.id == "ai:ast-audioset");
+    }
+
+    #[test]
+    fn transcript_lines_and_asset_words_are_indexed_and_searchable() {
+        let doc = TimelineDocument::default_demo("Palette Transcript Test");
+        let mut media_map = MediaMap::demo_populated();
+        // Add an asset that only has word timestamps (no speech.transcript observation).
+        media_map.assets.insert(
+            "interview-02".into(),
+            MediaAssetEntry {
+                asset_id: "interview-02".into(),
+                display_name: "interview.wav".into(),
+                media_path: "@project/media/interview.wav".into(),
+                duration_sec: 20.0,
+                width: None,
+                height: None,
+                words: vec![
+                    WordTimestamp {
+                        word_id: "iw1".into(),
+                        text: "Quantum".into(),
+                        start_sec: 12.4,
+                        end_sec: 12.9,
+                        confidence: 0.98,
+                    },
+                    WordTimestamp {
+                        word_id: "iw2".into(),
+                        text: "rendering".into(),
+                        start_sec: 12.95,
+                        end_sec: 13.5,
+                        confidence: 0.97,
+                    },
+                ],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        // Non-transcript observation should not be indexed as a transcript line.
+        media_map.observations.push(MediaObservation {
+            id: "obs_vis".into(),
+            asset_id: "aroll-01".into(),
+            analysis_key: "visual.description".into(),
+            start_sec: 1.0,
+            end_sec: 2.0,
+            text: "Zephyr camera rig on set".into(),
+            speaker: None,
+            receipt_id: None,
+        });
+
+        let project = ProjectContext::from_doc_and_media(&doc, &media_map);
+        assert!(
+            !project.transcripts.iter().any(|t| t.id == "obs_vis"),
+            "visual.description observation must not be indexed as a spoken transcript"
+        );
+        let cat = StaticCatalog::build(CatalogLocale::ZhCn);
+
+        // Search spoken text from speech.transcript observation.
+        let obs_hits = cat.search("Metal 120Hz", PaletteFilter::All, &project, &[], 10);
+        assert!(
+            obs_hits.iter().any(|h| matches!(
+                h.entry.payload,
+                CatalogPayload::Transcript { time_sec, .. } if (time_sec - 0.5).abs() < 1e-6
+            )),
+            "expected observation transcript match, got: {:?}",
+            obs_hits.iter().map(|h| &h.entry.id).collect::<Vec<_>>()
+        );
+
+        // Search spoken text grouped from asset.words.
+        let word_hits = cat.search("Quantum", PaletteFilter::Project, &project, &[], 10);
+        assert!(!word_hits.is_empty());
+        assert!(matches!(
+            word_hits[0].entry.payload,
+            CatalogPayload::Transcript { time_sec, .. } if (time_sec - 12.4).abs() < 1e-6
+        ));
+
+        // Visual observation must NOT appear as a transcript entry.
+        let vis_hits = cat.search("Zephyr", PaletteFilter::Project, &project, &[], 10);
+        assert!(vis_hits.is_empty());
+    }
+
+    #[test]
+    fn all_20_camera_log_luts_are_indexed_and_searchable_by_camera_keywords() {
+        let cat = StaticCatalog::build(CatalogLocale::En);
+        let project = ProjectContext::default();
+
+        for preset in CameraLogPreset::ALL {
+            let expected_id = format!("lut:{}", preset.id());
+            assert!(
+                cat.entries().iter().any(|e| e.id == expected_id),
+                "missing LUT entry {expected_id}"
+            );
+        }
+
+        let slog3 = cat.search("slog3", PaletteFilter::All, &project, &[], 10);
+        assert!(!slog3.is_empty());
+        assert_eq!(
+            slog3[0].entry.payload,
+            CatalogPayload::LutPreset("sdr-sony".into())
+        );
+
+        let flog2 = cat.search("flog2", PaletteFilter::All, &project, &[], 10);
+        assert!(!flog2.is_empty());
+        assert_eq!(
+            flog2[0].entry.payload,
+            CatalogPayload::LutPreset("sdr-flog2".into())
+        );
+
+        let dlog = cat.search("dlog", PaletteFilter::Effects, &project, &[], 10);
+        assert!(dlog.iter().any(
+            |e| matches!(e.entry.payload, CatalogPayload::LutPreset(ref p) if p == "sdr-dlog")
+        ));
+    }
+
+    #[test]
+    fn chinese_effect_keywords_find_expected_effects() {
+        let cat = StaticCatalog::build(CatalogLocale::ZhCn);
+        let project = ProjectContext::default();
+
+        let gaussian = cat.search("高斯", PaletteFilter::Effects, &project, &[], 10);
+        assert!(
+            gaussian
+                .iter()
+                .any(|e| e.entry.id == "effect:builtin.gaussian-blur@1"),
+            "expected gaussian blur for 高斯, got {:?}",
+            gaussian.iter().map(|e| &e.entry.id).collect::<Vec<_>>()
+        );
+
+        let vignette = cat.search("暗角", PaletteFilter::Effects, &project, &[], 10);
+        assert!(
+            vignette
+                .iter()
+                .any(|e| e.entry.id == "effect:builtin.cc-vignette@1")
+        );
+
+        let reverb = cat.search("混响", PaletteFilter::Effects, &project, &[], 10);
+        assert!(
+            reverb
+                .iter()
+                .any(|e| e.entry.id == "effect:builtin.audio-reverb@1")
+        );
     }
 
     #[test]
