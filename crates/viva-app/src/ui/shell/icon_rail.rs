@@ -15,8 +15,6 @@ use crate::workbench::VivaWorkbench;
 const ICON_RAIL_WIDTH_PX: f32 = 54.0;
 /// Active selection indicator pill width on the leading edge.
 const RAIL_INDICATOR_WIDTH_PX: f32 = 2.0;
-/// Active selection indicator pill height.
-const RAIL_INDICATOR_HEIGHT_PX: f32 = 20.0;
 
 impl VivaWorkbench {
     pub(crate) fn render_icon_rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -70,7 +68,7 @@ impl VivaWorkbench {
                             .left(Pixels::ZERO)
                             .top(theme.spacing.xs)
                             .w(px(RAIL_INDICATOR_WIDTH_PX))
-                            .h(px(RAIL_INDICATOR_HEIGHT_PX))
+                            .h(theme.icons.lg)
                             .rounded(theme.radii.full)
                             .bg(theme.colors.accent)
                     }))

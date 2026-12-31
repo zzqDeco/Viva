@@ -30,17 +30,15 @@ use crate::ui::timeline::state::{
     TrackColorCategory, change_kind_for_clip, normalized_span, regions_for_track, total_clip_count,
 };
 use crate::ui::timeline::style::{
-    CLIP_HANDLE_NARROW_PX, CLIP_HANDLE_WIDE_PX, CLIP_HEIGHT_PX, CLIP_NARROW_THRESHOLD_PX,
-    CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX, COMPACT_INSET_PX, DEFAULT_FALLBACK_RULER_X_PX,
-    DIFF_STRIPE_HEIGHT_PX, DUCK_ENV_BAR_H_PX, DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, DUCK_PILL_H_PX,
-    LANE_HEIGHT_PX, MARKER_FLAG_HEIGHT_PX, MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX,
-    PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX, RULER_TICK_ROW_PX, STRIP_BAR_HEIGHT_PX,
-    STRIP_SEGMENT_MIN_W_PX, TOOLBAR_DIVIDER_H_PX, TOOLBAR_DIVIDER_W_PX, TOOLBAR_HEIGHT_PX,
-    TRACK_HEADER_COL_PAD_PX, TRACK_HEADER_WIDTH_PX, TRANSITION_BADGE_H_PX,
-    TRANSITION_BADGE_MIN_W_PX, WAVEFORM_BAR_MIN_W_PX, WAVEFORM_GAP_PX, WAVEFORM_INSET_PX,
-    WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX, clip_bg_color,
-    clip_border_color, clip_fg_color, clip_hover_bg_color, diff_colors, lucide_icon,
-    marker_theme_color, playhead_color, track_category_dot_color, waveform_color,
+    CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX, CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX,
+    COMPACT_INSET_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX, DUCK_LABEL_MIN_W_PX,
+    DUCK_MIN_H_PX, LANE_HEIGHT_PX, MARKER_FLAG_HEIGHT_PX, MARKER_FLAG_MAX_W_PX,
+    MARKER_LINE_WIDTH_PX, PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX, RULER_TICK_ROW_PX,
+    STRIP_SEGMENT_MIN_W_PX, TOOLBAR_DIVIDER_W_PX, TOOLBAR_HEIGHT_PX, TRACK_HEADER_WIDTH_PX,
+    WAVEFORM_BAR_MIN_W_PX, WAVEFORM_GAP_PX, WAVEFORM_INSET_PX, WAVEFORM_MAX_BAR_H_PX,
+    WAVEFORM_MIN_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX, clip_bg_color, clip_border_color, clip_fg_color,
+    clip_hover_bg_color, diff_colors, lucide_icon, marker_theme_color, playhead_color,
+    track_category_dot_color, waveform_color,
 };
 use crate::workbench::{
     VivaWorkbench, WAVEFORM_DISPLAY_BARS, procedural_waveform_peaks, slice_waveform_bars_for_clip,
@@ -476,10 +474,11 @@ pub fn apply_curve_preserving_edge_trim(
 
 impl VivaWorkbench {
     fn ruler_origin_x(&self) -> f32 {
+        let header_pad = f32::from(crate::ui::theme::SpacingTokens::default().lg);
         self.ruler_bounds
             .lock()
             .map(|b| f32::from(b.origin.x))
-            .unwrap_or(DEFAULT_FALLBACK_RULER_X_PX + TRACK_HEADER_WIDTH + TRACK_HEADER_COL_PAD_PX)
+            .unwrap_or(DEFAULT_FALLBACK_RULER_X_PX + TRACK_HEADER_WIDTH + header_pad)
     }
 
     fn scrub_to_window_x(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
@@ -1098,7 +1097,7 @@ impl VivaWorkbench {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(px(STRIP_BAR_HEIGHT_PX))
+            .h(theme.spacing.md)
             .rounded(theme.radii.sm)
             .bg(theme.colors.bg.elevated)
             .border_1()
@@ -1649,7 +1648,7 @@ impl VivaWorkbench {
                 let handle_w = if clip_w >= CLIP_WIDE_THRESHOLD_PX {
                     CLIP_HANDLE_WIDE_PX
                 } else if clip_w >= CLIP_NARROW_THRESHOLD_PX {
-                    CLIP_HANDLE_NARROW_PX
+                    f32::from(theme.spacing.xs)
                 } else {
                     0.0
                 };
@@ -1660,7 +1659,7 @@ impl VivaWorkbench {
                     .left(px(clip_left))
                     .top(px(CLIP_TOP_PX))
                     .w(px(clip_w))
-                    .h(px(CLIP_HEIGHT_PX))
+                    .h(theme.spacing.xxl)
                     .rounded(theme.radii.md)
                     .overflow_hidden()
                     .flex()
@@ -1757,7 +1756,8 @@ impl VivaWorkbench {
                     continue;
                 }
                 let duck_left = clip_timeline_left_px(duck.start, pps);
-                let duck_w = ((duck.end - duck.start) as f32 * pps).max(CLIP_HANDLE_NARROW_PX);
+                let duck_w =
+                    ((duck.end - duck.start) as f32 * pps).max(f32::from(theme.spacing.xs));
                 let duck_db = if duck.gain > 1e-4 {
                     20.0 * duck.gain.log10()
                 } else {
@@ -1769,7 +1769,7 @@ impl VivaWorkbench {
                     .left(px(duck_left))
                     .bottom(px(WAVEFORM_INSET_PX))
                     .w(px(duck_w))
-                    .h(px(DUCK_PILL_H_PX))
+                    .h(theme.icons.sm)
                     .flex()
                     .items_end()
                     .justify_end();
@@ -1779,7 +1779,7 @@ impl VivaWorkbench {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .h(px(DUCK_ENV_BAR_H_PX))
+                        .h(theme.spacing.xs)
                         .rounded(theme.radii.sm)
                         .bg(theme.colors.warning.opacity(0.65)),
                 );
@@ -1789,7 +1789,7 @@ impl VivaWorkbench {
                             .relative()
                             .mr(theme.spacing.xs)
                             .px(theme.spacing.xs)
-                            .h(px(DUCK_PILL_H_PX))
+                            .h(theme.icons.sm)
                             .rounded(theme.radii.sm)
                             .bg(theme.colors.bg.panel.opacity(0.92))
                             .border_1()
@@ -1820,7 +1820,7 @@ impl VivaWorkbench {
                     continue;
                 }
                 let tr_left = clip_timeline_left_px(tr.start, pps);
-                let tr_w = (tr.duration.max(0.0) as f32 * pps).max(TRANSITION_BADGE_MIN_W_PX);
+                let tr_w = (tr.duration.max(0.0) as f32 * pps).max(f32::from(theme.icons.lg));
                 let tr_mid = (tr.start + tr.duration * 0.5).clamp(0.0, self.doc.duration);
                 let start_s = format!("{:.2}s", tr.start);
                 let end_s = format!("{:.2}s", tr.start + tr.duration);
@@ -1843,7 +1843,7 @@ impl VivaWorkbench {
                         .left(px(tr_left))
                         .top(px(CLIP_TOP_PX))
                         .w(px(tr_w))
-                        .h(px(TRANSITION_BADGE_H_PX))
+                        .h(theme.spacing.lg)
                         .rounded(theme.radii.sm)
                         .cursor_pointer()
                         .bg(theme.colors.bg.panel.opacity(0.95))
@@ -2063,13 +2063,13 @@ impl VivaWorkbench {
         let toolbar_divider = || {
             div()
                 .w(px(TOOLBAR_DIVIDER_W_PX))
-                .h(px(TOOLBAR_DIVIDER_H_PX))
+                .h(theme.icons.sm)
                 .flex_shrink_0()
                 .bg(theme.colors.border.subtle)
         };
 
         let sticky_headers_col = div()
-            .w(px(TRACK_HEADER_WIDTH + TRACK_HEADER_COL_PAD_PX))
+            .w(px(TRACK_HEADER_WIDTH) + theme.spacing.lg)
             .flex_shrink_0()
             .flex()
             .flex_col()

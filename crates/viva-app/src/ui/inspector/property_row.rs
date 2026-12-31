@@ -12,8 +12,6 @@ use std::rc::Rc;
 
 /// Structural slider geometry constants (not theme color/spacing tokens).
 const SLIDER_HIT_HEIGHT_PX: f32 = 18.0;
-const SLIDER_TRACK_HEIGHT_PX: f32 = 4.0;
-const SLIDER_THUMB_SIZE_PX: f32 = 12.0;
 const SLIDER_MIN_FILL_PX: f32 = 2.0;
 const SLIDER_FOCUS_RING_PX: f32 = 2.0;
 const PROPERTY_LABEL_MIN_W_PX: f32 = 88.0;
@@ -249,7 +247,6 @@ pub struct ScrubSlider {
     default: f64,
     is_int: bool,
     disabled: bool,
-    bounds_sink: Option<Rc<dyn Fn(Bounds<Pixels>)>>,
     on_pointer_down: Option<SliderPointerDownFn>,
     on_change: Option<SliderValueChangeFn>,
     on_reset: Option<ResetCallback>,
@@ -273,7 +270,6 @@ impl ScrubSlider {
             default,
             is_int: false,
             disabled: false,
-            bounds_sink: None,
             on_pointer_down: None,
             on_change: None,
             on_reset: None,
@@ -287,12 +283,6 @@ impl ScrubSlider {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    /// Receives the prepainted track bounds so the host view can continue live mouse dragging.
-    pub fn on_bounds(mut self, sink: impl Fn(Bounds<Pixels>) + 'static) -> Self {
-        self.bounds_sink = Some(Rc::new(sink));
         self
     }
 
@@ -349,7 +339,6 @@ impl RenderOnce for ScrubSlider {
         let value = self.value;
         let default = self.default;
         let is_int = self.is_int;
-        let bounds_sink = self.bounds_sink;
         let bounds_state_for_paint = bounds_state.clone();
         let on_pointer_down = self.on_pointer_down;
         let on_change = self.on_change;
@@ -381,16 +370,16 @@ impl RenderOnce for ScrubSlider {
         let fill_width_pct = gpui::relative(ratio);
         let thumb_left_pct = gpui::relative(ratio);
         let tick_left_pct = gpui::relative(default_ratio);
+        let thumb_size = t.spacing.md;
+        let thumb_half = thumb_size * 0.5;
+        let track_height = t.spacing.xs;
 
         div()
             .w_full()
-            .px(px(SLIDER_THUMB_SIZE_PX / 2.0))
+            .px(thumb_half)
             .on_children_prepainted(move |bounds_list, _, cx| {
                 if let Some(first) = bounds_list.first().copied() {
                     bounds_state_for_paint.update(cx, |slot, _| *slot = Some(first));
-                    if let Some(ref sink) = bounds_sink {
-                        sink(first);
-                    }
                 }
             })
             .child(
@@ -478,7 +467,7 @@ impl RenderOnce for ScrubSlider {
                         div()
                             .relative()
                             .w_full()
-                            .h(px(SLIDER_TRACK_HEIGHT_PX))
+                            .h(track_height)
                             .rounded(t.radii.full)
                             .bg(track_color)
                             .border_1()
@@ -498,7 +487,7 @@ impl RenderOnce for ScrubSlider {
                                         .left(tick_left_pct)
                                         .top(px(-SLIDER_MIN_FILL_PX))
                                         .w(px(SLIDER_MIN_FILL_PX))
-                                        .h(px(SLIDER_TRACK_HEIGHT_PX + SLIDER_MIN_FILL_PX * 2.0))
+                                        .h(track_height + px(SLIDER_MIN_FILL_PX * 2.0))
                                         .rounded(t.radii.full)
                                         .bg(t.colors.border.strong),
                                 )
@@ -508,9 +497,9 @@ impl RenderOnce for ScrubSlider {
                         div()
                             .absolute()
                             .left(thumb_left_pct)
-                            .ml(px(-SLIDER_THUMB_SIZE_PX / 2.0))
-                            .w(px(SLIDER_THUMB_SIZE_PX))
-                            .h(px(SLIDER_THUMB_SIZE_PX))
+                            .ml(-thumb_half)
+                            .w(thumb_size)
+                            .h(thumb_size)
                             .rounded(t.radii.full)
                             .bg(thumb_bg)
                             .border_1()

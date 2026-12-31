@@ -5,6 +5,6 @@
 #   <repo-relative-path>:<line>:<rule>      # allow rule on one line
 #   <repo-relative-path>:<rule>:<substring> # allow rule when line contains substring
 #
-# Rules: rgb_hex, rgba_hex, hsla, px_num, emoji, child_str, label_str
+# Rules: rgb_hex, rgba_hex, hsla, color_struct, px_num, token_px_const, emoji, child_str, label_str, unscoped_allow, i18n_parity, i18n_missing_key
 #
-# You can also silence a specific justified line inline with: // ui-lint:allow
+# Inline exemptions MUST specify the rule name: // ui-lint:allow(<rule>)

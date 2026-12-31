@@ -199,8 +199,7 @@ impl VivaWorkbench {
         let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 let value = state.read(cx).value().to_string();
-                this.drawers_ui.effects_search_query = value.clone();
-                this.effect_search_query = value;
+                this.drawers_ui.effects_search_query = value;
                 cx.notify();
             }
         });
@@ -285,7 +284,6 @@ impl VivaWorkbench {
                 .selected(active)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.drawers_ui.effects_filter = f;
-                    this.effect_filter = f;
                     cx.notify();
                 })),
             );
@@ -308,9 +306,7 @@ impl VivaWorkbench {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.drawers_ui.effects_filter = EffectFilter::All;
-                        this.effect_filter = EffectFilter::All;
                         this.drawers_ui.effects_search_query = kw_owned.clone();
-                        this.effect_search_query = kw_owned.clone();
                         input_clone.update(cx, |s, cx| s.set_value(kw_owned.clone(), window, cx));
                         cx.notify();
                     })),
@@ -327,9 +323,7 @@ impl VivaWorkbench {
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.drawers_ui.effects_filter = EffectFilter::All;
-                            this.effect_filter = EffectFilter::All;
                             this.drawers_ui.effects_search_query.clear();
-                            this.effect_search_query.clear();
                             input_for_reset.update(cx, |s, cx| {
                                 s.set_value(String::new(), window, cx);
                             });

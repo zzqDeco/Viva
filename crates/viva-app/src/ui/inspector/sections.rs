@@ -27,7 +27,6 @@ use viva_timeline::{Clip, ClipKind, parse_clip_overrides};
 
 /// Structural constants for Inspector section controls (not theme tokens).
 const COLOR_SWATCH_SIZE_PX: f32 = 18.0;
-const COLOR_SWATCH_PREVIEW_PX: f32 = 12.0;
 const FIT_MODE_PILL_MAX_W_PX: f32 = 120.0;
 
 pub(crate) const PARAM_VOLUME: &str = "__clip_volume__";
@@ -94,7 +93,7 @@ fn status_pill(label: SharedString, variant: BadgeVariant, icon: Option<IconName
 /// Helper to create a live-dragging `ScrubSlider` wired to `VivaWorkbench::active_slider_drag`.
 #[allow(clippy::too_many_arguments)]
 fn make_scrub_slider(
-    this: &VivaWorkbench,
+    _this: &VivaWorkbench,
     clip_id: &str,
     fx_idx: usize,
     param_name: &str,
@@ -108,8 +107,6 @@ fn make_scrub_slider(
     cx: &mut Context<VivaWorkbench>,
 ) -> ScrubSlider {
     let slider_key = format!("{clip_id}:{fx_idx}:{param_name}");
-    let bounds_map = this.slider_bounds_map.clone();
-    let key_bounds = slider_key.clone();
     let cid_down = clip_id.to_string();
     let pn_down = param_name.to_string();
     let cid_chg = clip_id.to_string();
@@ -132,9 +129,6 @@ fn make_scrub_slider(
     )
     .is_int(is_int)
     .disabled(disabled)
-    .on_bounds(move |bounds| {
-        bounds_map.lock().insert(key_bounds.clone(), bounds);
-    })
     .on_pointer_down({
         let entity = cx.entity();
         move |mouse_x, bounds, _window, cx| {
@@ -1583,8 +1577,8 @@ fn render_metadata_param_row(
                 .gap(t.spacing.xs)
                 .child(
                     div()
-                        .w(px(COLOR_SWATCH_PREVIEW_PX))
-                        .h(px(COLOR_SWATCH_PREVIEW_PX))
+                        .w(t.spacing.md)
+                        .h(t.spacing.md)
                         .rounded(t.radii.sm)
                         .bg(swatch_color)
                         .border_1()
