@@ -30,23 +30,80 @@ use crate::ui::timeline::state::{
     TrackColorCategory, change_kind_for_clip, normalized_span, regions_for_track, total_clip_count,
 };
 use crate::ui::timeline::style::{
-    CLIP_CARD_HEIGHT_PX, CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX, CLIP_TOP_PX,
-    CLIP_WIDE_THRESHOLD_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX,
-    DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, LANE_HEIGHT_PX, MARKER_FLAG_HEIGHT_PX,
-    MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX, PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX,
-    RULER_TICK_ROW_PX, STRIP_SEGMENT_MIN_W_PX, TOOLBAR_DIVIDER_W_PX, TRACK_HEADER_WIDTH_PX,
-    WAVEFORM_BAR_MIN_W_PX, WAVEFORM_GAP_PX, WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX,
-    clip_bg_color, clip_border_color, clip_fg_color, clip_hover_bg_color, diff_colors, lucide_icon,
-    marker_theme_color, playhead_color, track_category_dot_color, waveform_color,
+    CLIP_ACCENT_BAR_PX, CLIP_CARD_HEIGHT_PX, CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX,
+    CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX,
+    DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, LANE_HEIGHT_PX, MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX,
+    PLAYHEAD_CAP_SPAN_PX, PLAYHEAD_CAP_W_PX, PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX,
+    RULER_MAJOR_TICK_SPAN_PX, RULER_MINOR_TICK_SPAN_PX, STRIP_SEGMENT_MIN_W_PX,
+    TOOLBAR_DIVIDER_W_PX, TRACK_ACCENT_STRIPE_W_PX, TRACK_HEADER_WIDTH_PX,
+    TRANSITION_BADGE_MAX_W_PX, TRANSITION_BADGE_MIN_W_PX, TRANSITION_BADGE_SPAN_PX,
+    WAVEFORM_BAND_SPAN_PX, WAVEFORM_GAP_PX, WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX,
+    clip_accent_color, clip_bg_color, clip_border_color, clip_fg_color, clip_hover_bg_color,
+    diff_colors, lucide_icon, marker_theme_color, playhead_color, track_category_dot_color,
+    waveform_color,
 };
 use crate::workbench::{
     VivaWorkbench, WAVEFORM_DISPLAY_BARS, procedural_waveform_peaks, slice_waveform_bars_for_clip,
 };
 
+const _: usize = WAVEFORM_DISPLAY_BARS;
+
 pub const MIN_CLIP_DURATION_SEC: f64 = 0.2;
 pub const MIN_CLIP_WIDTH_PX: f32 = 12.0;
 const TRIM_CLICK_NUDGE_SEC: f64 = 0.25;
 const TRACK_HEADER_WIDTH: f32 = TRACK_HEADER_WIDTH_PX;
+
+/// Strips trailing parenthetical engineering/runtime suffixes (such as `(Route-C)`,
+/// `(CoreAI)`, `(磁吸)`, `(自动闪避)`, `(Auto-Duck)`, `(Magnet)`) from track display names
+/// without mutating the underlying `track.name` in the document model.
+pub(crate) fn clean_track_display_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some((prefix, inner)) = split_trailing_paren(s) {
+        if is_technical_track_suffix(inner) && !prefix.trim().is_empty() {
+            s = prefix.trim_end();
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+fn split_trailing_paren(s: &str) -> Option<(&str, &str)> {
+    if let Some(without_close) = s.strip_suffix(')') {
+        let open_idx = without_close.rfind('(')?;
+        Some((
+            &without_close[..open_idx],
+            without_close[open_idx + 1..].trim(),
+        ))
+    } else if let Some(without_close) = s.strip_suffix('）') {
+        let open_idx = without_close.rfind('（')?;
+        Some((
+            &without_close[..open_idx],
+            without_close[open_idx + '（'.len_utf8()..].trim(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn is_technical_track_suffix(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "route-c"
+            | "route c"
+            | "coreai"
+            | "core ai"
+            | "magnet"
+            | "main magnet"
+            | "auto-duck"
+            | "auto duck"
+            | "autoduck"
+            | "ducking"
+            | "磁吸"
+            | "主轨磁吸"
+    ) || inner.starts_with("自动")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrimEdge {
@@ -473,11 +530,10 @@ pub fn apply_curve_preserving_edge_trim(
 
 impl VivaWorkbench {
     fn ruler_origin_x(&self) -> f32 {
-        let header_pad = f32::from(crate::ui::theme::SpacingTokens::default().lg);
         self.ruler_bounds
             .lock()
             .map(|b| f32::from(b.origin.x))
-            .unwrap_or(DEFAULT_FALLBACK_RULER_X_PX + TRACK_HEADER_WIDTH + header_pad)
+            .unwrap_or(DEFAULT_FALLBACK_RULER_X_PX + TRACK_HEADER_WIDTH)
     }
 
     fn scrub_to_window_x(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
@@ -1284,35 +1340,45 @@ impl VivaWorkbench {
             );
 
         for sec in 0..total_secs {
-            let is_near_playhead = (self.playhead_sec - sec as f64).abs() < 0.5;
+            let tc_label = if sec < 60 {
+                format!("00:{sec:02}")
+            } else {
+                format!("{:02}:{:02}", sec / 60, sec % 60)
+            };
             ruler_ticks = ruler_ticks.child(
                 div()
+                    .relative()
                     .w(px(pps))
                     .h_full()
-                    .flex()
-                    .items_end()
-                    .when(is_near_playhead, |d| d.bg(theme.colors.danger_muted))
                     .child(
                         div()
-                            .w_full()
-                            .h(px(RULER_TICK_ROW_PX))
-                            .px(theme.spacing.xs)
-                            .pb(theme.spacing.xs)
-                            .flex()
-                            .items_end()
-                            .border_l_1()
-                            .border_color(if is_near_playhead {
-                                playhead_col
-                            } else {
-                                theme.colors.border.subtle
-                            })
+                            .absolute()
+                            .left_0()
+                            .bottom_0()
+                            .w(px(TOOLBAR_DIVIDER_W_PX))
+                            .h(px(RULER_MAJOR_TICK_SPAN_PX))
+                            .bg(theme.colors.border.strong),
+                    )
+                    .when(pps >= 36.0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(pps * 0.5))
+                                .bottom_0()
+                                .w(px(TOOLBAR_DIVIDER_W_PX))
+                                .h(px(RULER_MINOR_TICK_SPAN_PX))
+                                .bg(theme.colors.border.subtle),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(theme.spacing.sm)
+                            .bottom(theme.spacing.xs)
+                            .font_family("Menlo")
                             .text_size(theme.typography.caption)
-                            .text_color(if is_near_playhead {
-                                playhead_col
-                            } else {
-                                theme.colors.text.tertiary
-                            })
-                            .child(format!("{sec:02}s")),
+                            .text_color(theme.colors.text.tertiary)
+                            .child(SharedString::from(tc_label)),
                     ),
             );
         }
@@ -1379,18 +1445,18 @@ impl VivaWorkbench {
                     .child(
                         div()
                             .px(theme.spacing.xs)
-                            .h(px(MARKER_FLAG_HEIGHT_PX))
+                            .h(theme.icons.sm)
                             .max_w(px(MARKER_FLAG_MAX_W_PX))
                             .overflow_hidden()
                             .rounded_r(theme.radii.sm)
-                            .bg(theme.colors.bg.panel.opacity(0.95))
+                            .bg(m_color.opacity(0.18))
                             .border_1()
-                            .border_color(m_color)
+                            .border_color(m_color.opacity(0.45))
                             .flex()
                             .items_center()
                             .gap(theme.spacing.xs)
                             .text_size(theme.typography.caption)
-                            .text_color(theme.colors.text.primary)
+                            .text_color(m_color)
                             .child(lucide_icon(LucideIcon::Flag, theme.icons.sm, m_color))
                             .child(div().truncate().child(SharedString::from(marker_label))),
                     ),
@@ -1408,16 +1474,8 @@ impl VivaWorkbench {
             })
             .child(ruler_ticks);
 
-        let mut headers_col = div()
-            .p(theme.spacing.sm)
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.xs);
-        let mut lanes_col = div()
-            .py(theme.spacing.sm)
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.xs);
+        let mut headers_col = div().flex().flex_col().gap_0();
+        let mut lanes_col = div().flex().flex_col().gap_0();
 
         for (track_idx, track) in self.doc.tracks.iter().enumerate() {
             let is_main_magnet =
@@ -1435,12 +1493,23 @@ impl VivaWorkbench {
                 .first()
                 .map(|c| TrackColorCategory::from_clip_kind(&c.kind))
                 .unwrap_or(TrackColorCategory::Video);
+            let lane_bg = if track.hidden {
+                theme.colors.bg.window
+            } else if track_idx % 2 == 0 {
+                theme.colors.bg.canvas
+            } else {
+                theme.colors.bg.window
+            };
 
             let mut lane = div()
                 .id(SharedString::from(format!("track-lane-{}", track.id)))
                 .relative()
                 .w(px(ruler_width))
                 .h(px(LANE_HEIGHT_PX))
+                .flex_shrink_0()
+                .bg(lane_bg)
+                .border_b_1()
+                .border_color(theme.colors.border.subtle)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -1503,10 +1572,11 @@ impl VivaWorkbench {
                 let category = TrackColorCategory::from_clip_kind(&clip.kind);
                 let is_disabled = track.hidden || clip.disabled;
                 let change_kind = change_kind_for_clip(active_highlight, &clip.id);
+                let accent_col = clip_accent_color(&theme, category);
                 let bg_color = clip_bg_color(&theme, category, is_disabled, is_sel);
                 let hover_bg = clip_hover_bg_color(&theme, category, is_disabled);
                 let fg_color = clip_fg_color(&theme, bg_color, is_disabled);
-                let border_color = clip_border_color(&theme, is_sel, change_kind);
+                let border_color = clip_border_color(&theme, category, is_sel, change_kind);
 
                 let cid = clip.id.clone();
                 let cid_left = clip.id.clone();
@@ -1556,17 +1626,53 @@ impl VivaWorkbench {
                     CursorStyle::OpenHand
                 };
 
+                let mut title_row = div()
+                    .relative()
+                    .w_full()
+                    .pt(theme.spacing.sm)
+                    .px(theme.spacing.sm)
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs);
+
+                if is_anchored {
+                    title_row = title_row.child(lucide_icon(
+                        LucideIcon::Anchor,
+                        theme.icons.sm,
+                        accent_col,
+                    ));
+                }
+
+                title_row = title_row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(theme.typography.caption)
+                        .text_color(fg_color)
+                        .child(SharedString::from(title)),
+                );
+
+                if fx_count > 0 {
+                    title_row = title_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(theme.spacing.xs)
+                            .rounded(theme.radii.sm)
+                            .bg(accent_col.opacity(0.24))
+                            .text_size(theme.typography.caption)
+                            .text_color(fg_color)
+                            .child(t!("timeline.clip.fx_badge", count = fx_count).into_owned()),
+                    );
+                }
+
                 let mut clip_body = div()
                     .id(SharedString::from(format!("clip-body-{}", clip.id)))
                     .relative()
-                    .flex_1()
-                    .h_full()
-                    .px(theme.spacing.xs)
-                    .pt(px(CLIP_TOP_PX))
+                    .size_full()
                     .overflow_hidden()
-                    .flex()
-                    .items_start()
-                    .gap(theme.spacing.xs)
                     .cursor(body_cursor)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1574,11 +1680,25 @@ impl VivaWorkbench {
                             this.begin_clip_move_drag(track_idx, cid.clone(), event, window, cx);
                             cx.stop_propagation();
                         }),
-                    );
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(CLIP_ACCENT_BAR_PX))
+                            .bg(accent_col),
+                    )
+                    .child(title_row);
 
                 if let Some((media_src, media_start, consumed_dur)) = audio_wave_info
                     && clip_w >= WAVEFORM_MIN_CLIP_W_PX
                 {
+                    let bar_count = ((clip_w - 6.0)
+                        / (f32::from(theme.spacing.xs) + WAVEFORM_GAP_PX))
+                        .floor()
+                        .clamp(2.0, 220.0) as usize;
                     let peaks: Vec<f32> =
                         if let Some((total_dur, raw_peaks)) = self.waveform_cache.get(media_src) {
                             slice_waveform_bars_for_clip(
@@ -1586,69 +1706,36 @@ impl VivaWorkbench {
                                 raw_peaks,
                                 media_start,
                                 consumed_dur,
-                                WAVEFORM_DISPLAY_BARS,
+                                bar_count,
                             )
                         } else {
-                            procedural_waveform_peaks(media_src, WAVEFORM_DISPLAY_BARS)
+                            procedural_waveform_peaks(media_src, bar_count)
                         };
-                    let wave_col = waveform_color(&theme, category, track.muted, bg_color);
-                    let bar_count = ((clip_w - 14.0) / 3.0).floor().clamp(4.0, 24.0) as usize;
+                    let wave_col = waveform_color(&theme, category, track.muted);
+                    let min_bar_h = f32::from(theme.spacing.xs);
                     let mut wave_row = div()
                         .absolute()
-                        .inset_0()
-                        .px(theme.spacing.xs)
-                        .pb(theme.spacing.xs)
+                        .left(theme.spacing.xs)
+                        .right(theme.spacing.xs)
+                        .bottom(px(TOOLBAR_DIVIDER_W_PX))
+                        .h(px(WAVEFORM_BAND_SPAN_PX))
+                        .overflow_hidden()
                         .flex()
                         .items_end()
                         .gap(px(WAVEFORM_GAP_PX));
-                    let min_bar_h = f32::from(theme.spacing.xs);
                     for idx in 0..bar_count {
-                        let src_idx = if peaks.is_empty() {
-                            0
-                        } else {
-                            (idx * peaks.len()) / bar_count.max(1)
-                        };
-                        let peak = peaks.get(src_idx).copied().unwrap_or(0.25).clamp(0.08, 1.0);
+                        let peak = peaks.get(idx).copied().unwrap_or(0.25).clamp(0.08, 1.0);
                         let bar_h =
                             (peak * WAVEFORM_MAX_BAR_H_PX).clamp(min_bar_h, WAVEFORM_MAX_BAR_H_PX);
                         wave_row = wave_row.child(
                             div()
-                                .flex_1()
-                                .min_w(px(WAVEFORM_BAR_MIN_W_PX))
+                                .w(theme.spacing.xs)
+                                .flex_shrink_0()
                                 .h(px(bar_h))
-                                .rounded(theme.radii.sm)
                                 .bg(wave_col),
                         );
                     }
                     clip_body = clip_body.child(wave_row);
-                }
-
-                if is_anchored {
-                    clip_body =
-                        clip_body.child(lucide_icon(LucideIcon::Anchor, theme.icons.sm, fg_color));
-                }
-
-                clip_body = clip_body.child(
-                    div()
-                        .relative()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .child(SharedString::from(title)),
-                );
-
-                if fx_count > 0 {
-                    clip_body = clip_body.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(theme.spacing.xs)
-                            .rounded(theme.radii.sm)
-                            .bg(fg_color.opacity(0.18))
-                            .text_size(theme.typography.caption)
-                            .text_color(fg_color)
-                            .child(t!("timeline.clip.fx_badge", count = fx_count).into_owned()),
-                    );
                 }
 
                 let handle_w = if clip_w >= CLIP_WIDE_THRESHOLD_PX {
@@ -1666,13 +1753,11 @@ impl VivaWorkbench {
                     .top(px(CLIP_TOP_PX))
                     .w(px(clip_w))
                     .h(px(CLIP_CARD_HEIGHT_PX))
-                    .rounded(theme.radii.md)
+                    .rounded(theme.radii.sm)
                     .overflow_hidden()
-                    .flex()
-                    .items_center()
                     .bg(bg_color)
                     .hover(|s| s.bg(hover_bg))
-                    .border_2()
+                    .border_1()
                     .border_color(border_color)
                     .text_size(theme.typography.caption)
                     .text_color(fg_color)
@@ -1686,26 +1771,31 @@ impl VivaWorkbench {
                         )
                         .into_owned();
                         this.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
-                    }));
+                    }))
+                    .child(clip_body);
 
                 if handle_w > 0.0 {
-                    let handle_bg = if is_sel {
-                        theme.colors.accent.opacity(0.32)
-                    } else {
-                        fg_color.opacity(0.12)
-                    };
-
                     let left_handle = div()
                         .id(SharedString::from(format!("trim-l-{}", clip.id)))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
                         .w(px(handle_w))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .cursor(CursorStyle::ResizeLeftRight)
-                        .bg(handle_bg)
-                        .hover(|s| s.bg(theme.colors.accent))
+                        .bg(gpui::transparent_black())
+                        .hover(|s| s.bg(accent_col.opacity(0.45)))
+                        .when(is_sel, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(theme.spacing.xs)
+                                    .bg(theme.colors.accent.opacity(0.75)),
+                            )
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1722,15 +1812,25 @@ impl VivaWorkbench {
 
                     let right_handle = div()
                         .id(SharedString::from(format!("trim-r-{}", clip.id)))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
                         .w(px(handle_w))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .cursor(CursorStyle::ResizeLeftRight)
-                        .bg(handle_bg)
-                        .hover(|s| s.bg(theme.colors.accent))
+                        .bg(gpui::transparent_black())
+                        .hover(|s| s.bg(accent_col.opacity(0.45)))
+                        .when(is_sel, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(theme.spacing.xs)
+                                    .bg(theme.colors.accent.opacity(0.75)),
+                            )
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1745,12 +1845,7 @@ impl VivaWorkbench {
                             }),
                         );
 
-                    clip_card = clip_card
-                        .child(left_handle)
-                        .child(clip_body)
-                        .child(right_handle);
-                } else {
-                    clip_card = clip_card.child(clip_body);
+                    clip_card = clip_card.child(left_handle).child(right_handle);
                 }
 
                 lane = lane.child(clip_card);
@@ -1784,7 +1879,7 @@ impl VivaWorkbench {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .h(theme.spacing.xs)
+                        .h(px(DUCK_MIN_H_PX))
                         .rounded(theme.radii.sm)
                         .bg(theme.colors.warning.opacity(0.65)),
                 );
@@ -1824,8 +1919,11 @@ impl VivaWorkbench {
                 {
                     continue;
                 }
-                let tr_left = clip_timeline_left_px(tr.start, pps);
-                let tr_w = (tr.duration.max(0.0) as f32 * pps).max(f32::from(theme.icons.lg));
+                let tr_w = tr.duration.max(0.0) as f32 * pps;
+                let badge_w = tr_w.clamp(TRANSITION_BADGE_MIN_W_PX, TRANSITION_BADGE_MAX_W_PX);
+                let badge_left =
+                    ((tr.start + tr.duration * 0.5) as f32 * pps - badge_w * 0.5).max(0.0);
+                let badge_top = (LANE_HEIGHT_PX - TRANSITION_BADGE_SPAN_PX) * 0.5;
                 let tr_mid = (tr.start + tr.duration * 0.5).clamp(0.0, self.doc.duration);
                 let start_s = format!("{:.2}s", tr.start);
                 let end_s = format!("{:.2}s", tr.start + tr.duration);
@@ -1845,15 +1943,16 @@ impl VivaWorkbench {
                             track.id, tr.id
                         )))
                         .absolute()
-                        .left(px(tr_left))
-                        .top(px(CLIP_TOP_PX))
-                        .w(px(tr_w))
-                        .h(theme.spacing.lg)
+                        .left(px(badge_left))
+                        .top(px(badge_top))
+                        .w(px(badge_w))
+                        .h(px(TRANSITION_BADGE_SPAN_PX))
                         .rounded(theme.radii.sm)
                         .cursor_pointer()
-                        .bg(theme.colors.bg.panel.opacity(0.95))
+                        .bg(theme.colors.bg.elevated)
                         .border_1()
-                        .border_color(theme.colors.accent)
+                        .border_color(theme.colors.border.strong)
+                        .hover(|s| s.border_color(theme.colors.accent))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1880,26 +1979,20 @@ impl VivaWorkbench {
             let tid_hide = track.id.clone();
             let tid_mute = track.id.clone();
             let tid_lock = track.id.clone();
+            let display_track_name = clean_track_display_name(&track.name);
 
             let header = div()
                 .w(px(TRACK_HEADER_WIDTH))
                 .h(px(LANE_HEIGHT_PX))
                 .flex_shrink_0()
-                .px(theme.spacing.sm)
-                .rounded(theme.radii.md)
+                .pr(theme.spacing.xs)
                 .bg(if track.locked {
                     theme.colors.warning_muted
                 } else {
-                    theme.colors.bg.elevated
+                    theme.colors.bg.sidebar
                 })
-                .border_1()
-                .border_color(if track.locked {
-                    theme.colors.warning
-                } else if track.hidden {
-                    theme.colors.border.strong
-                } else {
-                    theme.colors.border.subtle
-                })
+                .border_b_1()
+                .border_color(theme.colors.border.subtle)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1908,15 +2001,15 @@ impl VivaWorkbench {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .h_full()
                         .flex()
                         .items_center()
-                        .gap(theme.spacing.xs)
+                        .gap(theme.spacing.sm)
                         .child(
                             div()
-                                .w(px(DUCK_MIN_H_PX))
-                                .h(px(DUCK_MIN_H_PX))
+                                .w(px(TRACK_ACCENT_STRIPE_W_PX))
+                                .h_full()
                                 .flex_shrink_0()
-                                .rounded(theme.radii.full)
                                 .bg(track_category_dot_color(&theme, track_category)),
                         )
                         .when(is_main_magnet, |d| {
@@ -1928,6 +2021,7 @@ impl VivaWorkbench {
                         })
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
@@ -1938,7 +2032,7 @@ impl VivaWorkbench {
                                 } else {
                                     theme.colors.text.primary
                                 })
-                                .child(SharedString::from(track.name.clone())),
+                                .child(SharedString::from(display_track_name)),
                         ),
                 )
                 .child(
@@ -2032,23 +2126,11 @@ impl VivaWorkbench {
                 );
 
             headers_col = headers_col.child(header);
-            lanes_col = lanes_col.child(
-                div()
-                    .w(px(ruler_width))
-                    .h(px(LANE_HEIGHT_PX))
-                    .flex_shrink_0()
-                    .rounded(theme.radii.md)
-                    .bg(if track.hidden {
-                        theme.colors.bg.window
-                    } else {
-                        theme.colors.bg.canvas
-                    })
-                    .child(lane),
-            );
+            lanes_col = lanes_col.child(lane);
         }
 
         let sticky_headers_col = div()
-            .w(px(TRACK_HEADER_WIDTH) + theme.spacing.lg)
+            .w(px(TRACK_HEADER_WIDTH))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -2058,7 +2140,7 @@ impl VivaWorkbench {
                 div()
                     .h(px(RULER_HEIGHT_PX))
                     .flex_shrink_0()
-                    .px(theme.spacing.sm)
+                    .px(theme.spacing.md)
                     .bg(theme.colors.bg.sidebar)
                     .border_b_1()
                     .border_color(theme.colors.border.subtle)
@@ -2091,8 +2173,18 @@ impl VivaWorkbench {
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .left(px((playhead_x - 1.0).max(0.0)))
+                            .left(px((playhead_x - PLAYHEAD_WIDTH_PX * 0.5).max(0.0)))
                             .w(px(PLAYHEAD_WIDTH_PX))
+                            .bg(playhead_col),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px((playhead_x - PLAYHEAD_CAP_W_PX * 0.5).max(0.0)))
+                            .w(px(PLAYHEAD_CAP_W_PX))
+                            .h(px(PLAYHEAD_CAP_SPAN_PX))
+                            .rounded_b(theme.radii.sm)
                             .bg(playhead_col),
                     ),
             );
@@ -2147,41 +2239,79 @@ mod tests {
     #[test]
     fn two_tier_ruler_bands_do_not_overlap_and_track_rows_stay_aligned() {
         let theme = VivaTheme::dark(fallback_accent(), false);
-        assert_eq!(RULER_HEIGHT_PX, 44.0);
-        assert_eq!(CLIP_CARD_HEIGHT_PX, 32.0);
+        assert_eq!(RULER_HEIGHT_PX, 32.0);
+        assert_eq!(LANE_HEIGHT_PX, 36.0);
+        assert_eq!(CLIP_CARD_HEIGHT_PX, 30.0);
+        assert_eq!(TRACK_HEADER_WIDTH_PX, 192.0);
 
-        // Upper band: marker pills at top=spacing.xs (2px), height=MARKER_FLAG_HEIGHT_PX
+        // Upper band: refined marker pills at top=spacing.xs (2px), height=icons.sm (14px)
         let compact_inset = f32::from(theme.spacing.xs);
         let marker_top = compact_inset;
-        let marker_bottom = marker_top + MARKER_FLAG_HEIGHT_PX;
-        // Lower band: time tick row aligned to bottom above 1px bottom border
+        let marker_bottom = marker_top + f32::from(theme.icons.sm);
+        // Bottom tick marks rise from bottom edge above 1px bottom border
         let ruler_inner_h = RULER_HEIGHT_PX - 1.0;
-        let tick_top = ruler_inner_h - RULER_TICK_ROW_PX;
+        let major_tick_top = ruler_inner_h - RULER_MAJOR_TICK_SPAN_PX;
         let tick_label_bottom = ruler_inner_h - compact_inset;
 
         assert!(
-            marker_bottom + 4.0 <= tick_top,
-            "marker band bottom ({marker_bottom}) must leave clear separation above tick band top ({tick_top})"
+            marker_bottom <= major_tick_top,
+            "marker pill bottom ({marker_bottom}) must sit clear above major ticks ({major_tick_top})"
         );
         assert!(tick_label_bottom <= ruler_inner_h);
 
-        // Left sticky headers column and right track lanes column share identical vertical geometry:
-        // RULER_HEIGHT_PX + spacing.sm + row_idx * (LANE_HEIGHT_PX + spacing.xs)
-        let pad_y = f32::from(theme.spacing.sm);
-        let row_gap = f32::from(theme.spacing.xs);
+        // Flush left sticky headers and right track lanes share identical vertical geometry:
+        // RULER_HEIGHT_PX + row_idx * LANE_HEIGHT_PX (zero outer padding, zero inter-row gap)
         for row_idx in 0..8 {
-            let left_row_y = RULER_HEIGHT_PX + pad_y + row_idx as f32 * (LANE_HEIGHT_PX + row_gap);
-            let right_row_y = RULER_HEIGHT_PX + pad_y + row_idx as f32 * (LANE_HEIGHT_PX + row_gap);
-            assert_eq!(left_row_y, right_row_y);
+            let expected_y = RULER_HEIGHT_PX + row_idx as f32 * LANE_HEIGHT_PX;
+            let left_row_y = RULER_HEIGHT_PX + row_idx as f32 * LANE_HEIGHT_PX;
+            let right_row_y = RULER_HEIGHT_PX + row_idx as f32 * LANE_HEIGHT_PX;
+            assert_eq!(left_row_y, expected_y);
+            assert_eq!(right_row_y, expected_y);
         }
 
-        // Playhead X offset stays exact 0.0px across ruler and track lanes
+        // Playhead line and top cap stay centered horizontally across ruler and track lanes
         let pps = 64.0_f32;
         let playhead_sec = 2.5_f64;
         let playhead_x = playhead_sec as f32 * pps;
-        let expected_left = (playhead_x - 1.0).max(0.0);
-        assert_eq!(expected_left, 159.0);
+        let expected_line_left = (playhead_x - PLAYHEAD_WIDTH_PX * 0.5).max(0.0);
+        let expected_cap_left = (playhead_x - PLAYHEAD_CAP_W_PX * 0.5).max(0.0);
+        assert_eq!(expected_line_left, 159.25);
+        assert_eq!(expected_cap_left, 155.0);
         assert_eq!(clip_timeline_left_px(playhead_sec, pps), playhead_x);
+    }
+
+    #[test]
+    fn clean_track_display_name_strips_technical_suffixes_only() {
+        assert_eq!(
+            clean_track_display_name("花字与包装 (Route-C)"),
+            "花字与包装"
+        );
+        assert_eq!(clean_track_display_name("智能字幕 (CoreAI)"), "智能字幕");
+        assert_eq!(
+            clean_track_display_name("主画面轨 V1 (磁吸)"),
+            "主画面轨 V1"
+        );
+        assert_eq!(
+            clean_track_display_name("背景音乐 BGM (自动闪避)"),
+            "背景音乐 BGM"
+        );
+        assert_eq!(
+            clean_track_display_name("Background Music (Auto-Duck)"),
+            "Background Music"
+        );
+        assert_eq!(
+            clean_track_display_name("Main Video V1 (Magnet)"),
+            "Main Video V1"
+        );
+        assert_eq!(clean_track_display_name("字幕轨（自动对齐）"), "字幕轨");
+        // Meaningful creator labels in parentheses are preserved untouched
+        assert_eq!(
+            clean_track_display_name("Interview (Camera A)"),
+            "Interview (Camera A)"
+        );
+        assert_eq!(clean_track_display_name("V1"), "V1");
+        // Never collapses to empty if the entire track name is a technical token
+        assert_eq!(clean_track_display_name("(Route-C)"), "(Route-C)");
     }
 
     #[test]

@@ -115,8 +115,8 @@ timeline:
       zh-CN: "解锁轨道"
   clip:
     fx_badge:
-      en: "FX ×%{count}"
-      zh-CN: "特效 ×%{count}"
+      en: "fx·%{count}"
+      zh-CN: "特效·%{count}"
     trim_left_tooltip:
       en: "Drag to trim in-point (click to nudge, Shift+click to extend)"
       zh-CN: "拖动裁切入点（单击微调，Shift+单击向外延长）"

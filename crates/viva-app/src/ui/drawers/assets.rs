@@ -1,16 +1,14 @@
-//! Assets drawer (`Media library`): list/grid toggle, virtualized rows, native import,
+//! Assets drawer (`Media library`): list/grid toggle, intrinsic-height rows, native import,
 //! external file drag-and-drop import, and drag-to-timeline payloads.
 
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use gpui::{
     AppContext as _, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Size,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, size,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::v_virtual_list;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use viva_coreai::MediaAssetEntry;
@@ -113,50 +111,60 @@ fn render_asset_list_row(
     let tile_size = theme.spacing.xxl;
 
     div()
+        .id(SharedString::from(format!("drawer-asset-row-{aid}")))
         .w_full()
-        .px(theme.spacing.sm)
-        .py(theme.spacing.xs)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(theme.spacing.sm)
+        .p(theme.spacing.sm)
+        .rounded(theme.radii.md)
+        .bg(theme.colors.bg.elevated)
+        .border_1()
+        .border_color(theme.colors.border.subtle)
+        .hover(|s| {
+            s.bg(theme.colors.bg.hover)
+                .border_color(theme.colors.border.strong)
+        })
+        .cursor(gpui::CursorStyle::OpenHand)
+        .on_drag(drag_payload, move |payload, _pos, _window, cx| {
+            cx.new(|_| AssetDragPreview {
+                label: SharedString::from(payload.display_name.clone()),
+                icon: drag_icon,
+            })
+        })
         .child(
             div()
-                .id(SharedString::from(format!("drawer-asset-row-{aid}")))
-                .w_full()
+                .flex_shrink_0()
+                .w(tile_size)
+                .h(tile_size)
+                .rounded(theme.radii.sm)
+                .bg(accent.opacity(0.14))
+                .border_1()
+                .border_color(accent.opacity(0.35))
                 .flex()
                 .items_center()
-                .gap(theme.spacing.sm)
-                .p(theme.spacing.sm)
-                .rounded(theme.radii.md)
-                .bg(theme.colors.bg.elevated)
-                .border_1()
-                .border_color(theme.colors.border.subtle)
-                .hover(|s| {
-                    s.bg(theme.colors.bg.hover)
-                        .border_color(theme.colors.border.strong)
-                })
-                .cursor(gpui::CursorStyle::OpenHand)
-                .on_drag(drag_payload, move |payload, _pos, _window, cx| {
-                    cx.new(|_| AssetDragPreview {
-                        label: SharedString::from(payload.display_name.clone()),
-                        icon: drag_icon,
-                    })
-                })
+                .justify_center()
+                .child(lucide_icon(kind.icon(), IconSize::Md, accent)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs * 0.5)
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .w(tile_size)
-                        .h(tile_size)
-                        .rounded(theme.radii.sm)
-                        .bg(accent.opacity(0.14))
-                        .border_1()
-                        .border_color(accent.opacity(0.35))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(lucide_icon(kind.icon(), IconSize::Md, accent)),
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.typography.label)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.colors.text.primary)
+                        .child(display_name),
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(theme.spacing.xs * 0.5)
@@ -164,72 +172,54 @@ fn render_asset_list_row(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(theme.typography.label)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.colors.text.primary)
-                                .child(display_name),
+                                .text_size(theme.typography.caption)
+                                .text_color(theme.colors.text.secondary)
+                                .child(meta),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(theme.spacing.xs * 0.5)
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme.typography.caption)
-                                        .text_color(theme.colors.text.secondary)
-                                        .child(meta),
-                                )
-                                .when(word_count > 0 || span_count > 0, |this| {
-                                    this.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(theme.spacing.xs)
-                                            .when(word_count > 0, |el| {
-                                                el.child(
-                                                    Badge::new(
-                                                        t!(
-                                                            "drawers.assets.meta_words",
-                                                            count = word_count
-                                                        )
-                                                        .into_owned(),
-                                                    )
-                                                    .variant(BadgeVariant::Neutral),
+                        .when(word_count > 0 || span_count > 0, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(theme.spacing.xs)
+                                    .when(word_count > 0, |el| {
+                                        el.child(
+                                            Badge::new(
+                                                t!("drawers.assets.meta_words", count = word_count)
+                                                    .into_owned(),
+                                            )
+                                            .variant(BadgeVariant::Neutral),
+                                        )
+                                    })
+                                    .when(span_count > 0, |el| {
+                                        el.child(
+                                            Badge::new(
+                                                t!(
+                                                    "drawers.assets.meta_layers",
+                                                    count = span_count
                                                 )
-                                            })
-                                            .when(span_count > 0, |el| {
-                                                el.child(
-                                                    Badge::new(
-                                                        t!(
-                                                            "drawers.assets.meta_layers",
-                                                            count = span_count
-                                                        )
-                                                        .into_owned(),
-                                                    )
-                                                    .variant(BadgeVariant::Info),
-                                                )
-                                            }),
-                                    )
-                                }),
-                        ),
-                )
-                .child(
-                    IconButton::new(
-                        SharedString::from(format!("drawer-asset-add-{aid_for_btn}")),
-                        CompIconName::Plus,
-                    )
-                    .size(ButtonSize::Sm)
-                    .icon_size(IconSize::Sm)
-                    .variant(ButtonVariant::Ghost)
-                    .tooltip(t!("drawers.assets.add_to_timeline").into_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.append_existing_asset_to_timeline(&aid_for_btn, cx);
-                    })),
+                                                .into_owned(),
+                                            )
+                                            .variant(BadgeVariant::Info),
+                                        )
+                                    }),
+                            )
+                        }),
                 ),
+        )
+        .child(
+            IconButton::new(
+                SharedString::from(format!("drawer-asset-add-{aid_for_btn}")),
+                CompIconName::Plus,
+            )
+            .size(ButtonSize::Sm)
+            .icon_size(IconSize::Sm)
+            .variant(ButtonVariant::Ghost)
+            .tooltip(t!("drawers.assets.add_to_timeline").into_owned())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.append_existing_asset_to_timeline(&aid_for_btn, cx);
+            })),
         )
         .into_any_element()
 }
@@ -413,15 +403,14 @@ impl VivaWorkbench {
         let theme = cx.viva_theme().clone();
         let asset_count = self.media_map.assets.len();
         let query = self.drawers_ui.assets_search_query.clone();
-        let filtered_keys: Rc<Vec<String>> = Rc::new(
-            self.media_map
-                .assets
-                .iter()
-                .filter(|(_, asset)| asset_matches_query(asset, &query))
-                .map(|(k, _)| k.clone())
-                .collect(),
-        );
-        let shown_count = filtered_keys.len();
+        let filtered_assets: Vec<MediaAssetEntry> = self
+            .media_map
+            .assets
+            .values()
+            .filter(|asset| asset_matches_query(asset, &query))
+            .cloned()
+            .collect();
+        let shown_count = filtered_assets.len();
         let view_mode = self.drawers_ui.asset_view_mode;
         let is_drag_over = self.drawers_ui.asset_drag_over;
         let scroll_handle = self.drawers_ui.assets_scroll_handle.clone();
@@ -611,84 +600,42 @@ impl VivaWorkbench {
                 )
                 .into_any_element()
         } else {
-            let list_el: gpui::AnyElement = match view_mode {
+            let mut scroll = div()
+                .id("drawer-assets-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
+                .p(theme.spacing.sm)
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs);
+
+            match view_mode {
                 AssetViewMode::List => {
-                    let row_h = theme.spacing.xxl * 3.0 + theme.spacing.md;
-                    let sizes: Rc<Vec<Size<gpui::Pixels>>> =
-                        Rc::new(vec![size(gpui::Pixels::ZERO, row_h); shown_count]);
-                    let keys_for_list = Rc::clone(&filtered_keys);
-                    let theme_for_row = theme.clone();
-                    v_virtual_list(
-                        cx.entity(),
-                        "drawer-assets-vlist",
-                        sizes,
-                        move |this, range, _window, cx| {
-                            range
-                                .filter_map(|idx| {
-                                    let key = keys_for_list.get(idx)?;
-                                    let asset = this.media_map.assets.get(key)?.clone();
-                                    Some(render_asset_list_row(&asset, &theme_for_row, cx))
-                                })
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&scroll_handle)
-                    .flex_1()
-                    .into_any_element()
+                    for asset in &filtered_assets {
+                        scroll = scroll.child(render_asset_list_row(asset, &theme, cx));
+                    }
                 }
                 AssetViewMode::Grid => {
-                    let row_count = shown_count.div_ceil(2);
-                    let row_h = theme.spacing.xxl * 5.5;
-                    let sizes: Rc<Vec<Size<gpui::Pixels>>> =
-                        Rc::new(vec![size(gpui::Pixels::ZERO, row_h); row_count]);
-                    let keys_for_grid = Rc::clone(&filtered_keys);
-                    let theme_for_grid = theme.clone();
-                    v_virtual_list(
-                        cx.entity(),
-                        "drawer-assets-vgrid",
-                        sizes,
-                        move |this, range, _window, cx| {
-                            range
-                                .map(|row_idx| {
-                                    let left_idx = row_idx * 2;
-                                    let right_idx = left_idx + 1;
-                                    let left = keys_for_grid
-                                        .get(left_idx)
-                                        .and_then(|k| this.media_map.assets.get(k))
-                                        .cloned();
-                                    let right = keys_for_grid
-                                        .get(right_idx)
-                                        .and_then(|k| this.media_map.assets.get(k))
-                                        .cloned();
-                                    div()
-                                        .w_full()
-                                        .px(theme_for_grid.spacing.sm)
-                                        .py(theme_for_grid.spacing.xs)
-                                        .flex()
-                                        .gap(theme_for_grid.spacing.sm)
-                                        .when_some(left, |el, a| {
-                                            el.child(render_asset_grid_card(
-                                                &a,
-                                                &theme_for_grid,
-                                                cx,
-                                            ))
-                                        })
-                                        .child(match right {
-                                            Some(a) => {
-                                                render_asset_grid_card(&a, &theme_for_grid, cx)
-                                            }
-                                            None => div().flex_1().into_any_element(),
-                                        })
-                                        .into_any_element()
-                                })
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&scroll_handle)
-                    .flex_1()
-                    .into_any_element()
+                    for pair in filtered_assets.chunks(2) {
+                        let mut row = div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .gap(theme.spacing.sm)
+                            .child(render_asset_grid_card(&pair[0], &theme, cx));
+                        row = match pair.get(1) {
+                            Some(right) => row.child(render_asset_grid_card(right, &theme, cx)),
+                            None => row.child(div().flex_1()),
+                        };
+                        scroll = scroll.child(row);
+                    }
                 }
-            };
+            }
+
+            let list_el: gpui::AnyElement = scroll.into_any_element();
 
             div()
                 .flex_1()
