@@ -71,6 +71,11 @@ pub struct AcpSessionConfig {
     pub include_viva_context_preamble: bool,
     /// Maximum wait for an agent's final response after a cancel notification is sent.
     pub cancel_grace_timeout: Duration,
+    /// Optional persisted ACP `sessionId` to resume via `session/load` when supported by the agent.
+    pub resume_session_id: Option<String>,
+    /// Optional serialized `<conversation_history>` preamble injected on turn 0 when falling back
+    /// to `session/new` (not used when `session/load` succeeds).
+    pub history_preamble: Option<String>,
 }
 
 impl AcpSessionConfig {
@@ -82,6 +87,8 @@ impl AcpSessionConfig {
             permission_mode: PermissionMode::AutoApproveWorkspace,
             include_viva_context_preamble: true,
             cancel_grace_timeout: Duration::from_secs(3),
+            resume_session_id: None,
+            history_preamble: None,
         }
     }
 
@@ -97,6 +104,16 @@ impl AcpSessionConfig {
 
     pub fn with_context_preamble(mut self, include: bool) -> Self {
         self.include_viva_context_preamble = include;
+        self
+    }
+
+    pub fn with_resume_session_id(mut self, id: Option<String>) -> Self {
+        self.resume_session_id = id;
+        self
+    }
+
+    pub fn with_history_preamble(mut self, preamble: Option<String>) -> Self {
+        self.history_preamble = preamble;
         self
     }
 }
@@ -189,6 +206,9 @@ pub struct AcpPersistentSession {
     agent_name: String,
     agent_version: String,
     session_id: String,
+    supports_load_session: bool,
+    resumed_via_load: bool,
+    pending_history_preamble: Option<String>,
     permission_mode: PermissionMode,
     include_viva_context_preamble: bool,
     cancel_grace_timeout: Duration,
@@ -201,8 +221,9 @@ pub struct AcpPersistentSession {
 }
 
 impl AcpPersistentSession {
-    /// Spawns the configured ACP agent, performs `initialize` + `session/new`, and returns a
-    /// persistent session ready for multi-turn `prompt_turn` calls.
+    /// Spawns the configured ACP agent, performs `initialize` + `session/load` (when requested and
+    /// supported) or `session/new`, and returns a persistent session ready for multi-turn
+    /// `prompt_turn` calls.
     pub async fn connect(config: AcpSessionConfig) -> Result<Self> {
         Self::connect_with_events(config, |_| {}).await
     }
@@ -212,8 +233,12 @@ impl AcpPersistentSession {
     where
         F: FnMut(AcpStreamEvent),
     {
-        let mut child = Command::new(&config.agent.binary_path)
+        let child_env = crate::registry::build_child_env(&config.agent);
+        let spawn_bin =
+            crate::registry::resolve_spawn_binary(&config.agent.binary_path, &child_env);
+        let mut child = Command::new(&spawn_bin)
             .args(&config.agent.acp_args)
+            .envs(&child_env)
             .current_dir(&config.project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -281,12 +306,16 @@ impl AcpPersistentSession {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
+        let supports_load_session = init_res
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         on_event(AcpStreamEvent::AgentConnected {
             name: agent_name.clone(),
             version: agent_version.clone(),
         });
 
-        // 2. ACP v1 `session/new` injecting Viva's MCP server when available
+        // 2. ACP v1 `session/load` (if requested & supported) with seamless fallback to `session/new`
         let mcp_servers = if let Some(ref cli) = config.viva_cli_binary
             && cli.exists()
         {
@@ -299,39 +328,101 @@ impl AcpPersistentSession {
         } else {
             json!([])
         };
+        let cwd_str = config.project_root.to_string_lossy().to_string();
+        let mut next_request_id: i64 = 2;
 
-        send_json_locked(
-            &stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "cwd": config.project_root.to_string_lossy(),
-                    "mcpServers": mcp_servers
-                }
-            }),
-        )
-        .await?;
+        let mut loaded_session_id: Option<String> = None;
+        if let Some(ref target_sid) = config.resume_session_id
+            && !target_sid.trim().is_empty()
+            && supports_load_session
+        {
+            let load_req_id = next_request_id;
+            next_request_id += 1;
+            send_json_locked(
+                &stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": load_req_id,
+                    "method": "session/load",
+                    "params": {
+                        "sessionId": target_sid,
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers
+                    }
+                }),
+            )
+            .await?;
 
-        let sess_res = wait_for_rpc_response(
-            &mut lines,
-            &stdin,
-            2,
-            &config.project_root,
-            config.permission_mode,
-            None,
-            &mut init_traces,
-            &mut init_decisions,
-            &mut on_event,
-        )
-        .await?;
+            // Drain replay `session/update` notifications silently so persisted UI chat bubbles
+            // are not duplicated, while still answering permission/fs requests if needed.
+            let mut discarded_replay_traces = Vec::new();
+            let load_outcome = wait_for_rpc_response_raw(
+                &mut lines,
+                &stdin,
+                load_req_id,
+                &config.project_root,
+                config.permission_mode,
+                None,
+                true,
+                &mut discarded_replay_traces,
+                &mut init_decisions,
+                &mut on_event,
+            )
+            .await;
 
-        let session_id = sess_res
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("ACP session/new missing sessionId: {sess_res}"))?
-            .to_string();
+            if let Ok(Ok(load_res)) = load_outcome {
+                let resolved_sid = load_res
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(target_sid)
+                    .to_string();
+                loaded_session_id = Some(resolved_sid);
+            }
+        }
+
+        let (session_id, resumed_via_load, pending_history_preamble) = if let Some(sid) =
+            loaded_session_id
+        {
+            (sid, true, None)
+        } else {
+            let new_req_id = next_request_id;
+            next_request_id += 1;
+            send_json_locked(
+                &stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req_id,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers
+                    }
+                }),
+            )
+            .await?;
+
+            let sess_res = wait_for_rpc_response(
+                &mut lines,
+                &stdin,
+                new_req_id,
+                &config.project_root,
+                config.permission_mode,
+                None,
+                &mut init_traces,
+                &mut init_decisions,
+                &mut on_event,
+            )
+            .await?;
+
+            let sid = sess_res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("ACP session/new missing sessionId: {sess_res}"))?
+                .to_string();
+            let preamble = config.history_preamble.filter(|s| !s.trim().is_empty());
+            (sid, false, preamble)
+        };
 
         on_event(AcpStreamEvent::SessionStarted {
             session_id: session_id.clone(),
@@ -346,10 +437,13 @@ impl AcpPersistentSession {
             agent_name,
             agent_version,
             session_id,
+            supports_load_session,
+            resumed_via_load,
+            pending_history_preamble,
             permission_mode: config.permission_mode,
             include_viva_context_preamble: config.include_viva_context_preamble,
             cancel_grace_timeout: config.cancel_grace_timeout,
-            next_request_id: 3,
+            next_request_id,
             turn_count: 0,
             active_request_id: Arc::new(AtomicI64::new(0)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
@@ -367,10 +461,17 @@ impl AcpPersistentSession {
         self.next_request_id += 1;
 
         let turn_index = self.turn_count;
-        let prompt_payload = if turn_index == 0 && self.include_viva_context_preamble {
+        let prompt = if turn_index == 0 && self.include_viva_context_preamble {
             crate::acp_host::format_viva_context_preamble(&self.project_root, text)
         } else {
             text.to_string()
+        };
+        let prompt_payload = if turn_index == 0
+            && let Some(pre) = self.pending_history_preamble.take()
+        {
+            format!("{pre}\n\n{prompt}")
+        } else {
+            prompt
         };
 
         self.cancel_requested.store(false, Ordering::SeqCst);
@@ -483,6 +584,14 @@ impl AcpPersistentSession {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn supports_load_session(&self) -> bool {
+        self.supports_load_session
+    }
+
+    pub fn resumed_via_session_load(&self) -> bool {
+        self.resumed_via_load
     }
 
     pub fn agent_id(&self) -> &str {
@@ -635,6 +744,41 @@ async fn wait_for_rpc_response<F>(
 where
     F: FnMut(AcpStreamEvent),
 {
+    match wait_for_rpc_response_raw(
+        lines,
+        stdin,
+        target_id,
+        project_root,
+        permission_mode,
+        cancel_ctx,
+        false,
+        tool_traces,
+        permission_decisions,
+        on_event,
+    )
+    .await?
+    {
+        Ok(val) => Ok(val),
+        Err(err) => bail!("ACP JSON-RPC error: {err}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_rpc_response_raw<F>(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    stdin: &Arc<Mutex<ChildStdin>>,
+    target_id: i64,
+    project_root: &Path,
+    permission_mode: PermissionMode,
+    cancel_ctx: Option<CancelWaitContext<'_>>,
+    suppress_session_updates: bool,
+    tool_traces: &mut Vec<ToolCallTrace>,
+    permission_decisions: &mut Vec<PermissionDecision>,
+    on_event: &mut F,
+) -> Result<std::result::Result<Value, Value>>
+where
+    F: FnMut(AcpStreamEvent),
+{
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
 
     loop {
@@ -650,7 +794,7 @@ where
                 tokio::select! {
                     line_res = lines.next_line() => line_res?,
                     _ = tokio::time::sleep_until(deadline) => {
-                        return Ok(json!({ "stopReason": "cancelled" }));
+                        return Ok(Ok(json!({ "stopReason": "cancelled" })));
                     }
                 }
             }
@@ -679,17 +823,17 @@ where
 
         // Match final response to our outgoing request
         if msg.get("id") == Some(&json!(target_id)) && msg.get("method").is_none() {
-            if let Some(err) = msg.get("error") {
+            if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                 if cancel_ctx
                     .as_ref()
                     .map(|c| c.cancel_requested.load(Ordering::SeqCst))
                     .unwrap_or(false)
                 {
-                    return Ok(json!({ "stopReason": "cancelled" }));
+                    return Ok(Ok(json!({ "stopReason": "cancelled" })));
                 }
-                bail!("ACP JSON-RPC error: {err}");
+                return Ok(Err(err.clone()));
             }
-            return Ok(msg.get("result").cloned().unwrap_or_else(|| json!({})));
+            return Ok(Ok(msg.get("result").cloned().unwrap_or_else(|| json!({}))));
         }
 
         // Dispatch incoming agent -> host notifications and requests
@@ -697,7 +841,9 @@ where
             let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
             match method {
                 "session/update" => {
-                    handle_session_update(&params, tool_traces, on_event);
+                    if !suppress_session_updates {
+                        handle_session_update(&params, tool_traces, on_event);
+                    }
                 }
                 "session/request_permission" => {
                     if let Some(req_id) = msg.get("id") {
@@ -2276,6 +2422,8 @@ while True:
                 "-u".to_string(),
                 script_path.to_string_lossy().to_string(),
             ],
+            env: std::collections::BTreeMap::new(),
+            is_custom: false,
         }
     }
 
@@ -3524,5 +3672,278 @@ for raw in sys.stdin:
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn write_session_load_mock_script(dir: &Path, name: &str, mode: &str) -> PathBuf {
+        let script_path = dir.join(format!("{name}.py"));
+        let script = format!(
+            r#"
+import json, os, sys
+
+MODE = {mode_json}
+methods_seen = []
+loaded_sid = None
+perm_answer_during_load = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if raw:
+            return json.loads(raw)
+    return None
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        methods_seen.append("initialize")
+        supports_load = MODE in ("load_ok", "load_err_32601")
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "mock-load-agent", "version": "3.0.0"}},
+                "agentCapabilities": {{"loadSession": supports_load}}
+            }}
+        }})
+    elif method == "session/load":
+        methods_seen.append("session/load")
+        target_sid = msg["params"]["sessionId"]
+        if MODE == "load_err_32601":
+            send({{
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {{"code": -32601, "message": "Method not found: session/load"}}
+            }})
+        else:
+            # Emit replay notifications that MUST be drained without duplicating UI chat bubbles
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": target_sid,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "REPLAYED_OLD_BUBBLE_1"}}
+                    }}
+                }}
+            }})
+            send({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": target_sid,
+                    "update": {{
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-replay-old",
+                        "title": "Old replayed tool"
+                    }}
+                }}
+            }})
+            # Also exercise session/request_permission during session/load
+            send({{
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "session/request_permission",
+                "params": {{
+                    "sessionId": target_sid,
+                    "toolCall": {{
+                        "toolCallId": "tc-load-perm",
+                        "title": "Read workspace metadata",
+                        "kind": "read"
+                    }},
+                    "options": [
+                        {{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}},
+                        {{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}}
+                    ]
+                }}
+            }})
+            perm_reply = recv()
+            perm_answer_during_load = ((perm_reply or {{}}).get("result") or {{}}).get("outcome", {{}}).get("optionId")
+            loaded_sid = target_sid
+            send({{
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {{}}
+            }})
+    elif method == "session/new":
+        methods_seen.append("session/new")
+        loaded_sid = "sess-fresh-fallback-99"
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{"sessionId": loaded_sid}}
+        }})
+    elif method == "session/prompt":
+        methods_seen.append("session/prompt")
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        payload = {{
+            "methods_seen": methods_seen,
+            "session_id": msg["params"]["sessionId"],
+            "prompt": prompt_text,
+            "perm_answer_during_load": perm_answer_during_load,
+            "env_marker": os.environ.get("VIVA_SESSION_ENV_MARKER", ""),
+        }}
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": loaded_sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": json.dumps(payload)}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            mode_json = serde_json::to_string(mode).unwrap()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        script_path
+    }
+
+    #[tokio::test]
+    async fn test_session_load_resumes_drains_replay_and_skips_preamble() {
+        let root = unique_temp_dir("session-load-ok");
+        let script_dir = unique_temp_dir("session-load-ok-script");
+        let script = write_session_load_mock_script(&script_dir, "load_ok", "load_ok");
+
+        let mut agent = mock_agent_descriptor(&script);
+        agent
+            .env
+            .insert("VIVA_SESSION_ENV_MARKER".to_string(), "env-ok".to_string());
+
+        let cfg = AcpSessionConfig::new(agent, &root)
+            .with_context_preamble(false)
+            .with_resume_session_id(Some("sess-persisted-77".to_string()))
+            .with_history_preamble(Some(
+                "<conversation_history>\nUser: Old msg\n</conversation_history>".to_string(),
+            ));
+
+        let mut connect_events = Vec::new();
+        let mut session = AcpPersistentSession::connect_with_events(cfg, |ev| {
+            connect_events.push(ev);
+        })
+        .await
+        .expect("connect with session/load");
+
+        assert!(session.supports_load_session());
+        assert!(session.resumed_via_session_load());
+        assert_eq!(session.session_id(), "sess-persisted-77");
+        assert!(
+            session.trace_history().is_empty(),
+            "Replayed historical tool_call updates must not pollute trace_history"
+        );
+        // No replay TextDelta or ToolActivity events should leak during connect
+        assert!(
+            !connect_events.iter().any(|ev| matches!(
+                ev,
+                AcpStreamEvent::TextDelta(_) | AcpStreamEvent::ToolActivity(_)
+            )),
+            "Replay session/update notifications must be drained silently, got: {connect_events:?}"
+        );
+        assert!(connect_events.iter().any(|ev| matches!(
+            ev,
+            AcpStreamEvent::SessionStarted { session_id } if session_id == "sess-persisted-77"
+        )));
+
+        let t1 = session
+            .prompt_turn("Continue trimming intro", |_| {})
+            .await
+            .expect("turn 1 after session/load");
+        let parsed: Value = serde_json::from_str(&t1.reply_text).unwrap();
+        assert_eq!(
+            parsed["methods_seen"],
+            json!(["initialize", "session/load", "session/prompt"])
+        );
+        assert_eq!(parsed["session_id"], "sess-persisted-77");
+        assert_eq!(parsed["prompt"], "Continue trimming intro");
+        assert!(
+            !parsed["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("<conversation_history>"),
+            "Preamble must NOT be sent when session/load succeeded"
+        );
+        assert_eq!(parsed["perm_answer_during_load"], "allow_once");
+        assert_eq!(parsed["env_marker"], "env-ok");
+
+        session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&script_dir);
+    }
+
+    #[tokio::test]
+    async fn test_session_load_unsupported_and_rpc_error_fallback_to_session_new_with_preamble() {
+        let preamble =
+            "<conversation_history>\nUser: Cut silence\nAssistant: Done\n</conversation_history>";
+
+        for (tag, mode, expect_supports, expected_methods) in [
+            (
+                "no-cap",
+                "no_cap",
+                false,
+                json!(["initialize", "session/new", "session/prompt"]),
+            ),
+            (
+                "rpc-32601",
+                "load_err_32601",
+                true,
+                json!([
+                    "initialize",
+                    "session/load",
+                    "session/new",
+                    "session/prompt"
+                ]),
+            ),
+        ] {
+            let root = unique_temp_dir(&format!("fallback-{tag}"));
+            let script_dir = unique_temp_dir(&format!("fallback-{tag}-script"));
+            let script = write_session_load_mock_script(&script_dir, mode, mode);
+
+            let cfg = AcpSessionConfig::new(mock_agent_descriptor(&script), &root)
+                .with_context_preamble(false)
+                .with_resume_session_id(Some("sess-stale-01".to_string()))
+                .with_history_preamble(Some(preamble.to_string()));
+
+            let mut session = AcpPersistentSession::connect(cfg)
+                .await
+                .unwrap_or_else(|e| panic!("connect fallback ({tag}) failed: {e}"));
+
+            assert_eq!(session.supports_load_session(), expect_supports);
+            assert!(!session.resumed_via_session_load());
+            assert_eq!(session.session_id(), "sess-fresh-fallback-99");
+
+            // Turn 0 receives the <conversation_history> preamble before the user prompt
+            let t1 = session
+                .prompt_turn("Now add captions", |_| {})
+                .await
+                .expect("turn 1 after fallback");
+            let r1: Value = serde_json::from_str(&t1.reply_text).unwrap();
+            assert_eq!(r1["methods_seen"], expected_methods);
+            assert_eq!(r1["session_id"], "sess-fresh-fallback-99");
+            assert_eq!(r1["prompt"], format!("{preamble}\n\nNow add captions"));
+
+            // Turn 1 does NOT repeat the history preamble
+            let t2 = session
+                .prompt_turn("Export 1080p", |_| {})
+                .await
+                .expect("turn 2 after fallback");
+            let r2: Value = serde_json::from_str(&t2.reply_text).unwrap();
+            assert_eq!(r2["prompt"], "Export 1080p");
+
+            session.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&script_dir);
+        }
     }
 }

@@ -7,17 +7,32 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcpAgentDescriptor {
     pub id: String,
     pub display_name: String,
     pub binary_path: PathBuf,
+    #[serde(default)]
     pub acp_args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpHandshakeReport {
+    pub agent_name: String,
+    pub agent_version: String,
+    pub supports_load_session: bool,
+    pub latency_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,10 +54,22 @@ pub struct AcpPromptResult {
 
 const KNOWN_ACP_AGENTS: &[(&str, &str, &str, &[&str])] = &[
     ("fx", "fx CLI (ACP Native)", "fx", &["acp", "--full-access"]),
-    ("opencode", "OpenCode ACP", "opencode", &["acp"]),
+    (
+        "claude-code-acp",
+        "Claude Code (ACP)",
+        "claude-code-acp",
+        &[],
+    ),
+    ("codex-acp", "Codex CLI (ACP)", "codex-acp", &[]),
+    ("codex", "OpenAI Codex CLI", "codex", &["--acp"]),
+    ("gemini", "Gemini CLI", "gemini", &["--experimental-acp"]),
+    ("opencode", "OpenCode", "opencode", &["acp"]),
+    ("goose", "Block Goose", "goose", &["acp"]),
     ("cursor", "Cursor Agent CLI", "cursor-agent", &["acp"]),
     ("kimi", "Kimi Code ACP", "kimi", &["acp"]),
-    ("qwen", "Qwen Code ACP", "qwen", &["--acp"]),
+    ("qwen", "Qwen Code", "qwen", &["--acp"]),
+    ("kiro", "Kiro CLI", "kiro-cli", &["acp"]),
+    ("auggie", "Augment Auggie", "auggie", &["--acp"]),
     ("copilot", "GitHub Copilot ACP", "copilot", &["--acp"]),
     (
         "deepseek",
@@ -60,33 +87,28 @@ const KNOWN_ACP_AGENTS: &[(&str, &str, &str, &[&str])] = &[
 
 /// Discovers every ACP-speaking coding agent currently installed on this Mac's `PATH` or common bin dirs.
 pub fn discover_acp_agents() -> Vec<AcpAgentDescriptor> {
-    let mut found = Vec::new();
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut search_dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
-    for extra in [
-        format!("{home}/.local/bin"),
-        format!("{home}/.cargo/bin"),
-        "/opt/homebrew/bin".to_string(),
-        "/usr/local/bin".to_string(),
-    ] {
-        let p = PathBuf::from(extra);
-        if !search_dirs.contains(&p) {
-            search_dirs.push(p);
-        }
-    }
+    let existing_path = std::env::var_os("PATH");
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let search_dirs =
+        crate::registry::enriched_macos_search_paths(existing_path.as_deref(), home_dir.as_deref());
+    discover_acp_agents_in_paths(&search_dirs)
+}
 
+pub(crate) fn discover_acp_agents_in_paths(search_dirs: &[PathBuf]) -> Vec<AcpAgentDescriptor> {
+    let mut found = Vec::new();
     for &(id, display_name, bin_name, args) in KNOWN_ACP_AGENTS {
         if let Some(bin_path) = search_dirs
             .iter()
             .map(|d| d.join(bin_name))
-            .find(|p| p.is_file())
+            .find(|p| crate::registry::is_executable_file(p))
         {
             found.push(AcpAgentDescriptor {
                 id: id.to_string(),
                 display_name: display_name.to_string(),
                 binary_path: bin_path,
                 acp_args: args.iter().map(|s| (*s).to_string()).collect(),
+                env: BTreeMap::new(),
+                is_custom: false,
             });
         }
     }
@@ -106,10 +128,15 @@ impl AcpStudioClient {
         }
     }
 
-    /// Performs an ACP v1 `initialize` handshake probe to verify agent liveness & capabilities.
-    pub async fn probe_handshake(&self) -> Result<(String, String)> {
-        let mut child = Command::new(&self.agent.binary_path)
+    /// Performs an ACP v1 `initialize` handshake probe returning agent identity, capabilities,
+    /// and measured round-trip latency.
+    pub async fn probe_handshake_detailed(&self) -> Result<AcpHandshakeReport> {
+        let started = Instant::now();
+        let child_env = crate::registry::build_child_env(&self.agent);
+        let spawn_bin = crate::registry::resolve_spawn_binary(&self.agent.binary_path, &child_env);
+        let mut child = Command::new(&spawn_bin)
             .args(&self.agent.acp_args)
+            .envs(&child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -146,23 +173,45 @@ impl AcpStudioClient {
         while let Some(line) = lines.next_line().await? {
             if let Ok(val) = serde_json::from_str::<Value>(&line)
                 && val.get("id") == Some(&json!(1))
+                && val.get("method").is_none()
             {
-                let info = val.pointer("/result/agentInfo");
-                let name = info
+                if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                    let _ = child.kill().await;
+                    bail!("ACP initialize error: {err}");
+                }
+                let init_res = val.get("result").cloned().unwrap_or_else(|| json!({}));
+                let info = init_res.get("agentInfo");
+                let agent_name = info
                     .and_then(|i| i.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or(&self.agent.display_name)
                     .to_string();
-                let ver = info
+                let agent_version = info
                     .and_then(|i| i.get("version"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let supports_load_session = init_res
+                    .pointer("/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let _ = child.kill().await;
-                return Ok((name, ver));
+                return Ok(AcpHandshakeReport {
+                    agent_name,
+                    agent_version,
+                    supports_load_session,
+                    latency_ms,
+                });
             }
         }
         bail!("ACP agent closed stdout before replying to initialize")
+    }
+
+    /// Performs an ACP v1 `initialize` handshake probe to verify agent liveness & capabilities.
+    pub async fn probe_handshake(&self) -> Result<(String, String)> {
+        let report = self.probe_handshake_detailed().await?;
+        Ok((report.agent_name, report.agent_version))
     }
 
     /// Runs a complete editing turn over ACP (`initialize` -> `session/new` with Viva MCP -> `session/prompt`).
@@ -175,8 +224,11 @@ impl AcpStudioClient {
     where
         F: FnMut(AcpStreamEvent),
     {
-        let mut child = Command::new(&self.agent.binary_path)
+        let child_env = crate::registry::build_child_env(&self.agent);
+        let spawn_bin = crate::registry::resolve_spawn_binary(&self.agent.binary_path, &child_env);
+        let mut child = Command::new(&spawn_bin)
             .args(&self.agent.acp_args)
+            .envs(&child_env)
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -645,6 +697,8 @@ while True:
                 "-u".to_string(),
                 script_path.to_string_lossy().to_string(),
             ],
+            env: BTreeMap::new(),
+            is_custom: false,
         };
         let client = AcpStudioClient::new(agent, None);
         let res = client
@@ -757,6 +811,8 @@ for raw in sys.stdin:
                 "-u".to_string(),
                 script_path.to_string_lossy().to_string(),
             ],
+            env: BTreeMap::new(),
+            is_custom: false,
         };
         let client = AcpStudioClient::new(agent, None);
         let res = client
@@ -775,5 +831,161 @@ for raw in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_probe_handshake_detailed_reports_capabilities_and_latency() {
+        let base = std::env::temp_dir().join(format!(
+            "viva-acp-handshake-detailed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let make_script = |name: &str, supports_load: bool| {
+            let path = base.join(format!("{name}.py"));
+            let load_lit = if supports_load { "True" } else { "False" };
+            let body = format!(
+                r#"
+import json, sys, time
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        time.sleep(0.01)
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "{name}", "version": "2.3.4"}},
+                "agentCapabilities": {{"loadSession": {load_lit}}}
+            }}
+        }}) + "\n")
+        sys.stdout.flush()
+        break
+"#
+            );
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+
+        let script_true = make_script("cap-true-agent", true);
+        let client_true = AcpStudioClient::new(
+            AcpAgentDescriptor {
+                id: "cap-true".to_string(),
+                display_name: "Cap True".to_string(),
+                binary_path: PathBuf::from("/usr/bin/env"),
+                acp_args: vec![
+                    "python3".to_string(),
+                    "-u".to_string(),
+                    script_true.to_string_lossy().to_string(),
+                ],
+                env: BTreeMap::new(),
+                is_custom: true,
+            },
+            None,
+        );
+        let report_true = client_true
+            .probe_handshake_detailed()
+            .await
+            .expect("detailed handshake (loadSession=true)");
+        assert_eq!(report_true.agent_name, "cap-true-agent");
+        assert_eq!(report_true.agent_version, "2.3.4");
+        assert!(report_true.supports_load_session);
+        assert!(report_true.latency_ms >= 5);
+
+        let (name, ver) = client_true
+            .probe_handshake()
+            .await
+            .expect("probe_handshake delegates to detailed");
+        assert_eq!(name, "cap-true-agent");
+        assert_eq!(ver, "2.3.4");
+
+        let script_false = make_script("cap-false-agent", false);
+        let client_false = AcpStudioClient::new(
+            AcpAgentDescriptor {
+                id: "cap-false".to_string(),
+                display_name: "Cap False".to_string(),
+                binary_path: PathBuf::from("/usr/bin/env"),
+                acp_args: vec![
+                    "python3".to_string(),
+                    "-u".to_string(),
+                    script_false.to_string_lossy().to_string(),
+                ],
+                env: BTreeMap::new(),
+                is_custom: true,
+            },
+            None,
+        );
+        let report_false = client_false
+            .probe_handshake_detailed()
+            .await
+            .expect("detailed handshake (loadSession=false)");
+        assert_eq!(report_false.agent_name, "cap-false-agent");
+        assert_eq!(report_false.agent_version, "2.3.4");
+        assert!(!report_false.supports_load_session);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_discover_known_acp_agents_expanded_catalog() {
+        let dir =
+            std::env::temp_dir().join(format!("viva-acp-discover-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bins = [
+            "claude-code-acp",
+            "codex-acp",
+            "codex",
+            "gemini",
+            "opencode",
+            "goose",
+            "qwen",
+            "kiro-cli",
+            "auggie",
+        ];
+        for bin in bins {
+            let p = dir.join(bin);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+        }
+
+        let found = discover_acp_agents_in_paths(std::slice::from_ref(&dir));
+        let ids: Vec<&str> = found.iter().map(|a| a.id.as_str()).collect();
+        for expected_id in [
+            "claude-code-acp",
+            "codex-acp",
+            "codex",
+            "gemini",
+            "opencode",
+            "goose",
+            "qwen",
+            "kiro",
+            "auggie",
+        ] {
+            assert!(
+                ids.contains(&expected_id),
+                "Expected discovered agent '{expected_id}' in {ids:?}"
+            );
+        }
+        let gemini = found.iter().find(|a| a.id == "gemini").unwrap();
+        assert_eq!(gemini.display_name, "Gemini CLI");
+        assert_eq!(gemini.acp_args, vec!["--experimental-acp"]);
+        assert!(!gemini.is_custom);
+        assert!(gemini.env.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

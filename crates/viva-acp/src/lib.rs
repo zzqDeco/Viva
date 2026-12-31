@@ -19,17 +19,25 @@
 pub mod acp_host;
 pub mod editorial_tools;
 pub mod mcp_server;
+pub mod registry;
 pub mod session_pool;
 pub mod workflow_tools;
 
 pub use acp_host::{
-    AcpAgentDescriptor, AcpPromptResult, AcpStreamEvent, AcpStudioClient, discover_acp_agents,
+    AcpAgentDescriptor, AcpHandshakeReport, AcpPromptResult, AcpStreamEvent, AcpStudioClient,
+    discover_acp_agents,
 };
 pub use editorial_tools::{
     ProjectArtifactEntry, artifacts_registry_path, load_media_map, media_map_path, save_media_map,
 };
 pub use mcp_server::{
     McpToolSpec, VivaMcpDispatcher, handle_mcp_jsonrpc_message, run_mcp_stdio_server,
+};
+pub use registry::{
+    AGENTS_REGISTRY_VERSION, AcpAgentRegistryFile, build_child_env, default_agents_config_path,
+    enriched_macos_search_paths, load_or_create_agents_registry, load_or_create_agents_registry_at,
+    resolve_acp_agents_with_registry, resolve_command_in_search_paths, save_agents_registry,
+    save_agents_registry_at,
 };
 pub use session_pool::{
     AcpCancelHandle, AcpPersistentSession, AcpSessionConfig, AcpSessionPool, AcpTurnResult,

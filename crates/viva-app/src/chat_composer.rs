@@ -490,7 +490,7 @@ pub struct AcpTurnDispatch {
 }
 
 enum AcpWorkerCommand {
-    Prompt(AcpTurnDispatch),
+    Prompt(Box<AcpTurnDispatch>),
     Reset {
         done_tx: Option<tokio::sync::oneshot::Sender<()>>,
     },
@@ -651,7 +651,7 @@ impl PersistentAcpBridge {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
         self.cmd_tx
-            .send(AcpWorkerCommand::Prompt(AcpTurnDispatch {
+            .send(AcpWorkerCommand::Prompt(Box::new(AcpTurnDispatch {
                 agent,
                 project_root,
                 viva_cli,
@@ -660,7 +660,7 @@ impl PersistentAcpBridge {
                 event_tx,
                 cancel_handle_tx,
                 result_tx,
-            }))
+            })))
             .map_err(|_| anyhow!("{}", t!("chat.status.session_worker_closed")))?;
 
         Ok(AcpTurnChannels {
