@@ -32,6 +32,12 @@ components:
     retry:
       en: "Retry"
       zh-CN: "重试"
+    show_details:
+      en: "Technical details"
+      zh-CN: "技术详情"
+    hide_details:
+      en: "Hide technical details"
+      zh-CN: "收起技术详情"
   progress:
     cancel:
       en: "Cancel"
@@ -63,3 +69,35 @@ components:
     group_label:
       en: "View mode"
       zh-CN: "视图切换"
+  modal:
+    confirm:
+      en: "Confirm"
+      zh-CN: "确认"
+    cancel:
+      en: "Cancel"
+      zh-CN: "取消"
+    close:
+      en: "Close"
+      zh-CN: "关闭"
+  change_card:
+    header:
+      en: "Change summary"
+      zh-CN: "修改摘要"
+    restore_to_before:
+      en: "Restore to before"
+      zh-CN: "还原至此修改前"
+    restored:
+      en: "Restored"
+      zh-CN: "已还原"
+    no_earlier_revision:
+      en: "No earlier version to restore"
+      zh-CN: "没有更早的版本可还原"
+    count_added:
+      en: "+%{count} added"
+      zh-CN: "+%{count} 新增"
+    count_removed:
+      en: "-%{count} removed"
+      zh-CN: "-%{count} 移除"
+    count_changed:
+      en: "~%{count} changed"
+      zh-CN: "~%{count} 修改"

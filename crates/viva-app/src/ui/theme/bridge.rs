@@ -181,15 +181,15 @@ pub fn sync_gpui_component_theme(viva: &VivaTheme, window: Option<&mut Window>, 
         tc.info_foreground = on_info;
 
         tc.link = c.accent_text;
-        tc.link_hover = c.accent_hover;
-        tc.link_active = c.accent_hover;
+        tc.link_hover = c.border.focus;
+        tc.link_active = c.border.focus;
 
         tc.list = c.bg.panel;
         tc.list_head = c.bg.sidebar;
         tc.list_even = c.bg.window;
         tc.list_hover = c.bg.hover;
         tc.list_active = c.bg.selected;
-        tc.list_active_border = c.accent;
+        tc.list_active_border = c.border.focus;
         tc.list_highlight_foreground = c.accent_text;
 
         tc.sidebar = c.bg.sidebar;
@@ -220,17 +220,17 @@ pub fn sync_gpui_component_theme(viva: &VivaTheme, window: Option<&mut Window>, 
         tc.table_even = c.bg.window;
         tc.table_hover = c.bg.hover;
         tc.table_active = c.bg.selected;
-        tc.table_active_border = c.accent;
+        tc.table_active_border = c.border.focus;
         tc.table_row_border = c.border.subtle;
 
-        tc.progress_bar = c.accent;
-        tc.slider_bar = c.accent;
+        tc.progress_bar = c.border.focus;
+        tc.slider_bar = c.border.focus;
         tc.slider_thumb = c.text.on_accent;
         tc.switch = c.border.strong;
         tc.switch_thumb = c.bg.elevated;
         tc.skeleton = c.bg.hover;
 
-        tc.drag_border = c.accent;
+        tc.drag_border = c.border.focus;
         tc.drop_target = c.accent_muted;
 
         tc.scrollbar = c.bg.window;

@@ -125,7 +125,7 @@ impl RenderOnce for TaskProgress {
 
         let bar = Progress::new(bar_id)
             .with_size(Size::XSmall)
-            .color(t.colors.accent)
+            .color(t.colors.border.focus)
             .loading(is_indeterminate)
             .accessibility_label(stage_for_ax)
             .when_some(percent, |p, pct| p.value(pct));
@@ -158,12 +158,12 @@ impl RenderOnce for TaskProgress {
                             .child(if t.motion.reduce_motion {
                                 Icon::new(IconName::Loader)
                                     .size(IconSize::Sm)
-                                    .color(t.colors.accent)
+                                    .color(t.colors.border.focus)
                                     .into_any_element()
                             } else {
                                 Spinner::new()
                                     .with_size(Size::Size(IconSize::Sm.pixels(t)))
-                                    .color(t.colors.accent)
+                                    .color(t.colors.border.focus)
                                     .into_any_element()
                             })
                             .child(

@@ -37,7 +37,7 @@ impl BadgeVariant {
             Self::Accent => (
                 theme.colors.accent_muted,
                 theme.colors.accent_text,
-                theme.colors.accent.opacity(0.35),
+                theme.colors.border.focus.opacity(0.45),
             ),
             Self::Info => (
                 theme.colors.info_muted,
@@ -221,7 +221,7 @@ impl RenderOnce for Chip {
             (
                 t.colors.accent_muted,
                 t.colors.accent_text,
-                t.colors.accent.opacity(0.45),
+                t.colors.border.focus.opacity(0.55),
             )
         } else {
             (
@@ -236,7 +236,8 @@ impl RenderOnce for Chip {
             border
         };
 
-        let on_click = self.on_click.clone();
+        let on_click_mouse = self.on_click.clone();
+        let on_click_key = self.on_click;
         let disabled = self.disabled;
 
         div()
@@ -265,8 +266,16 @@ impl RenderOnce for Chip {
                     .tab_index(0)
                     .hover(|s| s.bg(t.colors.bg.hover).text_color(t.colors.text.primary))
                     .active(|s| s.bg(t.colors.bg.selected))
-                    .when_some(on_click, |el, handler| {
+                    .when_some(on_click_mouse, |el, handler| {
                         el.on_click(move |ev, window, cx| handler(ev, window, cx))
+                    })
+                    .when_some(on_click_key, |el, handler| {
+                        el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                handler(&ClickEvent::default(), window, cx);
+                                cx.stop_propagation();
+                            }
+                        })
                     })
             })
             .when_some(self.icon, |this, icon_name| {
@@ -338,7 +347,10 @@ impl RenderOnce for ContextChip {
             label = self.label.as_ref()
         )
         .into_owned();
+        let on_click_mouse = self.on_click.clone();
+        let on_click_key = self.on_click;
         let on_remove_key = self.on_remove.clone();
+        let has_key_actions = on_remove_key.is_some() || on_click_key.is_some();
 
         div()
             .id(self.id)
@@ -361,15 +373,26 @@ impl RenderOnce for ContextChip {
             .text_color(fg)
             .track_focus(&focus_handle)
             .tab_index(0)
-            .when_some(self.on_click, |el, handler| {
+            .when_some(on_click_mouse, |el, handler| {
                 el.cursor_pointer()
                     .on_click(move |ev, window, cx| handler(ev, window, cx))
             })
-            .when_some(on_remove_key, |el, handler| {
+            .when(has_key_actions, |el| {
                 el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if matches!(ev.keystroke.key.as_str(), "backspace" | "delete") {
-                        handler(window, cx);
-                        cx.stop_propagation();
+                    match ev.keystroke.key.as_str() {
+                        "backspace" | "delete" => {
+                            if let Some(handler) = &on_remove_key {
+                                handler(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }
+                        "enter" | "space" => {
+                            if let Some(handler) = &on_click_key {
+                                handler(&ClickEvent::default(), window, cx);
+                                cx.stop_propagation();
+                            }
+                        }
+                        _ => {}
                     }
                 })
             })
@@ -386,6 +409,7 @@ impl RenderOnce for ContextChip {
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
                         .icon_size(IconSize::Sm)
+                        .tab_stop(false)
                         .accessibility_label(SharedString::from(remove_label.clone()))
                         .tooltip(SharedString::from(remove_label))
                         .on_click(move |_, window, cx| {

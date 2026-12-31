@@ -13,18 +13,21 @@
 //! On headless environments without a display / Metal device, the test prints `SKIP:`
 //! and exits cleanly with status 0.
 
-use gpui::{AppContext, VisualTestAppContext, px, size};
+use gpui::{AppContext, Entity, VisualTestAppContext, px, size};
+use image::GenericImage;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use viva_app::ui::gallery::GalleryView;
 use viva_app::ui::gallery::snapshot_diff::{
     DEFAULT_CHANNEL_TOLERANCE, DEFAULT_MAX_DIFF_RATIO, compare_rgba,
 };
-use viva_app::ui::theme::{ThemeMode, VivaTheme};
+use viva_app::ui::gallery::{GallerySnapshotBand, GalleryView};
+use viva_app::ui::theme::{ThemeMode, VivaTheme, fallback_accent};
 
+/// Fixed per-band capture dimensions (`<= 860px` tall so macOS `NSWindow` never clamps
+/// across displays). Four bands are stitched vertically into one full-coverage baseline PNG.
 const SNAPSHOT_WIDTH: f32 = 1280.0;
-const SNAPSHOT_HEIGHT: f32 = 860.0;
+const SNAPSHOT_BAND_HEIGHT: f32 = 860.0;
 
 const COMBOS: &[(&str, ThemeMode, &str)] = &[
     ("light_en", ThemeMode::Light, "en"),
@@ -50,34 +53,66 @@ fn has_usable_display() -> bool {
     }
 }
 
+fn stitch_vertical(bands: &[image::RgbaImage]) -> anyhow::Result<image::RgbaImage> {
+    let first = bands
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("cannot stitch zero snapshot bands"))?;
+    let width = first.width();
+    let total_height: u32 = bands.iter().map(image::RgbaImage::height).sum();
+    let mut out = image::RgbaImage::new(width, total_height);
+    let mut y_offset = 0u32;
+    for band in bands {
+        if band.width() != width {
+            anyhow::bail!(
+                "snapshot band width mismatch: expected {width}, got {}",
+                band.width()
+            );
+        }
+        out.copy_from(band, 0, y_offset)?;
+        y_offset += band.height();
+    }
+    Ok(out)
+}
+
 fn render_combo(
     cx: &mut VisualTestAppContext,
     mode: ThemeMode,
     locale: &'static str,
 ) -> anyhow::Result<image::RgbaImage> {
+    let mut gallery_entity: Option<Entity<GalleryView>> = None;
     let window = cx.open_offscreen_window(
-        size(px(SNAPSHOT_WIDTH), px(SNAPSHOT_HEIGHT)),
-        move |window, cx| {
+        size(px(SNAPSHOT_WIDTH), px(SNAPSHOT_BAND_HEIGHT)),
+        |window, cx| {
             let view = cx.new(|cx| GalleryView::new_configured(mode, locale, cx));
+            gallery_entity = Some(view.clone());
             cx.new(|cx| gpui_component::Root::new(view, window, cx))
         },
     )?;
 
+    let view = gallery_entity.ok_or_else(|| anyhow::anyhow!("gallery entity missing"))?;
     cx.run_until_parked();
     let handle: gpui::AnyWindowHandle = window.into();
-    // Refresh once after state initialization so theme & locale settle before readback.
-    cx.update_window(handle, |_, win, cx| {
-        VivaTheme::set_mode(Some(mode), Some(win), cx);
-        win.refresh();
-    })?;
-    cx.run_until_parked();
 
-    let img = cx.capture_screenshot(handle)?;
+    let mut band_images = Vec::with_capacity(GallerySnapshotBand::ALL.len());
+    for &band in GallerySnapshotBand::ALL {
+        cx.update_window(handle, |_, win, cx| {
+            VivaTheme::set_accent_override(Some(fallback_accent()), cx);
+            VivaTheme::set_reduce_motion_override(Some(false), cx);
+            VivaTheme::set_mode(Some(mode), Some(win), cx);
+            view.update(cx, |this, cx| {
+                this.set_snapshot_band(Some(band), cx);
+            });
+            win.refresh();
+        })?;
+        cx.run_until_parked();
+        band_images.push(cx.capture_screenshot(handle)?);
+    }
+
     cx.update_window(handle, |_, win, _| {
         win.remove_window();
     })?;
     cx.run_until_parked();
-    Ok(img)
+    stitch_vertical(&band_images)
 }
 
 fn main() -> ExitCode {
@@ -112,6 +147,8 @@ fn main() -> ExitCode {
     cx.update(|cx| {
         gpui_component::init(cx);
         VivaTheme::init(cx);
+        VivaTheme::set_accent_override(Some(fallback_accent()), cx);
+        VivaTheme::set_reduce_motion_override(Some(false), cx);
     });
 
     let mut failures = Vec::new();

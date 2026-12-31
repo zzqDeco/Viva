@@ -1,9 +1,10 @@
 //! Showcase section for every reusable primitive in `crate::ui::components`.
 
 use crate::ui::components::{
-    Badge, Button, ButtonSize, ButtonVariant, Chip, ContextChip, EmptyState, ErrorState, Icon,
-    IconButton, IconName, IconSize, Kbd, PanelHeader, Section, SegmentItem, SegmentedControl,
-    TaskProgress, toast_error, toast_info, toast_success, toast_warning,
+    Badge, Button, ButtonSize, ButtonVariant, ChangeCardView, Chip, ContextChip, EmptyState,
+    ErrorState, Icon, IconButton, IconName, IconSize, Kbd, Modal, PanelHeader, Section,
+    SegmentItem, SegmentedControl, TaskProgress, ToastCard, ToastKind, toast_error, toast_info,
+    toast_success, toast_warning,
 };
 use crate::ui::gallery::GalleryView;
 use crate::ui::gallery::tokens_section::gallery_card;
@@ -20,6 +21,8 @@ pub struct ComponentDemoState {
     pub section_open: bool,
     pub chip_selected: bool,
     pub context_chip_visible: bool,
+    pub change_card_selected: bool,
+    pub change_card_restored: bool,
 }
 
 impl Default for ComponentDemoState {
@@ -29,6 +32,8 @@ impl Default for ComponentDemoState {
             section_open: true,
             chip_selected: true,
             context_chip_visible: true,
+            change_card_selected: true,
+            change_card_restored: false,
         }
     }
 }
@@ -51,6 +56,57 @@ fn col_header(theme: &VivaTheme, label: String) -> impl IntoElement {
 
 /// Render the full showcase of `crate::ui::components` primitives across interaction states.
 pub(crate) fn render_components_section(
+    theme: &VivaTheme,
+    demo: &ComponentDemoState,
+    cx: &mut Context<GalleryView>,
+) -> AnyElement {
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(theme.spacing.md)
+        .child(build_components_top(theme, demo, cx))
+        .child(build_components_bottom(theme, demo, cx));
+
+    gallery_card(
+        theme,
+        t!("gallery.section.components").into_owned(),
+        t!("gallery.section.components_desc").into_owned(),
+        body,
+    )
+    .into_any_element()
+}
+
+/// Top half of the shared primitives showcase (used for unclipped multi-band snapshots).
+pub(crate) fn render_components_top_section(
+    theme: &VivaTheme,
+    demo: &ComponentDemoState,
+    cx: &mut Context<GalleryView>,
+) -> AnyElement {
+    gallery_card(
+        theme,
+        t!("gallery.section.components").into_owned(),
+        t!("gallery.section.components_desc").into_owned(),
+        build_components_top(theme, demo, cx),
+    )
+    .into_any_element()
+}
+
+/// Bottom half of the shared primitives showcase (used for unclipped multi-band snapshots).
+pub(crate) fn render_components_bottom_section(
+    theme: &VivaTheme,
+    demo: &ComponentDemoState,
+    cx: &mut Context<GalleryView>,
+) -> AnyElement {
+    gallery_card(
+        theme,
+        t!("gallery.section.components").into_owned(),
+        t!("gallery.section.components_desc").into_owned(),
+        build_components_bottom(theme, demo, cx),
+    )
+    .into_any_element()
+}
+
+fn build_components_top(
     theme: &VivaTheme,
     demo: &ComponentDemoState,
     cx: &mut Context<GalleryView>,
@@ -129,6 +185,7 @@ pub(crate) fn render_components_section(
     let entity_for_sec = cx.entity().clone();
 
     for (slug, label, variant) in variants {
+        let row_label = label.clone();
         let label_default = label.clone();
         let label_sel = label.clone();
         let label_dis = label.clone();
@@ -146,7 +203,7 @@ pub(crate) fn render_components_section(
                         .w(theme.spacing.xxl * 3.0)
                         .text_size(theme.typography.label)
                         .text_color(theme.colors.text.secondary)
-                        .child(SharedString::from(slug)),
+                        .child(SharedString::from(row_label)),
                 )
                 .child(
                     div().w(theme.spacing.xxl * 3.0).child(
@@ -375,8 +432,6 @@ pub(crate) fn render_components_section(
             })
             .child(
                 div()
-                    .px(theme.spacing.md)
-                    .pb(theme.spacing.md)
                     .text_size(theme.typography.label)
                     .text_color(theme.colors.text.secondary)
                     .child(SharedString::from(
@@ -409,6 +464,80 @@ pub(crate) fn render_components_section(
                 .size(IconSize::Lg)
                 .color(theme.colors.text.primary),
         );
+
+    // Pair compact controls horizontally so the showcase stays dense and scannable.
+    let compact_controls_row = div()
+        .flex()
+        .gap(theme.spacing.lg)
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs)
+                .child(sub_label(
+                    theme,
+                    t!("gallery.section.comp_icon_buttons").into_owned(),
+                ))
+                .child(icon_buttons),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs)
+                .child(sub_label(
+                    theme,
+                    t!("gallery.section.comp_segmented").into_owned(),
+                ))
+                .child(seg_row),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs)
+                .child(sub_label(
+                    theme,
+                    t!("gallery.section.comp_kbd_icons").into_owned(),
+                ))
+                .child(kbd_and_icons),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme.spacing.sm)
+        .child(legend)
+        .child(sub_label(
+            theme,
+            t!("gallery.section.comp_buttons").into_owned(),
+        ))
+        .child(button_rows)
+        .child(compact_controls_row)
+        .child(sub_label(
+            theme,
+            t!("gallery.section.comp_badges_chips").into_owned(),
+        ))
+        .child(badges_row)
+        .child(chips_row)
+        .child(sub_label(
+            theme,
+            t!("gallery.section.comp_header_section").into_owned(),
+        ))
+        .child(panel_card)
+        .into_any_element()
+}
+
+fn build_components_bottom(
+    theme: &VivaTheme,
+    demo: &ComponentDemoState,
+    cx: &mut Context<GalleryView>,
+) -> AnyElement {
+    let entity_for_cc_sel = cx.entity().clone();
+    let entity_for_cc_res = cx.entity().clone();
 
     // 7. TaskProgress (determinate + indeterminate)
     let progress_row = div()
@@ -486,6 +615,7 @@ pub(crate) fn render_components_section(
                         t!("gallery.section.demo_error_msg").into_owned(),
                     )
                     .title(t!("gallery.section.demo_error_title").into_owned())
+                    .details(t!("gallery.section.demo_error_details").into_owned())
                     .compact(true)
                     .on_retry(|_, window, cx| {
                         toast_success(
@@ -497,8 +627,28 @@ pub(crate) fn render_components_section(
                 ),
         );
 
-    // 9. Toast triggers
-    let toast_row = div()
+    // 9. Inline Toast preview cards + interactive triggers
+    let toast_previews = div()
+        .flex()
+        .gap(theme.spacing.sm)
+        .child(ToastCard::new(
+            ToastKind::Info,
+            t!("gallery.section.demo_toast_msg_info").into_owned(),
+        ))
+        .child(ToastCard::new(
+            ToastKind::Success,
+            t!("gallery.section.demo_toast_msg_success").into_owned(),
+        ))
+        .child(ToastCard::new(
+            ToastKind::Warning,
+            t!("gallery.section.demo_toast_msg_warning").into_owned(),
+        ))
+        .child(ToastCard::new(
+            ToastKind::Error,
+            t!("gallery.section.demo_toast_msg_error").into_owned(),
+        ));
+
+    let toast_triggers = div()
         .flex()
         .flex_wrap()
         .gap(theme.spacing.sm)
@@ -555,42 +705,104 @@ pub(crate) fn render_components_section(
                 }),
         );
 
-    let body = div()
+    let toast_section = div()
         .flex()
         .flex_col()
+        .gap(theme.spacing.sm)
+        .child(toast_previews)
+        .child(toast_triggers);
+
+    // 10. ChangeCardView (active highlighted + restored)
+    let change_cards_row = div()
+        .flex()
         .gap(theme.spacing.md)
-        .child(legend)
-        .child(sub_label(
-            theme,
-            t!("gallery.section.comp_buttons").into_owned(),
-        ))
-        .child(button_rows)
-        .child(sub_label(
-            theme,
-            t!("gallery.section.comp_icon_buttons").into_owned(),
-        ))
-        .child(icon_buttons)
-        .child(sub_label(
-            theme,
-            t!("gallery.section.comp_badges_chips").into_owned(),
-        ))
-        .child(badges_row)
-        .child(chips_row)
-        .child(sub_label(
-            theme,
-            t!("gallery.section.comp_segmented").into_owned(),
-        ))
-        .child(seg_row)
-        .child(sub_label(
-            theme,
-            t!("gallery.section.comp_header_section").into_owned(),
-        ))
-        .child(panel_card)
-        .child(sub_label(
-            theme,
-            t!("gallery.section.comp_kbd_icons").into_owned(),
-        ))
-        .child(kbd_and_icons)
+        .child(
+            div().flex_1().min_w_0().child(
+                ChangeCardView::new(
+                    "gal-change-card-active",
+                    t!("gallery.section.demo_change_title_active").into_owned(),
+                )
+                .subtitle(t!("gallery.section.demo_change_sub_active").into_owned())
+                .counts(2, 1, 3)
+                .highlighted(demo.change_card_selected)
+                .restored(demo.change_card_restored)
+                .on_select(move |_, _, app| {
+                    entity_for_cc_sel.update(app, |this, cx| {
+                        this.demo.change_card_selected = !this.demo.change_card_selected;
+                        cx.notify();
+                    });
+                })
+                .on_restore(move |_, window, app| {
+                    entity_for_cc_res.update(app, |this, cx| {
+                        this.demo.change_card_restored = true;
+                        cx.notify();
+                    });
+                    toast_info(
+                        t!("gallery.section.demo_toast_msg_info").into_owned(),
+                        window,
+                        app,
+                    );
+                }),
+            ),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                ChangeCardView::new(
+                    "gal-change-card-restored",
+                    t!("gallery.section.demo_change_title_restored").into_owned(),
+                )
+                .subtitle(t!("gallery.section.demo_change_sub_restored").into_owned())
+                .counts(1, 0, 1)
+                .restored(true),
+            ),
+        );
+
+    // 11. Modal (standard + danger inline preview cards)
+    let modals_row = div()
+        .flex()
+        .gap(theme.spacing.md)
+        .child(
+            div().flex_1().min_w_0().child(
+                Modal::new(
+                    "gal-modal-standard",
+                    t!("gallery.section.demo_modal_title").into_owned(),
+                )
+                .description(t!("gallery.section.demo_modal_desc").into_owned())
+                .confirm_label(t!("gallery.section.demo_modal_confirm").into_owned())
+                .inline(true)
+                .on_confirm(|_, window, cx| {
+                    toast_success(
+                        t!("gallery.section.demo_toast_msg_success").into_owned(),
+                        window,
+                        cx,
+                    );
+                }),
+            ),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Modal::new(
+                    "gal-modal-danger",
+                    t!("gallery.section.demo_modal_danger_title").into_owned(),
+                )
+                .description(t!("gallery.section.demo_modal_danger_desc").into_owned())
+                .confirm_label(t!("gallery.section.demo_modal_danger_confirm").into_owned())
+                .danger(true)
+                .inline(true)
+                .on_confirm(|_, window, cx| {
+                    toast_warning(
+                        t!("gallery.section.demo_toast_msg_warning").into_owned(),
+                        window,
+                        cx,
+                    );
+                }),
+            ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme.spacing.sm)
         .child(sub_label(
             theme,
             t!("gallery.section.comp_progress").into_owned(),
@@ -605,13 +817,16 @@ pub(crate) fn render_components_section(
             theme,
             t!("gallery.section.comp_toast").into_owned(),
         ))
-        .child(toast_row);
-
-    gallery_card(
-        theme,
-        t!("gallery.section.components").into_owned(),
-        t!("gallery.section.components_desc").into_owned(),
-        body,
-    )
-    .into_any_element()
+        .child(toast_section)
+        .child(sub_label(
+            theme,
+            t!("gallery.section.comp_change_cards").into_owned(),
+        ))
+        .child(change_cards_row)
+        .child(sub_label(
+            theme,
+            t!("gallery.section.comp_modals").into_owned(),
+        ))
+        .child(modals_row)
+        .into_any_element()
 }

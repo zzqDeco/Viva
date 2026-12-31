@@ -145,6 +145,9 @@ gallery:
     motion_reduced_badge:
       en: "Reduced to 0 ms"
       zh-CN: "已减弱为 0 ms"
+    motion_active_with_base:
+      en: "%{active} ms (base %{base} ms)"
+      zh-CN: "%{active} ms（基准 %{base} ms）"
     components:
       en: "Shared Primitives"
       zh-CN: "共享基础组件"
@@ -178,6 +181,12 @@ gallery:
     comp_toast:
       en: "Toast Notifications"
       zh-CN: "轻提示通知"
+    comp_change_cards:
+      en: "ChangeCardView"
+      zh-CN: "修改摘要卡片"
+    comp_modals:
+      en: "Modal"
+      zh-CN: "确认对话框"
     variant_primary:
       en: "Primary"
       zh-CN: "主操作"
@@ -186,7 +195,7 @@ gallery:
       zh-CN: "次操作"
     variant_ghost:
       en: "Ghost"
-      zh-CN: "幽灵"
+      zh-CN: "无边框"
     variant_danger:
       en: "Danger"
       zh-CN: "危险"
@@ -241,6 +250,39 @@ gallery:
     demo_error_msg:
       en: "The source file moved or is temporarily unavailable."
       zh-CN: "源文件已移动或暂时不可用。"
+    demo_error_details:
+      en: "AVAssetReader status=-11800 · path=/Media/intro_take02.mov"
+      zh-CN: "AVAssetReader 状态=-11800 · 路径=/Media/intro_take02.mov"
+    demo_change_title_active:
+      en: "Removed 3 silences and added captions"
+      zh-CN: "移除了 3 处停顿并添加了字幕"
+    demo_change_sub_active:
+      en: "Revision 12 · 00:04.2 – 00:18.0"
+      zh-CN: "版本 12 · 00:04.2 – 00:18.0"
+    demo_change_title_restored:
+      en: "Added subtle film grain to intro"
+      zh-CN: "为片头片段添加了柔和胶片颗粒"
+    demo_change_sub_restored:
+      en: "Revision 11 · restored"
+      zh-CN: "版本 11 · 已还原"
+    demo_modal_title:
+      en: "Export sequence to MP4?"
+      zh-CN: "将当前序列导出为 MP4？"
+    demo_modal_desc:
+      en: "Exports 1080p H.264 with synced captions using hardware acceleration."
+      zh-CN: "使用硬件加速导出带对齐字幕的 1080p H.264 视频。"
+    demo_modal_confirm:
+      en: "Export MP4"
+      zh-CN: "导出 MP4"
+    demo_modal_danger_title:
+      en: "Delete selected clip?"
+      zh-CN: "删除所选片段？"
+    demo_modal_danger_desc:
+      en: "Removes the clip and closes the gap on the main track. You can undo anytime."
+      zh-CN: "将移除该片段并自动收拢主轨道空隙，随时可撤销。"
+    demo_modal_danger_confirm:
+      en: "Ripple delete"
+      zh-CN: "波纹删除"
     demo_toast_info:
       en: "Show info toast"
       zh-CN: "显示提示"

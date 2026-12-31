@@ -1,13 +1,24 @@
 //! Toast / notification helpers wrapping `gpui_component::notification::Notification`.
 
+use crate::ui::components::button::Button;
 use crate::ui::components::icon::{Icon, IconName, IconSize};
-use crate::ui::theme::ActiveVivaTheme;
-use gpui::{App, ClickEvent, SharedString, Window};
+use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use gpui::{
+    App, ClickEvent, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div,
+};
 use gpui_component::WindowExt;
-use gpui_component::button::{Button as GpuiButton, ButtonVariants};
 use gpui_component::notification::{Notification, NotificationType};
 use rust_i18n::t;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TOAST_ACTION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_toast_action_id() -> SharedString {
+    let seq = TOAST_ACTION_SEQ.fetch_add(1, Ordering::Relaxed);
+    SharedString::from(format!("toast-action-{seq}"))
+}
 
 /// Severity level for Viva toast notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,7 +40,7 @@ impl ToastKind {
         }
     }
 
-    fn icon_name(self) -> IconName {
+    pub fn icon_name(self) -> IconName {
         match self {
             Self::Info => IconName::Info,
             Self::Success => IconName::CircleCheck,
@@ -38,7 +49,25 @@ impl ToastKind {
         }
     }
 
-    fn default_title(self) -> SharedString {
+    pub fn accent_color(self, theme: &VivaTheme) -> Hsla {
+        match self {
+            Self::Info => theme.colors.info,
+            Self::Success => theme.colors.success,
+            Self::Warning => theme.colors.warning,
+            Self::Error => theme.colors.danger,
+        }
+    }
+
+    pub fn muted_bg(self, theme: &VivaTheme) -> Hsla {
+        match self {
+            Self::Info => theme.colors.info_muted,
+            Self::Success => theme.colors.success_muted,
+            Self::Warning => theme.colors.warning_muted,
+            Self::Error => theme.colors.danger_muted,
+        }
+    }
+
+    pub fn default_title(self) -> SharedString {
         let key = match self {
             Self::Info => "components.toast.info_title",
             Self::Success => "components.toast.success_title",
@@ -46,6 +75,84 @@ impl ToastKind {
             Self::Error => "components.toast.error_title",
         };
         SharedString::from(t!(key).into_owned())
+    }
+}
+
+/// Inline static toast preview card (used in the component gallery and inline status strips).
+#[derive(IntoElement)]
+pub struct ToastCard {
+    kind: ToastKind,
+    title: Option<SharedString>,
+    message: SharedString,
+}
+
+impl ToastCard {
+    pub fn new(kind: ToastKind, message: impl Into<SharedString>) -> Self {
+        Self {
+            kind,
+            title: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+}
+
+impl RenderOnce for ToastCard {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.viva_theme();
+        let accent = self.kind.accent_color(t);
+        let title = self.title.unwrap_or_else(|| self.kind.default_title());
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(t.spacing.sm)
+            .p(t.spacing.sm)
+            .rounded(t.radii.md)
+            .bg(t.colors.bg.elevated)
+            .border_1()
+            .border_color(accent.opacity(0.45))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p(t.spacing.xs)
+                    .rounded(t.radii.sm)
+                    .bg(self.kind.muted_bg(t))
+                    .child(
+                        Icon::new(self.kind.icon_name())
+                            .size(IconSize::Sm)
+                            .color(accent),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(t.spacing.xs / 2.0)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(t.typography.label)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.colors.text.primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(t.typography.caption)
+                            .text_color(t.colors.text.secondary)
+                            .child(self.message),
+                    ),
+            )
     }
 }
 
@@ -57,12 +164,7 @@ pub fn build_toast(
     cx: &App,
 ) -> Notification {
     let theme = cx.viva_theme();
-    let color = match kind {
-        ToastKind::Info => theme.colors.info,
-        ToastKind::Success => theme.colors.success,
-        ToastKind::Warning => theme.colors.warning,
-        ToastKind::Error => theme.colors.danger,
-    };
+    let color = kind.accent_color(theme);
     let timeout = match kind {
         ToastKind::Error => Some(Duration::from_secs(7)),
         ToastKind::Warning => Some(Duration::from_secs(6)),
@@ -114,14 +216,17 @@ pub fn push_toast_with_action(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let action_id = next_toast_action_id();
     let label: SharedString = action_label.into();
     let handler = std::rc::Rc::new(on_action);
-    let note = build_toast(kind, None, message, cx).action(move |_, _, _| {
+    let note = build_toast(kind, None, message, cx).action(move |_, _, cx| {
         let handler = handler.clone();
-        GpuiButton::new("toast-action")
+        Button::new(action_id.clone())
             .ghost()
+            .sm()
             .label(label.clone())
             .on_click(move |ev, window, cx| handler(ev, window, cx))
+            .into_gpui_button(cx)
     });
     window.push_notification(note, cx);
 }
@@ -149,4 +254,19 @@ pub fn toast_error(message: impl Into<SharedString>, window: &mut Window, cx: &m
 /// Dismiss all notifications registered under type `T`.
 pub fn dismiss_toast<T: Sized + 'static>(window: &mut Window, cx: &mut App) {
     window.remove_notification::<T>(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_action_ids_are_strictly_monotonic() {
+        let a = next_toast_action_id();
+        let b = next_toast_action_id();
+        let c = next_toast_action_id();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert!(a.starts_with("toast-action-"));
+    }
 }

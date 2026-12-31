@@ -4,8 +4,8 @@ use crate::ui::components::IndexHandler;
 use crate::ui::components::icon::{Icon, IconName, IconSize};
 use crate::ui::theme::ActiveVivaTheme;
 use gpui::{
-    App, ClickEvent, ElementId, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _,
 };
 use rust_i18n::t;
@@ -18,6 +18,29 @@ pub fn wrap_segment_index(current: usize, len: usize, delta: isize) -> usize {
     }
     let len_i = len as isize;
     ((current as isize + delta).rem_euclid(len_i)) as usize
+}
+
+/// Find the next enabled segment index moving in direction `delta` (`-1` or `+1`),
+/// wrapping around and skipping any disabled segments.
+/// Returns `None` if `disabled` is empty or every segment is disabled.
+pub fn next_enabled_segment_index(
+    current: usize,
+    disabled: &[bool],
+    delta: isize,
+) -> Option<usize> {
+    let len = disabled.len();
+    if len == 0 {
+        return None;
+    }
+    let step = if delta < 0 { -1 } else { 1 };
+    let mut idx = current.min(len - 1);
+    for _ in 0..len {
+        idx = wrap_segment_index(idx, len, step);
+        if !disabled[idx] {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Single option inside a [`SegmentedControl`].
@@ -115,6 +138,26 @@ impl RenderOnce for SegmentedControl {
             t.typography.label
         };
 
+        let disabled_flags: Rc<Vec<bool>> =
+            Rc::new(self.items.iter().map(|item| item.disabled).collect());
+        let focus_handles: Rc<Vec<FocusHandle>> = Rc::new(
+            (0..len)
+                .map(|idx| {
+                    window
+                        .use_keyed_state(
+                            (
+                                self.id.clone(),
+                                SharedString::from(format!("seg-focus-{idx}")),
+                            ),
+                            cx,
+                            |_, cx| cx.focus_handle(),
+                        )
+                        .read(cx)
+                        .clone()
+                })
+                .collect(),
+        );
+
         let mut container = div()
             .id(self.id.clone())
             .flex_shrink_0()
@@ -132,20 +175,12 @@ impl RenderOnce for SegmentedControl {
             let active = idx == selected;
             let seg_id: ElementId =
                 (self.id.clone(), SharedString::from(format!("seg-{idx}"))).into();
-            let focus_handle = window
-                .use_keyed_state(
-                    (
-                        self.id.clone(),
-                        SharedString::from(format!("seg-focus-{idx}")),
-                    ),
-                    cx,
-                    |_, cx| cx.focus_handle(),
-                )
-                .read(cx)
-                .clone();
+            let focus_handle = focus_handles[idx].clone();
             let is_focused = focus_handle.is_focused(window);
             let on_change_click = self.on_change.clone();
             let on_change_key = self.on_change.clone();
+            let disabled_for_key = disabled_flags.clone();
+            let handles_for_key = focus_handles.clone();
             let disabled = item.disabled;
             let fg = if active {
                 t.colors.text.primary
@@ -198,32 +233,42 @@ impl RenderOnce for SegmentedControl {
                                     handler(idx, window, cx);
                                 })
                             })
-                            .when_some(on_change_key, |el, handler| {
-                                el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                                    match ev.keystroke.key.as_str() {
-                                        "enter" | "space" => {
+                            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "enter" | "space" => {
+                                        if let Some(handler) = &on_change_key {
                                             handler(idx, window, cx);
-                                            cx.stop_propagation();
                                         }
-                                        "left" | "arrowleft" => {
-                                            handler(
-                                                wrap_segment_index(selected, len, -1),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                        "right" | "arrowright" => {
-                                            handler(
-                                                wrap_segment_index(selected, len, 1),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                        _ => {}
+                                        cx.stop_propagation();
                                     }
-                                })
+                                    "left" | "arrowleft" => {
+                                        if let Some(target) =
+                                            next_enabled_segment_index(idx, &disabled_for_key, -1)
+                                        {
+                                            if let Some(handle) = handles_for_key.get(target) {
+                                                window.focus(handle, cx);
+                                            }
+                                            if let Some(handler) = &on_change_key {
+                                                handler(target, window, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    "right" | "arrowright" => {
+                                        if let Some(target) =
+                                            next_enabled_segment_index(idx, &disabled_for_key, 1)
+                                        {
+                                            if let Some(handle) = handles_for_key.get(target) {
+                                                window.focus(handle, cx);
+                                            }
+                                            if let Some(handler) = &on_change_key {
+                                                handler(target, window, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             })
                     })
                     .when_some(item.icon, |el, icon_name| {
@@ -248,5 +293,24 @@ mod tests {
         assert_eq!(wrap_segment_index(0, 3, 1), 1);
         assert_eq!(wrap_segment_index(0, 3, -1), 2);
         assert_eq!(wrap_segment_index(2, 0, 1), 0);
+    }
+
+    #[test]
+    fn next_enabled_segment_index_skips_disabled_and_wraps() {
+        // Middle segment disabled: [enabled, disabled, enabled]
+        let flags = [false, true, false];
+        assert_eq!(next_enabled_segment_index(0, &flags, 1), Some(2));
+        assert_eq!(next_enabled_segment_index(2, &flags, -1), Some(0));
+        assert_eq!(next_enabled_segment_index(2, &flags, 1), Some(0));
+        assert_eq!(next_enabled_segment_index(0, &flags, -1), Some(2));
+
+        // Only one enabled segment returns itself on wrap.
+        let single = [true, false, true];
+        assert_eq!(next_enabled_segment_index(1, &single, 1), Some(1));
+        assert_eq!(next_enabled_segment_index(1, &single, -1), Some(1));
+
+        // All disabled or empty returns None.
+        assert_eq!(next_enabled_segment_index(0, &[true, true], 1), None);
+        assert_eq!(next_enabled_segment_index(0, &[], 1), None);
     }
 }

@@ -274,6 +274,20 @@ pub fn relative_luminance(color: Hsla) -> f32 {
     0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
 }
 
+/// Alpha-composite `fg` over opaque `bg` in sRGB space (`out = fg * a + bg * (1 - a)`).
+pub fn composite_over(fg: Hsla, bg: Hsla) -> Hsla {
+    let f: Rgba = fg.into();
+    let b: Rgba = bg.into();
+    let a = f.a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    Hsla::from(Rgba {
+        r: (f.r * a + b.r * inv).clamp(0.0, 1.0),
+        g: (f.g * a + b.g * inv).clamp(0.0, 1.0),
+        b: (f.b * a + b.b * inv).clamp(0.0, 1.0),
+        a: 1.0,
+    })
+}
+
 /// Compute WCAG 2.1 contrast ratio between two opaque colors (always >= 1.0).
 pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     let l1 = relative_luminance(a);
@@ -326,6 +340,14 @@ pub fn ensure_contrast(fg: Hsla, bg: Hsla, min_ratio: f32) -> Hsla {
     readable_on(bg)
 }
 
+fn ensure_contrast_over_all(fg: Hsla, backgrounds: &[Hsla], min_ratio: f32) -> Hsla {
+    let mut candidate = with_alpha(fg, 1.0);
+    for &bg in backgrounds {
+        candidate = ensure_contrast(candidate, bg, min_ratio);
+    }
+    candidate
+}
+
 fn shift_lightness(color: Hsla, delta: f32) -> Hsla {
     Hsla {
         l: (color.l + delta).clamp(0.0, 1.0),
@@ -346,16 +368,19 @@ impl ColorTokens {
         let white = neutral(1.0, 1.0);
         let accent_opaque = with_alpha(accent, 1.0);
         let accent_hover = shift_lightness(accent_opaque, -0.07);
-        let accent_muted = with_alpha(accent_opaque, 0.14);
+        let accent_muted = with_alpha(accent_opaque, 0.12);
         let selected = rgba_hex(0xDEDEDE, 1.0);
-        let accent_text = ensure_contrast(accent_opaque, selected, 4.5);
+        let accent_badge_bg = composite_over(accent_muted, selected);
+        let accent_text =
+            ensure_contrast_over_all(accent_opaque, &[selected, accent_badge_bg], 4.6);
+        let focus_border = ensure_contrast(accent_opaque, selected, 3.2);
         let accent_fill = ensure_contrast(accent_opaque, white, 4.5);
         let accent_fill_hover = ensure_contrast(shift_lightness(accent_fill, -0.06), white, 4.5);
-        let danger = rgba_hex(0xB3261E, 1.0);
+        let danger = rgba_hex(0x9E1C16, 1.0);
         let danger_fill = rgba_hex(0xB3261E, 1.0);
         let danger_fill_hover = rgba_hex(0x991B1B, 1.0);
-        let warning = rgba_hex(0x8A4B00, 1.0);
-        let success = rgba_hex(0x166534, 1.0);
+        let warning = rgba_hex(0x7A4100, 1.0);
+        let success = rgba_hex(0x14592E, 1.0);
         let info = rgba_hex(0x094C8F, 1.0);
 
         Self {
@@ -370,8 +395,8 @@ impl ColorTokens {
             },
             border: BorderColors {
                 subtle: rgba_hex(0xD9D9D9, 1.0),
-                strong: rgba_hex(0xBDBDBD, 1.0),
-                focus: accent_opaque,
+                strong: rgba_hex(0x757575, 1.0),
+                focus: focus_border,
             },
             text: TextColors {
                 primary: rgba_hex(0x1A1A1A, 1.0),
@@ -387,15 +412,15 @@ impl ColorTokens {
             accent_fill,
             accent_fill_hover,
             danger,
-            danger_muted: with_alpha(danger, 0.12),
+            danger_muted: with_alpha(danger, 0.10),
             danger_fill,
             danger_fill_hover,
             warning,
-            warning_muted: with_alpha(warning, 0.12),
+            warning_muted: with_alpha(warning, 0.10),
             success,
-            success_muted: with_alpha(success, 0.12),
+            success_muted: with_alpha(success, 0.10),
             info,
-            info_muted: with_alpha(info, 0.12),
+            info_muted: with_alpha(info, 0.10),
             track: TrackColors {
                 video: rgba_hex(0x3B6EA5, 1.0),
                 audio: rgba_hex(0x2E7D5B, 1.0),
@@ -405,9 +430,9 @@ impl ColorTokens {
                 added: success,
                 removed: danger,
                 changed: warning,
-                added_muted: with_alpha(success, 0.16),
-                removed_muted: with_alpha(danger, 0.16),
-                changed_muted: with_alpha(warning, 0.18),
+                added_muted: with_alpha(success, 0.12),
+                removed_muted: with_alpha(danger, 0.12),
+                changed_muted: with_alpha(warning, 0.12),
             },
         }
     }
@@ -417,17 +442,20 @@ impl ColorTokens {
         let white = neutral(1.0, 1.0);
         let accent_opaque = with_alpha(accent, 1.0);
         let accent_hover = shift_lightness(accent_opaque, 0.08);
-        let accent_muted = with_alpha(accent_opaque, 0.22);
+        let accent_muted = with_alpha(accent_opaque, 0.16);
         let selected = rgba_hex(0x363636, 1.0);
-        let accent_text = ensure_contrast(accent_opaque, selected, 4.5);
+        let accent_badge_bg = composite_over(accent_muted, selected);
+        let accent_text =
+            ensure_contrast_over_all(accent_opaque, &[selected, accent_badge_bg], 4.6);
+        let focus_border = ensure_contrast(accent_opaque, selected, 3.2);
         let accent_fill = ensure_contrast(accent_opaque, white, 4.5);
         let accent_fill_hover = ensure_contrast(shift_lightness(accent_fill, 0.05), white, 4.5);
-        let danger = rgba_hex(0xFF8A8A, 1.0);
+        let danger = rgba_hex(0xFFA3A3, 1.0);
         let danger_fill = rgba_hex(0xB91C1C, 1.0);
         let danger_fill_hover = rgba_hex(0xDC2626, 1.0);
         let warning = rgba_hex(0xFCD34D, 1.0);
-        let success = rgba_hex(0x4ADE80, 1.0);
-        let info = rgba_hex(0x7CB8FF, 1.0);
+        let success = rgba_hex(0x5CE892, 1.0);
+        let info = rgba_hex(0x96C8FF, 1.0);
 
         Self {
             bg: BgColors {
@@ -441,8 +469,8 @@ impl ColorTokens {
             },
             border: BorderColors {
                 subtle: rgba_hex(0x333333, 1.0),
-                strong: rgba_hex(0x4D4D4D, 1.0),
-                focus: accent_opaque,
+                strong: rgba_hex(0x8E8E8E, 1.0),
+                focus: focus_border,
             },
             text: TextColors {
                 primary: rgba_hex(0xF0F0F0, 1.0),
@@ -458,15 +486,15 @@ impl ColorTokens {
             accent_fill,
             accent_fill_hover,
             danger,
-            danger_muted: with_alpha(danger, 0.20),
+            danger_muted: with_alpha(danger, 0.16),
             danger_fill,
             danger_fill_hover,
             warning,
-            warning_muted: with_alpha(warning, 0.20),
+            warning_muted: with_alpha(warning, 0.16),
             success,
-            success_muted: with_alpha(success, 0.20),
+            success_muted: with_alpha(success, 0.16),
             info,
-            info_muted: with_alpha(info, 0.20),
+            info_muted: with_alpha(info, 0.16),
             track: TrackColors {
                 video: rgba_hex(0x5B92CC, 1.0),
                 audio: rgba_hex(0x4BA880, 1.0),
@@ -476,9 +504,9 @@ impl ColorTokens {
                 added: success,
                 removed: danger,
                 changed: warning,
-                added_muted: with_alpha(success, 0.20),
-                removed_muted: with_alpha(danger, 0.20),
-                changed_muted: with_alpha(warning, 0.22),
+                added_muted: with_alpha(success, 0.16),
+                removed_muted: with_alpha(danger, 0.16),
+                changed_muted: with_alpha(warning, 0.16),
             },
         }
     }
@@ -489,12 +517,21 @@ mod tests {
     use super::*;
 
     const WCAG_AA_TEXT: f32 = 4.5;
+    const WCAG_AA_NON_TEXT: f32 = 3.0;
 
     fn assert_aa(label: &str, fg: Hsla, bg: Hsla) {
         let ratio = contrast_ratio(fg, bg);
         assert!(
             ratio >= WCAG_AA_TEXT,
             "{label} contrast ratio {ratio:.2}:1 is below WCAG AA ({WCAG_AA_TEXT}:1)"
+        );
+    }
+
+    fn assert_non_text(label: &str, fg: Hsla, bg: Hsla) {
+        let ratio = contrast_ratio(fg, bg);
+        assert!(
+            ratio >= WCAG_AA_NON_TEXT,
+            "{label} contrast ratio {ratio:.2}:1 is below WCAG 2.1 non-text ({WCAG_AA_NON_TEXT}:1)"
         );
     }
 
@@ -608,10 +645,11 @@ mod tests {
     #[test]
     fn on_accent_meets_wcag_aa_for_all_macos_accent_colors() {
         let macos_accents = [
+            ("fallback", 0x0A66D6),
             ("blue", 0x007AFF),
             ("purple", 0x8E44AD),
             ("pink", 0xF74F9E),
-            ("red", 0xE03E3E),
+            ("red", 0xE0383E),
             ("orange", 0xF7821B),
             ("yellow", 0xFFC726),
             ("green", 0x62BA46),
@@ -619,44 +657,102 @@ mod tests {
         ];
         for (name, hex) in macos_accents {
             let accent = rgba_hex(hex, 1.0);
-            let light = ColorTokens::light(accent);
-            let dark = ColorTokens::dark(accent);
-            assert_aa(
-                &format!("light on_accent for {name}"),
-                light.text.on_accent,
-                light.accent,
-            );
-            assert_aa(
-                &format!("dark on_accent for {name}"),
-                dark.text.on_accent,
-                dark.accent,
-            );
-            assert_aa(
-                &format!("light accent_text on selected for {name}"),
-                light.accent_text,
-                light.bg.selected,
-            );
-            assert_aa(
-                &format!("dark accent_text on selected for {name}"),
-                dark.accent_text,
-                dark.bg.selected,
-            );
-            assert_aa(
-                &format!("light on_fill on accent_fill for {name}"),
-                light.text.on_fill,
-                light.accent_fill,
-            );
-            assert_aa(
-                &format!("dark on_fill on accent_fill for {name}"),
-                dark.text.on_fill,
-                dark.accent_fill,
-            );
-            assert_aa(
-                &format!("dark on_fill on accent_fill_hover for {name}"),
-                dark.text.on_fill,
-                dark.accent_fill_hover,
-            );
+            for (mode_name, colors) in [
+                ("light", ColorTokens::light(accent)),
+                ("dark", ColorTokens::dark(accent)),
+            ] {
+                assert_aa(
+                    &format!("{mode_name} on_accent for {name}"),
+                    colors.text.on_accent,
+                    colors.accent,
+                );
+                assert_aa(
+                    &format!("{mode_name} accent_text on selected for {name}"),
+                    colors.accent_text,
+                    colors.bg.selected,
+                );
+                assert_aa(
+                    &format!("{mode_name} on_fill on accent_fill for {name}"),
+                    colors.text.on_fill,
+                    colors.accent_fill,
+                );
+                assert_aa(
+                    &format!("{mode_name} on_fill on accent_fill_hover for {name}"),
+                    colors.text.on_fill,
+                    colors.accent_fill_hover,
+                );
+
+                // WCAG 2.1 non-text (>= 3.0:1) for border.focus across interactive surfaces.
+                for (sname, bg) in [
+                    ("bg.window", colors.bg.window),
+                    ("bg.panel", colors.bg.panel),
+                    ("bg.elevated", colors.bg.elevated),
+                    ("bg.hover", colors.bg.hover),
+                    ("bg.selected", colors.bg.selected),
+                ] {
+                    assert_non_text(
+                        &format!("{mode_name} border.focus ({name}) on {sname}"),
+                        colors.border.focus,
+                        bg,
+                    );
+                }
+
+                // WCAG 2.1 non-text (>= 3.0:1) for border.strong across container surfaces.
+                for (sname, bg) in [
+                    ("bg.window", colors.bg.window),
+                    ("bg.panel", colors.bg.panel),
+                    ("bg.elevated", colors.bg.elevated),
+                ] {
+                    assert_non_text(
+                        &format!("{mode_name} border.strong ({name}) on {sname}"),
+                        colors.border.strong,
+                        bg,
+                    );
+                }
+
+                // Alpha-composited Badge variants over panel / elevated / selected must pass >= 4.5:1.
+                let badge_pairs = [
+                    ("Neutral", colors.text.secondary, colors.bg.elevated),
+                    ("Accent", colors.accent_text, colors.accent_muted),
+                    ("Info", colors.info, colors.info_muted),
+                    ("Success", colors.success, colors.success_muted),
+                    ("Warning", colors.warning, colors.warning_muted),
+                    ("Danger", colors.danger, colors.danger_muted),
+                    ("Outline", colors.text.secondary, gpui::transparent_black()),
+                ];
+                for (sname, surface) in [
+                    ("bg.panel", colors.bg.panel),
+                    ("bg.elevated", colors.bg.elevated),
+                    ("bg.selected", colors.bg.selected),
+                ] {
+                    for (variant, fg, badge_bg) in badge_pairs {
+                        let effective_bg = composite_over(badge_bg, surface);
+                        assert_aa(
+                            &format!("{mode_name} Badge::{variant} ({name}) composited on {sname}"),
+                            fg,
+                            effective_bg,
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn composite_over_blends_alpha_accurately() {
+        let white = neutral(1.0, 1.0);
+        let black = neutral(0.0, 1.0);
+        let transparent = with_alpha(black, 0.0);
+        let half_black = with_alpha(black, 0.5);
+
+        let r0: Rgba = composite_over(transparent, white).into();
+        assert!((r0.r - 1.0).abs() < 1e-3 && (r0.a - 1.0).abs() < 1e-3);
+
+        let r1: Rgba = composite_over(black, white).into();
+        assert!(r1.r.abs() < 1e-3 && (r1.a - 1.0).abs() < 1e-3);
+
+        let r_half: Rgba = composite_over(half_black, white).into();
+        assert!((r_half.r - 0.5).abs() < 1e-2 && (r_half.g - 0.5).abs() < 1e-2);
     }
 
     #[test]

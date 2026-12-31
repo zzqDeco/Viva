@@ -64,6 +64,7 @@ pub struct Button {
     accessibility_label: Option<SharedString>,
     focus_handle: Option<FocusHandle>,
     tab_index: isize,
+    tab_stop: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -83,6 +84,7 @@ impl Button {
             accessibility_label: None,
             focus_handle: None,
             tab_index: 0,
+            tab_stop: true,
             on_click: None,
         }
     }
@@ -171,6 +173,11 @@ impl Button {
         self
     }
 
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -178,10 +185,9 @@ impl Button {
         self.on_click = Some(Rc::new(handler));
         self
     }
-}
 
-impl RenderOnce for Button {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    /// Build the underlying `gpui_component::button::Button` styled with Viva tokens.
+    pub fn into_gpui_button(self, cx: &App) -> GpuiButton {
         let theme = cx.viva_theme().clone();
         let icon_size = self.icon_size.unwrap_or_else(|| self.size.icon_size());
         let text_size = match self.size {
@@ -189,14 +195,8 @@ impl RenderOnce for Button {
             ButtonSize::Md => theme.typography.body,
         };
         let border_color = match self.variant {
-            ButtonVariant::Secondary => {
-                if self.selected {
-                    theme.colors.border.strong
-                } else {
-                    theme.colors.border.subtle
-                }
-            }
-            ButtonVariant::Ghost if self.selected => theme.colors.accent.opacity(0.35),
+            ButtonVariant::Secondary => theme.colors.border.strong,
+            ButtonVariant::Ghost if self.selected => theme.colors.border.focus.opacity(0.45),
             _ => gpui::transparent_black(),
         };
 
@@ -217,6 +217,7 @@ impl RenderOnce for Button {
             .selected(self.selected)
             .focus_ring(true)
             .tab_index(self.tab_index)
+            .tab_stop(self.tab_stop)
             .when(
                 matches!(self.variant, ButtonVariant::Secondary)
                     || (matches!(self.variant, ButtonVariant::Ghost) && self.selected),
@@ -275,6 +276,12 @@ impl RenderOnce for Button {
     }
 }
 
+impl RenderOnce for Button {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.into_gpui_button(cx)
+    }
+}
+
 /// Square icon-only button with required accessible tooltip, optional selected state,
 /// and keyboard focus ring.
 #[derive(IntoElement)]
@@ -291,6 +298,7 @@ pub struct IconButton {
     loading: bool,
     focus_handle: Option<FocusHandle>,
     tab_index: isize,
+    tab_stop: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -309,6 +317,7 @@ impl IconButton {
             loading: false,
             focus_handle: None,
             tab_index: 0,
+            tab_stop: true,
             on_click: None,
         }
     }
@@ -382,6 +391,11 @@ impl IconButton {
         self
     }
 
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -389,10 +403,19 @@ impl IconButton {
         self.on_click = Some(Rc::new(handler));
         self
     }
+
+    /// Resolve the effective accessible name, falling back to `tooltip` when
+    /// `accessibility_label` was not explicitly provided.
+    pub fn resolved_accessibility_label(&self) -> Option<SharedString> {
+        self.accessibility_label
+            .clone()
+            .or_else(|| self.tooltip.clone())
+    }
 }
 
 impl RenderOnce for IconButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ax_label = self.resolved_accessibility_label();
         let mut btn = Button::new(self.id)
             .icon(self.icon)
             .icon_size(self.icon_size)
@@ -401,12 +424,13 @@ impl RenderOnce for IconButton {
             .selected(self.selected)
             .disabled(self.disabled)
             .loading(self.loading)
-            .tab_index(self.tab_index);
+            .tab_index(self.tab_index)
+            .tab_stop(self.tab_stop);
 
         if let Some(tip) = self.tooltip {
             btn = btn.tooltip(tip);
         }
-        if let Some(label) = self.accessibility_label {
+        if let Some(label) = ax_label {
             btn = btn.accessibility_label(label);
         }
         if let Some(handle) = self.focus_handle {
@@ -422,7 +446,28 @@ impl RenderOnce for IconButton {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::ui::theme::{VivaTheme, contrast_ratio, fallback_accent};
+
+    #[test]
+    fn icon_button_falls_back_accessibility_label_to_tooltip() {
+        let with_tip_only = IconButton::new("ib-1", IconName::Play).tooltip("Play timeline");
+        assert_eq!(
+            with_tip_only.resolved_accessibility_label(),
+            Some(SharedString::from("Play timeline"))
+        );
+
+        let with_explicit = IconButton::new("ib-2", IconName::Play)
+            .tooltip("Play")
+            .accessibility_label("Play active sequence");
+        assert_eq!(
+            with_explicit.resolved_accessibility_label(),
+            Some(SharedString::from("Play active sequence"))
+        );
+
+        let with_none = IconButton::new("ib-3", IconName::Play);
+        assert_eq!(with_none.resolved_accessibility_label(), None);
+    }
 
     #[test]
     fn filled_button_white_label_meets_wcag_aa_in_both_modes() {

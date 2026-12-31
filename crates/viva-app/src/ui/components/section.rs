@@ -21,6 +21,7 @@ pub struct Section {
     icon: Option<IconName>,
     meta: Option<SharedString>,
     open: bool,
+    body_padded: bool,
     on_toggle: Option<ToggleHandler>,
     trailing: Option<AnyElement>,
     children: Vec<AnyElement>,
@@ -34,6 +35,7 @@ impl Section {
             icon: None,
             meta: None,
             open: true,
+            body_padded: true,
             on_toggle: None,
             trailing: None,
             children: Vec::new(),
@@ -52,6 +54,13 @@ impl Section {
 
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self
+    }
+
+    /// Control whether `Section` applies default single-layer body padding (`true` by default).
+    /// Set `false` when callers already supply their own inner padding container.
+    pub fn padded(mut self, padded: bool) -> Self {
+        self.body_padded = padded;
         self
     }
 
@@ -183,8 +192,7 @@ impl RenderOnce for Section {
             .flex()
             .flex_col()
             .gap(t.spacing.sm)
-            .px(t.spacing.md)
-            .pb(t.spacing.md)
+            .when(self.body_padded, |el| el.px(t.spacing.md).pb(t.spacing.md))
             .children(self.children);
 
         let mut collapsible = Collapsible::new().open(open).child(trigger).content(body);

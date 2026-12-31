@@ -12,7 +12,7 @@ use crate::ui::components::{Button, ButtonVariant, Icon, IconName, IconSize};
 use crate::ui::i18n::{AppLocale, current_locale, set_locale};
 use crate::ui::theme::{
     ActiveVivaTheme, TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX, ThemeMode, VivaTheme,
-    titlebar_options, window_background_appearance,
+    fallback_accent, titlebar_options, window_background_appearance,
 };
 use gpui::{
     App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -24,8 +24,8 @@ use std::process::ExitCode;
 
 /// Gallery window width multiplier against `spacing.xxl` (32 * 40 = 1280).
 pub const GALLERY_WIDTH_UNITS: f32 = 40.0;
-/// Gallery window height multiplier against `spacing.xxl` (32 * 26.875 = 860).
-pub const GALLERY_HEIGHT_UNITS: f32 = 26.875;
+/// Gallery window height multiplier against `spacing.xxl` (32 * 27 = 864).
+pub const GALLERY_HEIGHT_UNITS: f32 = 27.0;
 
 /// Section filter shown in the gallery toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,11 +39,39 @@ pub enum GallerySection {
     Components,
 }
 
+/// Band selector for unclipped multi-band full-gallery snapshot capture.
+///
+/// macOS constrains offscreen `NSWindow` height to the host display's visible frame,
+/// so snapshot tests render fixed-size bands that fit every Mac display and stitch
+/// them vertically into a single full-coverage baseline PNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GallerySnapshotBand {
+    /// Toolbar + nav + top shared primitives (Button, IconButton, SegmentedControl, Kbd, Icon, Badge, Chip, ContextChip, PanelHeader, Section).
+    PrimitivesTop,
+    /// Bottom shared primitives (TaskProgress, EmptyState, ErrorState, Toast, ChangeCardView, Modal).
+    PrimitivesBottom,
+    /// Side-by-side Light & Dark semantic color swatches with WCAG contrast badges.
+    Colors,
+    /// Typography scale, Spacing & Corner Radii, Lucide Icon sizes & Motion timing.
+    Tokens,
+}
+
+impl GallerySnapshotBand {
+    /// Ordered list of bands stitched into each full-gallery snapshot baseline.
+    pub const ALL: &'static [Self] = &[
+        Self::PrimitivesTop,
+        Self::PrimitivesBottom,
+        Self::Colors,
+        Self::Tokens,
+    ];
+}
+
 /// Interactive gallery view state.
 pub struct GalleryView {
     pub active_section: GallerySection,
     pub locale: AppLocale,
     pub demo: components_section::ComponentDemoState,
+    pub snapshot_band: Option<GallerySnapshotBand>,
 }
 
 impl GalleryView {
@@ -53,19 +81,30 @@ impl GalleryView {
             active_section: GallerySection::All,
             locale: current_locale(),
             demo: components_section::ComponentDemoState::default(),
+            snapshot_band: None,
         }
     }
 
     /// Configure mode and locale deterministically (used by snapshot regression tests).
+    /// Pins fallback accent and Reduce Motion off so snapshots are identical across Macs.
     pub fn new_configured(mode: ThemeMode, locale: &'static str, cx: &mut Context<Self>) -> Self {
         let parsed = AppLocale::from_code(locale);
         set_locale(parsed);
+        VivaTheme::set_accent_override(Some(fallback_accent()), cx);
+        VivaTheme::set_reduce_motion_override(Some(false), cx);
         VivaTheme::set_mode(Some(mode), None, cx);
         Self {
             active_section: GallerySection::All,
             locale: parsed,
             demo: components_section::ComponentDemoState::default(),
+            snapshot_band: Some(GallerySnapshotBand::PrimitivesTop),
         }
+    }
+
+    /// Select a specific unclipped band for multi-band snapshot capture (`None` restores normal scrolling).
+    pub fn set_snapshot_band(&mut self, band: Option<GallerySnapshotBand>, cx: &mut Context<Self>) {
+        self.snapshot_band = band;
+        cx.notify();
     }
 
     pub fn set_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -138,8 +177,7 @@ impl GalleryView {
 }
 
 impl Render for GalleryView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        VivaTheme::sync_from_window(window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.viva_theme().clone();
         let is_dark = theme.mode.is_dark();
         let is_zh = self.locale == AppLocale::ZhCn;
@@ -300,24 +338,71 @@ impl Render for GalleryView {
 
         let mut body = div().flex().flex_col().gap(theme.spacing.lg);
 
-        let show_all = self.active_section == GallerySection::All;
-        if show_all || self.active_section == GallerySection::Components {
-            body = body.child(components_section::render_components_section(
-                &theme, &self.demo, cx,
-            ));
+        if let Some(band) = self.snapshot_band {
+            match band {
+                GallerySnapshotBand::PrimitivesTop => {
+                    body = body.child(components_section::render_components_top_section(
+                        &theme, &self.demo, cx,
+                    ));
+                }
+                GallerySnapshotBand::PrimitivesBottom => {
+                    body = body.child(components_section::render_components_bottom_section(
+                        &theme, &self.demo, cx,
+                    ));
+                }
+                GallerySnapshotBand::Colors => {
+                    body = body.child(tokens_section::render_colors_section(&theme));
+                }
+                GallerySnapshotBand::Tokens => {
+                    body = body
+                        .child(tokens_section::render_typography_section(&theme))
+                        .child(tokens_section::render_layout_section(&theme))
+                        .child(tokens_section::render_icons_and_motion_section(&theme));
+                }
+            }
+        } else {
+            let show_all = self.active_section == GallerySection::All;
+            if show_all || self.active_section == GallerySection::Components {
+                body = body.child(components_section::render_components_section(
+                    &theme, &self.demo, cx,
+                ));
+            }
+            if show_all || self.active_section == GallerySection::Colors {
+                body = body.child(tokens_section::render_colors_section(&theme));
+            }
+            if show_all || self.active_section == GallerySection::Typography {
+                body = body.child(tokens_section::render_typography_section(&theme));
+            }
+            if show_all || self.active_section == GallerySection::Layout {
+                body = body.child(tokens_section::render_layout_section(&theme));
+            }
+            if show_all || self.active_section == GallerySection::IconsMotion {
+                body = body.child(tokens_section::render_icons_and_motion_section(&theme));
+            }
         }
-        if show_all || self.active_section == GallerySection::Colors {
-            body = body.child(tokens_section::render_colors_section(&theme));
-        }
-        if show_all || self.active_section == GallerySection::Typography {
-            body = body.child(tokens_section::render_typography_section(&theme));
-        }
-        if show_all || self.active_section == GallerySection::Layout {
-            body = body.child(tokens_section::render_layout_section(&theme));
-        }
-        if show_all || self.active_section == GallerySection::IconsMotion {
-            body = body.child(tokens_section::render_icons_and_motion_section(&theme));
-        }
+
+        let show_chrome = !matches!(
+            self.snapshot_band,
+            Some(
+                GallerySnapshotBand::PrimitivesBottom
+                    | GallerySnapshotBand::Colors
+                    | GallerySnapshotBand::Tokens
+            )
+        );
+        let scroll_area = if self.snapshot_band.is_some() {
+            div()
+                .id("viva-gallery-scroll")
+                .flex_1()
+                .p(theme.spacing.lg)
+                .child(body)
+        } else {
+            div()
+                .id("viva-gallery-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p(theme.spacing.lg)
+                .child(body)
+        };
 
         div()
             .id("viva-gallery-root")
@@ -327,16 +412,8 @@ impl Render for GalleryView {
             .bg(theme.colors.bg.canvas)
             .text_color(theme.colors.text.primary)
             .text_size(theme.typography.body)
-            .child(toolbar)
-            .child(nav)
-            .child(
-                div()
-                    .id("viva-gallery-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p(theme.spacing.lg)
-                    .child(body),
-            )
+            .when(show_chrome, |el| el.child(toolbar).child(nav))
+            .child(scroll_area)
     }
 }
 
@@ -364,6 +441,7 @@ pub fn run() -> ExitCode {
                     ..Default::default()
                 },
                 |window, cx| {
+                    VivaTheme::observe_window_appearance(window, cx).detach();
                     let view = cx.new(GalleryView::new);
                     cx.new(|cx| gpui_component::Root::new(view, window, cx))
                 },
