@@ -1469,6 +1469,8 @@ impl VivaWorkbench {
             inspector_ui: crate::ui::inspector::InspectorUiState::default(),
         };
         wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
+        wb.chat_ui.mounted_agent_modal_at_root = true;
+        wb.ensure_chat_registry_and_sessions_loaded();
         if start_empty {
             for tr in &mut wb.doc.tracks {
                 tr.clips.clear();
@@ -1655,6 +1657,7 @@ impl VivaWorkbench {
         self.inspector_ui.string_inputs.clear();
         self.inspector_ui.string_input_subs.clear();
         self.active_acp_session_id = None;
+        self.ensure_chat_registry_and_sessions_loaded();
         self.playhead_sec = 0.0;
         self.selected_clip_id = if start_empty {
             None
@@ -1726,6 +1729,7 @@ impl VivaWorkbench {
     /// Returns `true` when any text input or modal search surface currently owns keyboard focus.
     pub(crate) fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.palette_ui.is_open
+            || self.is_chat_modal_or_input_focused(window, cx)
             || self.chat_ui.composer_focused
             || self
                 .chat_ui
@@ -3192,6 +3196,7 @@ impl Render for VivaWorkbench {
         }
         let footer = self.render_shell_footer(cx);
         let palette_overlay = self.render_command_palette(window, cx);
+        let agent_modal_overlay = self.render_agent_manager_modal(window, cx);
 
         div()
             .id("viva-workbench-root")
@@ -3205,12 +3210,8 @@ impl Render for VivaWorkbench {
             .bg(theme.colors.bg.window)
             .text_color(theme.colors.text.primary)
             .text_size(theme.typography.body)
-            .on_action(cx.listener(|this, _: &OpenAgentManager, _, cx| {
-                this.focus_right_dock_tab(RightDockTab::Assistant, cx);
-                let msg = t!("shell.status.agent_manager_ready").into_owned();
-                this.status_banner = msg.clone();
-                this.push_toast(0, msg);
-                cx.notify();
+            .on_action(cx.listener(|this, _: &OpenAgentManager, window, cx| {
+                this.open_agent_manager_modal(window, cx);
             }))
             .on_action(cx.listener(|_this, _: &SetThemeDark, window, cx| {
                 VivaTheme::set_mode(Some(ThemeMode::Dark), Some(window), cx);
@@ -3347,6 +3348,13 @@ impl Render for VivaWorkbench {
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.chat_ui.agent_manager_open {
+                    if event.keystroke.key.as_str() == "escape" {
+                        this.close_agent_manager_modal(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.palette_ui.is_open {
                     let _ = this.handle_palette_key_down(event, window, cx);
                     return;
@@ -3372,6 +3380,7 @@ impl Render for VivaWorkbench {
             .child(body)
             .child(footer)
             .child(palette_overlay)
+            .children(agent_modal_overlay)
     }
 }
 
