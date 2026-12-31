@@ -10,7 +10,7 @@ pub use state::{
     regions_for_track, total_change_region_count, total_clip_count,
 };
 
-use gpui::{ClickEvent, Context, ExternalPaths, SharedString, Window, div, prelude::*, px};
+use gpui::{ClickEvent, Context, ExternalPaths, Pixels, SharedString, Window, div, prelude::*, px};
 use rust_i18n::t;
 
 use crate::timeline_view::format_smpte;
@@ -54,11 +54,8 @@ impl VivaWorkbench {
         let expanded = self.is_bottom_panel_expanded();
         let active_tab = self.timeline_ui.active_tab;
         let change_count = total_change_region_count(self.latest_change_highlight());
-        let timecode_display = format!(
-            "{} / {}",
-            format_smpte(self.playhead_sec, self.doc.fps),
-            format_smpte(self.doc.duration, self.doc.fps)
-        );
+        let current_tc = format_smpte(self.playhead_sec, self.doc.fps);
+        let duration_tc = format_smpte(self.doc.duration, self.doc.fps);
 
         let control_bar = render_unified_control_bar(
             &theme,
@@ -67,7 +64,8 @@ impl VivaWorkbench {
             change_count,
             self.timeline_ui.show_change_highlights,
             self.is_playing,
-            timecode_display,
+            current_tc,
+            duration_tc,
             cx,
         );
 
@@ -138,7 +136,8 @@ fn render_unified_control_bar(
     change_count: usize,
     show_changes: bool,
     is_playing: bool,
-    timecode_display: String,
+    current_tc: String,
+    duration_tc: String,
     cx: &mut Context<VivaWorkbench>,
 ) -> gpui::Div {
     let items = vec![
@@ -207,11 +206,16 @@ fn render_unified_control_bar(
         t!("shell.transport.play").into_owned()
     };
 
-    let center_transport = div()
-        .flex_shrink_0()
+    let transport_capsule = div()
         .flex()
         .items_center()
         .gap(theme.spacing.xs)
+        .px(theme.spacing.xs)
+        .py(Pixels::ZERO)
+        .rounded(theme.radii.md)
+        .bg(theme.colors.bg.elevated)
+        .border_1()
+        .border_color(theme.colors.border.subtle)
         .child(
             IconButton::new("tr-zero", IconName::SkipBack)
                 .size(ButtonSize::Sm)
@@ -249,8 +253,9 @@ fn render_unified_control_bar(
             .variant(if is_playing {
                 ButtonVariant::Primary
             } else {
-                ButtonVariant::Secondary
+                ButtonVariant::Ghost
             })
+            .selected(is_playing)
             .tooltip(play_tip)
             .accessibility_label(play_label)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -267,15 +272,31 @@ fn render_unified_control_bar(
                     let step = 1.0 / this.doc.fps.max(1) as f64;
                     this.step_playhead(step, cx);
                 })),
-        )
+        );
+
+    let center_transport = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(theme.spacing.sm)
+        .child(transport_capsule)
         .child(
             div()
-                .ml(theme.spacing.sm)
                 .flex_shrink_0()
+                .flex()
+                .items_center()
                 .font_family("Menlo")
                 .text_size(theme.typography.caption)
-                .text_color(theme.colors.text.primary)
-                .child(SharedString::from(timecode_display)),
+                .child(
+                    div()
+                        .text_color(theme.colors.text.primary)
+                        .child(SharedString::from(current_tc)),
+                )
+                .child(
+                    div()
+                        .text_color(theme.colors.text.tertiary)
+                        .child(SharedString::from(format!(" / {duration_tc}"))),
+                ),
         );
 
     let bar_divider = || {

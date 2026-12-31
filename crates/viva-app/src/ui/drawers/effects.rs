@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui::{
     AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, SharedString, Size, StatefulInteractiveElement, Styled,
-    Window, div, size,
+    Window, div, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -28,6 +28,9 @@ use crate::ui::drawers::catalog::{
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::{EffectFilter, VivaWorkbench};
+
+/// Fixed slot pitch for virtualized effect catalog rows (tightly fits card + 2px bottom gap).
+const EFFECT_ROW_SLOT_PX: f32 = 42.0;
 
 struct EffectDragPreview {
     name: SharedString,
@@ -83,8 +86,9 @@ fn render_effect_row(
     div()
         .id(SharedString::from(format!("drawer-fx-hover-{fx_id}")))
         .w_full()
+        .h(px(EFFECT_ROW_SLOT_PX))
         .px(theme.spacing.sm)
-        .py(theme.spacing.xs * 0.5)
+        .pb(theme.spacing.xs)
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
                 if this.drawers_ui.effects_hovered_id.as_deref() != Some(fx_id_hover.as_str()) {
@@ -100,6 +104,7 @@ fn render_effect_row(
             div()
                 .id(SharedString::from(format!("drawer-fx-row-{fx_id}")))
                 .w_full()
+                .h_full()
                 .flex()
                 .items_center()
                 .gap(theme.spacing.sm)
@@ -333,7 +338,7 @@ impl VivaWorkbench {
                 .action(suggestions)
                 .into_any_element()
         } else {
-            let row_h = theme.spacing.xxl * 2.0 + theme.spacing.xs;
+            let row_h = px(EFFECT_ROW_SLOT_PX);
             let sizes: Rc<Vec<Size<gpui::Pixels>>> =
                 Rc::new(vec![size(gpui::Pixels::ZERO, row_h); shown]);
             let ids_for_list = Rc::clone(&filtered_ids);
