@@ -3,6 +3,7 @@
 pub mod agent_manager;
 pub mod changes;
 pub mod composer;
+pub mod markdown;
 pub mod mentions;
 pub mod quick_chat;
 pub mod sessions;
@@ -17,6 +18,7 @@ pub use changes::{
     ChangeCardEntry, ChangeKind, TimelineChangeHighlight, TimelineChangeRegion,
     TimelineChangeSummary, diff_timelines,
 };
+pub use markdown::{MdBlock, MdInline, parse_assistant_markdown, parse_inline_spans};
 pub use mentions::{
     ActiveTrigger, ComposerTriggerKind, ContextChipItem, ContextChipKind, apply_trigger_completion,
     compose_prompt_with_context, format_doc_mention_token, format_frame_region_reference,
@@ -1214,6 +1216,70 @@ mod tests {
         assert_eq!(
             t!("chat.thread.show_earlier", locale = "zh-CN", count = 24),
             "展开更早的 24 条消息"
+        );
+        assert!(
+            t!(
+                "chat.thread.jump_to_timecode",
+                locale = "en",
+                time = "00:12"
+            )
+            .contains("00:12")
+        );
+        assert!(
+            t!(
+                "chat.thread.jump_to_timecode",
+                locale = "zh-CN",
+                time = "00:12"
+            )
+            .contains("00:12")
+        );
+        assert!(
+            t!(
+                "chat.thread.jumped_to_timecode",
+                locale = "en",
+                time = "00:12"
+            )
+            .contains("00:12")
+        );
+        assert!(
+            t!(
+                "chat.thread.jumped_to_timecode",
+                locale = "zh-CN",
+                time = "00:12"
+            )
+            .contains("00:12")
+        );
+        assert!(
+            t!(
+                "chat.thread.select_clip_tooltip",
+                locale = "en",
+                label = "Intro"
+            )
+            .contains("Intro")
+        );
+        assert!(
+            t!(
+                "chat.thread.select_clip_tooltip",
+                locale = "zh-CN",
+                label = "片头"
+            )
+            .contains("片头")
+        );
+        assert!(
+            t!(
+                "chat.thread.selected_clip_status",
+                locale = "en",
+                label = "Intro"
+            )
+            .contains("Intro")
+        );
+        assert!(
+            t!(
+                "chat.thread.selected_clip_status",
+                locale = "zh-CN",
+                label = "片头"
+            )
+            .contains("片头")
         );
     }
 

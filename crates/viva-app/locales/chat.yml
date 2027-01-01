@@ -120,6 +120,18 @@ chat:
     error_inline:
       en: "[Error: %{error}]"
       zh-CN: "[出错：%{error}]"
+    jump_to_timecode:
+      en: "Jump playhead to %{time}"
+      zh-CN: "将播放头跳转至 %{time}"
+    jumped_to_timecode:
+      en: "Jumped to %{time}"
+      zh-CN: "已跳转至 %{time}"
+    select_clip_tooltip:
+      en: "Select clip %{label}"
+      zh-CN: "选中片段 %{label}"
+    selected_clip_status:
+      en: "Selected clip: %{label}"
+      zh-CN: "已选中片段：%{label}"
   clear:
     confirm_prompt:
       en: "Clear conversation history?"

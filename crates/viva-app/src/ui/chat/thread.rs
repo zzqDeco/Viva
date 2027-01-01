@@ -3,8 +3,9 @@
 //! and right-edge Turn-Tick navigation rail.
 
 use gpui::{
-    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
@@ -18,6 +19,7 @@ use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::VivaWorkbench;
 
 use super::changes::ChangeCardEntry;
+use super::markdown::{MdBlock, MdInline, parse_assistant_markdown};
 use super::sessions::{format_relative_time, now_epoch_sec};
 use super::state::{DEFAULT_VISIBLE_CHAT_MESSAGES, ThinkingStage, compute_visible_window_start};
 
@@ -283,7 +285,7 @@ impl VivaWorkbench {
                             list = list.child(render_user_message(msg, &theme));
                         }
                         ChatMessageRole::Assistant => {
-                            list = list.child(render_assistant_message(msg, &theme));
+                            list = list.child(self.render_assistant_message(msg, &theme, cx));
                             // Render any ChangeCard anchored to this assistant turn.
                             if let Some(card) = self
                                 .chat_ui
@@ -984,6 +986,417 @@ impl VivaWorkbench {
                 this.cancel_active_acp_turn(cx);
             }))
     }
+
+    fn render_assistant_message(
+        &self,
+        msg: &ChatMessage,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let root = div()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.xs)
+            .px(theme.spacing.xs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .size(IconSize::Sm)
+                            .color(theme.colors.accent_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.tertiary)
+                            .child(SharedString::from(msg.localized_header())),
+                    ),
+            );
+
+        if msg.body.is_empty() && msg.streaming {
+            return root.child(
+                div()
+                    .text_size(theme.typography.body)
+                    .text_color(theme.colors.text.tertiary)
+                    .child(t!("chat.thread.waiting_stream").into_owned()),
+            );
+        }
+
+        let blocks = parse_assistant_markdown(&msg.body, self.doc.fps);
+
+        // Fast path: single plain-text paragraph avoids extra wrapper nesting during 120Hz streaming.
+        if blocks.len() == 1
+            && let MdBlock::Paragraph(inlines) = &blocks[0]
+            && inlines.len() == 1
+            && let MdInline::Text(text) = &inlines[0]
+        {
+            return root.child(
+                div()
+                    .text_size(theme.typography.body)
+                    .text_color(theme.colors.text.primary)
+                    .child(SharedString::from(text.clone())),
+            );
+        }
+
+        if blocks.is_empty() {
+            return root.child(
+                div()
+                    .text_size(theme.typography.body)
+                    .text_color(theme.colors.text.primary)
+                    .child(SharedString::from(msg.body.clone())),
+            );
+        }
+
+        let mut content = div().flex().flex_col().gap(theme.spacing.sm);
+        let mut pill_idx = 0_usize;
+
+        for block in blocks {
+            content = content.child(self.render_md_block(msg.id, block, &mut pill_idx, theme, cx));
+        }
+
+        root.child(content)
+    }
+
+    fn render_md_block(
+        &self,
+        msg_id: usize,
+        block: MdBlock,
+        pill_idx: &mut usize,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match block {
+            MdBlock::Paragraph(inlines) => self.render_md_inlines(
+                msg_id,
+                inlines,
+                MdInlineStyle {
+                    text_size: theme.typography.body,
+                    weight: FontWeight::NORMAL,
+                    text_color: theme.colors.text.primary,
+                },
+                pill_idx,
+                theme,
+                cx,
+            ),
+            MdBlock::Heading { level, inlines } => {
+                let text_size = if level <= 2 {
+                    theme.typography.title
+                } else {
+                    theme.typography.body
+                };
+                div()
+                    .pt(theme.spacing.xs)
+                    .child(self.render_md_inlines(
+                        msg_id,
+                        inlines,
+                        MdInlineStyle {
+                            text_size,
+                            weight: FontWeight::SEMIBOLD,
+                            text_color: theme.colors.text.primary,
+                        },
+                        pill_idx,
+                        theme,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            MdBlock::BulletList(items) => {
+                let mut col = div().flex().flex_col().gap(theme.spacing.xs);
+                for item_inlines in items {
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(theme.spacing.sm)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(theme.typography.body)
+                                    .text_color(theme.colors.text.tertiary)
+                                    .child("•"),
+                            )
+                            .child(div().flex_1().min_w_0().child(self.render_md_inlines(
+                                msg_id,
+                                item_inlines,
+                                MdInlineStyle {
+                                    text_size: theme.typography.body,
+                                    weight: FontWeight::NORMAL,
+                                    text_color: theme.colors.text.primary,
+                                },
+                                pill_idx,
+                                theme,
+                                cx,
+                            ))),
+                    );
+                }
+                col.into_any_element()
+            }
+            MdBlock::OrderedList(items) => {
+                let mut col = div().flex().flex_col().gap(theme.spacing.xs);
+                for (num, item_inlines) in items {
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(theme.spacing.sm)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(theme.typography.body)
+                                    .text_color(theme.colors.text.tertiary)
+                                    .child(SharedString::from(format!("{num}."))),
+                            )
+                            .child(div().flex_1().min_w_0().child(self.render_md_inlines(
+                                msg_id,
+                                item_inlines,
+                                MdInlineStyle {
+                                    text_size: theme.typography.body,
+                                    weight: FontWeight::NORMAL,
+                                    text_color: theme.colors.text.primary,
+                                },
+                                pill_idx,
+                                theme,
+                                cx,
+                            ))),
+                    );
+                }
+                col.into_any_element()
+            }
+            MdBlock::CodeBlock { language, code } => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs)
+                .p(theme.spacing.sm)
+                .rounded(theme.radii.md)
+                .bg(theme.colors.bg.window)
+                .border_1()
+                .border_color(theme.colors.border.subtle)
+                .when_some(language, |el, lang| {
+                    el.child(
+                        div()
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.tertiary)
+                            .child(SharedString::from(lang)),
+                    )
+                })
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.text.primary)
+                        .child(SharedString::from(code)),
+                )
+                .into_any_element(),
+            MdBlock::Blockquote(inlines) => div()
+                .pl(theme.spacing.md)
+                .border_l_2()
+                .border_color(theme.colors.accent)
+                .text_color(theme.colors.text.secondary)
+                .child(self.render_md_inlines(
+                    msg_id,
+                    inlines,
+                    MdInlineStyle {
+                        text_size: theme.typography.body,
+                        weight: FontWeight::NORMAL,
+                        text_color: theme.colors.text.secondary,
+                    },
+                    pill_idx,
+                    theme,
+                    cx,
+                ))
+                .into_any_element(),
+        }
+    }
+
+    fn render_md_inlines(
+        &self,
+        msg_id: usize,
+        inlines: Vec<MdInline>,
+        style: MdInlineStyle,
+        pill_idx: &mut usize,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if inlines.len() == 1
+            && let MdInline::Text(text) = &inlines[0]
+        {
+            return div()
+                .text_size(style.text_size)
+                .font_weight(style.weight)
+                .text_color(style.text_color)
+                .child(SharedString::from(text.clone()))
+                .into_any_element();
+        }
+
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(theme.spacing.xs)
+            .gap_y(theme.spacing.xs);
+
+        for span in inlines {
+            match span {
+                MdInline::Text(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        row = row.child(
+                            div()
+                                .text_size(style.text_size)
+                                .font_weight(style.weight)
+                                .text_color(style.text_color)
+                                .child(SharedString::from(trimmed.to_string())),
+                        );
+                    }
+                }
+                MdInline::Bold(s) => {
+                    row = row.child(
+                        div()
+                            .text_size(style.text_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.colors.text.primary)
+                            .child(SharedString::from(s)),
+                    );
+                }
+                MdInline::Code(s) => {
+                    row = row.child(
+                        div()
+                            .px(theme.spacing.xs)
+                            .rounded(theme.radii.sm)
+                            .bg(theme.colors.bg.elevated)
+                            .font_family("Menlo")
+                            .text_size(theme.typography.label)
+                            .text_color(theme.colors.text.primary)
+                            .child(SharedString::from(s)),
+                    );
+                }
+                MdInline::Timecode { display, seconds } => {
+                    let idx = *pill_idx;
+                    *pill_idx += 1;
+                    let tip =
+                        t!("chat.thread.jump_to_timecode", time = display.as_str()).into_owned();
+                    let click_display = display.clone();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("chat-msg-{msg_id}-tc-{idx}")))
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .px(theme.spacing.sm)
+                            .rounded(theme.radii.sm)
+                            .bg(theme.colors.accent_muted)
+                            .text_color(theme.colors.accent_text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.colors.bg.hover))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.stop_playback();
+                                this.playhead_sec = seconds.clamp(0.0, this.doc.duration.max(0.0));
+                                this.drawers_ui.active_center_surface =
+                                    crate::ui::drawers::CenterSurface::Composition;
+                                this.refresh_preview();
+                                this.status_banner = t!(
+                                    "chat.thread.jumped_to_timecode",
+                                    time = click_display.as_str()
+                                )
+                                .into_owned();
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::Clock)
+                                    .size(IconSize::Sm)
+                                    .color(theme.colors.accent_text),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(theme.typography.label)
+                                    .text_color(theme.colors.accent_text)
+                                    .child(SharedString::from(display)),
+                            ),
+                    );
+                }
+                MdInline::ClipMention { clip_id, .. } => {
+                    let idx = *pill_idx;
+                    *pill_idx += 1;
+                    let label = self
+                        .doc
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.clips.iter())
+                        .find(|c| c.id == clip_id)
+                        .and_then(|c| c.label.clone())
+                        .filter(|l| !l.trim().is_empty())
+                        .unwrap_or_else(|| clip_id.clone());
+                    let tip =
+                        t!("chat.thread.select_clip_tooltip", label = label.as_str()).into_owned();
+                    let click_clip_id = clip_id;
+                    let click_label = label.clone();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("chat-msg-{msg_id}-clip-{idx}")))
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .px(theme.spacing.sm)
+                            .rounded(theme.radii.sm)
+                            .bg(theme.colors.info_muted)
+                            .text_color(theme.colors.info)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.colors.bg.hover))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.selected_clip_id = Some(click_clip_id.clone());
+                                if let Some(clip) = this
+                                    .doc
+                                    .tracks
+                                    .iter()
+                                    .flat_map(|t| t.clips.iter())
+                                    .find(|c| c.id == click_clip_id)
+                                {
+                                    let start = clip.start;
+                                    this.stop_playback();
+                                    this.playhead_sec =
+                                        start.clamp(0.0, this.doc.duration.max(0.0));
+                                }
+                                this.drawers_ui.active_center_surface =
+                                    crate::ui::drawers::CenterSurface::Composition;
+                                this.refresh_preview();
+                                this.status_banner = t!(
+                                    "chat.thread.selected_clip_status",
+                                    label = click_label.as_str()
+                                )
+                                .into_owned();
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::Film)
+                                    .size(IconSize::Sm)
+                                    .color(theme.colors.info),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.typography.label)
+                                    .text_color(theme.colors.info)
+                                    .child(SharedString::from(label)),
+                            ),
+                    );
+                }
+            }
+        }
+
+        row.into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MdInlineStyle {
+    text_size: Pixels,
+    weight: FontWeight,
+    text_color: Hsla,
 }
 
 fn render_user_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement {
@@ -1011,47 +1424,6 @@ fn render_user_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement
                 .text_size(theme.typography.body)
                 .text_color(theme.colors.text.primary)
                 .child(SharedString::from(msg.body.clone())),
-        )
-}
-
-fn render_assistant_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement {
-    let body = if msg.body.is_empty() && msg.streaming {
-        t!("chat.thread.waiting_stream").into_owned()
-    } else {
-        msg.body.clone()
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(theme.spacing.xs)
-        .px(theme.spacing.xs)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme.spacing.xs)
-                .child(
-                    Icon::new(IconName::Bot)
-                        .size(IconSize::Sm)
-                        .color(theme.colors.accent_text),
-                )
-                .child(
-                    div()
-                        .text_size(theme.typography.caption)
-                        .text_color(theme.colors.text.tertiary)
-                        .child(SharedString::from(msg.localized_header())),
-                ),
-        )
-        .child(
-            div()
-                .text_size(theme.typography.body)
-                .text_color(if msg.body.is_empty() && msg.streaming {
-                    theme.colors.text.tertiary
-                } else {
-                    theme.colors.text.primary
-                })
-                .child(SharedString::from(body)),
         )
 }
 
