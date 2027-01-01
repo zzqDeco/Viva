@@ -11,6 +11,7 @@ pub mod header;
 pub mod icon_rail;
 pub mod layout_store;
 pub mod preview_stage;
+pub mod project_lifecycle;
 pub mod quick_hud;
 
 pub use canvas_interaction::{
@@ -26,6 +27,10 @@ pub use layout_store::{
     MIN_BOTTOM_HEIGHT_PX, MIN_CANVAS_WIDTH_PX, MIN_CHAT_WIDTH_PX, MIN_DRAWER_WIDTH_PX,
     MIN_INSPECTOR_WIDTH_PX, MIN_PREVIEW_HEIGHT_PX, MIN_RIGHT_DOCK_WIDTH_PX, RightDockTab,
     ShellLayoutState, default_layout_path,
+};
+pub use project_lifecycle::{
+    ProjectLifecycleState, clone_workspace_to_project_folder, format_shuttle_rate_badge,
+    next_jkl_shuttle_rate, normalize_project_title, resolve_save_as_target_dir,
 };
 
 use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, px};
@@ -48,6 +53,8 @@ pub struct ShellState {
     pub inspector_overlay_open: bool,
     /// Interactive canvas mode, drag gestures, Point-to-Fix card, HUD popovers, and Hold-V compare.
     pub canvas: CanvasInteractionState,
+    /// Inline titlebar project rename & Pro NLE J/K/L shuttle playback state.
+    pub project: ProjectLifecycleState,
 }
 
 impl ShellState {
@@ -59,6 +66,7 @@ impl ShellState {
             diagnostics: Vec::new(),
             inspector_overlay_open: false,
             canvas: CanvasInteractionState::default(),
+            project: ProjectLifecycleState::default(),
         }
     }
 
@@ -69,6 +77,7 @@ impl ShellState {
             diagnostics,
             inspector_overlay_open: false,
             canvas: CanvasInteractionState::default(),
+            project: ProjectLifecycleState::default(),
         }
     }
 

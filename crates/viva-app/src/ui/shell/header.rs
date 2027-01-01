@@ -3,10 +3,13 @@
 
 use gpui::{
     Anchor, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, Styled, WindowControlArea, div, px,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    WindowControlArea, div, px,
 };
 use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
+use gpui_component::input::Input;
 use gpui_component::popover::Popover;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, Sizable as _};
 use rust_i18n::t;
 use viva_render::ExportFormat;
@@ -21,6 +24,8 @@ const HAIRLINE_PX: f32 = 1.0;
 const EXPORT_MENU_WIDTH_PX: f32 = 228.0;
 /// Width of the inline Sequence Switcher dropdown popover.
 const SEQUENCE_MENU_WIDTH_PX: f32 = 248.0;
+/// Compact width of the inline project title rename editor inside `#shell-header`.
+const TITLE_RENAME_INPUT_WIDTH_PX: f32 = 220.0;
 
 impl VivaWorkbench {
     pub(crate) fn render_shell_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -463,6 +468,112 @@ impl VivaWorkbench {
                 menu
             });
 
+        let title_el = if self.shell.project.renaming_title
+            && let Some(ref input) = self.shell.project.rename_input
+        {
+            div()
+                .id("shell-project-title-rename")
+                .key_context("ProjectTitleRename")
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(theme.spacing.xs)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let ks = &ev.keystroke;
+                    let mods = ks.modifiers;
+                    if ks.key.as_str() == "escape" {
+                        this.cancel_inline_project_rename(Some(window), cx);
+                        cx.stop_propagation();
+                    } else if !(mods.platform && matches!(ks.key.as_str(), "k" | "q"))
+                        && (ks.key_char.is_none() || mods.platform || mods.control)
+                    {
+                        // Keep printable characters propagating so macOS NSTextInputClient / GPUI IME
+                        // delivers them to the focused `Input`.
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(TITLE_RENAME_INPUT_WIDTH_PX))
+                        .child(Input::new(input).xsmall()),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.commit_inline_project_rename(Some(window), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            IconButton::new("shell-project-title-rename-ok", IconName::Check)
+                                .sm()
+                                .variant(ButtonVariant::Ghost)
+                                .tooltip(t!("common.action.save").into_owned())
+                                .accessibility_label(t!("common.action.save").into_owned())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.commit_inline_project_rename(Some(window), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.cancel_inline_project_rename(Some(window), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            IconButton::new("shell-project-title-rename-cancel", IconName::X)
+                                .sm()
+                                .variant(ButtonVariant::Ghost)
+                                .tooltip(t!("common.action.cancel").into_owned())
+                                .accessibility_label(t!("common.action.cancel").into_owned())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_inline_project_rename(Some(window), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let title_tip = t!("shell.project.rename_tooltip").into_owned();
+            div()
+                .id("shell-project-title")
+                .min_w_0()
+                .px(theme.spacing.xs)
+                .py(theme.spacing.xs)
+                .rounded(theme.radii.sm)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.colors.bg.hover))
+                .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.begin_inline_project_rename(window, cx);
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(theme.typography.body)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.colors.text.primary)
+                        .child(SharedString::from(self.doc.title.clone())),
+                )
+                .into_any_element()
+        };
+
         div()
             .id("shell-header")
             .h(px(TITLEBAR_HEIGHT_PX))
@@ -491,27 +602,7 @@ impl VivaWorkbench {
                     .flex()
                     .items_center()
                     .gap(theme.spacing.sm)
-                    .child(
-                        div()
-                            .h_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .window_control_area(WindowControlArea::Drag)
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.sm)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .text_size(theme.typography.body)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.colors.text.primary)
-                                    .child(SharedString::from(self.doc.title.clone())),
-                            ),
-                    )
+                    .child(title_el)
                     .child(
                         div()
                             .flex_shrink_0()

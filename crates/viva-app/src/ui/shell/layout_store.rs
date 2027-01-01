@@ -222,6 +222,11 @@ impl ShellLayoutState {
         self.recent_projects.insert(0, path);
         self.recent_projects.truncate(MAX_RECENT_PROJECTS);
     }
+
+    /// Clears all persisted entries from the recent-projects list.
+    pub fn clear_recent_projects(&mut self) {
+        self.recent_projects.clear();
+    }
 }
 
 fn sanitize_dim(value: f32, default: f32, min: f32, max: f32) -> f32 {
@@ -295,5 +300,24 @@ mod tests {
             PathBuf::from("/Users/tester/proj-5")
         );
         assert_eq!(layout.recent_projects.len(), MAX_RECENT_PROJECTS);
+    }
+
+    #[test]
+    fn clear_recent_projects_empties_list_and_roundtrips() {
+        let mut layout = ShellLayoutState::default();
+        layout.record_opened_project(Path::new("/Users/tester/proj-a"));
+        layout.record_opened_project(Path::new("/Users/tester/proj-b"));
+        assert_eq!(layout.recent_projects.len(), 2);
+
+        layout.clear_recent_projects();
+        assert!(layout.recent_projects.is_empty());
+        assert_eq!(
+            layout.last_project_dir,
+            Some(PathBuf::from("/Users/tester/proj-b"))
+        );
+
+        let json = serde_json::to_string(&layout).expect("serialize layout");
+        let restored: ShellLayoutState = serde_json::from_str(&json).expect("deserialize layout");
+        assert!(restored.recent_projects.is_empty());
     }
 }

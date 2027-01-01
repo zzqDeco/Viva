@@ -18,6 +18,21 @@ shell:
     new_folder_prompt:
       en: "Choose a folder for the new Viva project"
       zh-CN: "选择新建 Viva 项目的存放文件夹"
+    rename_tooltip:
+      en: "Click to rename project"
+      zh-CN: "点击重命名项目"
+    rename_placeholder:
+      en: "Project title…"
+      zh-CN: "输入项目名称…"
+    renamed_commit:
+      en: "Rename project to '%{title}'"
+      zh-CN: "将项目重命名为「%{title}」"
+    renamed_banner:
+      en: "Renamed project to '%{title}'"
+      zh-CN: "已将项目重命名为「%{title}」"
+    save_as_folder_prompt:
+      en: "Choose a destination folder to save a copy of this Viva project"
+      zh-CN: "选择用于另存此 Viva 项目副本的目标文件夹"
   menu:
     new_empty_project:
       en: "New Empty Project"
@@ -609,3 +624,13 @@ shell:
     project_open_failed:
       en: "Failed to open project folder: %{error}"
       zh-CN: "打开项目文件夹失败：%{error}"
+    project_saved_as:
+      en: "Saved project copy '%{title}' to %{path}"
+      zh-CN: "已将项目副本「%{title}」另存至 %{path}"
+    project_save_as_failed:
+      en: "Failed to save project copy: %{error}"
+      zh-CN: "另存项目副本失败：%{error}"
+  shuttle:
+    rate_banner:
+      en: "Shuttle playback %{rate}"
+      zh-CN: "变速穿梭播放 %{rate}"
