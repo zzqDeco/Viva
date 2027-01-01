@@ -417,8 +417,8 @@ shell:
       en: "Environment"
       zh-CN: "运行环境"
     ready_hint:
-      en: "Space Play · A Select · B Blade · Hold V Compare · ⌥ Drag Point-to-Fix · ⌘I Inspector · ⌘K Commands"
-      zh-CN: "Space 播放 · A 选择 · B 剃刀 · 长按 V 对比 · ⌥ 拖拽圈选 · ⌘I 检查器 · ⌘K 命令面板"
+      en: "Space Play · A/B Tools · ⌥ Drag Region · ⌘K Commands"
+      zh-CN: "Space 播放 · A/B 工具 · ⌥ 拖拽圈选 · ⌘K 命令面板"
     errors_one:
       en: "%{count} error"
       zh-CN: "%{count} 个错误"

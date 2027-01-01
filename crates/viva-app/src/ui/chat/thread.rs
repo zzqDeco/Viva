@@ -237,8 +237,9 @@ impl VivaWorkbench {
         let mut list = div()
             .flex()
             .flex_col()
-            .gap(theme.spacing.sm)
-            .p(theme.spacing.md);
+            .gap(theme.spacing.md)
+            .px(theme.spacing.lg)
+            .py(theme.spacing.md);
 
         if !has_conversation {
             list = list.child(self.render_welcome_state(&theme, cx));

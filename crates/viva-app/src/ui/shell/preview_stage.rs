@@ -26,7 +26,7 @@ use crate::ui::shell::canvas_interaction::{
     compute_fitted_video_rect,
 };
 use crate::ui::shell::quick_hud::INSPECTOR_OVERLAY_WIDTH_PX;
-use crate::ui::theme::ActiveVivaTheme;
+use crate::ui::theme::{ActiveVivaTheme, SUBHEADER_HEIGHT_PX};
 use crate::workbench::VivaWorkbench;
 
 /// Corner scale handle square width & height (non-token structural size).
@@ -35,8 +35,6 @@ const CORNER_HANDLE_DIM_PX: f32 = 10.0;
 const PTF_CARD_WIDTH_PX: f32 = 312.0;
 /// Estimated height of the floating Point-to-Fix card used for viewport clamping.
 const PTF_CARD_EST_HEIGHT_PX: f32 = 136.0;
-/// Offset of top-right spec pill when the Stage 2 Slide-Over Inspector covers the right edge.
-const OVERLAY_PILL_GAP_PX: f32 = 10.0;
 
 impl VivaWorkbench {
     pub(crate) fn render_preview_stage(
@@ -358,17 +356,10 @@ impl VivaWorkbench {
             None
         };
 
-        // 4. Top-left floating Canvas Mode pill ([Pointer] | [Point-to-Fix])
+        // 4. Unified 36px stage subheader controls: Canvas Mode ([Pointer] | [Point-to-Fix])
         let mode_pill = div()
             .id("preview-stage-mode-pill")
-            .absolute()
-            .top(theme.spacing.md)
-            .left(theme.spacing.md)
-            .p(theme.spacing.xs)
-            .rounded(theme.radii.md)
-            .bg(theme.colors.bg.panel.opacity(0.88))
-            .border_1()
-            .border_color(theme.colors.border.subtle)
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(theme.spacing.xs)
@@ -408,51 +399,37 @@ impl VivaWorkbench {
                     })),
             );
 
-        // 5. Top-center active Before/After Compare banner
+        // 5. Inline center Before/After Compare banner inside the 36px stage header
         let compare_banner = compare_active.then(|| {
             div()
                 .id("preview-stage-compare-banner")
-                .absolute()
-                .top(theme.spacing.md)
-                .left_0()
-                .right(if inspector_open {
-                    px(INSPECTOR_OVERLAY_WIDTH_PX)
-                } else {
-                    Pixels::ZERO
-                })
+                .px(theme.spacing.md)
+                .py(theme.spacing.xs)
+                .rounded(theme.radii.full)
+                .bg(theme.colors.warning_muted)
+                .border_1()
+                .border_color(theme.colors.warning)
                 .flex()
-                .justify_center()
+                .items_center()
+                .gap(theme.spacing.xs)
+                .child(
+                    Icon::new(IconName::Eye)
+                        .size(IconSize::Sm)
+                        .color(theme.colors.warning),
+                )
                 .child(
                     div()
-                        .px(theme.spacing.md)
-                        .py(theme.spacing.xs)
-                        .rounded(theme.radii.full)
-                        .bg(theme.colors.bg.panel.opacity(0.94))
-                        .border_1()
-                        .border_color(theme.colors.warning)
-                        .shadow_md()
-                        .flex()
-                        .items_center()
-                        .gap(theme.spacing.xs)
-                        .child(
-                            Icon::new(IconName::Eye)
-                                .size(IconSize::Sm)
-                                .color(theme.colors.warning),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.typography.caption)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.colors.text.primary)
-                                .child(t!("shell.compare.active_banner").into_owned()),
-                        )
-                        .when_some(compare_rev_label, |row, rev| {
-                            row.child(Badge::new(rev).variant(BadgeVariant::Warning))
-                        }),
+                        .text_size(theme.typography.caption)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.colors.text.primary)
+                        .child(t!("shell.compare.active_banner").into_owned()),
                 )
+                .when_some(compare_rev_label, |row, rev| {
+                    row.child(Badge::new(rev).variant(BadgeVariant::Warning))
+                })
         });
 
-        // 6. Top-right overlay pill: resolution readout + press-and-hold [Compare V] + Safe Zones
+        // 6. Right stage header controls: resolution readout + [Compare V] + Safe Zones
         let compare_tip = t!("shell.compare.button_tooltip").into_owned();
         let compare_btn = div()
             .id("stage-compare-before")
@@ -516,25 +493,12 @@ impl VivaWorkbench {
                     .child(t!("shell.compare.button_label").into_owned()),
             );
 
-        let right_pill_offset = if inspector_open {
-            px(INSPECTOR_OVERLAY_WIDTH_PX + OVERLAY_PILL_GAP_PX)
-        } else {
-            theme.spacing.md
-        };
         let overlay_pill = div()
             .id("preview-stage-spec-pill")
-            .absolute()
-            .top(theme.spacing.md)
-            .right(right_pill_offset)
-            .px(theme.spacing.sm)
-            .py(theme.spacing.xs)
-            .rounded(theme.radii.md)
-            .bg(theme.colors.bg.panel.opacity(0.86))
-            .border_1()
-            .border_color(theme.colors.border.subtle)
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(theme.spacing.xs)
+            .gap(theme.spacing.sm)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -543,7 +507,7 @@ impl VivaWorkbench {
                     .flex_shrink_0()
                     .font_family("Menlo")
                     .text_size(theme.typography.caption)
-                    .text_color(theme.colors.text.secondary)
+                    .text_color(theme.colors.text.tertiary)
                     .child(SharedString::from(spec_label)),
             )
             .child(compare_btn)
@@ -561,7 +525,29 @@ impl VivaWorkbench {
                     })),
             );
 
-        // 7. Stage 1 Non-Blocking Quick Property HUD strip
+        let stage_header = div()
+            .id("preview-stage-header")
+            .h(px(SUBHEADER_HEIGHT_PX))
+            .w_full()
+            .flex_shrink_0()
+            .pl(theme.spacing.lg)
+            .pr(if inspector_open {
+                px(INSPECTOR_OVERLAY_WIDTH_PX) + theme.spacing.lg
+            } else {
+                theme.spacing.lg
+            })
+            .bg(theme.colors.bg.panel)
+            .border_b_1()
+            .border_color(theme.colors.border.subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme.spacing.sm)
+            .child(mode_pill)
+            .when_some(compare_banner, |el, banner| el.child(banner))
+            .child(overlay_pill);
+
+        // 7. Stage 1 Non-Blocking Quick Property HUD strip (docked cleanly below cinema matte)
         let quick_hud_el = self.render_quick_property_hud(window, cx);
 
         // 8. Stage 2 `276px` Slide-Over Contextual Inspector Overlay
@@ -599,53 +585,58 @@ impl VivaWorkbench {
             .relative()
             .size_full()
             .min_h_0()
-            .p(theme.spacing.sm)
             .overflow_hidden()
+            .flex()
+            .flex_col()
             .bg(theme.colors.bg.stage)
-            .border_1()
-            .border_color(theme.colors.bg.stage)
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(accent_muted).border_color(accent))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.import_external_paths(paths.paths(), cx);
             }))
+            .child(stage_header)
             .child(
                 div()
-                    .size_full()
-                    .on_children_prepainted(move |bounds_list, _, _| {
-                        if let Some(first) = bounds_list.first().copied() {
-                            *bounds_slot.lock() = Some(first);
-                        }
-                    })
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(theme.spacing.xl)
+                    .py(theme.spacing.lg)
                     .child(
                         div()
-                            .id("preview-stage-viewport")
-                            .relative()
                             .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor(stage_cursor)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                    if !window.default_prevented() {
-                                        this.begin_canvas_pointer_down(ev, window, cx);
-                                    }
-                                }),
-                            )
+                            .on_children_prepainted(move |bounds_list, _, _| {
+                                if let Some(first) = bounds_list.first().copied() {
+                                    *bounds_slot.lock() = Some(first);
+                                }
+                            })
                             .child(
-                                img(display_image)
+                                div()
+                                    .id("preview-stage-viewport")
+                                    .relative()
                                     .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .when_some(selection_overlay, |el, ov| el.child(ov))
-                            .when_some(marquee_overlay, |el, ov| el.child(ov))
-                            .when_some(ptf_card_overlay, |el, card| el.child(card)),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(stage_cursor)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            if !window.default_prevented() {
+                                                this.begin_canvas_pointer_down(ev, window, cx);
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        img(display_image)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                    .when_some(selection_overlay, |el, ov| el.child(ov))
+                                    .when_some(marquee_overlay, |el, ov| el.child(ov))
+                                    .when_some(ptf_card_overlay, |el, card| el.child(card)),
+                            ),
                     ),
             )
-            .child(mode_pill)
-            .when_some(compare_banner, |el, banner| el.child(banner))
-            .child(overlay_pill)
             .when_some(quick_hud_el, |el, hud| el.child(hud))
             .when_some(inspector_overlay, |el, panel| el.child(panel))
     }

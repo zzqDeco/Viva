@@ -2853,7 +2853,7 @@ impl VivaWorkbench {
                     .child(
                         div()
                             .px(theme.spacing.xs)
-                            .h(theme.icons.sm)
+                            .h(theme.icons.md)
                             .max_w(px(MARKER_FLAG_MAX_W_PX))
                             .overflow_hidden()
                             .rounded_r(theme.radii.sm)
@@ -3219,11 +3219,24 @@ impl VivaWorkbench {
                     );
 
                 if show_clip_label {
+                    let has_incoming_tr =
+                        has_transitions && self.doc.transitions.iter().any(|tr| tr.to == clip.id);
+                    let has_outgoing_tr =
+                        has_transitions && self.doc.transitions.iter().any(|tr| tr.from == clip.id);
                     let mut title_row = div()
                         .relative()
                         .w_full()
                         .pt(theme.spacing.sm)
-                        .px(theme.spacing.sm)
+                        .pl(if has_incoming_tr {
+                            theme.spacing.xl
+                        } else {
+                            theme.spacing.sm
+                        })
+                        .pr(if has_outgoing_tr {
+                            theme.spacing.xl
+                        } else {
+                            theme.spacing.sm
+                        })
                         .flex()
                         .items_center()
                         .gap(theme.spacing.xs);
@@ -3834,11 +3847,11 @@ impl VivaWorkbench {
             .child(
                 div()
                     .absolute()
-                    .top_0()
+                    .top(px(RULER_HEIGHT_PX - PLAYHEAD_CAP_SPAN_PX))
                     .left(px((playhead_x - PLAYHEAD_CAP_W_PX * 0.5).max(0.0)))
                     .w(px(PLAYHEAD_CAP_W_PX))
                     .h(px(PLAYHEAD_CAP_SPAN_PX))
-                    .rounded_b(theme.radii.sm)
+                    .rounded_t(theme.radii.sm)
                     .bg(playhead_col),
             );
 
@@ -3944,15 +3957,15 @@ mod tests {
     #[test]
     fn two_tier_ruler_bands_do_not_overlap_and_track_rows_stay_aligned() {
         let theme = VivaTheme::dark(fallback_accent(), false);
-        assert_eq!(RULER_HEIGHT_PX, 32.0);
+        assert_eq!(RULER_HEIGHT_PX, 36.0);
         assert_eq!(LANE_HEIGHT_PX, 36.0);
         assert_eq!(CLIP_CARD_HEIGHT_PX, 30.0);
         assert_eq!(TRACK_HEADER_WIDTH_PX, 192.0);
 
-        // Upper band: refined marker pills at top=spacing.xs (2px), height=icons.sm (14px)
+        // Upper band: refined marker pills at top=spacing.xs (2px), height=icons.md (16px)
         let compact_inset = f32::from(theme.spacing.xs);
         let marker_top = compact_inset;
-        let marker_bottom = marker_top + f32::from(theme.icons.sm);
+        let marker_bottom = marker_top + f32::from(theme.icons.md);
         // Bottom tick marks rise from bottom edge above 1px bottom border
         let ruler_inner_h = RULER_HEIGHT_PX - 1.0;
         let major_tick_top = ruler_inner_h - RULER_MAJOR_TICK_SPAN_PX;

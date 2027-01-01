@@ -29,6 +29,8 @@ const SMART_ACTIONS_MENU_WIDTH_PX: f32 = 224.0;
 const HUD_TEXT_POPOVER_WIDTH_PX: f32 = 296.0;
 /// Width reserved on the right edge when the Stage 2 Slide-Over Inspector is open.
 pub(crate) const INSPECTOR_OVERLAY_WIDTH_PX: f32 = 276.0;
+/// Vertical offset placing Quick HUD popovers cleanly above the bottom HUD bar.
+const HUD_POPOVER_BOTTOM_OFFSET_PX: f32 = 42.0;
 
 /// Speed presets stepped through by the Quick HUD speed control.
 pub const QUICK_HUD_SPEED_PRESETS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
@@ -625,15 +627,31 @@ impl VivaWorkbench {
         Some(
             div()
                 .id("quick-property-hud-dock")
-                .absolute()
-                .left_0()
-                .right(right_inset)
-                .bottom(theme.spacing.md)
+                .relative()
+                .w_full()
+                .flex_shrink_0()
+                .pl(theme.spacing.lg)
+                .pr(if inspector_open {
+                    px(INSPECTOR_OVERLAY_WIDTH_PX) + theme.spacing.lg
+                } else {
+                    theme.spacing.lg
+                })
+                .pb(theme.spacing.md)
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(theme.spacing.xs)
-                .when_some(popover_el, |el, pop| el.child(pop))
+                .justify_center()
+                .when_some(popover_el, |el, pop| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right(right_inset)
+                            .bottom(px(HUD_POPOVER_BOTTOM_OFFSET_PX))
+                            .flex()
+                            .justify_center()
+                            .child(pop),
+                    )
+                })
                 .child(bar)
                 .into_any_element(),
         )

@@ -8,6 +8,7 @@ use gpui::{
     ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _,
 };
+use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
 use std::rc::Rc;
 
@@ -48,6 +49,7 @@ pub fn next_enabled_segment_index(
 pub struct SegmentItem {
     pub label: SharedString,
     pub icon: Option<IconName>,
+    pub tooltip: Option<SharedString>,
     pub disabled: bool,
 }
 
@@ -56,12 +58,18 @@ impl SegmentItem {
         Self {
             label: label.into(),
             icon: None,
+            tooltip: None,
             disabled: false,
         }
     }
 
     pub fn icon(mut self, icon: impl Into<IconName>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
@@ -271,10 +279,13 @@ impl RenderOnce for SegmentedControl {
                                 }
                             })
                     })
+                    .when_some(item.tooltip, |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
                     .when_some(item.icon, |el, icon_name| {
                         el.child(Icon::new(icon_name).size(IconSize::Sm).color(fg))
                     })
-                    .child(item.label),
+                    .when(!item.label.is_empty(), |el| el.child(item.label)),
             );
         }
 

@@ -90,7 +90,7 @@ impl RenderOnce for EmptyState {
                     .justify_center()
                     .p(t.spacing.md)
                     .rounded(t.radii.lg)
-                    .bg(t.colors.bg.elevated)
+                    .bg(t.colors.bg.panel)
                     .border_1()
                     .border_color(t.colors.border.subtle)
                     .child(

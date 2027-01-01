@@ -2,8 +2,8 @@
 //! Right Dock toggle, and Export menu.
 
 use gpui::{
-    Anchor, App, ClickEvent, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, Styled, WindowControlArea, div, px,
+    Anchor, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, Styled, WindowControlArea, div, px,
 };
 use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
 use gpui_component::popover::Popover;
@@ -11,9 +11,7 @@ use gpui_component::{Disableable as _, Sizable as _};
 use rust_i18n::t;
 use viva_render::ExportFormat;
 
-use crate::ui::components::{
-    Badge, BadgeVariant, ButtonVariant, Icon, IconButton, IconName, IconSize,
-};
+use crate::ui::components::{ButtonVariant, Icon, IconButton, IconName, IconSize};
 use crate::ui::theme::{ActiveVivaTheme, TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX};
 use crate::workbench::VivaWorkbench;
 
@@ -50,9 +48,9 @@ impl VivaWorkbench {
             .rounded(theme.radii.md)
             .border_1()
             .border_color(theme.colors.border.subtle)
-            .bg(theme.colors.bg.elevated)
+            .bg(theme.colors.bg.panel)
             .text_size(theme.typography.caption)
-            .text_color(theme.colors.text.primary)
+            .text_color(theme.colors.text.secondary)
             .gap(theme.spacing.xs)
             .icon(
                 Icon::new(IconName::Layers)
@@ -469,7 +467,7 @@ impl VivaWorkbench {
             .id("shell-header")
             .h(px(TITLEBAR_HEIGHT_PX))
             .pl(px(TITLEBAR_LEFT_INSET_PX))
-            .pr(theme.spacing.md)
+            .pr(theme.spacing.lg)
             .flex()
             .items_center()
             .justify_between()
@@ -503,16 +501,13 @@ impl VivaWorkbench {
                             .items_center()
                             .gap(theme.spacing.sm)
                             .child(
-                                Badge::new(t!("shell.brand.name").into_owned())
-                                    .variant(BadgeVariant::Accent),
-                            )
-                            .child(
                                 div()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .truncate()
                                     .text_size(theme.typography.body)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.colors.text.primary)
                                     .child(SharedString::from(self.doc.title.clone())),
                             ),
