@@ -1071,6 +1071,7 @@ impl VivaWorkbench {
         }
 
         let mut imported_names: Vec<String> = Vec::new();
+        let mut imported_asset_ids: Vec<String> = Vec::new();
         for path in supported {
             match import_local_media_to_library_only(
                 &self.workspace.root,
@@ -1079,6 +1080,7 @@ impl VivaWorkbench {
             ) {
                 Ok(entry) => {
                     imported_names.push(entry.display_name);
+                    imported_asset_ids.push(entry.asset_id);
                 }
                 Err(err) => {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("media");
@@ -1104,6 +1106,7 @@ impl VivaWorkbench {
             };
             self.sync_current_revision_media_map_snapshot();
             self.refresh_asset_thumbnails(cx);
+            self.enqueue_auto_ingest_for_assets(&imported_asset_ids, cx);
         }
         cx.notify();
     }

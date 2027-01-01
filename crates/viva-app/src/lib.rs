@@ -37,6 +37,14 @@ actions!(
         NewProjectInFolder,
         NewEmptyProject,
         OpenProjectFolder,
+        SaveProjectAsFolder,
+        ClearRecentProjects,
+        OpenRecentProject0,
+        OpenRecentProject1,
+        OpenRecentProject2,
+        OpenRecentProject3,
+        OpenRecentProject4,
+        OpenRecentProject5,
         ImportMedia,
         ExportMp4,
         ExportFcpxml,
@@ -123,30 +131,77 @@ pub fn build_macos_menus() -> Vec<Menu> {
         },
         Menu {
             name: t!("theme.menu.file").into_owned().into(),
-            items: vec![
-                MenuItem::action(
-                    t!("theme.menu.new_project_folder").into_owned(),
-                    NewProjectInFolder,
-                ),
-                MenuItem::action(
-                    t!("theme.menu.clear_sequence").into_owned(),
-                    NewEmptyProject,
-                ),
-                MenuItem::action(
-                    t!("theme.menu.open_project_folder").into_owned(),
-                    OpenProjectFolder,
-                ),
-                MenuItem::separator(),
-                MenuItem::action(t!("theme.menu.import_media").into_owned(), ImportMedia),
-                MenuItem::separator(),
-                MenuItem::action(t!("theme.menu.export_mp4").into_owned(), ExportMp4),
-                MenuItem::action(t!("theme.menu.export_fcpxml").into_owned(), ExportFcpxml),
-                MenuItem::action(t!("theme.menu.export_otio").into_owned(), ExportOtio),
-                MenuItem::action(
-                    t!("theme.menu.export_jianying").into_owned(),
-                    ExportJianying,
-                ),
-            ],
+            items: {
+                let recent_paths: Vec<PathBuf> = ui::shell::ShellLayoutState::load_default()
+                    .recent_projects
+                    .into_iter()
+                    .filter(|p| p.is_dir())
+                    .take(6)
+                    .collect();
+                let mut recent_items: Vec<MenuItem> = Vec::new();
+                for (idx, path) in recent_paths.iter().enumerate() {
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| path.display().to_string());
+                    match idx {
+                        0 => recent_items.push(MenuItem::action(label, OpenRecentProject0)),
+                        1 => recent_items.push(MenuItem::action(label, OpenRecentProject1)),
+                        2 => recent_items.push(MenuItem::action(label, OpenRecentProject2)),
+                        3 => recent_items.push(MenuItem::action(label, OpenRecentProject3)),
+                        4 => recent_items.push(MenuItem::action(label, OpenRecentProject4)),
+                        5 => recent_items.push(MenuItem::action(label, OpenRecentProject5)),
+                        _ => {}
+                    }
+                }
+                if recent_items.is_empty() {
+                    recent_items.push(MenuItem::action(
+                        t!("theme.menu.open_recent_empty").into_owned(),
+                        ClearRecentProjects,
+                    ));
+                } else {
+                    recent_items.push(MenuItem::separator());
+                    recent_items.push(MenuItem::action(
+                        t!("theme.menu.clear_recent").into_owned(),
+                        ClearRecentProjects,
+                    ));
+                }
+
+                vec![
+                    MenuItem::action(
+                        t!("theme.menu.new_project_folder").into_owned(),
+                        NewProjectInFolder,
+                    ),
+                    MenuItem::action(
+                        t!("theme.menu.clear_sequence").into_owned(),
+                        NewEmptyProject,
+                    ),
+                    MenuItem::action(
+                        t!("theme.menu.open_project_folder").into_owned(),
+                        OpenProjectFolder,
+                    ),
+                    MenuItem::submenu(Menu {
+                        name: t!("theme.menu.open_recent").into_owned().into(),
+                        items: recent_items,
+                        disabled: false,
+                    }),
+                    MenuItem::action(
+                        t!("theme.menu.save_project_as").into_owned(),
+                        SaveProjectAsFolder,
+                    ),
+                    MenuItem::separator(),
+                    MenuItem::action(t!("theme.menu.import_media").into_owned(), ImportMedia),
+                    MenuItem::separator(),
+                    MenuItem::action(t!("theme.menu.export_mp4").into_owned(), ExportMp4),
+                    MenuItem::action(t!("theme.menu.export_fcpxml").into_owned(), ExportFcpxml),
+                    MenuItem::action(t!("theme.menu.export_otio").into_owned(), ExportOtio),
+                    MenuItem::action(
+                        t!("theme.menu.export_jianying").into_owned(),
+                        ExportJianying,
+                    ),
+                ]
+            },
             disabled: false,
         },
         Menu {
@@ -278,6 +333,7 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-n", NewProjectInFolder, None),
         KeyBinding::new("cmd-n", NewEmptyProject, None),
         KeyBinding::new("cmd-o", OpenProjectFolder, None),
+        KeyBinding::new("cmd-alt-s", SaveProjectAsFolder, None),
         KeyBinding::new("cmd-shift-i", ImportMedia, None),
         KeyBinding::new("cmd-e", ExportMp4, None),
         KeyBinding::new("cmd-l", ToggleRightDock, None),

@@ -9,7 +9,10 @@ use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
 use gpui_component::popover::Popover;
 use rust_i18n::t;
 
-use crate::ui::components::{Icon, IconName, IconSize, TaskProgress};
+use crate::ui::components::{
+    Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, IconSize, TaskProgress,
+};
+use crate::ui::export::{open_exported_media, reveal_in_finder};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::workbench::VivaWorkbench;
 
@@ -122,23 +125,181 @@ impl VivaWorkbench {
                 rows
             });
 
-        let bg_task_bar = self.active_bg_task.clone().map(|stage| {
-            div()
-                .w_full()
-                .px(theme.spacing.md)
-                .py(theme.spacing.xs)
-                .bg(theme.colors.bg.window)
-                .border_t_1()
-                .border_color(theme.colors.border.subtle)
-                .child(
-                    TaskProgress::new("footer-bg-task-progress", stage)
-                        .indeterminate()
-                        .compact(true)
-                        .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.cancel_active_background_job(cx);
-                        })),
+        let bg_task_bar = if let Some(stage) = self.active_bg_task.clone() {
+            let mut progress_widget = TaskProgress::new("footer-bg-task-progress", stage)
+                .compact(true)
+                .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_active_background_job(cx);
+                }));
+            if let Some(prog) = self.export_ui.progress {
+                let pct = (prog.fraction() * 100.0).round() as u32;
+                let detail = t!(
+                    "export.progress.detail",
+                    completed = prog.completed_frames,
+                    total = prog.total_frames,
+                    percent = pct
                 )
-        });
+                .into_owned();
+                progress_widget = progress_widget.progress(prog.fraction()).detail(detail);
+            } else {
+                progress_widget = progress_widget.indeterminate();
+            }
+            Some(
+                div()
+                    .w_full()
+                    .px(theme.spacing.lg)
+                    .py(theme.spacing.xs)
+                    .bg(theme.colors.bg.window)
+                    .border_t_1()
+                    .border_color(theme.colors.border.subtle)
+                    .child(progress_widget),
+            )
+        } else if let Some(ref active_aid) = self.timeline_ui.auto_ingest_active_asset {
+            let asset_name = self
+                .media_map
+                .assets
+                .get(active_aid)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| active_aid.clone());
+            let total = self.timeline_ui.auto_ingest_total_count.max(1);
+            let done = self.timeline_ui.auto_ingest_done_count.min(total);
+            let stage = t!(
+                "timeline.transcript.auto_ingest_running",
+                name = asset_name.as_str()
+            )
+            .into_owned();
+            let detail = t!(
+                "timeline.transcript.auto_ingest_detail",
+                done = done,
+                total = total
+            )
+            .into_owned();
+            let mut progress_widget = TaskProgress::new("footer-auto-ingest-progress", stage)
+                .detail(detail)
+                .compact(true);
+            if total > 1 {
+                progress_widget = progress_widget.progress(done as f32 / total as f32);
+            } else {
+                progress_widget = progress_widget.indeterminate();
+            }
+            Some(
+                div()
+                    .w_full()
+                    .px(theme.spacing.lg)
+                    .py(theme.spacing.xs)
+                    .bg(theme.colors.bg.window)
+                    .border_t_1()
+                    .border_color(theme.colors.border.subtle)
+                    .child(progress_widget),
+            )
+        } else if let Some(completed) = self.export_ui.last_completed.clone() {
+            let fname = completed
+                .output_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| completed.output_path.display().to_string());
+            let banner_label = if completed.srt_path.is_some() {
+                t!(
+                    "export.completed.banner_with_srt",
+                    filename = fname.as_str()
+                )
+                .into_owned()
+            } else {
+                t!("export.completed.banner", filename = fname.as_str()).into_owned()
+            };
+            let path_display = completed.output_path.display().to_string();
+            let reveal_path = completed.output_path.clone();
+            let open_path = completed.output_path;
+            Some(
+                div()
+                    .w_full()
+                    .px(theme.spacing.lg)
+                    .py(theme.spacing.xs)
+                    .bg(theme.colors.bg.panel)
+                    .border_t_1()
+                    .border_color(theme.colors.border.subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.spacing.md)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.sm)
+                            .child(
+                                Icon::new(IconName::CircleCheck)
+                                    .size(IconSize::Sm)
+                                    .color(theme.colors.success),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(theme.typography.label)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.colors.text.primary)
+                                    .child(SharedString::from(banner_label)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .text_size(theme.typography.caption)
+                                    .text_color(theme.colors.text.tertiary)
+                                    .child(SharedString::from(path_display)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .child(
+                                Button::new("footer-export-reveal")
+                                    .size(ButtonSize::Sm)
+                                    .variant(ButtonVariant::Secondary)
+                                    .icon(IconName::FolderOpen)
+                                    .label(t!("export.action.reveal_in_finder").into_owned())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Err(err) = reveal_in_finder(&reveal_path) {
+                                            this.push_toast(3, err.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("footer-export-open")
+                                    .size(ButtonSize::Sm)
+                                    .variant(ButtonVariant::Primary)
+                                    .icon(IconName::Play)
+                                    .label(t!("export.action.open").into_owned())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Err(err) = open_exported_media(&open_path) {
+                                            this.push_toast(3, err.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                IconButton::new("footer-export-dismiss", IconName::X)
+                                    .sm()
+                                    .variant(ButtonVariant::Ghost)
+                                    .tooltip(t!("export.action.dismiss").into_owned())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.export_ui.last_completed = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
 
         div()
             .w_full()

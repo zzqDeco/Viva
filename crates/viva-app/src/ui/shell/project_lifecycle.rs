@@ -324,11 +324,7 @@ pub fn format_shuttle_rate_badge(rate: f64, is_playing: bool) -> Option<String> 
 
 impl VivaWorkbench {
     /// Opens the inline titlebar rename editor populated with the active project title.
-    pub(crate) fn begin_inline_project_rename(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn begin_inline_project_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = if let Some(existing) = self.shell.project.rename_input.clone() {
             existing
         } else {
@@ -366,7 +362,7 @@ impl VivaWorkbench {
     }
 
     /// Commits the inline titlebar project rename if non-empty and changed, creating a revision.
-    pub(crate) fn commit_inline_project_rename(
+    pub fn commit_inline_project_rename(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -414,7 +410,6 @@ impl VivaWorkbench {
 
     /// Prompts for a destination folder via macOS `osascript`, archives the current workspace
     /// into it (skipping transient caches) on a background executor, and switches to the copy.
-    #[allow(dead_code)]
     pub(crate) fn trigger_save_project_as_folder(&mut self, cx: &mut Context<Self>) {
         let prompt = t!("shell.project.save_as_folder_prompt").into_owned();
         let src_root = self.workspace.root.clone();

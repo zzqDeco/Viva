@@ -337,7 +337,6 @@ impl VivaWorkbench {
                         t!("shell.header.export_mp4").into_owned(),
                         t!("shell.header.export_mp4_hint").into_owned(),
                         ExportFormat::Mp4,
-                        "viva-master.mp4",
                         true,
                     ),
                     (
@@ -346,7 +345,6 @@ impl VivaWorkbench {
                         t!("shell.header.export_fcpxml").into_owned(),
                         t!("shell.header.export_fcpxml_hint").into_owned(),
                         ExportFormat::Fcpxml,
-                        "viva-sequence.fcpxml",
                         false,
                     ),
                     (
@@ -355,7 +353,6 @@ impl VivaWorkbench {
                         t!("shell.header.export_otio").into_owned(),
                         t!("shell.header.export_otio_hint").into_owned(),
                         ExportFormat::Otio,
-                        "viva-sequence.otio",
                         false,
                     ),
                     (
@@ -364,7 +361,6 @@ impl VivaWorkbench {
                         t!("shell.header.export_jianying").into_owned(),
                         t!("shell.header.export_jianying_hint").into_owned(),
                         ExportFormat::Jianying,
-                        "viva-jianying-draft",
                         false,
                     ),
                 ];
@@ -376,7 +372,7 @@ impl VivaWorkbench {
                     .flex_col()
                     .gap(export_menu_theme.spacing.xs);
 
-                for (id, icon, title, hint, fmt, out_name, is_primary) in items {
+                for (id, icon, title, hint, fmt, is_primary) in items {
                     let wb = wb_entity.clone();
                     let wb_key = wb_entity.clone();
                     let st = state_entity.clone();
@@ -428,7 +424,7 @@ impl VivaWorkbench {
                                 move |_: &MouseDownEvent, window, cx: &mut App| {
                                     st.update(cx, |p, cx| p.dismiss(window, cx));
                                     wb.update(cx, |this, cx| {
-                                        this.run_export(fmt, out_name, cx);
+                                        this.open_export_modal(fmt, cx);
                                     });
                                     cx.stop_propagation();
                                 },
@@ -437,7 +433,7 @@ impl VivaWorkbench {
                                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
                                     st_key.update(cx, |p, cx| p.dismiss(window, cx));
                                     wb_key.update(cx, |this, cx| {
-                                        this.run_export(fmt, out_name, cx);
+                                        this.open_export_modal(fmt, cx);
                                     });
                                     cx.stop_propagation();
                                 }

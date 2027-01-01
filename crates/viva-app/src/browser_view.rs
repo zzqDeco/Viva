@@ -767,6 +767,7 @@ impl VivaWorkbench {
             src_path,
         ) {
             Ok(entry) => {
+                let asset_id = entry.asset_id.clone();
                 self.status_banner = t!(
                     "drawers.assets.import_library_success",
                     name = entry.display_name.as_str()
@@ -774,6 +775,7 @@ impl VivaWorkbench {
                 .into_owned();
                 self.sync_current_revision_media_map_snapshot();
                 self.refresh_asset_thumbnails(cx);
+                self.enqueue_auto_ingest_for_assets(&[asset_id], cx);
             }
             Err(err) => {
                 let name = src_path
@@ -913,6 +915,8 @@ impl VivaWorkbench {
                             .into_owned();
                             view.commit_doc(&commit_msg);
                             view.refresh_missing_waveforms(cx);
+                            view.refresh_asset_thumbnails(cx);
+                            view.enqueue_auto_ingest_for_assets(&[info.asset_id], cx);
                         }
                         Err(e) => {
                             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("media");

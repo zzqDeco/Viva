@@ -1065,7 +1065,7 @@ impl VivaWorkbench {
         .detach();
     }
 
-    pub(crate) fn toggle_auto_ingest_enabled(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_auto_ingest_enabled(&mut self, cx: &mut Context<Self>) {
         self.timeline_ui.auto_ingest_enabled = !self.timeline_ui.auto_ingest_enabled;
         if !self.timeline_ui.auto_ingest_enabled {
             self.timeline_ui.auto_ingest_queue.clear();

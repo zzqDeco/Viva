@@ -61,6 +61,7 @@ impl VivaWorkbench {
         }
 
         let mut imported = 0_usize;
+        let mut imported_asset_ids = Vec::new();
         let mut last_clip_id: Option<String> = None;
         let mut last_error: Option<String> = None;
 
@@ -73,6 +74,7 @@ impl VivaWorkbench {
             ) {
                 Ok(info) => {
                     imported += 1;
+                    imported_asset_ids.push(info.asset_id);
                     last_clip_id = Some(info.clip_id);
                 }
                 Err(err) => {
@@ -102,6 +104,7 @@ impl VivaWorkbench {
             }
             self.refresh_missing_waveforms(cx);
             self.refresh_asset_thumbnails(cx);
+            self.enqueue_auto_ingest_for_assets(&imported_asset_ids, cx);
         } else if let Some(error) = last_error {
             let msg = t!("shell.status.import_failed", error = error).into_owned();
             self.status_banner = msg.clone();

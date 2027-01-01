@@ -30,8 +30,9 @@ use viva_coreai::{
 };
 use viva_effects::{ALL_328_EFFECT_IDS, EffectCategory, global_catalog};
 use viva_render::{
-    CompositorOptions, ExportFormat, QaReport, RouteCCompositor, export_sequence,
-    render_timeline_audio_wav, resolve_media_path, review_timeline_output_with_root,
+    CompositorOptions, ExportFormat, ExportProgress, QaReport, RouteCCompositor,
+    export_sequence_configured, render_timeline_audio_wav, resolve_media_path,
+    review_timeline_output_with_root,
 };
 use viva_timeline::{
     ClipKind, DiagnosticSeverity, EffectInstance, ProjectWorkspace, RevisionRecord, SequenceAction,
@@ -43,15 +44,21 @@ use crate::browser_view::pick_folder_via_osascript;
 use crate::chat_composer::{ChatComposerState, PersistentAcpBridge, resolve_viva_cli_binary};
 use crate::inspector_view::{ParamSliderDragState, default_param_value};
 use crate::timeline_view::TimelineDragState;
-use crate::ui::shell::{RightDockTab, ShellState};
+use crate::ui::export::{
+    CompletedExportBanner, ExportModalAction, ExportModalState, pick_export_save_path_osascript,
+    render_export_settings_modal,
+};
+use crate::ui::shell::{RightDockTab, ShellState, next_jkl_shuttle_rate};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
 use crate::{
-    AddMarker, AutoCloseGaps, DeleteClip, ExportFcpxml, ExportJianying, ExportMp4, ExportOtio,
-    FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, HideApp, HideOtherApps, ImportMedia,
-    MinimizeWindow, NewEmptyProject, NewLandscapeSequence, NewPortraitSequence, NewProjectInFolder,
-    OpenAgentManager, OpenCommandPalette, OpenProjectFolder, RedoEdit, ReviewTimelineQa,
-    SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem, ShowAllApps,
-    SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer, ToggleDocumentsDrawer,
+    AddMarker, AutoCloseGaps, ClearRecentProjects, DeleteClip, ExportFcpxml, ExportJianying,
+    ExportMp4, ExportOtio, FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, HideApp,
+    HideOtherApps, ImportMedia, MinimizeWindow, NewEmptyProject, NewLandscapeSequence,
+    NewPortraitSequence, NewProjectInFolder, OpenAgentManager, OpenCommandPalette,
+    OpenProjectFolder, OpenRecentProject0, OpenRecentProject1, OpenRecentProject2,
+    OpenRecentProject3, OpenRecentProject4, OpenRecentProject5, RedoEdit, ReviewTimelineQa,
+    SaveProjectAsFolder, SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem,
+    ShowAllApps, SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer, ToggleDocumentsDrawer,
     ToggleFullScreen, TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel, UndoEdit,
     ZoomInTimeline, ZoomOutTimeline, ZoomWindow,
 };
@@ -1538,6 +1545,7 @@ pub struct VivaWorkbench {
     pub palette_ui: crate::ui::palette::PaletteState,
     pub timeline_ui: crate::ui::timeline::TimelineUiState,
     pub inspector_ui: crate::ui::inspector::InspectorUiState,
+    pub export_ui: ExportModalState,
 }
 
 impl Drop for VivaWorkbench {
@@ -1755,6 +1763,7 @@ impl VivaWorkbench {
             palette_ui: crate::ui::palette::PaletteState::default(),
             timeline_ui: crate::ui::timeline::TimelineUiState::default(),
             inspector_ui: crate::ui::inspector::InspectorUiState::default(),
+            export_ui: ExportModalState::default(),
         };
         wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
         wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
@@ -1790,6 +1799,7 @@ impl VivaWorkbench {
         wb.shell.diagnostics.clear();
         wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
         wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
+        wb.timeline_ui.auto_ingest_enabled = false;
         wb.status_banner.clear();
         wb
     }
@@ -2149,6 +2159,9 @@ impl VivaWorkbench {
             .layout
             .record_opened_project(&self.workspace.root);
         self.shell.layout.save_default();
+        cx.set_menus(crate::build_macos_menus());
+        self.shell.project.renaming_title = false;
+        self.export_ui.last_completed = None;
         self.doc = doc;
         self.sequences = sequences;
         self.media_map = media_map;
@@ -2212,6 +2225,26 @@ impl VivaWorkbench {
         cx.notify();
     }
 
+    pub(crate) fn open_recent_project_at_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let recent: Vec<PathBuf> = crate::ui::shell::ShellLayoutState::load_default()
+            .recent_projects
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .take(6)
+            .collect();
+        let Some(dir) = recent.get(index).cloned() else {
+            return;
+        };
+        self.switch_project_workspace(dir, false, cx);
+    }
+
+    pub(crate) fn clear_recent_projects_menu(&mut self, cx: &mut Context<Self>) {
+        self.shell.layout.clear_recent_projects();
+        self.shell.layout.save_default();
+        cx.set_menus(crate::build_macos_menus());
+        cx.notify();
+    }
+
     /// Queues a toast notification (`0=info, 1=success, 2=warning, 3=error`) to flush on next render.
     pub(crate) fn push_toast(&mut self, level: u8, msg: impl Into<String>) {
         self.pending_toasts.push((level, msg.into()));
@@ -2229,6 +2262,7 @@ impl VivaWorkbench {
         }
         let cancelled_task = self.active_bg_task.take();
         self.background_job_busy = false;
+        self.export_ui.progress = None;
         let msg = if let Some(task) = cancelled_task {
             t!("shell.status.task_cancelled", task = task.as_str()).into_owned()
         } else {
@@ -2243,6 +2277,14 @@ impl VivaWorkbench {
     /// prompt card, Quick HUD inline editor, chat modal, or palette currently owns keyboard focus.
     pub fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.palette_ui.is_open
+            || self.export_ui.is_open
+            || self.shell.project.renaming_title
+            || self
+                .shell
+                .project
+                .rename_focus
+                .as_ref()
+                .is_some_and(|fh| fh.is_focused(window))
             || self.is_chat_modal_or_input_focused(window, cx)
             || self.is_drawer_or_doc_input_focused(window)
             || self.chat_ui.composer_focused
@@ -2646,15 +2688,32 @@ impl VivaWorkbench {
 
     pub fn stop_playback(&mut self) {
         self.is_playing = false;
+        self.shell.project.shuttle_rate = 0.0;
         self.playback_generation = self.playback_generation.wrapping_add(1);
         let _ = audio_player_stop();
     }
 
     pub(crate) fn hot_restart_playback_audio(&mut self, cx: &mut Context<Self>) {
         if self.is_playing {
+            let rate = if self.shell.project.shuttle_rate.abs() > 0.05 {
+                self.shell.project.shuttle_rate
+            } else {
+                1.0
+            };
             let _ = audio_player_stop();
-            self.start_playback_from_playhead(cx);
+            self.start_playback_at_rate(rate, cx);
         }
+    }
+
+    pub(crate) fn apply_jkl_shuttle(&mut self, key: char, cx: &mut Context<Self>) {
+        let next = next_jkl_shuttle_rate(self.shell.project.shuttle_rate, self.is_playing, key);
+        if next.abs() < 0.05 {
+            self.stop_playback();
+            cx.notify();
+            return;
+        }
+        self.start_playback_at_rate(next, cx);
+        cx.notify();
     }
 
     pub fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
@@ -2740,19 +2799,15 @@ impl VivaWorkbench {
                 }
             }
             "j" if !mods.shift => {
-                self.step_playhead(-1.0, cx);
+                self.apply_jkl_shuttle('j', cx);
                 cx.stop_propagation();
             }
             "k" if !mods.shift => {
-                self.stop_playback();
-                cx.notify();
+                self.apply_jkl_shuttle('k', cx);
                 cx.stop_propagation();
             }
             "l" if !mods.shift => {
-                if !self.is_playing {
-                    self.start_playback_from_playhead(cx);
-                    cx.notify();
-                }
+                self.apply_jkl_shuttle('l', cx);
                 cx.stop_propagation();
             }
             "left" => {
@@ -2830,7 +2885,17 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn start_playback_from_playhead(&mut self, cx: &mut Context<Self>) {
+        self.start_playback_at_rate(1.0, cx);
+    }
+
+    pub(crate) fn start_playback_at_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
+        let clamped_rate = if rate.is_finite() && rate.abs() >= 0.05 {
+            rate.clamp(-8.0, 8.0)
+        } else {
+            1.0
+        };
         self.is_playing = true;
+        self.shell.project.shuttle_rate = clamped_rate;
         self.playback_generation = self.playback_generation.wrapping_add(1);
         let generation = self.playback_generation;
         let doc_snapshot = self.doc.clone();
@@ -2838,6 +2903,66 @@ impl VivaWorkbench {
         let doc_duration = doc_snapshot.duration.max(0.1);
         let fps = doc_snapshot.fps.clamp(12, 120) as f64;
         let tick_interval = frame_aligned_tick_interval(doc_snapshot.fps);
+
+        // Non-1× shuttle playback (fast-forward 2×/4× or reverse -1×/-2×/-4×) uses deterministic
+        // wall-clock stepping without 1× AVAudioPlayer desync and stops cleanly at timeline bounds.
+        if (clamped_rate - 1.0).abs() >= 0.05 {
+            let _ = audio_player_stop();
+            if clamped_rate > 0.0 && self.playhead_sec >= doc_duration - 0.02 {
+                self.playhead_sec = 0.0;
+            } else if clamped_rate < 0.0 && self.playhead_sec <= 0.02 {
+                self.playhead_sec = doc_duration;
+            }
+            let start_pos = self.playhead_sec.clamp(0.0, doc_duration);
+            cx.spawn(async move |this, cx| {
+                let mut last_tick = Instant::now();
+                let mut last_rendered_frame_idx: Option<i64> =
+                    Some((start_pos * fps).floor() as i64);
+                loop {
+                    cx.background_executor().timer(tick_interval).await;
+                    let now = Instant::now();
+                    let dt_sec = now.duration_since(last_tick).as_secs_f64().clamp(0.0, 0.25);
+                    last_tick = now;
+
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            if !view.is_playing || view.playback_generation != generation {
+                                return false;
+                            }
+                            let next_pos = view.playhead_sec + dt_sec * clamped_rate;
+                            if clamped_rate > 0.0 && next_pos >= doc_duration {
+                                view.playhead_sec = doc_duration;
+                                view.stop_playback();
+                                view.request_preview_async(cx);
+                                cx.notify();
+                                return false;
+                            }
+                            if clamped_rate < 0.0 && next_pos <= 0.0 {
+                                view.playhead_sec = 0.0;
+                                view.stop_playback();
+                                view.request_preview_async(cx);
+                                cx.notify();
+                                return false;
+                            }
+                            view.playhead_sec = next_pos.clamp(0.0, doc_duration);
+                            let target_frame_idx = (view.playhead_sec * fps).floor() as i64;
+                            if last_rendered_frame_idx != Some(target_frame_idx) {
+                                last_rendered_frame_idx = Some(target_frame_idx);
+                                view.request_preview_async(cx);
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+
         let initial_start = self.playhead_sec.clamp(0.0, (doc_duration - 0.02).max(0.0));
 
         enum LoopStep {
@@ -3473,7 +3598,44 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn run_export(&mut self, fmt: ExportFormat, rel_out: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_export_modal(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
+        self.export_ui.open_for_format(fmt, &self.doc.title);
+        cx.notify();
+    }
+
+    pub(crate) fn run_export(&mut self, fmt: ExportFormat, _rel_out: &str, cx: &mut Context<Self>) {
+        self.open_export_modal(fmt, cx);
+    }
+
+    pub(crate) fn browse_export_destination(&mut self, cx: &mut Context<Self>) {
+        let prompt = t!("export.dialog.save_prompt").into_owned();
+        let default_dir = self.export_ui.output_dir.clone();
+        let default_name = self.export_ui.filename.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    pick_export_save_path_osascript(&prompt, &default_dir, &default_name)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match picked {
+                Ok(Some(path)) => {
+                    view.export_ui.set_destination_path(path);
+                    cx.notify();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let msg = t!("shell.status.export_failed", error = e.to_string()).into_owned();
+                    view.status_banner = msg.clone();
+                    view.push_toast(3, msg);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_configured_export(&mut self, cx: &mut Context<Self>) {
         if self.background_job_busy {
             let msg = t!("shell.status.busy").into_owned();
             self.status_banner = msg.clone();
@@ -3481,13 +3643,26 @@ impl VivaWorkbench {
             cx.notify();
             return;
         }
+        let config = self.export_ui.build_job_config();
+        let filename_label = config
+            .destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.export_ui.filename.clone());
+
         self.ai_job_generation = self.ai_job_generation.wrapping_add(1);
         let job_gen = self.ai_job_generation;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.bg_cancel_flag = Some(Arc::clone(&cancel_flag));
         self.background_job_busy = true;
-        let rel_out_label = rel_out.to_string();
-        let task_label = t!("shell.status.exporting", file = rel_out_label.as_str()).into_owned();
+        self.export_ui.progress = None;
+        self.export_ui.last_completed = None;
+        let task_label = t!(
+            "export.progress.exporting",
+            filename = filename_label.as_str()
+        )
+        .into_owned();
         self.active_bg_task = Some(task_label.clone());
         self.status_banner = task_label;
         cx.notify();
@@ -3495,13 +3670,54 @@ impl VivaWorkbench {
         let compositor = Arc::clone(&self.compositor);
         let doc = self.doc.clone();
         let root = self.workspace.root.clone();
-        let dest = root.join("outputs").join(rel_out);
+        let cancel_bg = Arc::clone(&cancel_flag);
 
         cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { export_sequence(&compositor, &doc, fmt, &dest, Some(&root)) })
-                .await;
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<ExportProgress>();
+            let export_task = cx.background_executor().spawn(async move {
+                let mut last_pct: Option<u32> = None;
+                let res = export_sequence_configured(
+                    &compositor,
+                    &doc,
+                    &config,
+                    Some(&root),
+                    Some(&cancel_bg),
+                    &mut |prog| {
+                        let pct = (prog.fraction() * 100.0).round() as u32;
+                        if last_pct != Some(pct) || prog.completed_frames == prog.total_frames {
+                            last_pct = Some(pct);
+                            let _ = prog_tx.send(prog);
+                        }
+                    },
+                );
+                drop(prog_tx);
+                res
+            });
+
+            while let Some(mut latest) = prog_rx.recv().await {
+                while let Ok(newer) = prog_rx.try_recv() {
+                    latest = newer;
+                }
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !should_accept_bg_job_completion(
+                            view.ai_job_generation,
+                            job_gen,
+                            cancel_flag.load(Ordering::Relaxed),
+                        ) {
+                            return false;
+                        }
+                        view.export_ui.progress = Some(latest);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+
+            let outcome = export_task.await;
 
             let _ = this.update(cx, |view, cx| {
                 if !should_accept_bg_job_completion(
@@ -3509,18 +3725,39 @@ impl VivaWorkbench {
                     job_gen,
                     cancel_flag.load(Ordering::Relaxed),
                 ) {
+                    view.export_ui.progress = None;
                     cx.notify();
                     return;
                 }
                 view.background_job_busy = false;
                 view.active_bg_task = None;
                 view.bg_cancel_flag = None;
+                view.export_ui.progress = None;
                 match outcome {
-                    Ok(out) => {
+                    Ok(configured) => {
+                        let out = configured.primary;
                         let out_path_str = out.output_path.display().to_string();
                         let fmt_str = format!("{:?}", out.format);
-                        let banner =
-                            t!("shell.status.exported", path = out_path_str.as_str()).into_owned();
+                        let fname = out
+                            .output_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| out_path_str.clone());
+                        let banner = if configured.srt_sidecar_path.is_some() {
+                            t!(
+                                "export.completed.banner_with_srt",
+                                filename = fname.as_str()
+                            )
+                            .into_owned()
+                        } else {
+                            t!("export.completed.banner", filename = fname.as_str()).into_owned()
+                        };
+                        view.export_ui.last_completed = Some(CompletedExportBanner {
+                            output_path: out.output_path,
+                            srt_path: configured.srt_sidecar_path,
+                            format: out.format,
+                        });
                         view.status_banner = banner.clone();
                         view.push_toast(1, banner);
                         view.chat.push_system(
@@ -3544,6 +3781,66 @@ impl VivaWorkbench {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn render_export_modal_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.export_ui.is_open {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        let modal = render_export_settings_modal(
+            &self.export_ui,
+            self.doc.width,
+            self.doc.height,
+            self.doc.fps,
+            self.background_job_busy,
+            move |action, _window, cx| {
+                let _ = weak.update(cx, |this, cx| match action {
+                    ExportModalAction::SetFormat(fmt) => {
+                        this.export_ui.set_format(fmt);
+                        cx.notify();
+                    }
+                    ExportModalAction::SetCodec(codec) => {
+                        this.export_ui.set_codec(codec);
+                        cx.notify();
+                    }
+                    ExportModalAction::SetResolution(res) => {
+                        this.export_ui.resolution = res;
+                        cx.notify();
+                    }
+                    ExportModalAction::SetFps(fps) => {
+                        this.export_ui.fps = fps;
+                        cx.notify();
+                    }
+                    ExportModalAction::ToggleBurnSubtitles => {
+                        this.export_ui.burn_subtitles = !this.export_ui.burn_subtitles;
+                        cx.notify();
+                    }
+                    ExportModalAction::ToggleSrtSidecar => {
+                        this.export_ui.export_srt_sidecar = !this.export_ui.export_srt_sidecar;
+                        cx.notify();
+                    }
+                    ExportModalAction::BrowseDestination => {
+                        this.browse_export_destination(cx);
+                    }
+                    ExportModalAction::ConfirmExport => {
+                        this.export_ui.close();
+                        this.start_configured_export(cx);
+                    }
+                    ExportModalAction::Cancel => {
+                        this.export_ui.close();
+                        cx.notify();
+                    }
+                });
+            },
+            window,
+            cx,
+        );
+        Some(modal)
     }
 
     pub(crate) fn run_timeline_qa(&mut self, cx: &mut Context<Self>) {
@@ -3964,6 +4261,7 @@ impl Render for VivaWorkbench {
         let footer = self.render_shell_footer(cx);
         let palette_overlay = self.render_command_palette(window, cx);
         let agent_modal_overlay = self.render_agent_manager_modal(window, cx);
+        let export_modal_overlay = self.render_export_modal_overlay(window, cx);
 
         div()
             .id("viva-workbench-root")
@@ -4028,6 +4326,30 @@ impl Render for VivaWorkbench {
             }))
             .on_action(cx.listener(|this, _: &OpenProjectFolder, _, cx| {
                 this.trigger_open_project_folder(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveProjectAsFolder, _, cx| {
+                this.trigger_save_project_as_folder(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearRecentProjects, _, cx| {
+                this.clear_recent_projects_menu(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentProject0, _, cx| {
+                this.open_recent_project_at_index(0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentProject1, _, cx| {
+                this.open_recent_project_at_index(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentProject2, _, cx| {
+                this.open_recent_project_at_index(2, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentProject3, _, cx| {
+                this.open_recent_project_at_index(3, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentProject4, _, cx| {
+                this.open_recent_project_at_index(4, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenRecentProject5, _, cx| {
+                this.open_recent_project_at_index(5, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx);
@@ -4103,16 +4425,16 @@ impl Render for VivaWorkbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExportMp4, _, cx| {
-                this.run_export(ExportFormat::Mp4, "viva-master.mp4", cx);
+                this.open_export_modal(ExportFormat::Mp4, cx);
             }))
             .on_action(cx.listener(|this, _: &ExportFcpxml, _, cx| {
-                this.run_export(ExportFormat::Fcpxml, "viva-sequence.fcpxml", cx);
+                this.open_export_modal(ExportFormat::Fcpxml, cx);
             }))
             .on_action(cx.listener(|this, _: &ExportOtio, _, cx| {
-                this.run_export(ExportFormat::Otio, "viva-sequence.otio", cx);
+                this.open_export_modal(ExportFormat::Otio, cx);
             }))
             .on_action(cx.listener(|this, _: &ExportJianying, _, cx| {
-                this.run_export(ExportFormat::Jianying, "viva-jianying-draft", cx);
+                this.open_export_modal(ExportFormat::Jianying, cx);
             }))
             .on_action(cx.listener(|this, _: &ImportMedia, _, cx| {
                 this.trigger_local_media_import(cx);
@@ -4152,6 +4474,21 @@ impl Render for VivaWorkbench {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.export_ui.is_open {
+                    if event.keystroke.key.as_str() == "escape" {
+                        this.export_ui.close();
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if this.shell.project.renaming_title {
+                    if event.keystroke.key.as_str() == "escape" {
+                        this.cancel_inline_project_rename(Some(window), cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.chat_ui.agent_manager_open {
                     if event.keystroke.key.as_str() == "escape" {
                         this.close_agent_manager_modal(cx);
@@ -4190,6 +4527,7 @@ impl Render for VivaWorkbench {
             .child(footer)
             .child(palette_overlay)
             .children(agent_modal_overlay)
+            .children(export_modal_overlay)
     }
 }
 

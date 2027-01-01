@@ -53,10 +53,11 @@ use viva_app::ui::timeline::style::{LANE_HEIGHT_PX, LANE_ROW_HEIGHT_PX, RULER_HE
 use viva_app::ui::timeline::{TimelineToolMode, total_clip_count};
 use viva_app::workbench::{VivaWorkbench, rgba_frame_to_gpui_image};
 use viva_app::{
-    FocusInspectorTab, ToggleCompositionsDrawer, ToggleDocumentsDrawer, UndoEdit,
+    ExportMp4, FocusInspectorTab, ToggleCompositionsDrawer, ToggleDocumentsDrawer, UndoEdit,
     build_macos_keybindings,
 };
 use viva_coreai::MediaAssetEntry;
+use viva_render::ExportFormat;
 use viva_timeline::{ClipKind, Track, parse_clip_overrides};
 
 const WORKBENCH_WIDTH: f32 = 1440.0;
@@ -1616,6 +1617,170 @@ fn e2e_08_agent_multi_session_tabs_readonly_quick_chat_and_focus_hotkey_shield(
     Ok(())
 }
 
+/// Scenario 9:
+/// Viva v0.5.0 creator closed-loop integration:
+/// - `ExportMp4` opens native Export Settings modal, shields stage hotkeys, and `Escape` closes it.
+/// - Inline project title rename (`begin_inline_project_rename` / `commit_inline_project_rename`)
+///   shields stage `Space` playback while editing, updates `doc.title`, and creates a new revision.
+/// - Pro NLE `J / K / L` shuttle playback steps `1× -> 2×`, reverses `-1×`, and stops at `0×`.
+/// - Test isolation leaves `timeline_ui.auto_ingest_enabled == false`, and `toggle_auto_ingest_enabled`
+///   flips it cleanly.
+fn e2e_09_v050_export_modal_inline_project_rename_and_jkl_shuttle(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    focus_workbench_root(cx, h.handle, &h.view)?;
+
+    // 1. Export modal opens via ExportMp4 action, shields hotkeys, and closes cleanly on Escape.
+    cx.dispatch_action(h.handle, ExportMp4);
+    pump_frame(cx, h.handle)?;
+
+    let (modal_open, modal_fmt, shielded_by_modal) = cx.update_window(h.handle, |_, win, cx| {
+        let wb = h.view.read(cx);
+        (
+            wb.export_ui.is_open,
+            wb.export_ui.format,
+            wb.is_any_text_input_focused(win, cx),
+        )
+    })?;
+    ensure!(
+        modal_open && modal_fmt == ExportFormat::Mp4,
+        "expected ExportMp4 action to open Export modal for Mp4, got open={modal_open}, fmt={modal_fmt:?}"
+    );
+    ensure!(
+        shielded_by_modal,
+        "expected open Export modal to shield stage hotkeys via is_any_text_input_focused"
+    );
+
+    send_key_down(cx, h.handle, "escape")?;
+    pump_frame(cx, h.handle)?;
+
+    let modal_after_esc = cx.read_entity(&h.view, |wb, _| wb.export_ui.is_open);
+    ensure!(
+        !modal_after_esc,
+        "expected Escape key to close Export modal"
+    );
+
+    // 2. Inline project rename shields Space playback and commits a new revision on rename.
+    let revs_before_rename = cx.read_entity(&h.view, |wb, _| {
+        wb.workspace.list_revisions().map(|r| r.len()).unwrap_or(0)
+    });
+    cx.update_window(h.handle, |_, win, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.begin_inline_project_rename(win, cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let (renaming_now, shielded_by_rename) = cx.update_window(h.handle, |_, win, cx| {
+        let wb = h.view.read(cx);
+        (
+            wb.shell.project.renaming_title,
+            wb.is_any_text_input_focused(win, cx),
+        )
+    })?;
+    ensure!(
+        renaming_now && shielded_by_rename,
+        "expected inline project rename to be active and shield stage hotkeys"
+    );
+
+    // Space while renaming MUST NOT trigger playback.
+    send_key_down(cx, h.handle, "space")?;
+    pump_frame(cx, h.handle)?;
+    let playing_while_renaming = cx.read_entity(&h.view, |wb, _| wb.is_playing);
+    ensure!(
+        !playing_while_renaming,
+        "Space while renaming project title MUST NOT start playback"
+    );
+
+    cx.update_window(h.handle, |_, win, cx| {
+        let input = h
+            .view
+            .read(cx)
+            .shell
+            .project
+            .rename_input
+            .clone()
+            .expect("rename_input must be initialized");
+        input.update(cx, |state, cx| {
+            state.set_value("Viva v0.5.0 Master".to_string(), win, cx);
+        });
+        h.view.update(cx, |wb, cx| {
+            wb.commit_inline_project_rename(Some(win), cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let (renamed_title, still_renaming, revs_after_rename) = cx.read_entity(&h.view, |wb, _| {
+        let revs = wb.workspace.list_revisions().map(|r| r.len()).unwrap_or(0);
+        (wb.doc.title.clone(), wb.shell.project.renaming_title, revs)
+    });
+    ensure!(
+        renamed_title == "Viva v0.5.0 Master" && !still_renaming,
+        "expected committed title 'Viva v0.5.0 Master' and renaming_title=false, got {renamed_title:?} / {still_renaming}"
+    );
+    ensure!(
+        revs_after_rename == revs_before_rename + 1,
+        "expected inline project rename to record a revision ({revs_before_rename} -> {revs_after_rename})"
+    );
+
+    // 3. Pro NLE J / K / L multi-speed shuttle playback on focused workbench root.
+    focus_workbench_root(cx, h.handle, &h.view)?;
+    send_key_down(cx, h.handle, "l")?;
+    pump_frame(cx, h.handle)?;
+    send_key_down(cx, h.handle, "l")?;
+    pump_frame(cx, h.handle)?;
+
+    let (playing_2x, rate_2x) = cx.read_entity(&h.view, |wb, _| {
+        (wb.is_playing, wb.shell.project.shuttle_rate)
+    });
+    ensure!(
+        playing_2x && (rate_2x - 2.0).abs() < 0.05,
+        "expected double 'l' press to reach 2× shuttle playback, got playing={playing_2x}, rate={rate_2x}"
+    );
+
+    send_key_down(cx, h.handle, "j")?;
+    pump_frame(cx, h.handle)?;
+    let (playing_rev, rate_rev) = cx.read_entity(&h.view, |wb, _| {
+        (wb.is_playing, wb.shell.project.shuttle_rate)
+    });
+    ensure!(
+        playing_rev && (rate_rev - (-1.0)).abs() < 0.05,
+        "expected 'j' press to switch to -1× reverse shuttle, got playing={playing_rev}, rate={rate_rev}"
+    );
+
+    send_key_down(cx, h.handle, "k")?;
+    pump_frame(cx, h.handle)?;
+    let (playing_stopped, rate_stopped) = cx.read_entity(&h.view, |wb, _| {
+        (wb.is_playing, wb.shell.project.shuttle_rate)
+    });
+    ensure!(
+        !playing_stopped && rate_stopped.abs() < 0.05,
+        "expected 'k' press to stop playback and reset shuttle_rate=0, got playing={playing_stopped}, rate={rate_stopped}"
+    );
+
+    // 4. Test isolation invariant for auto-ingest + clean runtime toggle.
+    let initial_auto_ingest = cx.read_entity(&h.view, |wb, _| wb.timeline_ui.auto_ingest_enabled);
+    ensure!(
+        !initial_auto_ingest,
+        "expected new_isolated_for_test to disable auto_ingest_enabled for deterministic CI"
+    );
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.toggle_auto_ingest_enabled(cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let toggled_auto_ingest = cx.read_entity(&h.view, |wb, _| wb.timeline_ui.auto_ingest_enabled);
+    ensure!(
+        toggled_auto_ingest,
+        "expected toggle_auto_ingest_enabled to enable auto-ingest"
+    );
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.toggle_auto_ingest_enabled(cx);
+    });
+    pump_frame(cx, h.handle)?;
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -1650,6 +1815,10 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_08_agent_multi_session_tabs_readonly_quick_chat_and_focus_hotkey_shield",
         e2e_08_agent_multi_session_tabs_readonly_quick_chat_and_focus_hotkey_shield,
+    ),
+    (
+        "e2e_09_v050_export_modal_inline_project_rename_and_jkl_shuttle",
+        e2e_09_v050_export_modal_inline_project_rename_and_jkl_shuttle,
     ),
 ];
 
