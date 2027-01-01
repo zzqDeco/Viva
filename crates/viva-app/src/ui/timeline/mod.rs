@@ -18,8 +18,10 @@ use rust_i18n::t;
 
 use crate::timeline_view::format_smpte;
 use crate::ui::components::{
-    Button, ButtonSize, ButtonVariant, IconButton, IconName, SegmentItem, SegmentedControl,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, IconButton, IconName, SegmentItem,
+    SegmentedControl,
 };
+use crate::ui::shell::format_shuttle_rate_badge;
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::ui::timeline::style::{
     TIMELINE_MAX_PX_PER_SEC, TIMELINE_MIN_PX_PER_SEC, TOOLBAR_DIVIDER_W_PX,
@@ -73,6 +75,8 @@ impl VivaWorkbench {
         let show_hours = self.doc.duration >= 3600.0 || self.playhead_sec >= 3600.0;
         let current_tc = format_control_bar_tc(self.playhead_sec, self.doc.fps, show_hours);
         let duration_tc = format_control_bar_tc(self.doc.duration, self.doc.fps, show_hours);
+        let shuttle_badge =
+            format_shuttle_rate_badge(self.shell.project.shuttle_rate, self.is_playing);
 
         let control_bar = render_unified_control_bar(
             &theme,
@@ -83,6 +87,7 @@ impl VivaWorkbench {
             change_count,
             self.timeline_ui.show_change_highlights,
             self.is_playing,
+            shuttle_badge,
             current_tc,
             duration_tc,
             cx,
@@ -157,6 +162,7 @@ fn render_unified_control_bar(
     change_count: usize,
     show_changes: bool,
     is_playing: bool,
+    shuttle_badge: Option<String>,
     current_tc: String,
     duration_tc: String,
     cx: &mut Context<VivaWorkbench>,
@@ -370,7 +376,10 @@ fn render_unified_control_bar(
                         .text_color(theme.colors.text.tertiary)
                         .child(SharedString::from(format!(" / {duration_tc}"))),
                 ),
-        );
+        )
+        .when_some(shuttle_badge, |row, rate_label| {
+            row.child(Badge::new(rate_label).variant(BadgeVariant::Accent))
+        });
 
     let expand_tip = if expanded {
         t!("timeline.strip.collapse").into_owned()

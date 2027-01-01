@@ -56,6 +56,18 @@ theme:
     open_project_folder:
       en: "Open Project Folder…"
       zh-CN: "打开项目文件夹…"
+    open_recent:
+      en: "Open Recent"
+      zh-CN: "最近打开的项目"
+    open_recent_empty:
+      en: "No Recent Projects"
+      zh-CN: "暂无最近项目"
+    clear_recent:
+      en: "Clear Menu"
+      zh-CN: "清除最近记录"
+    save_project_as:
+      en: "Save Project As Folder…"
+      zh-CN: "将项目另存为文件夹…"
     import_media:
       en: "Import Media…"
       zh-CN: "导入素材…"
