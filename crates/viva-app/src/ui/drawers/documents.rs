@@ -523,7 +523,7 @@ impl VivaWorkbench {
     ) {
         self.chat_ui.attach_chip(ContextChipItem {
             id: format!("doc:{rel_path}"),
-            kind: ContextChipKind::Asset,
+            kind: ContextChipKind::Document,
             label: format!("@{display_name}"),
             reference: format!("@doc:{rel_path}"),
             auto_attached: false,

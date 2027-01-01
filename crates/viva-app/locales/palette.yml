@@ -193,11 +193,11 @@ palette:
         zh-CN: "减小时间线横向缩放比例"
     focus_effect_search:
       title:
-        en: "Search effects"
-        zh-CN: "搜索特效库"
+        en: "Search effects & LUTs"
+        zh-CN: "搜索特效与 LUT"
       subtitle:
-        en: "Open and focus the effects search input"
-        zh-CN: "打开并聚焦特效库搜索框"
+        en: "Open the quick effect picker or search all 328 built-in effects"
+        zh-CN: "打开快捷特效选择器或检索全部 328 个内置特效"
     open_project_folder:
       title:
         en: "Open project folder…"
@@ -228,25 +228,25 @@ palette:
         zh-CN: "检查黑帧、冻结帧、频闪与响度状态"
     toggle_right_dock:
       title:
-        en: "Toggle right panel"
-        zh-CN: "切换右侧面板"
+        en: "Toggle Agent column"
+        zh-CN: "切换右侧 AI 助手栏"
       subtitle:
-        en: "Show or hide the unified Assistant and Inspector dock"
-        zh-CN: "显示或隐藏右侧 AI 助手与检查器面板"
+        en: "Show or hide the dedicated right AI Agent column"
+        zh-CN: "显示或隐藏右侧专属 AI 助手工作区"
     focus_inspector_tab:
       title:
-        en: "Open Inspector"
-        zh-CN: "打开检查器"
+        en: "Toggle Clip Inspector"
+        zh-CN: "展开 / 收起属性检查器"
       subtitle:
-        en: "Switch the right dock to clip properties and review"
-        zh-CN: "将右侧面板切换至片段参数与检查器"
+        en: "Toggle the slide-over contextual clip Inspector overlay"
+        zh-CN: "在画面右侧展开或收起侧滑式片段详细属性检查器"
     focus_assistant_tab:
       title:
-        en: "Open AI Assistant"
-        zh-CN: "打开 AI 助手"
+        en: "Focus AI Assistant"
+        zh-CN: "聚焦 AI 助手"
       subtitle:
-        en: "Switch the right dock to the AI editing assistant"
-        zh-CN: "将右侧面板切换至 AI 剪辑助手"
+        en: "Open the dedicated right AI Agent column and focus the composer"
+        zh-CN: "打开右侧专属 AI 助手栏并聚焦输入框"
     set_theme_dark:
       title:
         en: "Appearance: Dark"

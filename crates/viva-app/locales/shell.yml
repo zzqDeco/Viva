@@ -124,18 +124,30 @@ shell:
     assets_tooltip:
       en: "Assets (⌘1)"
       zh-CN: "素材 (⌘1)"
+    documents:
+      en: "Documents"
+      zh-CN: "文档"
+    documents_tooltip:
+      en: "Documents & Rules (⌘2)"
+      zh-CN: "项目文档与规范 (⌘2)"
+    compositions:
+      en: "Compositions"
+      zh-CN: "合成"
+    compositions_tooltip:
+      en: "Compositions & Sequences (⌘3)"
+      zh-CN: "合成与序列 (⌘3)"
     effects:
       en: "Effects"
       zh-CN: "特效"
     effects_tooltip:
-      en: "Effects (⌘2)"
-      zh-CN: "特效 (⌘2)"
+      en: "Effects (⌘K)"
+      zh-CN: "特效 (⌘K)"
     ai_models:
       en: "AI"
       zh-CN: "AI"
     ai_models_tooltip:
-      en: "AI Tools (⌘3)"
-      zh-CN: "AI 工具 (⌘3)"
+      en: "AI Tools (⌘K)"
+      zh-CN: "AI 工具 (⌘K)"
     toggle_bottom:
       en: "Timeline"
       zh-CN: "时间线"
@@ -148,6 +160,124 @@ shell:
     close_drawer:
       en: "Close drawer"
       zh-CN: "收起侧栏"
+  canvas:
+    mode_pointer:
+      en: "Pointer"
+      zh-CN: "指针"
+    mode_pointer_tooltip:
+      en: "Pointer tool — click, drag, and scale layers on canvas"
+      zh-CN: "指针工具 — 点选、拖拽移动与四角缩放画面图层"
+    mode_point_to_fix:
+      en: "Point-to-Fix"
+      zh-CN: "圈选"
+    mode_point_to_fix_tooltip:
+      en: "Point-to-Fix — drag any area to prompt AI (or ⌥ + Drag)"
+      zh-CN: "圈选修改 — 框选画面任意区域让 AI 精准修改（也可按住 ⌥ + 拖拽）"
+    transform_committed:
+      en: "Updated canvas transform for '%{clip}'"
+      zh-CN: "已更新片段「%{clip}」的画布变换"
+  ptf:
+    card_title:
+      en: "Point-to-Fix"
+      zh-CN: "圈选修改"
+    input_placeholder:
+      en: "Describe what AI should change here…"
+      zh-CN: "描述你希望 AI 修改这里什么…"
+    send_to_agent:
+      en: "Send to Agent"
+      zh-CN: "发给 Agent"
+    attach_to_chat:
+      en: "Attach to chat"
+      zh-CN: "附加到对话框"
+    default_instruction:
+      en: "Inspect and improve the highlighted region in this frame."
+      zh-CN: "请检查并优化当前帧中框选高亮的区域。"
+    attached_status:
+      en: "Attached highlighted canvas region to chat"
+      zh-CN: "已将画布圈选区域附加到右侧对话框"
+    capture_failed:
+      en: "Failed to capture annotated frame: %{error}"
+      zh-CN: "截取标注帧失败：%{error}"
+  hud:
+    mute_tooltip:
+      en: "Mute / unmute clip audio"
+      zh-CN: "静音 / 取消静音片段音频"
+    volume_down_tooltip:
+      en: "Decrease clip volume (-10%)"
+      zh-CN: "降低片段音量 (-10%)"
+    volume_up_tooltip:
+      en: "Increase clip volume (+10%)"
+      zh-CN: "提高片段音量 (+10%)"
+    speed_tooltip:
+      en: "Cycle clip playback speed (0.5×–2.0×)"
+      zh-CN: "切换片段变速预设 (0.5×–2.0×)"
+    edit_text:
+      en: "Edit text"
+      zh-CN: "编辑文本"
+    edit_text_tooltip:
+      en: "Edit title or caption text inline"
+      zh-CN: "就地编辑标题或字幕文本"
+    edit_text_title:
+      en: "Inline text"
+      zh-CN: "编辑标题 / 字幕"
+    text_placeholder:
+      en: "Enter title or caption text…"
+      zh-CN: "输入标题或字幕文本…"
+    text_apply:
+      en: "Apply"
+      zh-CN: "应用"
+    add_effect:
+      en: "Effects / LUT"
+      zh-CN: "+ 效果 / LUT"
+    add_effect_tooltip:
+      en: "Search and apply 328 built-in effects & Camera Log LUTs"
+      zh-CN: "搜索并应用 328 个内置特效与相机 LUT"
+    smart_actions:
+      en: "Smart Actions"
+      zh-CN: "智能动作"
+    smart_actions_tooltip:
+      en: "Run 1-click native macOS CoreAI tools on this clip"
+      zh-CN: "一键运行本机原生 CoreAI 智能处理动作"
+    smart_actions_title:
+      en: "CoreAI Smart Actions"
+      zh-CN: "CoreAI 智能动作"
+    smart_transcribe:
+      en: "Transcribe captions"
+      zh-CN: "转写字幕"
+    smart_vad:
+      en: "Remove silences"
+      zh-CN: "智能去停顿"
+    smart_denoise:
+      en: "Clean up voice"
+      zh-CN: "人声降噪"
+    smart_beats:
+      en: "Detect music beats"
+      zh-CN: "节拍检测"
+    smart_ocr:
+      en: "Read screen text"
+      zh-CN: "文字识别"
+    smart_matte:
+      en: "Remove background"
+      zh-CN: "智能抠像"
+    details:
+      en: "Details"
+      zh-CN: "详细属性"
+    details_tooltip:
+      en: "Toggle Slide-Over Inspector (⌘I)"
+      zh-CN: "展开 / 收起侧滑详细检查器 (⌘I)"
+  compare:
+    button_label:
+      en: "Compare V"
+      zh-CN: "对比 V"
+    button_tooltip:
+      en: "Press and hold (or hold V) to compare with the previous revision"
+      zh-CN: "按住按钮（或长按 V 键）即时对比修改前的画面"
+    active_banner:
+      en: "Comparing before edit · Release V to return"
+      zh-CN: "对比修改前 · 松开 V 返回"
+    no_prior_revision:
+      en: "No earlier revision yet to compare"
+      zh-CN: "暂无更早的历史版本可供对比"
   dock:
     assistant:
       en: "Assistant"
@@ -278,8 +408,8 @@ shell:
       en: "Environment"
       zh-CN: "运行环境"
     ready_hint:
-      en: "Space Play · ←/→ Frame · S Split · ⌫ Delete · ⌘Z Undo"
-      zh-CN: "Space 播放 · ←/→ 逐帧 · S 分割 · ⌫ 删除 · ⌘Z 撤销"
+      en: "Space Play · A Select · B Blade · Hold V Compare · ⌥ Drag Point-to-Fix · ⌘I Inspector · ⌘K Commands"
+      zh-CN: "Space 播放 · A 选择 · B 剃刀 · 长按 V 对比 · ⌥ 拖拽圈选 · ⌘I 检查器 · ⌘K 命令面板"
     errors_one:
       en: "%{count} error"
       zh-CN: "%{count} 个错误"

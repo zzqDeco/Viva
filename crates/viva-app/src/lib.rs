@@ -61,8 +61,8 @@ actions!(
         ZoomInTimeline,
         ZoomOutTimeline,
         ToggleAssetsDrawer,
-        ToggleEffectsDrawer,
-        ToggleAiDrawer,
+        ToggleDocumentsDrawer,
+        ToggleCompositionsDrawer,
         ToggleTimelinePanel,
         ToggleRightDock,
         FocusInspectorTab,
@@ -222,10 +222,13 @@ pub fn build_macos_menus() -> Vec<Menu> {
                     ToggleAssetsDrawer,
                 ),
                 MenuItem::action(
-                    t!("theme.menu.effects_drawer").into_owned(),
-                    ToggleEffectsDrawer,
+                    t!("theme.menu.documents_drawer").into_owned(),
+                    ToggleDocumentsDrawer,
                 ),
-                MenuItem::action(t!("theme.menu.ai_drawer").into_owned(), ToggleAiDrawer),
+                MenuItem::action(
+                    t!("theme.menu.compositions_drawer").into_owned(),
+                    ToggleCompositionsDrawer,
+                ),
                 MenuItem::action(
                     t!("theme.menu.bottom_timeline").into_owned(),
                     ToggleTimelinePanel,
@@ -233,7 +236,7 @@ pub fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action(t!("theme.menu.right_panel").into_owned(), ToggleRightDock),
                 MenuItem::action(
-                    t!("theme.menu.inspector_tab").into_owned(),
+                    t!("theme.menu.inspector_overlay").into_owned(),
                     FocusInspectorTab,
                 ),
                 MenuItem::action(
@@ -314,12 +317,12 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::new(
             "cmd-2",
-            ToggleEffectsDrawer,
+            ToggleDocumentsDrawer,
             Some("!ChatComposer && !EffectSearch"),
         ),
         KeyBinding::new(
             "cmd-3",
-            ToggleAiDrawer,
+            ToggleCompositionsDrawer,
             Some("!ChatComposer && !EffectSearch"),
         ),
         KeyBinding::new(

@@ -140,6 +140,12 @@ theme:
     assets_drawer:
       en: "Assets Drawer"
       zh-CN: "素材抽屉"
+    documents_drawer:
+      en: "Documents Drawer"
+      zh-CN: "文档抽屉"
+    compositions_drawer:
+      en: "Compositions Drawer"
+      zh-CN: "合成抽屉"
     effects_drawer:
       en: "Effects Drawer"
       zh-CN: "特效抽屉"
@@ -150,14 +156,17 @@ theme:
       en: "Bottom Timeline"
       zh-CN: "底部时间线"
     right_panel:
-      en: "Right Panel"
-      zh-CN: "右侧面板"
+      en: "Agent Column"
+      zh-CN: "右侧 AI 助手栏"
+    inspector_overlay:
+      en: "Clip Inspector Overlay"
+      zh-CN: "侧滑属性检查器"
     inspector_tab:
       en: "Inspector Tab"
       zh-CN: "检查器标签"
     assistant_tab:
-      en: "AI Assistant Tab"
-      zh-CN: "AI 助手标签"
+      en: "Focus AI Assistant"
+      zh-CN: "聚焦 AI 助手"
     toggle_full_screen:
       en: "Enter / Exit Full Screen"
       zh-CN: "进入 / 退出全屏幕"

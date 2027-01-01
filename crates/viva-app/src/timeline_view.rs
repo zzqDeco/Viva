@@ -1245,13 +1245,12 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Requests the detailed Inspector for `clip_id` (sets Wave 2 signal and opens Inspector).
+    /// Requests the detailed Stage 2 Slide-Over Inspector for `clip_id`.
     pub(crate) fn inspect_clip_from_timeline(&mut self, clip_id: &str, cx: &mut Context<Self>) {
         self.timeline_ui.context_menu = None;
         self.selected_clip_id = Some(clip_id.to_string());
         self.timeline_ui.inspect_requested_for_clip = Some(clip_id.to_string());
-        self.inspector_ui.reopen();
-        self.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
+        self.open_inspector_overlay(cx);
     }
 
     /// Places an existing media-library asset onto `target_track_idx` at `drop_sec` (creating a
@@ -1556,6 +1555,10 @@ impl VivaWorkbench {
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_canvas_mouse_move(event, cx) {
+            return;
+        }
+
         if self.is_scrubbing {
             if event.dragging() {
                 self.scrub_to_window_x(f32::from(event.position.x), cx);
@@ -1840,7 +1843,16 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn handle_global_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+    pub(crate) fn handle_global_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.handle_canvas_mouse_up(event, window, cx) {
+            return;
+        }
+
         if self.is_scrubbing {
             self.is_scrubbing = false;
             cx.notify();
@@ -3192,7 +3204,7 @@ impl VivaWorkbench {
                             clip = cid_drop.as_str()
                         )
                         .into_owned();
-                        this.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
+                        this.open_inspector_overlay(cx);
                     }))
                     .child(clip_body);
 

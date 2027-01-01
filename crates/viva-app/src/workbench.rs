@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, FontRun, KeyDownEvent, MouseButton,
+    App, Bounds, Context, FocusHandle, Focusable, FontRun, KeyDownEvent, KeyUpEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformTextSystem, Render, RenderGlyphParams,
     RenderImage, Window, div, font, point, prelude::*, px,
 };
@@ -51,9 +51,9 @@ use crate::{
     MinimizeWindow, NewEmptyProject, NewLandscapeSequence, NewPortraitSequence, NewProjectInFolder,
     OpenAgentManager, OpenCommandPalette, OpenProjectFolder, RedoEdit, ReviewTimelineQa,
     SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem, ShowAllApps,
-    SplitClip, ToggleAiDrawer, ToggleAssetsDrawer, ToggleEffectsDrawer, ToggleFullScreen,
-    TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel, UndoEdit, ZoomInTimeline,
-    ZoomOutTimeline, ZoomWindow,
+    SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer, ToggleDocumentsDrawer,
+    ToggleFullScreen, TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel, UndoEdit,
+    ZoomInTimeline, ZoomOutTimeline, ZoomWindow,
 };
 use rust_i18n::t;
 
@@ -72,8 +72,8 @@ pub const AUDIO_PREVIEW_WINDOW_SEC: f64 = 15.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
     Assets,
-    Effects328,
-    CoreAi46,
+    Documents,
+    Compositions,
     Transcript,
 }
 
@@ -1425,7 +1425,7 @@ impl VivaWorkbench {
             compositor,
             hardware,
             focus_handle: cx.focus_handle(),
-            left_tab: LeftTab::Effects328,
+            left_tab: LeftTab::Assets,
             playhead_sec: 1.2,
             is_playing: false,
             playback_generation: 0,
@@ -1469,6 +1469,7 @@ impl VivaWorkbench {
             timeline_ui: crate::ui::timeline::TimelineUiState::default(),
             inspector_ui: crate::ui::inspector::InspectorUiState::default(),
         };
+        wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
         wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
         wb.chat_ui.mounted_agent_modal_at_root = true;
         wb.ensure_chat_registry_and_sessions_loaded();
@@ -1486,6 +1487,7 @@ impl VivaWorkbench {
             wb.playhead_sec = wb.playhead_sec.clamp(0.0, wb.doc.duration);
         }
         wb.refresh_missing_waveforms(cx);
+        wb.refresh_asset_thumbnails(cx);
         wb
     }
 
@@ -1502,9 +1504,13 @@ impl VivaWorkbench {
         self.selected_clip_id = None;
         self.playhead_sec = 0.0;
         self.last_qa = None;
+        self.drawers_ui.active_center_surface = crate::ui::drawers::CenterSurface::Composition;
+        self.shell.inspector_overlay_open = false;
+        self.shell.canvas.reset_transient();
         self.timeline_ui.clear_transcript_selection();
         let msg = t!("shell.status.new_empty_project").into_owned();
         self.commit_doc(&msg);
+        self.refresh_asset_thumbnails(cx);
         self.push_toast(0, msg);
         cx.notify();
     }
@@ -1654,6 +1660,9 @@ impl VivaWorkbench {
         self.waveform_cache.clear();
         self.waveform_pending.clear();
         self.last_qa = None;
+        self.drawers_ui.active_center_surface = crate::ui::drawers::CenterSurface::Composition;
+        self.shell.inspector_overlay_open = false;
+        self.shell.canvas.reset_transient();
         self.timeline_ui.clear_transcript_selection();
         self.inspector_ui.string_inputs.clear();
         self.inspector_ui.string_input_subs.clear();
@@ -1678,6 +1687,7 @@ impl VivaWorkbench {
             self.refresh_preview();
         }
         self.refresh_missing_waveforms(cx);
+        self.refresh_asset_thumbnails(cx);
 
         let path_str = self.workspace.root.display().to_string();
         let banner = if start_empty {
@@ -1727,29 +1737,16 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Returns `true` when any text input or modal search surface currently owns keyboard focus.
-    pub(crate) fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+    /// Unified focus guard returning `true` when any text input, document editor, Point-to-Fix
+    /// prompt card, Quick HUD inline editor, chat modal, or palette currently owns keyboard focus.
+    pub(crate) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.palette_ui.is_open
             || self.is_chat_modal_or_input_focused(window, cx)
+            || self.is_drawer_or_doc_input_focused(window)
             || self.chat_ui.composer_focused
             || self
                 .chat_ui
                 .composer_state
-                .as_ref()
-                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
-            || self
-                .drawers_ui
-                .effects_input
-                .as_ref()
-                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
-            || self
-                .drawers_ui
-                .assets_input
-                .as_ref()
-                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
-            || self
-                .drawers_ui
-                .ai_input
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
             || self
@@ -1758,10 +1755,27 @@ impl VivaWorkbench {
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
             || self
+                .shell
+                .canvas
+                .ptf_prompt_focus
+                .as_ref()
+                .is_some_and(|fh| fh.is_focused(window))
+            || self
+                .shell
+                .canvas
+                .quick_hud_text_focus
+                .as_ref()
+                .is_some_and(|fh| fh.is_focused(window))
+            || self
                 .inspector_ui
                 .string_inputs
                 .values()
                 .any(|s| s.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Backwards-compatible alias for [`Self::is_any_text_input_focused`].
+    pub(crate) fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.is_any_text_input_focused(window, cx)
     }
 
     pub(crate) fn refresh_missing_waveforms(&mut self, cx: &mut Context<Self>) {
@@ -1982,6 +1996,39 @@ impl VivaWorkbench {
             "space" => {
                 self.toggle_playback(cx);
                 cx.stop_propagation();
+            }
+            "a" if !mods.shift => {
+                self.set_timeline_tool_mode(crate::ui::timeline::TimelineToolMode::Select, cx);
+                cx.stop_propagation();
+            }
+            "b" if !mods.shift => {
+                self.set_timeline_tool_mode(crate::ui::timeline::TimelineToolMode::Blade, cx);
+                cx.stop_propagation();
+            }
+            "v" if !mods.shift => {
+                if !event.is_held {
+                    self.activate_compare_before(cx);
+                }
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if self.shell.canvas.ptf_card.is_some() {
+                    self.close_ptf_card(Some(window), cx);
+                    cx.stop_propagation();
+                } else if self.shell.canvas.hud_popover.is_some() {
+                    self.shell.canvas.hud_popover = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if self.timeline_ui.context_menu.is_some() {
+                    self.dismiss_clip_context_menu(cx);
+                    cx.stop_propagation();
+                } else if self.shell.inspector_overlay_open {
+                    self.close_inspector_overlay(cx);
+                    cx.stop_propagation();
+                } else if self.shell.canvas.compare_before_active {
+                    self.release_compare_before(cx);
+                    cx.stop_propagation();
+                }
             }
             "j" if !mods.shift => {
                 self.step_playhead(-1.0, cx);
@@ -2838,7 +2885,7 @@ impl VivaWorkbench {
                 view.status_banner = summary.clone();
                 view.push_toast(if passed { 1 } else { 2 }, summary);
                 view.last_qa = Some(qa);
-                view.focus_right_dock_tab(RightDockTab::Inspector, cx);
+                view.open_inspector_overlay(cx);
             });
         })
         .detach();
@@ -3189,7 +3236,7 @@ impl Render for VivaWorkbench {
         let header = self.render_shell_header(cx);
         let body = self.render_app_shell_body(window, cx);
         if self.pending_focus_effects_search
-            && let Some(ref input) = self.drawers_ui.effects_input
+            && let Some(ref input) = self.drawers_ui.compact_effect_input
         {
             let fh = input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -3270,12 +3317,12 @@ impl Render for VivaWorkbench {
                 this.toggle_drawer(crate::ui::shell::DrawerKind::Assets);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleEffectsDrawer, _, cx| {
-                this.toggle_drawer(crate::ui::shell::DrawerKind::Effects);
+            .on_action(cx.listener(|this, _: &ToggleDocumentsDrawer, _, cx| {
+                this.toggle_drawer(crate::ui::shell::DrawerKind::Documents);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleAiDrawer, _, cx| {
-                this.toggle_drawer(crate::ui::shell::DrawerKind::AiModels);
+            .on_action(cx.listener(|this, _: &ToggleCompositionsDrawer, _, cx| {
+                this.toggle_drawer(crate::ui::shell::DrawerKind::Compositions);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTimelinePanel, _, cx| {
@@ -3286,10 +3333,15 @@ impl Render for VivaWorkbench {
                 this.toggle_right_dock(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusInspectorTab, _, cx| {
-                this.focus_right_dock_tab(RightDockTab::Inspector, cx);
+                this.toggle_inspector_overlay(cx);
             }))
-            .on_action(cx.listener(|this, _: &FocusAssistantTab, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusAssistantTab, window, cx| {
                 this.focus_right_dock_tab(RightDockTab::Assistant, cx);
+                this.ensure_composer_state(crate::ui::chat::ComposerVariant::Compact, window, cx);
+                if let Some(ref state) = this.chat_ui.composer_state {
+                    let fh = state.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &AutoCloseGaps, _, cx| {
                 this.doc.apply_main_track_magnet();
@@ -3358,13 +3410,27 @@ impl Render for VivaWorkbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusEffectSearch, window, cx| {
-                this.open_drawer(LeftTab::Effects328);
-                if let Some(ref input) = this.drawers_ui.effects_input {
-                    let fh = input.read(cx).focus_handle(cx);
-                    window.focus(&fh, cx);
+                if this.selected_clip_id.is_some()
+                    && !this.is_project_empty()
+                    && this.drawers_ui.active_center_surface
+                        == crate::ui::drawers::CenterSurface::Composition
+                {
+                    this.shell.canvas.hud_popover =
+                        Some(crate::ui::shell::HudPopover::EffectPicker);
+                    if let Some(ref input) = this.drawers_ui.compact_effect_input {
+                        let fh = input.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    } else {
+                        this.pending_focus_effects_search = true;
+                    }
+                    cx.notify();
+                } else {
+                    this.open_command_palette(window, cx);
+                    let project = this.palette_project_context();
+                    this.palette_ui
+                        .set_filter(crate::ui::palette::PaletteFilter::Effects, &project);
+                    cx.notify();
                 }
-                this.pending_focus_effects_search = true;
-                cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.chat_ui.agent_manager_open {
@@ -3380,19 +3446,24 @@ impl Render for VivaWorkbench {
                 }
                 this.handle_stage_key_down(event, window, cx);
             }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("v") {
+                    this.release_compare_before(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.handle_global_mouse_move(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    this.handle_global_mouse_up(event, cx);
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.handle_global_mouse_up(event, window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    this.handle_global_mouse_up(event, cx);
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.handle_global_mouse_up(event, window, cx);
                 }),
             )
             .child(header)
