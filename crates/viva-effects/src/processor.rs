@@ -66,12 +66,26 @@ impl RgbaFrame {
         }
     }
 
-    /// Converts RGBA8 to BGRA8 in-place or copy for GPUI `RenderImage` / Metal `BGRA8Unorm`.
+    /// Swaps Red and Blue channels in place (`RGBA8` ↔ `BGRA8`) using a 16-pixel (`64`-byte)
+    /// unrolled loop with zero heap allocations.
+    #[inline]
+    pub fn swap_rgba_bgra_in_place(&mut self) {
+        swap_rgba_bgra_slice_in_place(&mut self.data);
+    }
+
+    /// Consumes this frame and returns a `BGRA8` byte buffer with zero heap allocations,
+    /// preserving the exact backing `Vec<u8>` buffer for GPUI `RenderImage` / Metal `BGRA8Unorm`.
+    #[inline]
+    pub fn into_bgra_bytes(mut self) -> Vec<u8> {
+        self.swap_rgba_bgra_in_place();
+        self.data
+    }
+
+    /// Converts RGBA8 to BGRA8 by cloning once and running the vectorized in-place swap,
+    /// suitable for GPUI `RenderImage` / Metal `BGRA8Unorm`.
     pub fn to_bgra_bytes(&self) -> Vec<u8> {
         let mut bgra = self.data.clone();
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
+        swap_rgba_bgra_slice_in_place(&mut bgra);
         bgra
     }
 
@@ -208,6 +222,30 @@ impl RgbaFrame {
         let x = u * (self.width.saturating_sub(1)) as f32;
         let y = v * (self.height.saturating_sub(1)) as f32;
         self.sample_catmull_rom(x, y)
+    }
+}
+
+/// Vectorization-friendly in-place `RGBA8` ↔ `BGRA8` channel permutation.
+///
+/// Unrolls 16 pixels (`64` bytes) per iteration using `u32` byte-swap + rotate so LLVM
+/// cleanly auto-vectorizes to ARM64 NEON `tbl` / `rev` instructions, followed by a 4-byte
+/// tail loop for remaining pixels.
+#[inline]
+pub fn swap_rgba_bgra_slice_in_place(bytes: &mut [u8]) {
+    #[inline(always)]
+    fn swap_pixel(px: &mut [u8; 4]) {
+        let v = u32::from_le_bytes(*px);
+        *px = v.swap_bytes().rotate_right(8).to_le_bytes();
+    }
+
+    let (blocks, tail) = bytes.as_chunks_mut::<64>();
+    for block in blocks {
+        for px in block.as_chunks_mut::<4>().0 {
+            swap_pixel(px);
+        }
+    }
+    for px in tail.as_chunks_mut::<4>().0 {
+        swap_pixel(px);
     }
 }
 
@@ -3492,6 +3530,71 @@ LUT_3D_SIZE 2
             assert!(
                 mean_err_255 < 1.0,
                 "CameraLogPreset '{id}' exceeded 1.0/255 parity budget: Mean |ΔRGB| = {mean_err_255:.4} / 255"
+            );
+        }
+    }
+
+    #[test]
+    fn rgba_bgra_in_place_and_into_bgra_bytes_zero_alloc_all_sizes() {
+        let test_dims: &[(u32, u32)] = &[
+            (0, 0),
+            (1, 1),
+            (3, 1),
+            (7, 1),
+            (15, 1),
+            (16, 1),
+            (17, 1),
+            (33, 1),
+            (1920, 1080),
+        ];
+
+        for &(w, h) in test_dims {
+            let pixel_count = (w as usize) * (h as usize);
+            let mut rgba = Vec::with_capacity(pixel_count * 4);
+            let mut expected_bgra = Vec::with_capacity(pixel_count * 4);
+            for i in 0..pixel_count {
+                let r = ((i.wrapping_mul(3).wrapping_add(17)) & 0xFF) as u8;
+                let g = ((i.wrapping_mul(5).wrapping_add(43)) & 0xFF) as u8;
+                let b = ((i.wrapping_mul(7).wrapping_add(91)) & 0xFF) as u8;
+                let a = ((i.wrapping_mul(11).wrapping_add(199)) & 0xFF) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+                expected_bgra.extend_from_slice(&[b, g, r, a]);
+            }
+
+            let mut frame = RgbaFrame {
+                width: w,
+                height: h,
+                data: rgba.clone(),
+            };
+            let orig_ptr = frame.data.as_ptr();
+            let orig_cap = frame.data.capacity();
+
+            // 1. Copy path matches exact BGRA layout.
+            assert_eq!(
+                frame.to_bgra_bytes(),
+                expected_bgra,
+                "to_bgra_bytes mismatch for {w}x{h} ({pixel_count} px)"
+            );
+
+            // 2. In-place swap matches BGRA and round-trips back to original RGBA without reallocating.
+            frame.swap_rgba_bgra_in_place();
+            assert_eq!(frame.data, expected_bgra);
+            assert_eq!(frame.data.as_ptr(), orig_ptr);
+            frame.swap_rgba_bgra_in_place();
+            assert_eq!(frame.data, rgba);
+            assert_eq!(frame.data.as_ptr(), orig_ptr);
+
+            // 3. Zero-allocation consuming conversion returns the exact same backing buffer pointer.
+            let bgra = frame.into_bgra_bytes();
+            assert_eq!(
+                bgra.as_ptr(),
+                orig_ptr,
+                "into_bgra_bytes reallocated backing Vec for {w}x{h} ({pixel_count} px)"
+            );
+            assert_eq!(bgra.capacity(), orig_cap);
+            assert_eq!(
+                bgra, expected_bgra,
+                "into_bgra_bytes byte mismatch for {w}x{h} ({pixel_count} px)"
             );
         }
     }

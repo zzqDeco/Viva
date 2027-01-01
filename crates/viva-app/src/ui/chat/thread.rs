@@ -19,7 +19,7 @@ use crate::workbench::VivaWorkbench;
 
 use super::changes::ChangeCardEntry;
 use super::sessions::{format_relative_time, now_epoch_sec};
-use super::state::ThinkingStage;
+use super::state::{DEFAULT_VISIBLE_CHAT_MESSAGES, ThinkingStage, compute_visible_window_start};
 
 /// Maximum number of recent sessions shown in the compact empty-thread state.
 const RECENT_SESSIONS_LIMIT: usize = 4;
@@ -167,27 +167,45 @@ fn group_thread_messages<'a>(messages: &'a [ChatMessage]) -> Vec<ThreadItem<'a>>
 }
 
 impl VivaWorkbench {
-    /// Navigates to a specific turn tick: focuses its ChangeCard (highlighting regions and jumping
+    /// Navigates to a specific turn tick: expands the visible message window if the target turn
+    /// sits earlier than `window_start`, focuses its ChangeCard (highlighting regions and jumping
     /// playhead to the first edit region) when present, and scrolls the chat thread to that turn.
     pub(crate) fn navigate_to_turn_tick(
         &mut self,
         turn_index: usize,
         total_turns: usize,
+        anchor_msg_id: usize,
         change_card_id: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        let expanded = self
+            .chat_ui
+            .ensure_message_visible(&self.chat.messages, anchor_msg_id);
         if let Some(card_id) = change_card_id {
             self.focus_change_card(card_id, cx);
         }
 
-        if total_turns <= 1 || turn_index == 0 {
+        if expanded || total_turns <= 1 || turn_index == 0 {
             self.chat_ui
                 .thread_scroll
                 .set_offset(point(Pixels::ZERO, Pixels::ZERO));
         } else if turn_index + 1 >= total_turns {
             self.chat_ui.thread_scroll.scroll_to_bottom();
         } else {
-            let ratio = (turn_index as f32 / (total_turns - 1) as f32).clamp(0.0, 1.0);
+            let total_msgs = self.chat.messages.len();
+            let window_start =
+                compute_visible_window_start(total_msgs, self.chat_ui.visible_message_limit);
+            let ratio = if window_start > 0 {
+                let visible = &self.chat.messages[window_start..];
+                let pos = visible
+                    .iter()
+                    .position(|m| m.id == anchor_msg_id)
+                    .unwrap_or(0);
+                let denom = visible.len().saturating_sub(1).max(1);
+                (pos as f32 / denom as f32).clamp(0.0, 1.0)
+            } else {
+                (turn_index as f32 / (total_turns - 1) as f32).clamp(0.0, 1.0)
+            };
             let max_y = self.chat_ui.thread_scroll.max_offset().y;
             self.chat_ui
                 .thread_scroll
@@ -202,20 +220,19 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
-        let messages: Vec<&ChatMessage> = self.chat.messages.iter().rev().take(200).rev().collect();
-        let owned_slice: Vec<ChatMessage> = messages.into_iter().cloned().collect();
-        let items = group_thread_messages(&owned_slice);
-        let turn_ticks = extract_turn_ticks(
-            &owned_slice,
-            &self.chat_ui.change_cards,
-            self.chat_ui.active_change_highlight_card_id(),
-        );
-        let has_conversation = self
-            .chat
-            .messages
-            .iter()
-            .any(|m| matches!(m.role, ChatMessageRole::User | ChatMessageRole::Assistant))
-            || self.acp_busy;
+        let turn_ticks = self.chat_ui.cached_turn_ticks(&self.chat.messages);
+        let total_messages = self.chat.messages.len();
+        let window_start =
+            compute_visible_window_start(total_messages, self.chat_ui.visible_message_limit);
+        let visible_messages = &self.chat.messages[window_start..];
+        let items = group_thread_messages(visible_messages);
+        let has_conversation = !turn_ticks.is_empty()
+            || self.acp_busy
+            || self
+                .chat
+                .messages
+                .iter()
+                .any(|m| m.role == ChatMessageRole::Assistant);
 
         let mut list = div()
             .flex()
@@ -225,6 +242,25 @@ impl VivaWorkbench {
 
         if !has_conversation {
             list = list.child(self.render_welcome_state(&theme, cx));
+        }
+
+        if window_start > 0 {
+            list = list.child(
+                div().w_full().flex().justify_center().child(
+                    Button::new("chat-thread-show-earlier")
+                        .label(t!("chat.thread.show_earlier", count = window_start).into_owned())
+                        .icon(IconName::ChevronUp)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.chat_ui.visible_message_limit = this
+                                .chat_ui
+                                .visible_message_limit
+                                .saturating_add(DEFAULT_VISIBLE_CHAT_MESSAGES);
+                            cx.notify();
+                        })),
+                ),
+            );
         }
 
         for item in &items {
@@ -324,6 +360,7 @@ impl VivaWorkbench {
 
         for tick in ticks {
             let turn_idx = tick.turn_index;
+            let anchor_msg_id = tick.anchor_msg_id;
             let card_id = tick.change_card_id;
             let tick_height = if tick.is_active_highlight || tick.has_timeline_edit {
                 TURN_TICK_ACTIVE_HEIGHT_PX
@@ -374,7 +411,7 @@ impl VivaWorkbench {
                     .hover(|s| s.bg(theme.colors.bg.hover))
                     .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.navigate_to_turn_tick(turn_idx, total, card_id, cx);
+                        this.navigate_to_turn_tick(turn_idx, total, anchor_msg_id, card_id, cx);
                     }))
                     .child(
                         div()

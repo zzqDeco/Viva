@@ -312,20 +312,35 @@ impl VivaWorkbench {
         })
         .detach();
 
-        // Stream text tokens strictly into quick_chat_messages.
+        // Stream text tokens strictly into quick_chat_messages (coalescing queued bursts).
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = event_rx.recv().await {
+            let mut batch = Vec::with_capacity(super::STREAM_EVENT_COALESCE_BATCH_MAX);
+            while let Some(first_ev) = event_rx.recv().await {
+                super::drain_stream_event_burst(
+                    &mut event_rx,
+                    first_ev,
+                    &mut batch,
+                    super::STREAM_EVENT_COALESCE_BATCH_MAX,
+                );
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        if let AcpStreamEvent::TextDelta(chunk) = ev {
-                            if let Some(msg) = view
-                                .chat_ui
-                                .quick_chat_messages
-                                .iter_mut()
-                                .find(|m| m.id == assistant_id)
-                            {
-                                msg.text.push_str(&chunk);
+                        let mut any_text = false;
+                        if let Some(msg) = view
+                            .chat_ui
+                            .quick_chat_messages
+                            .iter_mut()
+                            .find(|m| m.id == assistant_id)
+                        {
+                            for ev in batch.drain(..) {
+                                if let AcpStreamEvent::TextDelta(chunk) = ev {
+                                    msg.text.push_str(&chunk);
+                                    any_text = true;
+                                }
                             }
+                        } else {
+                            batch.clear();
+                        }
+                        if any_text {
                             view.chat_ui.quick_chat_scroll.scroll_to_bottom();
                             cx.notify();
                         }
