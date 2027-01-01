@@ -1,12 +1,14 @@
 //! `viva-app` — Viva Native macOS Video Workbench powered by Rust + GPUI 0.3.0 + Apple CoreAI.
 
-mod browser_view;
-mod chat_composer;
-mod inspector_view;
-mod timeline_view;
-mod transcript_view;
+pub mod browser_view;
+pub mod chat_composer;
+pub mod inspector_view;
+pub mod timeline_view;
+pub mod transcript_view;
 pub mod ui;
-mod workbench;
+pub mod workbench;
+
+pub use workbench::{LeftTab, SmokeTestReport, VivaWorkbench, run_smoke_test};
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -18,7 +20,6 @@ use gpui_platform::application;
 use rust_i18n::t;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use workbench::{VivaWorkbench, run_smoke_test};
 
 actions!(
     viva_app,

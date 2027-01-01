@@ -18,9 +18,7 @@ use image::GenericImage;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use viva_app::ui::gallery::snapshot_diff::{
-    DEFAULT_CHANNEL_TOLERANCE, DEFAULT_MAX_DIFF_RATIO, compare_rgba,
-};
+use viva_app::ui::gallery::snapshot_diff::{compare_rgba_dpi_aware, normalize_capture_to_size};
 use viva_app::ui::gallery::{GallerySnapshotBand, GalleryView};
 use viva_app::ui::theme::{ThemeMode, VivaTheme, fallback_accent};
 
@@ -169,14 +167,36 @@ fn main() -> ExitCode {
 
         let baseline_path = dir.join(format!("{name}.png"));
         if update_mode {
-            if let Err(err) = rendered.save(&baseline_path) {
+            let logical_w = SNAPSHOT_WIDTH as u32;
+            let logical_h = (SNAPSHOT_BAND_HEIGHT as u32) * (GallerySnapshotBand::ALL.len() as u32);
+            let (normalized, scale) = match normalize_capture_to_size(
+                &rendered, logical_w, logical_h,
+            ) {
+                Some(pair) => pair,
+                None => {
+                    failures.push(format!(
+                        "{name}: unexpected capture dimensions {}x{} (expected integer multiple of {}x{})",
+                        rendered.width(),
+                        rendered.height(),
+                        logical_w,
+                        logical_h
+                    ));
+                    continue;
+                }
+            };
+            let scale_tag = if scale == 1 {
+                "1x".to_string()
+            } else {
+                format!("{scale}x->1x")
+            };
+            if let Err(err) = normalized.save(&baseline_path) {
                 failures.push(format!("{name}: failed to save baseline: {err}"));
             } else {
                 println!(
-                    "UPDATED: {} ({}x{})",
+                    "UPDATED: {} ({}x{}, {scale_tag})",
                     baseline_path.display(),
-                    rendered.width(),
-                    rendered.height()
+                    normalized.width(),
+                    normalized.height()
                 );
             }
             continue;
@@ -198,21 +218,22 @@ fn main() -> ExitCode {
             }
         };
 
-        match compare_rgba(
-            &rendered,
-            &expected,
-            DEFAULT_CHANNEL_TOLERANCE,
-            DEFAULT_MAX_DIFF_RATIO,
-        ) {
-            Ok(report) => {
+        match compare_rgba_dpi_aware(&rendered, &expected) {
+            Ok((report, scale)) => {
+                let scale_tag = if scale == 1 {
+                    "1x".to_string()
+                } else {
+                    format!("{scale}x->1x")
+                };
                 println!(
-                    "PASS: {name} ({}x{}, diff {}/{} px, {:.3}%, max delta {})",
+                    "PASS: {name} ({}x{}, {scale_tag}, diff {}/{} px, {:.3}%, max delta {}, mean delta {:.3})",
                     report.width,
                     report.height,
                     report.differing_pixels,
                     report.total_pixels,
                     report.diff_ratio() * 100.0,
-                    report.max_channel_delta
+                    report.max_channel_delta,
+                    report.mean_abs_delta
                 );
             }
             Err(mismatch) => {
