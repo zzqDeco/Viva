@@ -13,7 +13,7 @@ use smallvec::smallvec;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use viva_acp::{
@@ -829,35 +829,205 @@ pub fn revision_media_map_snapshot_path(workspace_root: &Path, revision_id: &str
         .join(format!("{revision_id}.json"))
 }
 
+fn write_file_atomic_cow(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn files_share_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+            return false;
+        };
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint over `MediaMap` assets and observations so unchanged
+/// revisions can hard-link the previous `.viva/revisions_mediamap/<rev>.json` in O(1) without
+/// re-serializing pretty JSON on every timeline edit.
+pub fn compute_media_map_fingerprint(map: &MediaMap) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    #[inline]
+    fn mix_bytes(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+    #[inline]
+    fn mix_u64(h: &mut u64, v: u64) {
+        mix_bytes(h, &v.to_le_bytes());
+    }
+    #[inline]
+    fn mix_str(h: &mut u64, s: &str) {
+        mix_u64(h, s.len() as u64);
+        mix_bytes(h, s.as_bytes());
+    }
+    #[inline]
+    fn mix_opt_u32(h: &mut u64, v: Option<u32>) {
+        match v {
+            Some(n) => {
+                mix_bytes(h, &[1]);
+                mix_bytes(h, &n.to_le_bytes());
+            }
+            None => mix_bytes(h, &[0]),
+        }
+    }
+    #[inline]
+    fn mix_opt_str(h: &mut u64, v: Option<&str>) {
+        match v {
+            Some(s) => {
+                mix_bytes(h, &[1]);
+                mix_str(h, s);
+            }
+            None => mix_bytes(h, &[0]),
+        }
+    }
+
+    let mut h = FNV_OFFSET;
+    mix_u64(&mut h, map.assets.len() as u64);
+    for (key, asset) in &map.assets {
+        mix_str(&mut h, key);
+        mix_str(&mut h, &asset.asset_id);
+        mix_str(&mut h, &asset.display_name);
+        mix_str(&mut h, &asset.media_path);
+        mix_u64(&mut h, asset.duration_sec.to_bits());
+        mix_opt_u32(&mut h, asset.width);
+        mix_opt_u32(&mut h, asset.height);
+
+        mix_u64(&mut h, asset.words.len() as u64);
+        for w in &asset.words {
+            mix_str(&mut h, &w.word_id);
+            mix_str(&mut h, &w.text);
+            mix_u64(&mut h, w.start_sec.to_bits());
+            mix_u64(&mut h, w.end_sec.to_bits());
+            mix_bytes(&mut h, &w.confidence.to_bits().to_le_bytes());
+        }
+
+        mix_u64(&mut h, asset.analyzed_spans.len() as u64);
+        for sp in &asset.analyzed_spans {
+            mix_str(&mut h, &sp.analysis_key);
+            mix_str(&mut h, &sp.model_id);
+            mix_u64(&mut h, sp.start_sec.to_bits());
+            mix_u64(&mut h, sp.end_sec.to_bits());
+            mix_bytes(&mut h, &[u8::from(sp.continuous)]);
+        }
+
+        mix_u64(&mut h, asset.issued_receipts.len() as u64);
+        if !asset.issued_receipts.is_empty() {
+            let mut receipts: Vec<&str> =
+                asset.issued_receipts.iter().map(String::as_str).collect();
+            receipts.sort_unstable();
+            for r in receipts {
+                mix_str(&mut h, r);
+            }
+        }
+    }
+
+    mix_u64(&mut h, map.observations.len() as u64);
+    for obs in &map.observations {
+        mix_str(&mut h, &obs.id);
+        mix_str(&mut h, &obs.asset_id);
+        mix_str(&mut h, &obs.analysis_key);
+        mix_u64(&mut h, obs.start_sec.to_bits());
+        mix_u64(&mut h, obs.end_sec.to_bits());
+        mix_str(&mut h, &obs.text);
+        mix_opt_str(&mut h, obs.speaker.as_deref());
+        mix_opt_str(&mut h, obs.receipt_id.as_deref());
+    }
+
+    h
+}
+
 /// Persists `<workspace_root>/.viva/media-map.json` (when present on disk) to
-/// `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json`.
+/// `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json` atomically (COW-safe).
 pub fn snapshot_media_map_from_disk(workspace_root: &Path, revision_id: &str) -> Result<bool> {
     let live_path = workspace_root.join(".viva").join("media-map.json");
     if !live_path.is_file() {
         return Ok(false);
     }
     let snap_path = revision_media_map_snapshot_path(workspace_root, revision_id);
-    if let Some(parent) = snap_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let bytes = std::fs::read(&live_path)?;
-    std::fs::write(&snap_path, bytes)?;
+    write_file_atomic_cow(&snap_path, &bytes)?;
     Ok(true)
 }
 
 /// Serializes an in-memory `MediaMap` directly into
-/// `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json`.
+/// `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json` atomically via `.tmp` + `rename`
+/// so hard-linked prior revision snapshots are never mutated in place.
 pub fn snapshot_media_map_value(
     workspace_root: &Path,
     revision_id: &str,
     media_map: &MediaMap,
 ) -> Result<()> {
     let snap_path = revision_media_map_snapshot_path(workspace_root, revision_id);
-    if let Some(parent) = snap_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_vec_pretty(media_map)?;
-    std::fs::write(&snap_path, json)?;
+    write_file_atomic_cow(&snap_path, &json)?;
+    Ok(())
+}
+
+/// O(1) deduplicated `MediaMap` snapshot: when `media_map`'s deterministic fingerprint matches
+/// `last_snap` and the previous snapshot file exists on disk, hard-links the prior snapshot inode
+/// into `<revision_id>.json` (falling back to atomic copy if hard-link fails) with zero JSON
+/// serialization. Otherwise writes a fresh atomic COW snapshot via [`snapshot_media_map_value`].
+pub fn snapshot_media_map_deduped(
+    workspace_root: &Path,
+    revision_id: &str,
+    media_map: &MediaMap,
+    last_snap: &mut Option<(u64, PathBuf)>,
+) -> Result<()> {
+    let fp = compute_media_map_fingerprint(media_map);
+    let new_snap_path = revision_media_map_snapshot_path(workspace_root, revision_id);
+
+    if let Some((prev_fp, prev_path)) = last_snap.as_ref()
+        && *prev_fp == fp
+        && prev_path.is_file()
+    {
+        if prev_path == &new_snap_path {
+            return Ok(());
+        }
+        if let Some(parent) = new_snap_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if new_snap_path.exists() {
+            let _ = std::fs::remove_file(&new_snap_path);
+        }
+        if std::fs::hard_link(prev_path, &new_snap_path).is_err() {
+            let bytes = std::fs::read(prev_path)?;
+            write_file_atomic_cow(&new_snap_path, &bytes)?;
+        }
+        *last_snap = Some((fp, new_snap_path));
+        return Ok(());
+    }
+
+    snapshot_media_map_value(workspace_root, revision_id, media_map)?;
+    *last_snap = Some((fp, new_snap_path));
     Ok(())
 }
 
@@ -1232,6 +1402,58 @@ pub fn sync_change_cards_restored_for_cursor(
     }
 }
 
+struct PreviewJob {
+    seq: u64,
+    doc: TimelineDocument,
+    playhead_sec: f64,
+    width: u32,
+    height: u32,
+    show_safe_zones: bool,
+    project_root: PathBuf,
+    compositor: Arc<RouteCCompositor>,
+}
+
+/// Latest-Wins single-slot coordinator for non-blocking background preview rendering.
+pub(crate) struct PreviewAsyncCoordinator {
+    pending_job: Mutex<Option<PreviewJob>>,
+    worker_running: AtomicBool,
+    next_seq: AtomicU64,
+    applied_seq: AtomicU64,
+}
+
+impl PreviewAsyncCoordinator {
+    fn new() -> Self {
+        Self {
+            pending_job: Mutex::new(None),
+            worker_running: AtomicBool::new(false),
+            next_seq: AtomicU64::new(0),
+            applied_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Queues `img` for `window.drop_image(...)` Metal texture reclamation unless it is still actively
+/// referenced by any live UI image slot or already queued.
+pub(crate) fn enqueue_drop_image_guarded(
+    pending: &mut Vec<Arc<RenderImage>>,
+    img: Arc<RenderImage>,
+    preview_image: &Arc<RenderImage>,
+    compare_before_image: Option<&Arc<RenderImage>>,
+    source_monitor_frame: Option<&Arc<RenderImage>>,
+    asset_thumbs: &HashMap<String, Arc<RenderImage>>,
+) -> bool {
+    if Arc::ptr_eq(preview_image, &img)
+        || compare_before_image.is_some_and(|c| Arc::ptr_eq(c, &img))
+        || source_monitor_frame.is_some_and(|f| Arc::ptr_eq(f, &img))
+        || asset_thumbs.values().any(|t| Arc::ptr_eq(t, &img))
+        || pending.iter().any(|p| Arc::ptr_eq(p, &img))
+    {
+        return false;
+    }
+    pending.push(img);
+    true
+}
+
 pub struct VivaWorkbench {
     pub workspace: ProjectWorkspace,
     pub doc: TimelineDocument,
@@ -1251,6 +1473,10 @@ pub struct VivaWorkbench {
 
     /// Multi-step Undo/Redo cursor index into `workspace.list_revisions()` (Issue #24).
     pub(crate) revision_cursor: Option<usize>,
+    /// In-memory revision list cache avoiding `read_dir` + JSON parsing on every commit.
+    pub(crate) cached_revisions: Option<Vec<RevisionRecord>>,
+    /// Tracks `(media_map_fingerprint, snapshot_path)` for O(1) hard-link snapshot dedup.
+    pub(crate) last_media_map_snap: Option<(u64, PathBuf)>,
     /// Tracks `(clip_id, param_name, last_edit_time)` for 350 ms parameter coalescing (Issue #24).
     pub(crate) last_param_edit: Option<(String, String, Instant)>,
 
@@ -1266,7 +1492,8 @@ pub struct VivaWorkbench {
     pub(crate) active_slider_drag: Option<ParamSliderDragState>,
 
     pub preview_image: Arc<RenderImage>,
-    pub(crate) pending_old_image: Option<Arc<RenderImage>>,
+    pub(crate) pending_dropped_images: Vec<Arc<RenderImage>>,
+    pub(crate) preview_async: Arc<PreviewAsyncCoordinator>,
 
     pub last_qa: Option<QaReport>,
     pub status_banner: String,
@@ -1349,9 +1576,9 @@ impl VivaWorkbench {
             .load_manifest()
             .map(|m| m.sequences)
             .unwrap_or_default();
-        let revision_cursor = workspace
-            .list_revisions()
-            .ok()
+        let initial_revisions = workspace.list_revisions().ok();
+        let revision_cursor = initial_revisions
+            .as_ref()
             .and_then(|revs| revs.len().checked_sub(1));
         let compositor = Arc::new(RouteCCompositor::new());
         let hardware = query_coreai_hardware_status().ok();
@@ -1369,7 +1596,7 @@ impl VivaWorkbench {
                 project_root: Some(workspace.root.clone()),
             },
         );
-        let preview_image = rgba_frame_to_gpui_image(&first_frame);
+        let preview_image = rgba_frame_into_gpui_image(first_frame);
 
         let device_name = hardware
             .as_ref()
@@ -1410,6 +1637,12 @@ impl VivaWorkbench {
 
         let media_map = load_media_map(&workspace.root);
         let _ = ensure_baseline_media_map_snapshot(&workspace, Some(&media_map));
+        let last_media_map_snap = initial_revisions
+            .as_ref()
+            .and_then(|revs| revs.last())
+            .map(|head| revision_media_map_snapshot_path(&workspace.root, &head.revision_id))
+            .filter(|p| p.is_file())
+            .map(|p| (compute_media_map_fingerprint(&media_map), p));
         let initial_clip = doc
             .tracks
             .iter()
@@ -1433,6 +1666,8 @@ impl VivaWorkbench {
             timeline_px_per_sec: 56.0,
             selected_clip_id: initial_clip,
             revision_cursor,
+            cached_revisions: initial_revisions,
+            last_media_map_snap,
             last_param_edit: None,
             sequences,
             waveform_cache: HashMap::new(),
@@ -1442,7 +1677,8 @@ impl VivaWorkbench {
             timeline_drag: None,
             active_slider_drag: None,
             preview_image,
-            pending_old_image: None,
+            pending_dropped_images: Vec::new(),
+            preview_async: Arc::new(PreviewAsyncCoordinator::new()),
             last_qa: None,
             status_banner: String::new(),
             background_job_busy: false,
@@ -1703,6 +1939,9 @@ impl VivaWorkbench {
         self.last_qa = None;
         self.drawers_ui.active_center_surface = crate::ui::drawers::CenterSurface::Composition;
         self.shell.inspector_overlay_open = false;
+        if let Some(old_compare) = self.shell.canvas.compare_before_image.take() {
+            self.enqueue_drop_image(old_compare);
+        }
         self.shell.canvas.reset_transient();
         self.timeline_ui.clear_transcript_selection();
         let msg = t!("shell.status.new_empty_project").into_owned();
@@ -1834,10 +2073,16 @@ impl VivaWorkbench {
             .unwrap_or_default();
         let media_map = load_media_map(&workspace.root);
         let _ = ensure_baseline_media_map_snapshot(&workspace, Some(&media_map));
-        let revision_cursor = workspace
-            .list_revisions()
-            .ok()
+        let loaded_revisions = workspace.list_revisions().ok();
+        let revision_cursor = loaded_revisions
+            .as_ref()
             .and_then(|r| r.len().checked_sub(1));
+        let last_media_map_snap = loaded_revisions
+            .as_ref()
+            .and_then(|revs| revs.last())
+            .map(|head| revision_media_map_snapshot_path(&workspace.root, &head.revision_id))
+            .filter(|p| p.is_file())
+            .map(|p| (compute_media_map_fingerprint(&media_map), p));
 
         if start_empty {
             for tr in &mut doc.tracks {
@@ -1853,12 +2098,17 @@ impl VivaWorkbench {
         self.sequences = sequences;
         self.media_map = media_map;
         self.revision_cursor = revision_cursor;
+        self.cached_revisions = loaded_revisions;
+        self.last_media_map_snap = last_media_map_snap;
         self.last_param_edit = None;
         self.waveform_cache.clear();
         self.waveform_pending.clear();
         self.last_qa = None;
         self.drawers_ui.active_center_surface = crate::ui::drawers::CenterSurface::Composition;
         self.shell.inspector_overlay_open = false;
+        if let Some(old_compare) = self.shell.canvas.compare_before_image.take() {
+            self.enqueue_drop_image(old_compare);
+        }
         self.shell.canvas.reset_transient();
         self.timeline_ui.clear_transcript_selection();
         self.inspector_ui.string_inputs.clear();
@@ -2036,23 +2286,49 @@ impl VivaWorkbench {
         .detach();
     }
 
-    pub(crate) fn sync_current_revision_media_map_snapshot(&self) {
-        if let Ok(revs) = self.workspace.list_revisions()
-            && !revs.is_empty()
-        {
-            let idx = self
-                .revision_cursor
-                .unwrap_or(revs.len() - 1)
-                .min(revs.len() - 1);
-            let _ = snapshot_media_map_value(
-                &self.workspace.root,
-                &revs[idx].revision_id,
-                &self.media_map,
-            );
+    /// Enqueues a replaced or evicted `RenderImage` for GPU Metal texture reclamation on the next
+    /// `Render::render` pass via `window.drop_image`, refusing to drop any texture still held by a
+    /// live preview, compare, source monitor, or asset thumbnail slot.
+    pub(crate) fn enqueue_drop_image(&mut self, img: Arc<RenderImage>) {
+        let _ = enqueue_drop_image_guarded(
+            &mut self.pending_dropped_images,
+            img,
+            &self.preview_image,
+            self.shell.canvas.compare_before_image.as_ref(),
+            self.drawers_ui
+                .source_monitor_frame
+                .as_ref()
+                .map(|(_, _, f)| f),
+            &self.drawers_ui.asset_thumbs,
+        );
+    }
+
+    pub(crate) fn sync_current_revision_media_map_snapshot(&mut self) {
+        if let Ok(revs) = self.workspace.list_revisions() {
+            if !revs.is_empty() {
+                let idx = self
+                    .revision_cursor
+                    .unwrap_or(revs.len() - 1)
+                    .min(revs.len() - 1);
+                let rev_id = revs[idx].revision_id.clone();
+                let _ = snapshot_media_map_deduped(
+                    &self.workspace.root,
+                    &rev_id,
+                    &self.media_map,
+                    &mut self.last_media_map_snap,
+                );
+            }
+            self.cached_revisions = Some(revs);
         }
     }
 
     pub fn refresh_preview(&mut self) {
+        let seq = self.preview_async.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.preview_async.pending_job.lock() = None;
+        self.preview_async
+            .applied_seq
+            .fetch_max(seq, Ordering::AcqRel);
+
         let (pw, ph) = preview_dimensions_for_doc(&self.doc);
         let frame = self.compositor.render_frame(
             &self.doc,
@@ -2064,49 +2340,230 @@ impl VivaWorkbench {
                 project_root: Some(self.workspace.root.clone()),
             },
         );
-        let new_img = rgba_frame_to_gpui_image(&frame);
+        let new_img = rgba_frame_into_gpui_image(frame);
         let old = std::mem::replace(&mut self.preview_image, new_img);
-        self.pending_old_image = Some(old);
+        self.enqueue_drop_image(old);
+    }
+
+    /// Schedules a non-blocking Latest-Wins background preview render so high-frequency scrubbing,
+    /// dragging, slider edits, and playback keep the 120Hz UI thread completely unblocked.
+    pub fn request_preview_async(&mut self, cx: &mut Context<Self>) {
+        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
+        let shared = Arc::clone(&self.preview_async);
+        let seq = shared.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let job = PreviewJob {
+            seq,
+            doc: self.doc.clone(),
+            playhead_sec: self.playhead_sec,
+            width: pw,
+            height: ph,
+            show_safe_zones: self.show_safe_zones,
+            project_root: self.workspace.root.clone(),
+            compositor: Arc::clone(&self.compositor),
+        };
+        *shared.pending_job.lock() = Some(job);
+
+        if shared.worker_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next_job = shared.pending_job.lock().take();
+                let Some(job) = next_job else {
+                    shared.worker_running.store(false, Ordering::Release);
+                    if shared.pending_job.lock().is_some()
+                        && !shared.worker_running.swap(true, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    break;
+                };
+
+                if job.seq <= shared.applied_seq.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                let job_seq = job.seq;
+                let new_img = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let frame = job.compositor.render_frame(
+                            &job.doc,
+                            job.playhead_sec,
+                            &CompositorOptions {
+                                width: job.width,
+                                height: job.height,
+                                show_safe_zones: job.show_safe_zones,
+                                project_root: Some(job.project_root),
+                            },
+                        );
+                        rgba_frame_into_gpui_image(frame)
+                    })
+                    .await;
+
+                let updated = this.update(cx, |view, cx| {
+                    if job_seq > shared.applied_seq.load(Ordering::Acquire) {
+                        shared.applied_seq.fetch_max(job_seq, Ordering::AcqRel);
+                        let old = std::mem::replace(&mut view.preview_image, new_img);
+                        view.enqueue_drop_image(old);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    shared.worker_running.store(false, Ordering::Release);
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn commit_doc(&mut self, msg: &str) {
         self.commit_doc_inner(msg, None);
+        self.refresh_preview();
     }
 
     pub fn commit_doc_coalesced(&mut self, msg: &str, clip_id: &str, param_name: &str) {
         self.commit_doc_inner(msg, Some((clip_id, param_name)));
+        self.refresh_preview();
+    }
+
+    pub fn commit_doc_coalesced_async(
+        &mut self,
+        msg: &str,
+        clip_id: &str,
+        param_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_doc_inner(msg, Some((clip_id, param_name)));
+        self.request_preview_async(cx);
     }
 
     fn commit_doc_inner(&mut self, msg: &str, coalesce_key: Option<(&str, &str)>) {
         let cat = global_catalog();
-        let diags = self
-            .doc
-            .validate_in_workspace(&self.workspace.root, |id| cat.contains(id));
+        let diags = if coalesce_key.is_some() {
+            self.doc.validate(|id| cat.contains(id))
+        } else {
+            self.doc
+                .validate_in_workspace(&self.workspace.root, |id| cat.contains(id))
+        };
         let err_count = diags
             .iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .count();
-        match commit_workspace_revision(
-            &self.workspace,
-            &self.doc,
-            msg,
-            &mut self.revision_cursor,
-            &mut self.last_param_edit,
-            coalesce_key,
-            Instant::now(),
-        ) {
-            Ok(rev) => {
-                let _ = snapshot_media_map_value(
-                    &self.workspace.root,
-                    &rev.revision_id,
-                    &self.media_map,
+
+        let commit_res: Result<RevisionRecord> = (|| {
+            let needs_reload = match self.cached_revisions.as_ref() {
+                None => true,
+                Some(revs) => self
+                    .revision_cursor
+                    .is_some_and(|c| !revs.is_empty() && c >= revs.len()),
+            };
+            if needs_reload {
+                self.cached_revisions = Some(self.workspace.list_revisions()?);
+            }
+            let revs = self.cached_revisions.as_mut().expect("revisions cached");
+            let now = Instant::now();
+
+            let reconcile_snap_after_truncation =
+                |workspace_root: &Path,
+                 removed: &[RevisionRecord],
+                 surviving_head: Option<&RevisionRecord>,
+                 last_snap: &mut Option<(u64, PathBuf)>| {
+                    let Some((fp, ref prev_path)) = *last_snap else {
+                        return;
+                    };
+                    let removed_hits_prev = removed.iter().any(|r| {
+                        revision_media_map_snapshot_path(workspace_root, &r.revision_id)
+                            == *prev_path
+                    });
+                    if !removed_hits_prev {
+                        return;
+                    }
+                    let repointed = surviving_head.and_then(|head| {
+                        let cand =
+                            revision_media_map_snapshot_path(workspace_root, &head.revision_id);
+                        if files_share_inode(prev_path, &cand) {
+                            Some((fp, cand))
+                        } else {
+                            None
+                        }
+                    });
+                    *last_snap = repointed;
+                };
+
+            // 1. Branch truncation when editing from an earlier undone revision
+            if let Some(cursor) = self.revision_cursor
+                && !revs.is_empty()
+            {
+                let clamped_cursor = cursor.min(revs.len() - 1);
+                if clamped_cursor + 1 < revs.len() {
+                    let truncated = revs[clamped_cursor + 1..].to_vec();
+                    let _ = self
+                        .workspace
+                        .truncate_revisions_after(&revs[clamped_cursor].revision_id);
+                    reconcile_snap_after_truncation(
+                        &self.workspace.root,
+                        &truncated,
+                        revs.get(clamped_cursor),
+                        &mut self.last_media_map_snap,
+                    );
+                    remove_media_map_snapshots(&self.workspace.root, &truncated);
+                    revs.truncate(clamped_cursor + 1);
+                    self.last_param_edit = None;
+                }
+            }
+
+            // 2. Parameter stepper / slider debounce coalescing within 350 ms
+            if let Some((clip_id, param_name)) = coalesce_key {
+                let should_coalesce = matches!(
+                    self.last_param_edit.as_ref(),
+                    Some((prev_clip, prev_param, prev_time))
+                        if prev_clip == clip_id
+                            && prev_param == param_name
+                            && now.saturating_duration_since(*prev_time)
+                                <= Duration::from_millis(PARAM_COALESCE_WINDOW_MS)
                 );
-                if let (Some(cursor_idx), Ok(revs)) =
-                    (self.revision_cursor, self.workspace.list_revisions())
+                if should_coalesce && revs.len() >= 2 {
+                    let keep_prev_idx = revs.len() - 2;
+                    let keep_prev_id = revs[keep_prev_idx].revision_id.clone();
+                    let truncated = revs[revs.len() - 1..].to_vec();
+                    let _ = self.workspace.truncate_revisions_after(&keep_prev_id);
+                    reconcile_snap_after_truncation(
+                        &self.workspace.root,
+                        &truncated,
+                        revs.get(keep_prev_idx),
+                        &mut self.last_media_map_snap,
+                    );
+                    remove_media_map_snapshots(&self.workspace.root, &truncated);
+                    revs.pop();
+                }
+                self.last_param_edit = Some((clip_id.to_string(), param_name.to_string(), now));
+            } else {
+                self.last_param_edit = None;
+            }
+
+            let rec = self.workspace.write_active_timeline(&self.doc, msg)?;
+            let _ = snapshot_media_map_deduped(
+                &self.workspace.root,
+                &rec.revision_id,
+                &self.media_map,
+                &mut self.last_media_map_snap,
+            );
+            revs.push(rec.clone());
+            self.revision_cursor = Some(revs.len() - 1);
+            Ok(rec)
+        })();
+
+        match commit_res {
+            Ok(rev) => {
+                if let (Some(cursor_idx), Some(revs)) =
+                    (self.revision_cursor, self.cached_revisions.as_deref())
                 {
                     sync_change_cards_restored_for_cursor(
                         &mut self.chat_ui.change_cards,
-                        &revs,
+                        revs,
                         cursor_idx,
                     );
                 }
@@ -2125,11 +2582,11 @@ impl VivaWorkbench {
                 );
             }
             Err(e) => {
+                self.cached_revisions = None;
                 self.status_banner =
                     t!("shell.status.save_failed", error = e.to_string()).into_owned();
             }
         }
-        self.refresh_preview();
     }
 
     pub fn stop_playback(&mut self) {
@@ -2426,7 +2883,7 @@ impl VivaWorkbench {
                         let target_frame_idx = (view.playhead_sec * fps).floor() as i64;
                         if last_rendered_frame_idx != Some(target_frame_idx) {
                             last_rendered_frame_idx = Some(target_frame_idx);
-                            view.refresh_preview();
+                            view.request_preview_async(cx);
                             cx.notify();
                         }
                         LoopStep::Continue {
@@ -2547,7 +3004,7 @@ impl VivaWorkbench {
                                 let target_frame_idx = (view.playhead_sec * fps).floor() as i64;
                                 if wrapped || last_rendered_frame_idx != Some(target_frame_idx) {
                                     last_rendered_frame_idx = Some(target_frame_idx);
-                                    view.refresh_preview();
+                                    view.request_preview_async(cx);
                                     cx.notify();
                                 }
                                 true
@@ -2582,11 +3039,11 @@ impl VivaWorkbench {
                             .next()
                             .map(|c| c.id.clone());
                         self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-                        self.revision_cursor = self
-                            .workspace
-                            .list_revisions()
-                            .ok()
-                            .and_then(|r| r.len().checked_sub(1));
+                        let loaded_revs = self.workspace.list_revisions().ok();
+                        self.revision_cursor =
+                            loaded_revs.as_ref().and_then(|r| r.len().checked_sub(1));
+                        self.cached_revisions = loaded_revs;
+                        self.last_media_map_snap = None;
                         self.last_param_edit = None;
                         self.status_banner = t!(
                             "shell.status.switched_sequence",
@@ -2665,11 +3122,11 @@ impl VivaWorkbench {
                         .next()
                         .map(|c| c.id.clone());
                     self.playhead_sec = 0.0;
-                    self.revision_cursor = self
-                        .workspace
-                        .list_revisions()
-                        .ok()
-                        .and_then(|r| r.len().checked_sub(1));
+                    let loaded_revs = self.workspace.list_revisions().ok();
+                    self.revision_cursor =
+                        loaded_revs.as_ref().and_then(|r| r.len().checked_sub(1));
+                    self.cached_revisions = loaded_revs;
+                    self.last_media_map_snap = None;
                     self.last_param_edit = None;
                     self.status_banner = t!(
                         "shell.status.sequence_created",
@@ -2874,10 +3331,14 @@ impl VivaWorkbench {
         ) {
             Ok(Some((restored, rev, idx, total))) => {
                 self.doc = restored;
-                if revision_media_map_snapshot_path(&self.workspace.root, &rev.revision_id)
-                    .is_file()
-                {
+                let snap_path =
+                    revision_media_map_snapshot_path(&self.workspace.root, &rev.revision_id);
+                if snap_path.is_file() {
                     self.media_map = load_media_map(&self.workspace.root);
+                    self.last_media_map_snap =
+                        Some((compute_media_map_fingerprint(&self.media_map), snap_path));
+                } else {
+                    self.last_media_map_snap = None;
                 }
                 if let Ok(revs) = self.workspace.list_revisions() {
                     sync_change_cards_restored_for_cursor(
@@ -2885,6 +3346,7 @@ impl VivaWorkbench {
                         &revs,
                         idx,
                     );
+                    self.cached_revisions = Some(revs);
                 }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner = t!(
@@ -2917,10 +3379,14 @@ impl VivaWorkbench {
         ) {
             Ok(Some((restored, rev, idx, total))) => {
                 self.doc = restored;
-                if revision_media_map_snapshot_path(&self.workspace.root, &rev.revision_id)
-                    .is_file()
-                {
+                let snap_path =
+                    revision_media_map_snapshot_path(&self.workspace.root, &rev.revision_id);
+                if snap_path.is_file() {
                     self.media_map = load_media_map(&self.workspace.root);
+                    self.last_media_map_snap =
+                        Some((compute_media_map_fingerprint(&self.media_map), snap_path));
+                } else {
+                    self.last_media_map_snap = None;
                 }
                 if let Ok(revs) = self.workspace.list_revisions() {
                     sync_change_cards_restored_for_cursor(
@@ -2928,6 +3394,7 @@ impl VivaWorkbench {
                         &revs,
                         idx,
                     );
+                    self.cached_revisions = Some(revs);
                 }
                 self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
                 self.status_banner = t!(
@@ -3406,7 +3873,7 @@ pub fn resolve_coreai_target_for_doc(
 
 impl Render for VivaWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(old_img) = self.pending_old_image.take() {
+        for old_img in self.pending_dropped_images.drain(..) {
             let _ = window.drop_image(old_img);
         }
 
@@ -3669,6 +4136,17 @@ impl Render for VivaWorkbench {
             .child(palette_overlay)
             .children(agent_modal_overlay)
     }
+}
+
+/// Converts an owned `RgbaFrame` into a GPUI `RenderImage` (BGRA8) **in place** with zero heap
+/// allocation by swapping R <-> B directly inside `frame.data`.
+pub fn rgba_frame_into_gpui_image(mut frame: viva_effects::RgbaFrame) -> Arc<RenderImage> {
+    for px in frame.data.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let buf = RgbaImage::from_raw(frame.width, frame.height, frame.data)
+        .expect("Valid BGRA dimensions for GPUI RenderImage");
+    Arc::new(RenderImage::new(smallvec![Frame::new(buf)]))
 }
 
 pub fn rgba_frame_to_gpui_image(frame: &viva_effects::RgbaFrame) -> Arc<RenderImage> {
@@ -6548,5 +7026,243 @@ while True:
             2,
             "expected Appearance and Language submenus, got {app_submenus:?}"
         );
+    }
+
+    #[test]
+    fn media_map_snapshot_dedup_uses_hard_link_and_preserves_cow_safety_on_mutation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "viva-issue141-snap-dedup-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let mut map = MediaMap::default();
+        let mut receipts = HashSet::new();
+        receipts.insert("rcpt_b".to_string());
+        receipts.insert("rcpt_a".to_string());
+        map.assets.insert(
+            "asset-01".to_string(),
+            MediaAssetEntry {
+                asset_id: "asset-01".into(),
+                display_name: "take1.mp4".into(),
+                media_path: "@project/media/take1.mp4".into(),
+                duration_sec: 12.5,
+                width: Some(1920),
+                height: Some(1080),
+                words: vec![WordTimestamp {
+                    word_id: "w1".into(),
+                    text: "hello".into(),
+                    start_sec: 0.2,
+                    end_sec: 0.6,
+                    confidence: 0.99,
+                }],
+                analyzed_spans: vec![viva_coreai::AnalyzedSpan {
+                    analysis_key: "speech.transcript".into(),
+                    model_id: "sensevoice-small-int8".into(),
+                    start_sec: 0.0,
+                    end_sec: 12.5,
+                    continuous: true,
+                }],
+                issued_receipts: receipts,
+            },
+        );
+        map.observations.push(MediaObservation {
+            id: "obs-1".into(),
+            asset_id: "asset-01".into(),
+            analysis_key: "speech.transcript".into(),
+            start_sec: 0.2,
+            end_sec: 0.6,
+            text: "hello".into(),
+            speaker: Some("S1".into()),
+            receipt_id: None,
+        });
+
+        let fp1 = compute_media_map_fingerprint(&map);
+        let mut last_snap: Option<(u64, PathBuf)> = None;
+
+        snapshot_media_map_deduped(&tmp, "rev_001", &map, &mut last_snap).expect("snap rev_001");
+        snapshot_media_map_deduped(&tmp, "rev_002", &map, &mut last_snap).expect("snap rev_002");
+
+        let p1 = revision_media_map_snapshot_path(&tmp, "rev_001");
+        let p2 = revision_media_map_snapshot_path(&tmp, "rev_002");
+        assert!(p1.is_file() && p2.is_file());
+        assert_eq!(
+            std::fs::read(&p1).expect("read rev_001"),
+            std::fs::read(&p2).expect("read rev_002")
+        );
+        #[cfg(unix)]
+        assert!(
+            files_share_inode(&p1, &p2),
+            "unchanged rev_002 snapshot must hard-link rev_001 inode"
+        );
+
+        // Mutate MediaMap for rev_003 -> fresh atomic inode; rev_001 and rev_002 stay untouched
+        let mut mutated = map.clone();
+        mutated
+            .assets
+            .get_mut("asset-01")
+            .unwrap()
+            .words
+            .push(WordTimestamp {
+                word_id: "w2".into(),
+                text: "world".into(),
+                start_sec: 0.7,
+                end_sec: 1.1,
+                confidence: 0.98,
+            });
+        assert_ne!(
+            compute_media_map_fingerprint(&mutated),
+            fp1,
+            "mutating MediaMap must change fingerprint"
+        );
+        snapshot_media_map_deduped(&tmp, "rev_003", &mutated, &mut last_snap)
+            .expect("snap rev_003");
+        let p3 = revision_media_map_snapshot_path(&tmp, "rev_003");
+        assert!(p3.is_file());
+        #[cfg(unix)]
+        assert!(
+            !files_share_inode(&p1, &p3),
+            "mutated rev_003 must allocate a new inode without mutating rev_001"
+        );
+
+        let parsed_1: MediaMap =
+            serde_json::from_slice(&std::fs::read(&p1).unwrap()).expect("parse rev_001");
+        let parsed_2: MediaMap =
+            serde_json::from_slice(&std::fs::read(&p2).unwrap()).expect("parse rev_002");
+        let parsed_3: MediaMap =
+            serde_json::from_slice(&std::fs::read(&p3).unwrap()).expect("parse rev_003");
+        assert_eq!(parsed_1.assets["asset-01"].words.len(), 1);
+        assert_eq!(parsed_2.assets["asset-01"].words.len(), 1);
+        assert_eq!(parsed_3.assets["asset-01"].words.len(), 2);
+
+        // Overwriting hard-linked rev_002 directly via snapshot_media_map_value must preserve COW
+        // safety (atomic .tmp + rename) so rev_001 stays untouched!
+        snapshot_media_map_value(&tmp, "rev_002", &mutated).expect("cow overwrite rev_002");
+        #[cfg(unix)]
+        assert!(
+            !files_share_inode(&p1, &p2),
+            "COW overwrite of rev_002 must replace directory entry with a new inode"
+        );
+        let parsed_1_after: MediaMap =
+            serde_json::from_slice(&std::fs::read(&p1).unwrap()).expect("parse rev_001 after");
+        let parsed_2_after: MediaMap =
+            serde_json::from_slice(&std::fs::read(&p2).unwrap()).expect("parse rev_002 after");
+        assert_eq!(parsed_1_after.assets["asset-01"].words.len(), 1);
+        assert_eq!(parsed_2_after.assets["asset-01"].words.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enqueue_drop_image_queues_multiple_and_guards_active_shared_textures() {
+        let make_img = |rgba: [u8; 4]| {
+            rgba_frame_into_gpui_image(viva_effects::RgbaFrame::new_solid(4, 4, rgba))
+        };
+
+        let live_preview = make_img([10, 20, 30, 255]);
+        let live_compare = make_img([40, 50, 60, 255]);
+        let live_monitor = make_img([70, 80, 90, 255]);
+        let live_thumb = make_img([100, 110, 120, 255]);
+        let mut thumbs = HashMap::new();
+        thumbs.insert("asset-1".to_string(), Arc::clone(&live_thumb));
+
+        let mut pending: Vec<Arc<RenderImage>> = Vec::new();
+
+        // Queuing 3 consecutive retired images preserves all 3 without overwriting earlier slots
+        let dead_1 = make_img([1, 2, 3, 255]);
+        let dead_2 = make_img([4, 5, 6, 255]);
+        let dead_3 = make_img([7, 8, 9, 255]);
+        assert!(enqueue_drop_image_guarded(
+            &mut pending,
+            Arc::clone(&dead_1),
+            &live_preview,
+            Some(&live_compare),
+            Some(&live_monitor),
+            &thumbs,
+        ));
+        assert!(enqueue_drop_image_guarded(
+            &mut pending,
+            Arc::clone(&dead_2),
+            &live_preview,
+            Some(&live_compare),
+            Some(&live_monitor),
+            &thumbs,
+        ));
+        assert!(enqueue_drop_image_guarded(
+            &mut pending,
+            Arc::clone(&dead_3),
+            &live_preview,
+            Some(&live_compare),
+            Some(&live_monitor),
+            &thumbs,
+        ));
+        assert_eq!(pending.len(), 3);
+
+        // Duplicate enqueue of an already-pending texture is ignored
+        assert!(!enqueue_drop_image_guarded(
+            &mut pending,
+            Arc::clone(&dead_2),
+            &live_preview,
+            Some(&live_compare),
+            Some(&live_monitor),
+            &thumbs,
+        ));
+        assert_eq!(pending.len(), 3);
+
+        // Active live textures in preview, compare, source monitor, or asset thumbs are NEVER dropped
+        for active in [&live_preview, &live_compare, &live_monitor, &live_thumb] {
+            assert!(
+                !enqueue_drop_image_guarded(
+                    &mut pending,
+                    Arc::clone(active),
+                    &live_preview,
+                    Some(&live_compare),
+                    Some(&live_monitor),
+                    &thumbs,
+                ),
+                "must refuse to drop a RenderImage still held by a live UI slot"
+            );
+        }
+        assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn rgba_frame_into_gpui_image_swaps_in_place_correctly() {
+        let pixels: [[u8; 4]; 4] = [
+            [10, 20, 30, 255],
+            [200, 100, 50, 128],
+            [0, 255, 128, 64],
+            [255, 0, 12, 255],
+        ];
+        let mut raw = Vec::with_capacity(16);
+        for p in pixels {
+            raw.extend_from_slice(&p);
+        }
+        let frame = viva_effects::RgbaFrame {
+            width: 2,
+            height: 2,
+            data: raw,
+        };
+        let expected_img = rgba_frame_to_gpui_image(&frame);
+        let expected_bytes = expected_img.as_bytes(0).expect("expected bytes").to_vec();
+        let orig_ptr = frame.data.as_ptr();
+
+        let img = rgba_frame_into_gpui_image(frame);
+        assert_eq!(img.frame_count(), 1);
+        let bytes = img.as_bytes(0).expect("bgra bytes");
+        assert_eq!(bytes, expected_bytes.as_slice());
+        assert_eq!(
+            bytes.as_ptr(),
+            orig_ptr,
+            "rgba_frame_into_gpui_image must reuse frame.data in place with zero heap allocation"
+        );
+        for (i, [r, g, b, a]) in pixels.iter().enumerate() {
+            let off = i * 4;
+            assert_eq!(&bytes[off..off + 4], &[*b, *g, *r, *a]);
+        }
     }
 }
