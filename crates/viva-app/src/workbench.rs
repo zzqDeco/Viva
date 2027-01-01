@@ -821,6 +821,20 @@ pub fn split_clip_in_doc(
     SplitClipOutcome::NotFound
 }
 
+/// Loads `<project_root>/.viva/media-map.json` when present on disk; otherwise creates and
+/// persists an empty `MediaMap::default()` (never injecting synthetic demo assets).
+pub fn load_or_init_clean_media_map(project_root: &Path) -> MediaMap {
+    let path = project_root.join(".viva").join("media-map.json");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(map) = serde_json::from_slice::<MediaMap>(&bytes)
+    {
+        return map;
+    }
+    let empty = MediaMap::default();
+    let _ = save_media_map(project_root, &empty);
+    empty
+}
+
 /// Companion MediaMap snapshot path `<workspace_root>/.viva/revisions_mediamap/<revision_id>.json`.
 pub fn revision_media_map_snapshot_path(workspace_root: &Path, revision_id: &str) -> PathBuf {
     workspace_root
@@ -1668,7 +1682,11 @@ impl VivaWorkbench {
                 .push(t!("shell.status.init_cli_ready", path = cli_str.as_str()).into_owned());
         }
 
-        let media_map = load_media_map(&workspace.root);
+        let media_map = if seed_demo_if_new {
+            load_media_map(&workspace.root)
+        } else {
+            load_or_init_clean_media_map(&workspace.root)
+        };
         let _ = ensure_baseline_media_map_snapshot(&workspace, Some(&media_map));
         let last_media_map_snap = initial_revisions
             .as_ref()
@@ -2104,7 +2122,7 @@ impl VivaWorkbench {
             .load_manifest()
             .map(|m| m.sequences)
             .unwrap_or_default();
-        let media_map = load_media_map(&workspace.root);
+        let media_map = load_or_init_clean_media_map(&workspace.root);
         let _ = ensure_baseline_media_map_snapshot(&workspace, Some(&media_map));
         let loaded_revisions = workspace.list_revisions().ok();
         let revision_cursor = loaded_revisions
@@ -7300,5 +7318,51 @@ while True:
             let off = i * 4;
             assert_eq!(&bytes[off..off + 4], &[*b, *g, *r, *a]);
         }
+    }
+
+    #[test]
+    fn load_or_init_clean_media_map_writes_empty_map_without_demo_assets_and_preserves_existing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "viva-clean-media-map-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh = load_or_init_clean_media_map(&dir);
+        assert!(
+            fresh.assets.is_empty(),
+            "fresh workspace must have 0 demo assets, got {:?}",
+            fresh.assets.keys().collect::<Vec<_>>()
+        );
+        assert!(dir.join(".viva/media-map.json").is_file());
+        // Even calling load_media_map afterwards reads the persisted empty JSON (0 demo assets!)
+        assert!(load_media_map(&dir).assets.is_empty());
+
+        // Persisting a real asset is preserved across reloads
+        let mut with_real = fresh;
+        with_real.assets.insert(
+            "clip-1".to_string(),
+            MediaAssetEntry {
+                asset_id: "clip-1".to_string(),
+                display_name: "real-footage.mp4".to_string(),
+                media_path: "@project/media/real-footage.mp4".to_string(),
+                duration_sec: 12.5,
+                width: Some(1920),
+                height: Some(1080),
+                words: vec![],
+                analyzed_spans: vec![],
+                issued_receipts: HashSet::new(),
+            },
+        );
+        save_media_map(&dir, &with_real).unwrap();
+        let reloaded = load_or_init_clean_media_map(&dir);
+        assert_eq!(reloaded.assets.len(), 1);
+        assert!(reloaded.assets.contains_key("clip-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
