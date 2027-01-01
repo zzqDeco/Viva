@@ -385,6 +385,15 @@ shell:
     import_button:
       en: "Import media…"
       zh-CN: "导入素材…"
+    open_project_button:
+      en: "Open project…"
+      zh-CN: "打开项目…"
+    new_project_button:
+      en: "New project folder…"
+      zh-CN: "新建项目文件夹…"
+    recent_projects_title:
+      en: "Recent projects"
+      zh-CN: "最近打开的项目"
     prompt_hint:
       en: "Use the Assistant panel on the right to describe your edit, or import clips to open the canvas."
       zh-CN: "在右侧 AI 助手中输入剪辑需求，或导入素材开始编辑。"

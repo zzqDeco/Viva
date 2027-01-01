@@ -480,6 +480,7 @@ mod tests {
             chat_width: 480.0,
             bottom_expanded: false,
             bottom_height: f32::NAN,
+            ..ShellLayoutState::default()
         };
         saved.save_to_path(&path).expect("save layout JSON");
 

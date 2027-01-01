@@ -376,14 +376,21 @@ fn resolve_default_project_dir_with(
                 .join("Library")
                 .join("Application Support")
                 .join("Viva")
-                .join("demo-project");
+                .join("workspace");
         }
-        return std::env::temp_dir().join("viva-demo-project");
+        return std::env::temp_dir().join("viva-workspace");
     }
-    cwd.unwrap_or_else(|| Path::new(".")).join("demo-project")
+    cwd.unwrap_or_else(|| Path::new(".")).join("viva-workspace")
 }
 
 fn default_project_dir() -> PathBuf {
+    let layout = ui::shell::ShellLayoutState::load_default();
+    if let Some(last) = layout.last_project_dir
+        && last.is_dir()
+        && !ui::shell::layout_store::is_scratch_or_demo_project_dir(&last)
+    {
+        return last;
+    }
     let cwd = std::env::current_dir().ok();
     let exe = std::env::current_exe().ok();
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -566,7 +573,7 @@ mod tests {
     fn default_project_dir_uses_application_support_for_app_bundle_and_root_cwd() {
         let home = Path::new("/Users/tester");
         let expected_app_support =
-            PathBuf::from("/Users/tester/Library/Application Support/Viva/demo-project");
+            PathBuf::from("/Users/tester/Library/Application Support/Viva/workspace");
 
         // LaunchServices .app bundle launch (cwd=/, exe inside Viva.app/Contents/MacOS)
         assert_eq!(
@@ -600,14 +607,14 @@ mod tests {
             expected_app_support
         );
 
-        // Regular CLI launch inside a writable workspace keeps cwd/demo-project
+        // Regular CLI launch inside a writable workspace keeps cwd/viva-workspace
         assert_eq!(
             resolve_default_project_dir_with(
                 Some(Path::new("/Users/tester/work")),
                 Some(Path::new("/Users/tester/viva/target/release/viva-app")),
                 Some(home),
             ),
-            PathBuf::from("/Users/tester/work/demo-project")
+            PathBuf::from("/Users/tester/work/viva-workspace")
         );
     }
 }

@@ -84,6 +84,9 @@ impl RightDockTab {
     }
 }
 
+/// Maximum number of recent user project directories persisted in `ShellLayoutState`.
+pub const MAX_RECENT_PROJECTS: usize = 6;
+
 /// Serializable layout state persisted under the user's Application Support directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,6 +102,12 @@ pub struct ShellLayoutState {
     pub chat_width: f32,
     pub bottom_expanded: bool,
     pub bottom_height: f32,
+    /// Last user-opened or created project directory (reopened automatically on next launch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_project_dir: Option<PathBuf>,
+    /// Most-recently-used user project folders (deduplicated, newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_projects: Vec<PathBuf>,
 }
 
 impl Default for ShellLayoutState {
@@ -115,8 +124,19 @@ impl Default for ShellLayoutState {
             chat_width: DEFAULT_CHAT_WIDTH_PX,
             bottom_expanded: true,
             bottom_height: DEFAULT_BOTTOM_HEIGHT_PX,
+            last_project_dir: None,
+            recent_projects: Vec::new(),
         }
     }
+}
+
+/// Returns `true` when `dir` is a legacy demo or internal scratch default workspace folder that
+/// should not clutter the user's recent-projects list.
+pub fn is_scratch_or_demo_project_dir(dir: &Path) -> bool {
+    matches!(
+        dir.file_name().and_then(|n| n.to_str()),
+        Some("demo-project" | "viva-demo-project" | "workspace" | "viva-workspace")
+    )
 }
 
 impl ShellLayoutState {
@@ -189,6 +209,19 @@ impl ShellLayoutState {
             let _ = self.save_to_path(&path);
         }
     }
+
+    /// Records a user-chosen project folder as `last_project_dir` and prepends it to
+    /// `recent_projects` (deduplicated, capped at [`MAX_RECENT_PROJECTS`]).
+    pub fn record_opened_project(&mut self, dir: &Path) {
+        if is_scratch_or_demo_project_dir(dir) {
+            return;
+        }
+        let path = dir.to_path_buf();
+        self.last_project_dir = Some(path.clone());
+        self.recent_projects.retain(|existing| existing != &path);
+        self.recent_projects.insert(0, path);
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+    }
 }
 
 fn sanitize_dim(value: f32, default: f32, min: f32, max: f32) -> f32 {
@@ -223,5 +256,44 @@ pub fn default_layout_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
         Some(base.join("viva").join("shell_layout.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_opened_project_dedups_caps_and_skips_demo_or_scratch() {
+        let mut layout = ShellLayoutState::default();
+        layout.record_opened_project(Path::new("/tmp/demo-project"));
+        layout.record_opened_project(Path::new("/tmp/workspace"));
+        assert!(layout.last_project_dir.is_none());
+        assert!(layout.recent_projects.is_empty());
+
+        for idx in 0..8 {
+            layout.record_opened_project(&PathBuf::from(format!("/Users/tester/proj-{idx}")));
+        }
+        assert_eq!(
+            layout.last_project_dir,
+            Some(PathBuf::from("/Users/tester/proj-7"))
+        );
+        assert_eq!(layout.recent_projects.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(
+            layout.recent_projects[0],
+            PathBuf::from("/Users/tester/proj-7")
+        );
+
+        // Re-opening an earlier entry moves it to the front without duplicates
+        layout.record_opened_project(Path::new("/Users/tester/proj-5"));
+        assert_eq!(
+            layout.last_project_dir,
+            Some(PathBuf::from("/Users/tester/proj-5"))
+        );
+        assert_eq!(
+            layout.recent_projects[0],
+            PathBuf::from("/Users/tester/proj-5")
+        );
+        assert_eq!(layout.recent_projects.len(), MAX_RECENT_PROJECTS);
     }
 }

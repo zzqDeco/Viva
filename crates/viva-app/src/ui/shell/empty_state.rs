@@ -2,7 +2,7 @@
 
 use gpui::{
     ClickEvent, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use rust_i18n::t;
 
@@ -122,7 +122,95 @@ impl VivaWorkbench {
         let theme = cx.viva_theme().clone();
         let accent = theme.colors.accent;
         let accent_muted = theme.colors.accent_muted;
+        let recent_projects: Vec<std::path::PathBuf> = self
+            .shell
+            .layout
+            .recent_projects
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
         let composer_el = show_composer.then(|| self.render_empty_composer(window, cx));
+
+        let recent_section = (!recent_projects.is_empty()).then(|| {
+            let mut rows = div().flex().flex_col().gap(theme.spacing.xs);
+            for (idx, path) in recent_projects.into_iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| path.display().to_string());
+                let path_display = path.display().to_string();
+                let open_path = path.clone();
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("shell-empty-recent-{idx}")))
+                        .w_full()
+                        .px(theme.spacing.md)
+                        .py(theme.spacing.sm)
+                        .rounded(theme.radii.md)
+                        .bg(theme.colors.bg.panel)
+                        .border_1()
+                        .border_color(theme.colors.border.subtle)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme.colors.bg.hover)
+                                .border_color(theme.colors.border.strong)
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.switch_project_workspace(open_path.clone(), false, cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(theme.spacing.sm)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(theme.spacing.sm)
+                                .child(
+                                    Icon::new(IconName::FolderOpen)
+                                        .size(IconSize::Sm)
+                                        .color(theme.colors.accent_text),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(theme.typography.body)
+                                        .text_color(theme.colors.text.primary)
+                                        .child(SharedString::from(name)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme.typography.caption)
+                                .text_color(theme.colors.text.tertiary)
+                                .child(SharedString::from(path_display)),
+                        ),
+                );
+            }
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xs)
+                .child(
+                    div()
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.text.tertiary)
+                        .child(SharedString::from(
+                            t!("shell.empty.recent_projects_title").into_owned(),
+                        )),
+                )
+                .child(rows)
+        });
 
         div()
             .id("shell-empty-canvas")
@@ -201,16 +289,55 @@ impl VivaWorkbench {
                                     )),
                             )
                             .child(
-                                Button::new("shell-empty-import-btn")
-                                    .md()
-                                    .variant(ButtonVariant::Primary)
-                                    .icon(IconName::FolderOpen)
-                                    .label(t!("shell.empty.import_button").into_owned())
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.trigger_local_media_import(cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(theme.spacing.sm)
+                                    .child(
+                                        Button::new("shell-empty-import-btn")
+                                            .md()
+                                            .variant(ButtonVariant::Primary)
+                                            .icon(IconName::Upload)
+                                            .label(t!("shell.empty.import_button").into_owned())
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.trigger_local_media_import(cx);
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("shell-empty-open-project-btn")
+                                            .md()
+                                            .variant(ButtonVariant::Secondary)
+                                            .icon(IconName::FolderOpen)
+                                            .label(
+                                                t!("shell.empty.open_project_button").into_owned(),
+                                            )
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.trigger_open_project_folder(cx);
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("shell-empty-new-project-btn")
+                                            .md()
+                                            .variant(ButtonVariant::Ghost)
+                                            .icon(IconName::Plus)
+                                            .label(
+                                                t!("shell.empty.new_project_button").into_owned(),
+                                            )
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.trigger_new_project_in_folder(cx);
+                                                },
+                                            )),
+                                    ),
                             ),
-                    ),
+                    )
+                    .children(recent_section),
             )
     }
 }
