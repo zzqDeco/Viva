@@ -11,6 +11,7 @@ use gpui_component::button::{Button as GpuiButton, ButtonVariants as _};
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use rust_i18n::t;
+use std::path::Path;
 use viva_acp::PermissionMode;
 
 use crate::ui::components::{
@@ -26,7 +27,8 @@ use crate::workbench::VivaWorkbench;
 
 use super::mentions::{
     ActiveTrigger, ComposerTriggerKind, ContextChipItem, ContextChipKind, apply_trigger_completion,
-    compose_prompt_with_context, parse_composer_trigger,
+    compose_prompt_with_context, format_doc_mention_token, parse_composer_trigger,
+    scan_project_markdown_docs,
 };
 use super::state::{ComposerPopupState, ComposerVariant};
 
@@ -71,10 +73,50 @@ fn build_slash_suggestions(wb: &VivaWorkbench, query: &str) -> Vec<PopupSuggesti
         .collect()
 }
 
+fn build_doc_mention_suggestions(
+    workspace_root: &Path,
+    sub_query: &str,
+    limit: usize,
+) -> Vec<PopupSuggestion> {
+    let q = sub_query.trim().to_ascii_lowercase();
+    let subtitle = t!("chat.catalog.mention_doc").into_owned();
+    scan_project_markdown_docs(workspace_root)
+        .into_iter()
+        .filter(|rel| q.is_empty() || rel.to_ascii_lowercase().contains(&q))
+        .take(limit)
+        .map(|rel| {
+            let token = format_doc_mention_token(&rel);
+            let short_label = Path::new(&rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| rel.clone());
+            PopupSuggestion {
+                id: format!("doc:{rel}"),
+                label: rel.clone(),
+                subtitle: subtitle.clone(),
+                icon: IconName::FileText,
+                insert_text: token.clone(),
+                chip: Some(ContextChipItem {
+                    id: format!("doc:{rel}"),
+                    kind: ContextChipKind::Document,
+                    label: short_label,
+                    reference: token,
+                    auto_attached: false,
+                }),
+            }
+        })
+        .collect()
+}
+
 fn build_mention_suggestions(wb: &VivaWorkbench, query: &str) -> Vec<PopupSuggestion> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    if let Some(rest) = q_lower.strip_prefix("doc:") {
+        return build_doc_mention_suggestions(&wb.workspace.root, rest, POPUP_MAX_ITEMS);
+    }
+
     let locale = CatalogLocale::from_tag(&rust_i18n::locale());
     let project = ProjectContext::from_doc_and_media(&wb.doc, &wb.media_map);
-    let q_lower = query.trim().to_ascii_lowercase();
     let (trigger, sub_query) = if let Some(rest) = q_lower.strip_prefix("clip:") {
         (CatalogTrigger::MentionClip, rest)
     } else if let Some(rest) = q_lower.strip_prefix("asset:") {
@@ -87,53 +129,84 @@ fn build_mention_suggestions(wb: &VivaWorkbench, query: &str) -> Vec<PopupSugges
         (CatalogTrigger::AnyMention, query)
     };
 
-    search_mentions(trigger, sub_query, locale, &project, POPUP_MAX_ITEMS)
-        .into_iter()
-        .map(|scored| {
-            let e = scored.entry;
-            let chip = match &e.payload {
-                CatalogPayload::Clip { clip_id, .. } => Some(ContextChipItem {
-                    id: format!("clip:{clip_id}"),
-                    kind: ContextChipKind::Clip,
-                    label: e.title.clone(),
-                    reference: e.insert_text.clone(),
-                    auto_attached: false,
-                }),
-                CatalogPayload::Asset { asset_id, .. } => Some(ContextChipItem {
-                    id: format!("asset:{asset_id}"),
-                    kind: ContextChipKind::Asset,
-                    label: e.title.clone(),
-                    reference: e.insert_text.clone(),
-                    auto_attached: false,
-                }),
-                CatalogPayload::Effect { effect_id } | CatalogPayload::Transition { effect_id } => {
-                    Some(ContextChipItem {
+    let mut suggestions: Vec<PopupSuggestion> =
+        search_mentions(trigger, sub_query, locale, &project, POPUP_MAX_ITEMS)
+            .into_iter()
+            .map(|scored| {
+                let e = scored.entry;
+                let chip = match &e.payload {
+                    CatalogPayload::Clip { clip_id, .. } => Some(ContextChipItem {
+                        id: format!("clip:{clip_id}"),
+                        kind: ContextChipKind::Clip,
+                        label: e.title.clone(),
+                        reference: e.insert_text.clone(),
+                        auto_attached: false,
+                    }),
+                    CatalogPayload::Asset { asset_id, .. } => Some(ContextChipItem {
+                        id: format!("asset:{asset_id}"),
+                        kind: ContextChipKind::Asset,
+                        label: e.title.clone(),
+                        reference: e.insert_text.clone(),
+                        auto_attached: false,
+                    }),
+                    CatalogPayload::Effect { effect_id }
+                    | CatalogPayload::Transition { effect_id } => Some(ContextChipItem {
                         id: format!("effect:{effect_id}"),
                         kind: ContextChipKind::Effect,
                         label: e.title.clone(),
                         reference: e.insert_text.clone(),
                         auto_attached: false,
-                    })
+                    }),
+                    CatalogPayload::Time { time_sec } => Some(ContextChipItem {
+                        id: format!("time:{time_sec:.2}"),
+                        kind: ContextChipKind::Time,
+                        label: e.title.clone(),
+                        reference: e.insert_text.clone(),
+                        auto_attached: false,
+                    }),
+                    _ => None,
+                };
+                PopupSuggestion {
+                    id: e.id,
+                    label: e.title,
+                    subtitle: e.subtitle.unwrap_or_default(),
+                    icon: to_lucide_icon(e.icon),
+                    insert_text: e.insert_text,
+                    chip,
                 }
-                CatalogPayload::Time { time_sec } => Some(ContextChipItem {
-                    id: format!("time:{time_sec:.2}"),
-                    kind: ContextChipKind::Time,
-                    label: e.title.clone(),
-                    reference: e.insert_text.clone(),
-                    auto_attached: false,
-                }),
-                _ => None,
-            };
-            PopupSuggestion {
-                id: e.id,
-                label: e.title,
-                subtitle: e.subtitle.unwrap_or_default(),
-                icon: to_lucide_icon(e.icon),
-                insert_text: e.insert_text,
-                chip,
+            })
+            .collect();
+
+    if trigger == CatalogTrigger::AnyMention {
+        let doc_query = if q_lower == "doc" || q_lower == "docs" {
+            ""
+        } else {
+            query.trim()
+        };
+        let doc_matches =
+            build_doc_mention_suggestions(&wb.workspace.root, doc_query, POPUP_MAX_ITEMS);
+        if q_lower == "doc" || q_lower == "docs" || q_lower.contains(".md") {
+            let mut merged = doc_matches;
+            for item in suggestions {
+                if merged.len() >= POPUP_MAX_ITEMS {
+                    break;
+                }
+                merged.push(item);
             }
-        })
-        .collect()
+            suggestions = merged;
+        } else {
+            for doc in doc_matches {
+                if suggestions.len() >= POPUP_MAX_ITEMS {
+                    break;
+                }
+                if !suggestions.iter().any(|s| s.id == doc.id) {
+                    suggestions.push(doc);
+                }
+            }
+        }
+    }
+
+    suggestions
 }
 
 impl VivaWorkbench {
@@ -356,29 +429,16 @@ impl VivaWorkbench {
         chips
     }
 
-    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Composes `raw_prompt` with all currently active context chips, clears manually attached
+    /// chips, and dispatches via the main tracked ACP turn path.
+    pub(crate) fn submit_chat_prompt_text(&mut self, raw_prompt: String, cx: &mut Context<Self>) {
         if self.acp_busy {
             return;
         }
-        let raw = self
-            .chat_ui
-            .composer_state
-            .as_ref()
-            .map(|s| s.read(cx).value().to_string())
-            .unwrap_or_default();
-        let trimmed = raw.trim().to_string();
+        let trimmed = raw_prompt.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
-
-        // Clear composer buffer immediately
-        if let Some(state) = self.chat_ui.composer_state.clone() {
-            state.update(cx, |s, cx| {
-                s.set_value(String::new(), window, cx);
-            });
-        }
-        self.chat_ui.popup = None;
-        self.chat_ui.popup_dismissed_at = None;
 
         let chips = self.active_context_chips();
         let full_prompt = compose_prompt_with_context(&trimmed, &chips);
@@ -395,6 +455,32 @@ impl VivaWorkbench {
         }
 
         self.dispatch_tracked_acp_prompt(full_prompt, trimmed, cx);
+    }
+
+    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.acp_busy {
+            return;
+        }
+        let raw = self
+            .chat_ui
+            .composer_state
+            .as_ref()
+            .map(|s| s.read(cx).value().to_string())
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            return;
+        }
+
+        // Clear composer buffer immediately
+        if let Some(state) = self.chat_ui.composer_state.clone() {
+            state.update(cx, |s, cx| {
+                s.set_value(String::new(), window, cx);
+            });
+        }
+        self.chat_ui.popup = None;
+        self.chat_ui.popup_dismissed_at = None;
+
+        self.submit_chat_prompt_text(raw, cx);
     }
 
     fn handle_composer_key_down(
@@ -508,16 +594,19 @@ impl VivaWorkbench {
                 .gap(theme.spacing.xs);
             for chip in &chips {
                 let chip_id = chip.id.clone();
-                let icon = match chip.kind {
-                    ContextChipKind::Clip => IconName::Film,
-                    ContextChipKind::Asset => IconName::Image,
-                    ContextChipKind::Effect => IconName::Sparkles,
-                    ContextChipKind::Time => IconName::Clock,
+                let (icon, badge_variant) = match chip.kind {
+                    ContextChipKind::Clip => (IconName::Film, BadgeVariant::Accent),
+                    ContextChipKind::Asset => (IconName::Image, BadgeVariant::Accent),
+                    ContextChipKind::Effect => (IconName::Sparkles, BadgeVariant::Accent),
+                    ContextChipKind::Time => (IconName::Clock, BadgeVariant::Accent),
+                    ContextChipKind::FrameRegion => (IconName::Crosshair, BadgeVariant::Accent),
+                    ContextChipKind::Document => (IconName::FileText, BadgeVariant::Info),
                 };
                 chip_row = chip_row.child(render_context_chip(
                     chip_id,
                     chip.label.clone(),
                     icon,
+                    badge_variant,
                     &theme,
                     cx,
                 ));
@@ -1034,6 +1123,7 @@ fn render_context_chip(
     chip_id: String,
     label: String,
     icon: IconName,
+    variant: BadgeVariant,
     _theme: &VivaTheme,
     cx: &mut Context<VivaWorkbench>,
 ) -> impl IntoElement {
@@ -1044,6 +1134,7 @@ fn render_context_chip(
         icon,
         label,
     )
+    .variant(variant)
     .on_remove(move |_window, cx| {
         let dismiss_id = dismiss_id.clone();
         entity.update(cx, |this, cx| {
@@ -1052,4 +1143,33 @@ fn render_context_chip(
             cx.notify();
         });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_mention_suggestions_filter_and_attach_document_chips() {
+        let root = std::env::temp_dir().join(format!("viva-composer-doc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Agents\n").unwrap();
+        std::fs::write(root.join("docs/editing.md"), "# Editing\n").unwrap();
+
+        let all = build_doc_mention_suggestions(&root, "", 8);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].insert_text, "@doc:AGENTS.md");
+        assert_eq!(
+            all[0].chip.as_ref().unwrap().kind,
+            ContextChipKind::Document
+        );
+
+        let filtered = build_doc_mention_suggestions(&root, "edit", 8);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].insert_text, "@doc:docs/editing.md");
+        assert_eq!(filtered[0].icon, IconName::FileText);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -354,6 +354,94 @@ chat:
     mention_time:
       en: "Playhead time"
       zh-CN: "当前播放头时间"
+    mention_doc:
+      en: "Project doc"
+      zh-CN: "项目文档"
+  tabs:
+    history:
+      en: "History"
+      zh-CN: "历史"
+    history_tooltip:
+      en: "Browse all saved sessions"
+      zh-CN: "浏览全部已保存会话"
+    close_tab:
+      en: "Close tab"
+      zh-CN: "关闭标签页"
+    double_click_rename:
+      en: "Double-click to rename"
+      zh-CN: "双击重命名"
+    agent_settings:
+      en: "Agent Settings"
+      zh-CN: "Agent 设置"
+  quick:
+    toggle_label:
+      en: "Quick Chat"
+      zh-CN: "快问"
+    toggle_tooltip:
+      en: "Toggle read-only Quick Chat (never modifies timeline)"
+      zh-CN: "展开/收起只读快问面板（不修改时间线）"
+    title:
+      en: "Quick Chat"
+      zh-CN: "快问"
+    readonly_badge:
+      en: "Read-only · No timeline edits"
+      zh-CN: "只读 · 不修改时间线"
+    placeholder:
+      en: "Ask a read-only question…"
+      zh-CN: "输入只读快问问题…"
+    empty_hint:
+      en: "Ask quick questions about your edit or current frame without modifying the timeline."
+      zh-CN: "针对当前剪辑或画面帧随时提问，严格只读，不会修改时间线。"
+    analyze_frame:
+      en: "Analyze frame"
+      zh-CN: "分析当前画面帧"
+    analyze_frame_tooltip:
+      en: "Capture the current playhead frame for visual Q&A"
+      zh-CN: "截取当前播放头画面帧用于画面问答"
+    frame_chip:
+      en: "Frame %{tc}"
+      zh-CN: "画面帧 %{tc}"
+    frame_captured:
+      en: "Captured frame at %{tc} for Quick Chat"
+      zh-CN: "已截取 %{tc} 画面帧供快问分析"
+    frame_capture_failed:
+      en: "Could not capture current frame: %{error}"
+      zh-CN: "截取当前画面帧失败：%{error}"
+    default_frame_question:
+      en: "Analyze this frame and describe any visual, framing, or lighting issues."
+      zh-CN: "请分析当前画面帧，指出构图、曝光或画面细节上的问题与建议。"
+    clear_tooltip:
+      en: "Clear Quick Chat"
+      zh-CN: "清空快问记录"
+    you:
+      en: "You"
+      zh-CN: "你"
+    assistant:
+      en: "Quick Answer"
+      zh-CN: "快问回复"
+    thinking:
+      en: "Thinking…"
+      zh-CN: "思考中…"
+    stopped:
+      en: "[Stopped]"
+      zh-CN: "[已停止]"
+    error_prefix:
+      en: "Quick Chat error: %{error}"
+      zh-CN: "快问出错：%{error}"
+  ticks:
+    rail_label:
+      en: "Conversation turns"
+      zh-CN: "对话轮次导航"
+    turn_tooltip:
+      en: "Turn #%{turn}: %{summary}"
+      zh-CN: "第 %{turn} 轮：%{summary}"
+    turn_edit_tooltip:
+      en: "Turn #%{turn} (edited timeline): %{summary}"
+      zh-CN: "第 %{turn} 轮（已修改时间线）：%{summary}"
+  chips:
+    frame_region:
+      en: "Frame %{tc} [%{x}%,%{y}%,%{w}%×%{h}%]"
+      zh-CN: "画面帧 %{tc} [%{x}%,%{y}%,%{w}%×%{h}%]"
   status:
     ready_models:
       en: "Ready · 328 effects · 46 AI tools (%{device})"

@@ -365,6 +365,11 @@ impl VivaWorkbench {
                 .rename_input
                 .as_ref()
                 .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .chat_ui
+                .quick_chat_input
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn ensure_agent_form_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {

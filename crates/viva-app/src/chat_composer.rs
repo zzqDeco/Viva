@@ -128,6 +128,16 @@ pub struct ChatMessage {
     pub meta: ChatMessageMeta,
 }
 
+/// Standalone message entry owned by the read-only Quick Chat panel (strictly isolated from
+/// the main conversation thread and timeline revision state).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuickChatMessage {
+    pub id: usize,
+    pub is_user: bool,
+    pub text: String,
+    pub frame_sec: Option<f64>,
+}
+
 impl ChatMessage {
     /// Computes a creator-friendly localized role header dynamically using the active locale,
     /// avoiding stale cached strings when the user switches languages at runtime.
@@ -724,6 +734,27 @@ impl PersistentAcpBridge {
             cancel_handle_rx,
             result_rx,
         })
+    }
+
+    /// Dispatches a strictly read-only prompt on an isolated quick-chat bridge.
+    /// Always enforces [`PermissionMode::ReadOnly`] so timeline and project files cannot be mutated.
+    pub fn send_read_only_quick_prompt(
+        &self,
+        agent: AcpAgentDescriptor,
+        project_root: PathBuf,
+        viva_cli: Option<PathBuf>,
+        prompt: String,
+    ) -> Result<AcpTurnChannels> {
+        self.send_prompt_for_session(
+            agent,
+            project_root,
+            viva_cli,
+            prompt,
+            PermissionMode::ReadOnly,
+            "quick-chat-readonly".to_string(),
+            None,
+            None,
+        )
     }
 
     /// Fires live ACP `session/cancel` + `notifications/cancelled` on the worker's tokio runtime
