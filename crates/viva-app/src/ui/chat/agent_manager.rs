@@ -1285,7 +1285,14 @@ fn wrap_modal_input(inner: AnyElement) -> AnyElement {
             cx.stop_propagation();
         })
         .on_key_down(|ev: &KeyDownEvent, _, cx| {
-            if ev.keystroke.key.as_str() != "escape" {
+            let ks = &ev.keystroke;
+            let mods = ks.modifiers;
+            if ks.key.as_str() != "escape"
+                && (ks.key_char.is_none() || mods.platform || mods.control)
+            {
+                // Keep printable characters propagating so macOS NSTextInputClient / GPUI IME
+                // delivers them to the focused modal input; root `on_key_down` shields stage
+                // shortcuts while `agent_manager_open` is true.
                 cx.stop_propagation();
             }
         })

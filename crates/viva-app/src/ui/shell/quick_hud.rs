@@ -547,15 +547,19 @@ impl VivaWorkbench {
                             cx.stop_propagation();
                         })
                         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            let mods = ev.keystroke.modifiers;
-                            if ev.keystroke.key.as_str() == "escape" {
+                            let ks = &ev.keystroke;
+                            let mods = ks.modifiers;
+                            if ks.key.as_str() == "escape" {
                                 this.shell.canvas.hud_popover = None;
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                                 cx.stop_propagation();
-                            } else if !(mods.platform
-                                && matches!(ev.keystroke.key.as_str(), "k" | "q"))
+                            } else if !(mods.platform && matches!(ks.key.as_str(), "k" | "q"))
+                                && (ks.key_char.is_none() || mods.platform || mods.control)
                             {
+                                // Keep printable characters propagating so macOS NSTextInputClient / GPUI IME
+                                // delivers them to the focused `Input`; `handle_stage_key_down` is still
+                                // shielded by `is_any_text_input_focused`.
                                 cx.stop_propagation();
                             }
                         }))
