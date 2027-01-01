@@ -2,8 +2,10 @@
 //! Packaging (`viva bundle`) for Viva Studio.
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -28,6 +30,373 @@ use viva_timeline::{
 };
 
 const EMBEDDED_APP_ICON_ICNS: &[u8] = include_bytes!("../../../assets/AppIcon.icns");
+pub const DEFAULT_PERF_BUDGETS_JSON: &str = include_str!("../../../perf-budgets.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerfBudgets {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub description: String,
+    pub timeline_1000_clips: Timeline1000ClipsBudgets,
+    pub gpu_and_compositor_1080p: GpuAndCompositor1080pBudgets,
+    pub video_io_1080p30: VideoIo1080p30Budgets,
+    pub audio_48khz_stereo: Audio48khzStereoBudgets,
+    pub apple_silicon_ai: AppleSiliconAiBudgets,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Timeline1000ClipsBudgets {
+    pub to_html_ms_max: f64,
+    pub from_html_ms_max: f64,
+    pub validate_ms_max: f64,
+    pub magnet_us_max: f64,
+    pub git_pack_ms_max: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuAndCompositor1080pBudgets {
+    pub metal_3pass_chain_ms_max: f64,
+    pub metal_camera_lens_blur_ms_max: f64,
+    pub coretext_pingfang_caption_ms_max: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoIo1080p30Budgets {
+    pub cold_sequential_decode_ms_max: f64,
+    pub avassetwriter_h264_realtime_x_min: f64,
+    pub full_decode_composite_encode_realtime_x_min: f64,
+    pub prores4444_alpha_realtime_x_min: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Audio48khzStereoBudgets {
+    pub zero_alloc_3node_60s_ms_max: f64,
+    pub zero_alloc_3node_realtime_x_min: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppleSiliconAiBudgets {
+    pub metalfx_1080p_to_4k_ms_max: f64,
+    pub vision_cjk_ocr_ms_max: f64,
+    pub speech_analyzer_mandarin_ms_max: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetLimitKind {
+    Max,
+    Min,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetCheckEntry {
+    pub metric: String,
+    pub actual: f64,
+    pub limit: f64,
+    pub kind: BudgetLimitKind,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerfBudgetEvaluation {
+    pub passed: bool,
+    pub checks: Vec<BudgetCheckEntry>,
+    pub failures: Vec<BudgetCheckEntry>,
+}
+
+pub struct BenchmarkCommandOutcome {
+    pub report: Value,
+    pub evaluation: Option<PerfBudgetEvaluation>,
+    pub stderr_summary: Option<String>,
+}
+
+/// Loads performance budgets from an explicit `--budgets` path, a workspace-local
+/// `./perf-budgets.json` if present, or the binary-embedded default `perf-budgets.json`.
+pub fn load_perf_budgets(override_path: Option<&Path>) -> Result<(PerfBudgets, String)> {
+    let (raw, source) = if let Some(path) = override_path {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read perf budgets file {}", path.display()))?;
+        (raw, path.display().to_string())
+    } else {
+        let local = Path::new("perf-budgets.json");
+        if local.is_file() {
+            let raw = fs::read_to_string(local)
+                .with_context(|| format!("Failed to read {}", local.display()))?;
+            (raw, "./perf-budgets.json".to_string())
+        } else {
+            (
+                DEFAULT_PERF_BUDGETS_JSON.to_string(),
+                "embedded perf-budgets.json".to_string(),
+            )
+        }
+    };
+
+    let budgets: PerfBudgets = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse perf budgets JSON from {source}"))?;
+    if budgets.schema_version != 1 {
+        bail!(
+            "Unsupported perf-budgets schema_version {} in {source} (expected 1)",
+            budgets.schema_version
+        );
+    }
+    Ok((budgets, source))
+}
+
+/// Evaluates all 17 quantitative benchmark metrics against `PerfBudgets`.
+pub fn evaluate_perf_budgets(
+    report: &Value,
+    budgets: &PerfBudgets,
+) -> Result<PerfBudgetEvaluation> {
+    let rules: [(&str, &str, f64, BudgetLimitKind); 17] = [
+        (
+            "timeline_1000_clips",
+            "to_html_ms",
+            budgets.timeline_1000_clips.to_html_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "timeline_1000_clips",
+            "from_html_ms",
+            budgets.timeline_1000_clips.from_html_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "timeline_1000_clips",
+            "validate_ms",
+            budgets.timeline_1000_clips.validate_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "timeline_1000_clips",
+            "magnet_us",
+            budgets.timeline_1000_clips.magnet_us_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "timeline_1000_clips",
+            "git_pack_ms",
+            budgets.timeline_1000_clips.git_pack_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "gpu_and_compositor_1080p",
+            "metal_3pass_chain_ms",
+            budgets.gpu_and_compositor_1080p.metal_3pass_chain_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "gpu_and_compositor_1080p",
+            "metal_camera_lens_blur_ms",
+            budgets
+                .gpu_and_compositor_1080p
+                .metal_camera_lens_blur_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "gpu_and_compositor_1080p",
+            "coretext_pingfang_caption_ms",
+            budgets
+                .gpu_and_compositor_1080p
+                .coretext_pingfang_caption_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "video_io_1080p30",
+            "cold_sequential_decode_ms",
+            budgets.video_io_1080p30.cold_sequential_decode_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "video_io_1080p30",
+            "avassetwriter_h264_realtime_x",
+            budgets.video_io_1080p30.avassetwriter_h264_realtime_x_min,
+            BudgetLimitKind::Min,
+        ),
+        (
+            "video_io_1080p30",
+            "full_decode_composite_encode_realtime_x",
+            budgets
+                .video_io_1080p30
+                .full_decode_composite_encode_realtime_x_min,
+            BudgetLimitKind::Min,
+        ),
+        (
+            "video_io_1080p30",
+            "prores4444_alpha_realtime_x",
+            budgets.video_io_1080p30.prores4444_alpha_realtime_x_min,
+            BudgetLimitKind::Min,
+        ),
+        (
+            "audio_48khz_stereo",
+            "zero_alloc_3node_60s_ms",
+            budgets.audio_48khz_stereo.zero_alloc_3node_60s_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "audio_48khz_stereo",
+            "zero_alloc_3node_realtime_x",
+            budgets.audio_48khz_stereo.zero_alloc_3node_realtime_x_min,
+            BudgetLimitKind::Min,
+        ),
+        (
+            "apple_silicon_ai",
+            "metalfx_1080p_to_4k_ms",
+            budgets.apple_silicon_ai.metalfx_1080p_to_4k_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "apple_silicon_ai",
+            "vision_cjk_ocr_ms",
+            budgets.apple_silicon_ai.vision_cjk_ocr_ms_max,
+            BudgetLimitKind::Max,
+        ),
+        (
+            "apple_silicon_ai",
+            "speech_analyzer_mandarin_ms",
+            budgets.apple_silicon_ai.speech_analyzer_mandarin_ms_max,
+            BudgetLimitKind::Max,
+        ),
+    ];
+
+    let mut checks = Vec::with_capacity(rules.len());
+    let mut failures = Vec::new();
+    for (section, field, limit, kind) in rules {
+        let metric = format!("{section}.{field}");
+        if !limit.is_finite() {
+            bail!("Performance budget limit for '{metric}' is non-finite: {limit}");
+        }
+        let actual = report
+            .get(section)
+            .and_then(|sec| sec.get(field))
+            .and_then(Value::as_f64)
+            .ok_or_else(|| anyhow::anyhow!("Benchmark report missing numeric metric '{metric}'"))?;
+        if !actual.is_finite() {
+            bail!("Benchmark metric '{metric}' is non-finite: {actual}");
+        }
+        let passed = match kind {
+            BudgetLimitKind::Max => actual <= limit,
+            BudgetLimitKind::Min => actual >= limit,
+        };
+        let entry = BudgetCheckEntry {
+            metric,
+            actual,
+            limit,
+            kind,
+            passed,
+        };
+        if !passed {
+            failures.push(entry.clone());
+        }
+        checks.push(entry);
+    }
+
+    Ok(PerfBudgetEvaluation {
+        passed: failures.is_empty(),
+        checks,
+        failures,
+    })
+}
+
+/// Formats a crisp human-readable summary table for stderr output on `viva bench --check`.
+pub fn format_budget_summary_table(eval: &PerfBudgetEvaluation, budget_source: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n=== Viva Performance Budget Check ({budget_source}) ==="
+    );
+    let _ = writeln!(
+        out,
+        "{:<8} {:<56} {:>10} {:>4} {:>10}",
+        "Status", "Metric", "Actual", "Op", "Budget"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(92));
+    for entry in &eval.checks {
+        let status = if entry.passed { "[PASS]" } else { "[FAIL]" };
+        let op = match entry.kind {
+            BudgetLimitKind::Max => "<=",
+            BudgetLimitKind::Min => ">=",
+        };
+        let _ = writeln!(
+            out,
+            "{:<8} {:<56} {:>10.2} {:>4} {:>10.2}",
+            status, entry.metric, entry.actual, op, entry.limit
+        );
+    }
+    let _ = writeln!(out, "{}", "-".repeat(92));
+    if eval.passed {
+        let _ = write!(
+            out,
+            "Result: PASS ({}/{} metrics within budget)",
+            eval.checks.len(),
+            eval.checks.len()
+        );
+    } else {
+        let _ = write!(
+            out,
+            "Result: FAIL ({}/{} metrics regressed)",
+            eval.failures.len(),
+            eval.checks.len()
+        );
+    }
+    out
+}
+
+/// Runs `viva bench`, optionally evaluates budgets (`--check` / `--budgets`), and writes
+/// the full JSON report to `--output` (creating parent directories if needed).
+pub fn run_benchmark_command(
+    check: bool,
+    budgets_path: Option<&Path>,
+    output_path: Option<&Path>,
+) -> Result<BenchmarkCommandOutcome> {
+    let mut report = run_quantitative_benchmark()?;
+    let (evaluation, stderr_summary) = if check || budgets_path.is_some() {
+        let (budgets, source) = load_perf_budgets(budgets_path)?;
+        let eval = evaluate_perf_budgets(&report, &budgets)?;
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert(
+                "budget_check".into(),
+                json!({
+                    "passed": eval.passed,
+                    "budget_source": source,
+                    "checked": eval.checks.len(),
+                    "checks": eval.checks,
+                    "failures": eval.failures,
+                }),
+            );
+        }
+        let summary = if check {
+            Some(format_budget_summary_table(&eval, &source))
+        } else {
+            None
+        };
+        (Some(eval), summary)
+    } else {
+        (None, None)
+    };
+
+    if let Some(out_path) = output_path {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create parent directories for {}",
+                    out_path.display()
+                )
+            })?;
+        }
+        let serialized = format!("{}\n", serde_json::to_string_pretty(&report)?);
+        fs::write(out_path, serialized).with_context(|| {
+            format!("Failed to write benchmark report to {}", out_path.display())
+        })?;
+    }
+
+    Ok(BenchmarkCommandOutcome {
+        report,
+        evaluation,
+        stderr_summary,
+    })
+}
 
 /// Runs Viva's quantitative Apple Silicon hardware performance & REA parity benchmark suite.
 pub fn run_quantitative_benchmark() -> Result<Value> {
@@ -571,6 +940,39 @@ pub fn build_macos_app_bundle(output_app: &Path, sign_identity: &str) -> Result<
 mod tests {
     use super::*;
 
+    fn sample_healthy_m1_pro_report() -> Value {
+        json!({
+            "version": "0.4.0",
+            "timeline_1000_clips": {
+                "to_html_ms": 4.2,
+                "from_html_ms": 8.5,
+                "validate_ms": 3.1,
+                "magnet_us": 62.4,
+                "git_pack_ms": 9.8
+            },
+            "gpu_and_compositor_1080p": {
+                "metal_3pass_chain_ms": 5.4,
+                "metal_camera_lens_blur_ms": 7.9,
+                "coretext_pingfang_caption_ms": 6.3
+            },
+            "video_io_1080p30": {
+                "cold_sequential_decode_ms": 8.1,
+                "avassetwriter_h264_realtime_x": 4.2,
+                "full_decode_composite_encode_realtime_x": 2.9,
+                "prores4444_alpha_realtime_x": 2.1
+            },
+            "audio_48khz_stereo": {
+                "zero_alloc_3node_60s_ms": 118.4,
+                "zero_alloc_3node_realtime_x": 506.8
+            },
+            "apple_silicon_ai": {
+                "metalfx_1080p_to_4k_ms": 18.2,
+                "vision_cjk_ocr_ms": 195.0,
+                "speech_analyzer_mandarin_ms": 920.5
+            }
+        })
+    }
+
     #[test]
     fn embedded_app_icon_icns_has_valid_header_and_size() {
         assert!(
@@ -582,5 +984,74 @@ mod tests {
             "embedded AppIcon.icns unexpectedly small: {} bytes",
             EMBEDDED_APP_ICON_ICNS.len()
         );
+    }
+
+    #[test]
+    fn default_perf_budgets_json_parses_cleanly() {
+        let budgets: PerfBudgets =
+            serde_json::from_str(DEFAULT_PERF_BUDGETS_JSON).expect("embedded budgets must parse");
+        assert_eq!(budgets.schema_version, 1);
+        assert!(budgets.timeline_1000_clips.to_html_ms_max > 0.0);
+        assert!(budgets.gpu_and_compositor_1080p.metal_3pass_chain_ms_max > 0.0);
+        assert!(budgets.video_io_1080p30.avassetwriter_h264_realtime_x_min > 0.0);
+        assert!(budgets.audio_48khz_stereo.zero_alloc_3node_realtime_x_min > 0.0);
+        assert!(budgets.apple_silicon_ai.speech_analyzer_mandarin_ms_max > 0.0);
+    }
+
+    #[test]
+    fn evaluate_perf_budgets_passes_healthy_m1_pro_report() {
+        let budgets: PerfBudgets = serde_json::from_str(DEFAULT_PERF_BUDGETS_JSON).unwrap();
+        let report = sample_healthy_m1_pro_report();
+        let eval = evaluate_perf_budgets(&report, &budgets).expect("evaluation must succeed");
+        assert!(eval.passed, "expected healthy report to pass: {eval:?}");
+        assert_eq!(eval.checks.len(), 17);
+        assert!(eval.failures.is_empty());
+
+        let summary = format_budget_summary_table(&eval, "test");
+        assert!(summary.contains("[PASS]"));
+        assert!(!summary.contains("[FAIL]"));
+        assert!(summary.contains("17/17 metrics within budget"));
+    }
+
+    #[test]
+    fn evaluate_perf_budgets_catches_latency_and_throughput_regressions() {
+        let budgets: PerfBudgets = serde_json::from_str(DEFAULT_PERF_BUDGETS_JSON).unwrap();
+        let mut report = sample_healthy_m1_pro_report();
+        // Trigger a Max latency overshoot and a Min throughput undershoot.
+        report["gpu_and_compositor_1080p"]["metal_3pass_chain_ms"] = json!(24.5);
+        report["video_io_1080p30"]["avassetwriter_h264_realtime_x"] = json!(0.85);
+        report["audio_48khz_stereo"]["zero_alloc_3node_realtime_x"] = json!(99.5);
+
+        let eval = evaluate_perf_budgets(&report, &budgets).expect("evaluation must succeed");
+        assert!(!eval.passed);
+        assert_eq!(eval.checks.len(), 17);
+        assert_eq!(eval.failures.len(), 3);
+
+        let failed_metrics: Vec<(&str, BudgetLimitKind)> = eval
+            .failures
+            .iter()
+            .map(|f| (f.metric.as_str(), f.kind))
+            .collect();
+        assert_eq!(
+            failed_metrics,
+            vec![
+                (
+                    "gpu_and_compositor_1080p.metal_3pass_chain_ms",
+                    BudgetLimitKind::Max
+                ),
+                (
+                    "video_io_1080p30.avassetwriter_h264_realtime_x",
+                    BudgetLimitKind::Min
+                ),
+                (
+                    "audio_48khz_stereo.zero_alloc_3node_realtime_x",
+                    BudgetLimitKind::Min
+                ),
+            ]
+        );
+
+        let summary = format_budget_summary_table(&eval, "test");
+        assert!(summary.contains("[FAIL]"));
+        assert!(summary.contains("3/17 metrics regressed"));
     }
 }
