@@ -596,6 +596,44 @@ pub struct ProjectManifest {
 }
 
 impl TimelineDocument {
+    /// Creates a clean, empty Protocol v2 timeline document with zero demo clips, transitions,
+    /// or synthetic markers, ready for real user projects.
+    pub fn empty_default(title: &str) -> Self {
+        Self {
+            id: "film".to_string(),
+            composition_id: "main".to_string(),
+            title: title.to_string(),
+            format_version: 2,
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            duration: 0.0,
+            main_magnet_track_id: Some("video-1".to_string()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "video-1".to_string(),
+                    name: "主画面轨 V1".to_string(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![],
+                },
+                Track {
+                    id: "audio-1".to_string(),
+                    name: "音频轨 A1".to_string(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![],
+                },
+            ],
+        }
+    }
+
     pub fn default_demo(title: &str) -> Self {
         Self {
             id: "film".to_string(),
@@ -2015,6 +2053,20 @@ pub struct ProjectWorkspace {
 
 impl ProjectWorkspace {
     pub fn init_or_open(root: impl AsRef<Path>, title: &str) -> Result<Self> {
+        Self::init_or_open_with_seed(root, title, true)
+    }
+
+    /// Initializes a clean zero-clip workspace when `source/timelines/landscape-main.html` does
+    /// not yet exist, or opens an existing workspace on disk without altering its timeline.
+    pub fn init_empty_or_open(root: impl AsRef<Path>, title: &str) -> Result<Self> {
+        Self::init_or_open_with_seed(root, title, false)
+    }
+
+    fn init_or_open_with_seed(
+        root: impl AsRef<Path>,
+        title: &str,
+        seed_demo: bool,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let source_dir = root.join("source");
         let timelines_dir = source_dir.join("timelines");
@@ -2033,7 +2085,11 @@ impl ProjectWorkspace {
         let entry_file = source_dir.join("flova.html");
         let default_tl = timelines_dir.join("landscape-main.html");
         if !default_tl.exists() {
-            let doc = TimelineDocument::default_demo(title);
+            let doc = if seed_demo {
+                TimelineDocument::default_demo(title)
+            } else {
+                TimelineDocument::empty_default(title)
+            };
             fs::write(&default_tl, doc.to_html())?;
         }
         if !entry_file.exists() {
@@ -3139,6 +3195,44 @@ mod tests {
                 .all(|d| d.severity != DiagnosticSeverity::Error),
             "Expected fixed unsaved HTML to have 0 errors even when disk is stale, got: {fixed_diags:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_init_empty_or_open_creates_clean_zero_clip_workspace_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "viva-empty-ws-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ws = ProjectWorkspace::init_empty_or_open(&dir, "My Blank Cut").unwrap();
+        let doc = ws.load_active_timeline().unwrap();
+        assert_eq!(doc.title, "My Blank Cut");
+        assert!(doc.tracks.iter().all(|t| t.clips.is_empty()));
+        assert!(doc.transitions.is_empty());
+        assert!(doc.markers.is_empty());
+        assert_eq!(doc.duration, 0.0);
+        let diags = doc.validate(|_| true);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.severity != DiagnosticSeverity::Error),
+            "empty_default must validate with zero errors, got {diags:?}"
+        );
+
+        // Mutating and reopening must preserve user edits untouched
+        let mut edited = doc;
+        edited.title = "User Edited Title".to_string();
+        fs::write(ws.active_timeline_path(), edited.to_html()).unwrap();
+        ws.save_revision(&edited, "user edit").unwrap();
+
+        let reopened = ProjectWorkspace::init_empty_or_open(&dir, "Ignored Fallback").unwrap();
+        let reloaded = reopened.load_active_timeline().unwrap();
+        assert_eq!(reloaded.title, "User Edited Title");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1566,12 +1566,45 @@ impl VivaWorkbench {
         start_empty: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let demo_title = t!("shell.project.demo_title").into_owned();
-        let workspace = ProjectWorkspace::init_or_open(&project_root, &demo_title)
-            .expect("Failed to initialize Viva project workspace");
-        let doc = workspace
-            .load_active_timeline()
-            .unwrap_or_else(|_| TimelineDocument::default_demo(&demo_title));
+        Self::new_inner(project_root, start_empty, false, cx)
+    }
+
+    fn new_inner(
+        project_root: PathBuf,
+        start_empty: bool,
+        seed_demo_if_new: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let project_title = if seed_demo_if_new {
+            t!("shell.project.demo_title").into_owned()
+        } else if crate::ui::shell::layout_store::is_scratch_or_demo_project_dir(&project_root) {
+            t!("shell.project.untitled").into_owned()
+        } else {
+            project_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| t!("shell.project.untitled").into_owned())
+        };
+        let workspace = if seed_demo_if_new {
+            ProjectWorkspace::init_or_open(&project_root, &project_title)
+        } else {
+            ProjectWorkspace::init_empty_or_open(&project_root, &project_title)
+        }
+        .expect("Failed to initialize Viva project workspace");
+        let doc = workspace.load_active_timeline().unwrap_or_else(|_| {
+            if seed_demo_if_new {
+                TimelineDocument::default_demo(&project_title)
+            } else {
+                TimelineDocument::empty_default(&project_title)
+            }
+        });
+        let initial_playhead = if doc.duration > 0.0 {
+            1.2_f64.min(doc.duration)
+        } else {
+            0.0
+        };
         let sequences = workspace
             .load_manifest()
             .map(|m| m.sequences)
@@ -1588,7 +1621,7 @@ impl VivaWorkbench {
         let (pw, ph) = preview_dimensions_for_doc(&doc);
         let first_frame = compositor.render_frame(
             &doc,
-            1.2_f64.min(doc.duration),
+            initial_playhead,
             &CompositorOptions {
                 width: pw,
                 height: ph,
@@ -1659,7 +1692,7 @@ impl VivaWorkbench {
             hardware,
             focus_handle: cx.focus_handle(),
             left_tab: LeftTab::Assets,
-            playhead_sec: 1.2,
+            playhead_sec: initial_playhead,
             is_playing: false,
             playback_generation: 0,
             show_safe_zones: true,
@@ -1734,7 +1767,7 @@ impl VivaWorkbench {
         start_empty: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut wb = Self::new_with_options(project_root, start_empty, cx);
+        let mut wb = Self::new_inner(project_root, start_empty, true, cx);
         wb.shell.layout = crate::ui::shell::ShellLayoutState::default();
         wb.shell.diagnostics.clear();
         wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
@@ -2043,7 +2076,7 @@ impl VivaWorkbench {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| t!("shell.project.untitled").into_owned());
 
-        let workspace = match ProjectWorkspace::init_or_open(&dir, &fallback_title) {
+        let workspace = match ProjectWorkspace::init_empty_or_open(&dir, &fallback_title) {
             Ok(ws) => ws,
             Err(e) => {
                 let msg =
@@ -2094,6 +2127,10 @@ impl VivaWorkbench {
         }
 
         self.workspace = workspace;
+        self.shell
+            .layout
+            .record_opened_project(&self.workspace.root);
+        self.shell.layout.save_default();
         self.doc = doc;
         self.sequences = sequences;
         self.media_map = media_map;
