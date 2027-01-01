@@ -50,5 +50,10 @@ name = "workbench_snapshots"
 path = "tests/workbench_snapshots.rs"
 harness = false
 
+[[test]]
+name = "ui_frame_pacing"
+path = "tests/ui_frame_pacing.rs"
+harness = false
+
 [lints]
 workspace = true
