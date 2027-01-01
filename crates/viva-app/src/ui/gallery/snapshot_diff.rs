@@ -9,6 +9,14 @@ pub const DEFAULT_CHANNEL_TOLERANCE: u8 = 2;
 /// Default maximum ratio of pixels allowed to exceed `channel_tolerance`.
 pub const DEFAULT_MAX_DIFF_RATIO: f64 = 0.005;
 
+/// Per-channel tolerance when comparing a Retina (`>= 2x`) box-downsampled capture against a `1x` baseline.
+/// Subpixel CoreText glyph rasterization and 1px hairline strokes shift slightly between 2x and 1x rendering.
+pub const RETINA_DOWNSAMPLED_CHANNEL_TOLERANCE: u8 = 18;
+
+/// Maximum ratio of pixels allowed to exceed [`RETINA_DOWNSAMPLED_CHANNEL_TOLERANCE`] on a
+/// Retina-downsampled capture compared against a `1x` baseline.
+pub const RETINA_DOWNSAMPLED_MAX_DIFF_RATIO: f64 = 0.03;
+
 /// Summary metrics for a snapshot comparison.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnapshotDiffReport {
@@ -145,6 +153,98 @@ pub fn compare_rgba(
     }
 }
 
+/// Downsamples an RGBA image by an exact integer `factor × factor` area-average box filter
+/// across all 4 channels (`r, g, b, a`), returning an image of size `(width / factor, height / factor)`.
+pub fn downsample_integer_box(img: &RgbaImage, factor: u32) -> RgbaImage {
+    if factor <= 1 {
+        return img.clone();
+    }
+    let out_w = img.width() / factor;
+    let out_h = img.height() / factor;
+    let mut out = RgbaImage::new(out_w, out_h);
+    let src_w = img.width() as usize;
+    let src_raw = img.as_raw();
+    let dst_raw: &mut [u8] = out.as_mut();
+    let f = factor as usize;
+    let area = (f * f) as u64;
+    let half = area / 2;
+
+    for oy in 0..(out_h as usize) {
+        let sy0 = oy * f;
+        for ox in 0..(out_w as usize) {
+            let sx0 = ox * f;
+            let mut sums = [0u64; 4];
+            for dy in 0..f {
+                let row_off = (sy0 + dy) * src_w;
+                for dx in 0..f {
+                    let idx = (row_off + sx0 + dx) * 4;
+                    sums[0] += u64::from(src_raw[idx]);
+                    sums[1] += u64::from(src_raw[idx + 1]);
+                    sums[2] += u64::from(src_raw[idx + 2]);
+                    sums[3] += u64::from(src_raw[idx + 3]);
+                }
+            }
+            let out_idx = (oy * (out_w as usize) + ox) * 4;
+            dst_raw[out_idx] = ((sums[0] + half) / area) as u8;
+            dst_raw[out_idx + 1] = ((sums[1] + half) / area) as u8;
+            dst_raw[out_idx + 2] = ((sums[2] + half) / area) as u8;
+            dst_raw[out_idx + 3] = ((sums[3] + half) / area) as u8;
+        }
+    }
+
+    out
+}
+
+/// Normalizes a captured screenshot to logical dimensions `(target_w, target_h)` when `actual`
+/// matches either exact `1x` or an integer HiDPI scale factor (`2x`, `3x`, ...) along both axes.
+///
+/// Returns `Some((normalized_image, detected_scale))` or `None` if dimensions are incompatible.
+pub fn normalize_capture_to_size(
+    actual: &RgbaImage,
+    target_w: u32,
+    target_h: u32,
+) -> Option<(RgbaImage, u32)> {
+    let (aw, ah) = actual.dimensions();
+    if aw == target_w && ah == target_h {
+        return Some((actual.clone(), 1));
+    }
+    if target_w > 0 && target_h > 0 && aw.is_multiple_of(target_w) && ah.is_multiple_of(target_h) {
+        let scale_x = aw / target_w;
+        let scale_y = ah / target_h;
+        if scale_x == scale_y && scale_x >= 2 {
+            return Some((downsample_integer_box(actual, scale_x), scale_x));
+        }
+    }
+    None
+}
+
+/// Compares a live screenshot capture (`1x` or integer HiDPI `2x`/`3x`) against a `1x` logical
+/// baseline PNG. Returns `(report, detected_scale)` on match.
+pub fn compare_rgba_dpi_aware(
+    actual: &RgbaImage,
+    expected: &RgbaImage,
+) -> Result<(SnapshotDiffReport, u32), SnapshotMismatch> {
+    let (expected_w, expected_h) = expected.dimensions();
+    let Some((normalized, scale)) = normalize_capture_to_size(actual, expected_w, expected_h)
+    else {
+        return Err(SnapshotMismatch::DimensionMismatch {
+            actual: actual.dimensions(),
+            expected: expected.dimensions(),
+        });
+    };
+
+    let (channel_tol, max_ratio) = if scale == 1 {
+        (DEFAULT_CHANNEL_TOLERANCE, DEFAULT_MAX_DIFF_RATIO)
+    } else {
+        (
+            RETINA_DOWNSAMPLED_CHANNEL_TOLERANCE,
+            RETINA_DOWNSAMPLED_MAX_DIFF_RATIO,
+        )
+    };
+
+    compare_rgba(&normalized, expected, channel_tol, max_ratio).map(|report| (report, scale))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +306,125 @@ mod tests {
                 actual: (10, 10),
                 expected: (12, 10),
             }
+        );
+    }
+
+    #[test]
+    fn downsample_integer_box_averages_2x2_channels_exactly() {
+        let mut img = RgbaImage::new(4, 2);
+        // Left 2x2 block: R = (10 + 30 + 50 + 70)/4 = 40, G = (0+100+200+100)/4 = 100,
+        // B = (1+2+3+4)/4 = 2.5 -> 3 (rounded), A = (255*4)/4 = 255
+        img.put_pixel(0, 0, Rgba([10, 0, 1, 255]));
+        img.put_pixel(1, 0, Rgba([30, 100, 2, 255]));
+        img.put_pixel(0, 1, Rgba([50, 200, 3, 255]));
+        img.put_pixel(1, 1, Rgba([70, 100, 4, 255]));
+        // Right 2x2 block: uniform [200, 120, 60, 128]
+        for y in 0..2 {
+            for x in 2..4 {
+                img.put_pixel(x, y, Rgba([200, 120, 60, 128]));
+            }
+        }
+
+        let down = downsample_integer_box(&img, 2);
+        assert_eq!(down.dimensions(), (2, 1));
+        assert_eq!(down.get_pixel(0, 0), &Rgba([40, 100, 3, 255]));
+        assert_eq!(down.get_pixel(1, 0), &Rgba([200, 120, 60, 128]));
+
+        // Factor 1 returns identical dimensions and pixel data
+        assert_eq!(downsample_integer_box(&down, 1), down);
+    }
+
+    fn upscale_nearest(img: &RgbaImage, factor: u32) -> RgbaImage {
+        let mut out = RgbaImage::new(img.width() * factor, img.height() * factor);
+        for y in 0..img.height() {
+            for x in 0..img.width() {
+                let px = *img.get_pixel(x, y);
+                for dy in 0..factor {
+                    for dx in 0..factor {
+                        out.put_pixel(x * factor + dx, y * factor + dy, px);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dpi_aware_passes_on_exact_1x_and_2x_gradient_captures() {
+        let mut expected = RgbaImage::new(32, 24);
+        for y in 0..24 {
+            for x in 0..32 {
+                expected.put_pixel(x, y, Rgba([(x * 7) as u8, (y * 9) as u8, 120, 255]));
+            }
+        }
+
+        let (rep_1x, scale_1x) =
+            compare_rgba_dpi_aware(&expected, &expected).expect("1x exact capture should pass");
+        assert_eq!(scale_1x, 1);
+        assert_eq!(rep_1x.differing_pixels, 0);
+        assert_eq!(rep_1x.max_channel_delta, 0);
+
+        let retina_2x = upscale_nearest(&expected, 2);
+        assert_eq!(retina_2x.dimensions(), (64, 48));
+        let (rep_2x, scale_2x) =
+            compare_rgba_dpi_aware(&retina_2x, &expected).expect("2x Retina capture should pass");
+        assert_eq!(scale_2x, 2);
+        assert_eq!(rep_2x.width, 32);
+        assert_eq!(rep_2x.height, 24);
+        assert_eq!(rep_2x.differing_pixels, 0);
+        assert_eq!(rep_2x.max_channel_delta, 0);
+    }
+
+    #[test]
+    fn dpi_aware_detects_real_visual_regression_on_2x_retina_capture() {
+        let expected = solid(40, 40, [24, 26, 30, 255]);
+        let mut retina_2x = upscale_nearest(&expected, 2);
+        // Paint a high-contrast red regression banner across the top 20% of the 2x capture
+        for y in 0..16 {
+            for x in 0..80 {
+                retina_2x.put_pixel(x, y, Rgba([220, 40, 40, 255]));
+            }
+        }
+
+        let err = compare_rgba_dpi_aware(&retina_2x, &expected)
+            .expect_err("real visual regression block on 2x capture must still fail");
+        match err {
+            SnapshotMismatch::ExceedsTolerance {
+                report,
+                channel_tolerance,
+                max_diff_ratio,
+            } => {
+                assert_eq!(channel_tolerance, RETINA_DOWNSAMPLED_CHANNEL_TOLERANCE);
+                assert_eq!(max_diff_ratio, RETINA_DOWNSAMPLED_MAX_DIFF_RATIO);
+                assert!((report.diff_ratio() - 0.20).abs() < 1e-6);
+                assert!(report.max_channel_delta >= 190);
+            }
+            other => panic!("expected ExceedsTolerance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dpi_aware_rejects_non_integer_and_asymmetric_dimension_mismatches() {
+        let expected = solid(20, 20, [10, 10, 10, 255]);
+
+        // Non-integer 1.5x scale (30x30 vs 20x20) must return DimensionMismatch
+        let non_integer = solid(30, 30, [10, 10, 10, 255]);
+        assert_eq!(
+            compare_rgba_dpi_aware(&non_integer, &expected),
+            Err(SnapshotMismatch::DimensionMismatch {
+                actual: (30, 30),
+                expected: (20, 20),
+            })
+        );
+
+        // Asymmetric integer scales (2x width, 1x height) must return DimensionMismatch
+        let asymmetric = solid(40, 20, [10, 10, 10, 255]);
+        assert_eq!(
+            compare_rgba_dpi_aware(&asymmetric, &expected),
+            Err(SnapshotMismatch::DimensionMismatch {
+                actual: (40, 20),
+                expected: (20, 20),
+            })
         );
     }
 }

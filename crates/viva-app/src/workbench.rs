@@ -1233,21 +1233,21 @@ pub fn sync_change_cards_restored_for_cursor(
 }
 
 pub struct VivaWorkbench {
-    pub(crate) workspace: ProjectWorkspace,
-    pub(crate) doc: TimelineDocument,
-    pub(crate) media_map: MediaMap,
-    pub(crate) compositor: Arc<RouteCCompositor>,
-    pub(crate) hardware: Option<CoreAiHardwareStatus>,
+    pub workspace: ProjectWorkspace,
+    pub doc: TimelineDocument,
+    pub media_map: MediaMap,
+    pub compositor: Arc<RouteCCompositor>,
+    pub hardware: Option<CoreAiHardwareStatus>,
 
-    pub(crate) focus_handle: FocusHandle,
+    pub focus_handle: FocusHandle,
 
-    pub(crate) left_tab: LeftTab,
-    pub(crate) playhead_sec: f64,
-    pub(crate) is_playing: bool,
+    pub left_tab: LeftTab,
+    pub playhead_sec: f64,
+    pub is_playing: bool,
     pub(crate) playback_generation: u64,
-    pub(crate) show_safe_zones: bool,
-    pub(crate) timeline_px_per_sec: f32,
-    pub(crate) selected_clip_id: Option<String>,
+    pub show_safe_zones: bool,
+    pub timeline_px_per_sec: f32,
+    pub selected_clip_id: Option<String>,
 
     /// Multi-step Undo/Redo cursor index into `workspace.list_revisions()` (Issue #24).
     pub(crate) revision_cursor: Option<usize>,
@@ -1255,21 +1255,21 @@ pub struct VivaWorkbench {
     pub(crate) last_param_edit: Option<(String, String, Instant)>,
 
     /// Active project sequences parsed from `source/flova.html` (Issue #25).
-    pub(crate) sequences: Vec<SequenceEntry>,
+    pub sequences: Vec<SequenceEntry>,
     /// Cached `(total_duration_sec, high_res_peaks_128)` keyed by media `src` path (Issue #25 / #48).
     pub(crate) waveform_cache: HashMap<String, (f64, Vec<f32>)>,
     pub(crate) waveform_pending: HashSet<String>,
 
-    pub(crate) ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub ruler_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) is_scrubbing: bool,
     pub(crate) timeline_drag: Option<TimelineDragState>,
     pub(crate) active_slider_drag: Option<ParamSliderDragState>,
 
-    pub(crate) preview_image: Arc<RenderImage>,
+    pub preview_image: Arc<RenderImage>,
     pub(crate) pending_old_image: Option<Arc<RenderImage>>,
 
-    pub(crate) last_qa: Option<QaReport>,
-    pub(crate) status_banner: String,
+    pub last_qa: Option<QaReport>,
+    pub status_banner: String,
     pub(crate) background_job_busy: bool,
     pub(crate) active_coreai_model: Option<String>,
     pub(crate) ai_job_generation: u64,
@@ -1281,22 +1281,22 @@ pub struct VivaWorkbench {
     /// Defers focusing `drawers_ui.effects_input` until the first frame after `⌘F` opens the drawer.
     pub(crate) pending_focus_effects_search: bool,
 
-    pub(crate) acp_agents: Vec<AcpAgentDescriptor>,
-    pub(crate) selected_acp_idx: usize,
-    pub(crate) acp_permission_mode: PermissionMode,
-    pub(crate) resolved_viva_cli: Option<PathBuf>,
+    pub acp_agents: Vec<AcpAgentDescriptor>,
+    pub selected_acp_idx: usize,
+    pub acp_permission_mode: PermissionMode,
+    pub resolved_viva_cli: Option<PathBuf>,
     pub(crate) acp_busy: bool,
     pub(crate) acp_bridge: PersistentAcpBridge,
     pub(crate) active_cancel_handle: Option<AcpCancelHandle>,
     pub(crate) active_acp_session_id: Option<String>,
     pub(crate) transcribing_asset_id: Option<String>,
-    pub(crate) chat: ChatComposerState,
-    pub(crate) shell: ShellState,
-    pub(crate) chat_ui: crate::ui::chat::ChatUiState,
-    pub(crate) drawers_ui: crate::ui::drawers::DrawersUiState,
-    pub(crate) palette_ui: crate::ui::palette::PaletteState,
-    pub(crate) timeline_ui: crate::ui::timeline::TimelineUiState,
-    pub(crate) inspector_ui: crate::ui::inspector::InspectorUiState,
+    pub chat: ChatComposerState,
+    pub shell: ShellState,
+    pub chat_ui: crate::ui::chat::ChatUiState,
+    pub drawers_ui: crate::ui::drawers::DrawersUiState,
+    pub palette_ui: crate::ui::palette::PaletteState,
+    pub timeline_ui: crate::ui::timeline::TimelineUiState,
+    pub inspector_ui: crate::ui::inspector::InspectorUiState,
 }
 
 impl Drop for VivaWorkbench {
@@ -1491,9 +1491,206 @@ impl VivaWorkbench {
         wb
     }
 
+    /// Constructs an isolated [`VivaWorkbench`] for integration and visual snapshot tests
+    /// without inheriting persisted user layout dimensions or startup diagnostics.
+    pub fn new_isolated_for_test(
+        project_root: PathBuf,
+        start_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut wb = Self::new_with_options(project_root, start_empty, cx);
+        wb.shell.layout = crate::ui::shell::ShellLayoutState::default();
+        wb.shell.diagnostics.clear();
+        wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
+        wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
+        wb.status_banner.clear();
+        wb
+    }
+
+    /// Pins machine-dependent UI chrome (Metal GPU name, installed local ACP agents, `viva` CLI
+    /// presence, and shell layout dimensions) to deterministic values so visual snapshot tests
+    /// match across local Apple Silicon Macs and GitHub Actions macOS runners.
+    pub fn apply_deterministic_snapshot_env(&mut self) {
+        self.hardware = None;
+        self.acp_agents = vec![AcpAgentDescriptor {
+            id: "fx".to_string(),
+            display_name: "fx CLI (ACP Native)".to_string(),
+            binary_path: PathBuf::from("/usr/local/bin/fx"),
+            acp_args: vec!["acp".to_string(), "--full-access".to_string()],
+            env: BTreeMap::new(),
+            is_custom: false,
+        }];
+        self.selected_acp_idx = 0;
+        self.resolved_viva_cli = Some(PathBuf::from("/usr/local/bin/viva"));
+        self.chat_ui.agents_registry_initialized = true;
+        self.chat_ui.loaded_project_root = Some(self.workspace.root.clone());
+        self.shell.layout = crate::ui::shell::ShellLayoutState::default();
+        self.shell.diagnostics.clear();
+        self.left_tab = LeftTab::from(self.shell.layout.active_drawer);
+        self.timeline_ui.expanded = self.shell.layout.bottom_expanded;
+        self.status_banner.clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // Public integration-test forwarding surface (for `tests/*` E2E & snapshot suites)
+    // -----------------------------------------------------------------------
+
+    pub fn test_toggle_drawer(&mut self, kind: crate::ui::shell::DrawerKind) {
+        self.toggle_drawer(kind);
+    }
+
+    pub fn test_open_drawer(&mut self, tab: LeftTab) {
+        self.open_drawer(tab);
+    }
+
+    pub fn test_toggle_bottom_panel(&mut self) {
+        self.toggle_bottom_panel();
+    }
+
+    pub fn test_toggle_right_dock(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_dock(cx);
+    }
+
+    pub fn test_open_inspector_overlay(&mut self, cx: &mut Context<Self>) {
+        self.open_inspector_overlay(cx);
+    }
+
+    pub fn test_close_inspector_overlay(&mut self, cx: &mut Context<Self>) {
+        self.close_inspector_overlay(cx);
+    }
+
+    pub fn test_toggle_inspector_overlay(&mut self, cx: &mut Context<Self>) {
+        self.toggle_inspector_overlay(cx);
+    }
+
+    pub fn test_set_canvas_tool_mode(
+        &mut self,
+        mode: crate::ui::shell::CanvasToolMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_canvas_tool_mode(mode, cx);
+    }
+
+    pub fn test_activate_compare_before(&mut self, cx: &mut Context<Self>) {
+        self.activate_compare_before(cx);
+    }
+
+    pub fn test_release_compare_before(&mut self, cx: &mut Context<Self>) {
+        self.release_compare_before(cx);
+    }
+
+    pub fn test_set_timeline_tool_mode(
+        &mut self,
+        mode: crate::ui::timeline::TimelineToolMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_timeline_tool_mode(mode, cx);
+    }
+
+    pub fn test_blade_split_clip_at(
+        &mut self,
+        clip_id: &str,
+        split_sec: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.blade_split_clip_at(clip_id, split_sec, cx);
+    }
+
+    pub fn test_duplicate_clip_in_timeline(&mut self, clip_id: &str, cx: &mut Context<Self>) {
+        self.duplicate_clip_in_timeline(clip_id, cx);
+    }
+
+    pub fn test_toggle_clip_mute_in_timeline(&mut self, clip_id: &str, cx: &mut Context<Self>) {
+        self.toggle_clip_mute_in_timeline(clip_id, cx);
+    }
+
+    pub fn test_open_asset_in_source_monitor(&mut self, asset_id: &str, cx: &mut Context<Self>) {
+        self.open_asset_in_source_monitor(asset_id, cx);
+    }
+
+    pub fn test_insert_asset_at_playhead(
+        &mut self,
+        asset_id: &str,
+        in_sec: Option<f64>,
+        out_sec: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_asset_at_playhead(asset_id, in_sec, out_sec, cx);
+    }
+
+    pub fn test_refresh_asset_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.refresh_asset_thumbnails(cx);
+    }
+
+    pub fn test_open_project_document(
+        &mut self,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_project_document(rel_path, window, cx);
+    }
+
+    pub fn test_refresh_project_documents(&mut self) {
+        self.refresh_project_documents();
+    }
+
+    pub fn test_attach_point_to_fix_chip(
+        &mut self,
+        image_path: PathBuf,
+        time_sec: f64,
+        rect_norm: [f32; 4],
+        hit_clip_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_point_to_fix_chip(image_path, time_sec, rect_norm, hit_clip_id, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_dispatch_point_to_fix_prompt(
+        &mut self,
+        image_path: PathBuf,
+        time_sec: f64,
+        rect_norm: [f32; 4],
+        hit_clip_id: Option<String>,
+        instruction: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_point_to_fix_prompt(
+            image_path,
+            time_sec,
+            rect_norm,
+            hit_clip_id,
+            instruction,
+            window,
+            cx,
+        );
+    }
+
+    pub fn test_toggle_quick_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_quick_chat(window, cx);
+    }
+
+    pub fn test_start_new_chat_session(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_new_chat_session(window, cx);
+    }
+
+    pub fn test_switch_to_chat_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.switch_to_chat_tab(session_id, cx);
+    }
+
+    pub fn test_toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_command_palette(window, cx);
+    }
+
     /// Clears clips, transitions, and markers on the active sequence so the empty-project
     /// onboarding canvas (`render_empty_project_canvas`) is immediately reachable.
-    pub(crate) fn reset_to_empty_project(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_to_empty_project(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
         for tr in &mut self.doc.tracks {
             tr.clips.clear();
@@ -1593,7 +1790,7 @@ impl VivaWorkbench {
 
     /// Switches the active workbench to the project workspace at `dir`, optionally clearing the
     /// initial sequence for a clean new-project workflow.
-    pub(crate) fn switch_project_workspace(
+    pub fn switch_project_workspace(
         &mut self,
         dir: PathBuf,
         start_empty: bool,
@@ -1739,7 +1936,7 @@ impl VivaWorkbench {
 
     /// Unified focus guard returning `true` when any text input, document editor, Point-to-Fix
     /// prompt card, Quick HUD inline editor, chat modal, or palette currently owns keyboard focus.
-    pub(crate) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+    pub fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.palette_ui.is_open
             || self.is_chat_modal_or_input_focused(window, cx)
             || self.is_drawer_or_doc_input_focused(window)
@@ -1778,7 +1975,7 @@ impl VivaWorkbench {
         self.is_any_text_input_focused(window, cx)
     }
 
-    pub(crate) fn refresh_missing_waveforms(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_missing_waveforms(&mut self, cx: &mut Context<Self>) {
         let mut to_extract = Vec::new();
         for track in &self.doc.tracks {
             for clip in &track.clips {
@@ -1855,7 +2052,7 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn refresh_preview(&mut self) {
+    pub fn refresh_preview(&mut self) {
         let (pw, ph) = preview_dimensions_for_doc(&self.doc);
         let frame = self.compositor.render_frame(
             &self.doc,
@@ -1872,11 +2069,11 @@ impl VivaWorkbench {
         self.pending_old_image = Some(old);
     }
 
-    pub(crate) fn commit_doc(&mut self, msg: &str) {
+    pub fn commit_doc(&mut self, msg: &str) {
         self.commit_doc_inner(msg, None);
     }
 
-    pub(crate) fn commit_doc_coalesced(&mut self, msg: &str, clip_id: &str, param_name: &str) {
+    pub fn commit_doc_coalesced(&mut self, msg: &str, clip_id: &str, param_name: &str) {
         self.commit_doc_inner(msg, Some((clip_id, param_name)));
     }
 
@@ -1935,7 +2132,7 @@ impl VivaWorkbench {
         self.refresh_preview();
     }
 
-    pub(crate) fn stop_playback(&mut self) {
+    pub fn stop_playback(&mut self) {
         self.is_playing = false;
         self.playback_generation = self.playback_generation.wrapping_add(1);
         let _ = audio_player_stop();
@@ -1948,14 +2145,14 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
+    pub fn step_playhead(&mut self, delta_sec: f64, cx: &mut Context<Self>) {
         self.stop_playback();
         self.playhead_sec = (self.playhead_sec + delta_sec).clamp(0.0, self.doc.duration);
         self.refresh_preview();
         cx.notify();
     }
 
-    pub(crate) fn handle_stage_key_down(
+    pub fn handle_stage_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -2110,7 +2307,7 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         if self.is_playing {
             self.stop_playback();
             cx.notify();
@@ -2367,7 +2564,7 @@ impl VivaWorkbench {
         .detach();
     }
 
-    pub(crate) fn switch_sequence(&mut self, seq_id: &str, cx: &mut Context<Self>) {
+    pub fn switch_sequence(&mut self, seq_id: &str, cx: &mut Context<Self>) {
         self.stop_playback();
         match self.workspace.manage_sequences(SequenceAction::SetDefault {
             id: seq_id.to_string(),
@@ -2417,7 +2614,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn create_quick_sequence(&mut self, portrait_9_16: bool, cx: &mut Context<Self>) {
+    pub fn create_quick_sequence(&mut self, portrait_9_16: bool, cx: &mut Context<Self>) {
         self.stop_playback();
         let existing_ids: HashSet<&str> = self.sequences.iter().map(|s| s.id.as_str()).collect();
         let prefix = if portrait_9_16 {
@@ -2493,7 +2690,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn split_selected_at_playhead(&mut self, cx: &mut Context<Self>) {
+    pub fn split_selected_at_playhead(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
         let Some(ref target_id) = self.selected_clip_id.clone() else {
             self.status_banner = t!("shell.status.select_clip_first").into_owned();
@@ -2525,7 +2722,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn delete_selected_clip(&mut self, cx: &mut Context<Self>) {
+    pub fn delete_selected_clip(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
         let Some(ref target_id) = self.selected_clip_id.clone() else {
             return;
@@ -2558,7 +2755,7 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn apply_effect_to_selected(&mut self, effect_id: &str, cx: &mut Context<Self>) {
+    pub fn apply_effect_to_selected(&mut self, effect_id: &str, cx: &mut Context<Self>) {
         let Some(ref clip_id) = self.selected_clip_id.clone() else {
             let msg = t!("shell.status.select_clip_first").into_owned();
             self.status_banner = msg.clone();
@@ -2668,7 +2865,7 @@ impl VivaWorkbench {
         }
     }
 
-    pub(crate) fn undo_revision(&mut self, cx: &mut Context<Self>) {
+    pub fn undo_revision(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
         match undo_workspace_revision(
             &self.workspace,
@@ -2711,7 +2908,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    pub(crate) fn redo_revision(&mut self, cx: &mut Context<Self>) {
+    pub fn redo_revision(&mut self, cx: &mut Context<Self>) {
         self.stop_playback();
         match redo_workspace_revision(
             &self.workspace,

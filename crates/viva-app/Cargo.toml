@@ -40,5 +40,10 @@ name = "gallery_snapshots"
 path = "tests/gallery_snapshots.rs"
 harness = false
 
+[[test]]
+name = "workbench_snapshots"
+path = "tests/workbench_snapshots.rs"
+harness = false
+
 [lints]
 workspace = true
