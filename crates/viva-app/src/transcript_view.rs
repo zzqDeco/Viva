@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use viva_acp::save_media_map;
 use viva_apple_sys::{extract_audio_to_wav, speech_transcribe_audio_file};
-use viva_coreai::{CoreAiExecutionRequest, CoreAiRuntime, MediaAssetEntry, MediaMap};
+use viva_coreai::{
+    AnalyzedSpan, CoreAiExecutionRequest, CoreAiRuntime, MediaAssetEntry, MediaMap,
+    MediaObservation, WordTimestamp, global_model_catalog,
+};
 use viva_render::resolve_media_path;
 use viva_timeline::{
     SpeechEditReport, TimelineDocument, TranscriptWord, apply_speech_word_deletions,
@@ -186,17 +189,242 @@ pub fn excise_time_span_on_main_track(
     outcome
 }
 
+/// Returns `true` when `path` refers to a static image file that should skip audio auto-ingest.
+pub fn is_static_image_media_path(path: &str) -> bool {
+    let ext = Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "heif" | "bmp" | "tiff" | "tif"
+    )
+}
+
+/// Returns `true` iff `asset_id` exists in `media_map`, is not a static image, and has neither
+/// word timestamps nor any `speech.transcript` observation yet.
+pub fn asset_needs_auto_ingest(media_map: &MediaMap, asset_id: &str) -> bool {
+    let Some(asset) = media_map.assets.get(asset_id) else {
+        return false;
+    };
+    if is_static_image_media_path(&asset.media_path) {
+        return false;
+    }
+    if !asset.words.is_empty() {
+        return false;
+    }
+    !media_map
+        .observations
+        .iter()
+        .any(|o| o.asset_id == asset_id && o.analysis_key == "speech.transcript")
+}
+
+/// Result produced off the UI thread by [`compute_asset_speech_and_vad_off_thread`].
+#[derive(Debug, Clone)]
+pub struct AssetAutoIngestResult {
+    pub asset_id: String,
+    pub words: Vec<WordTimestamp>,
+    pub observations: Vec<MediaObservation>,
+    pub analyzed_spans: Vec<AnalyzedSpan>,
+}
+
+/// Executes speech transcription (`SpeechAnalyzer` + `sensevoice-small-int8`) and acoustic
+/// voice-activity / silence detection (`silero-vad`) on a worker thread using an isolated
+/// single-asset scratch `MediaMap`.
+///
+/// Never mutates `<workspace_root>/.viva/media-map.json` on disk; callers merge the returned
+/// [`AssetAutoIngestResult`] back on the UI thread via [`merge_auto_ingest_result`].
+pub fn compute_asset_speech_and_vad_off_thread(
+    workspace_root: &Path,
+    asset: &MediaAssetEntry,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<AssetAutoIngestResult> {
+    let check_cancelled = || -> Result<()> {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("Auto-ingest cancelled");
+        }
+        Ok(())
+    };
+
+    check_cancelled()?;
+
+    let resolved =
+        resolve_media_path(&asset.media_path, Some(workspace_root)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}",
+                t!(
+                    "timeline.transcript.err_path_unresolved",
+                    path = asset.media_path.as_str()
+                )
+            )
+        })?;
+    if !resolved.is_file() {
+        let disp = resolved.display().to_string();
+        bail!(
+            "{}",
+            t!("timeline.transcript.err_file_missing", path = disp.as_str())
+        );
+    }
+
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wav_path = if ext == "wav" {
+        resolved
+    } else {
+        check_cancelled()?;
+        let cache_dir = workspace_root.join(".viva").join("asr-cache");
+        std::fs::create_dir_all(&cache_dir)?;
+        let out_wav = cache_dir.join(format!("{}.wav", sanitize_slug(&asset.asset_id)));
+        extract_audio_to_wav(&resolved, &out_wav, 16_000.0, 1)?;
+        out_wav
+    };
+
+    check_cancelled()?;
+
+    // Harvest on-device Apple SpeechAnalyzer text when authorized; falls back cleanly to pure
+    // acoustic segmentation on headless hosts.
+    let native_text = speech_transcribe_audio_file(&wav_path, "zh-CN")
+        .ok()
+        .and_then(|res| {
+            if res.authorized && res.available {
+                res.full_text
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            speech_transcribe_audio_file(&wav_path, "en-US")
+                .ok()
+                .and_then(|res| {
+                    if res.authorized && res.available {
+                        res.full_text
+                            .map(|text| text.trim().to_string())
+                            .filter(|text| !text.is_empty())
+                    } else {
+                        None
+                    }
+                })
+        });
+
+    check_cancelled()?;
+
+    let mut scratch = MediaMap::default();
+    let mut scratch_asset = asset.clone();
+    scratch_asset.words.clear();
+    scratch_asset.analyzed_spans.clear();
+    scratch.assets.insert(asset.asset_id.clone(), scratch_asset);
+
+    let sensevoice_req = CoreAiExecutionRequest {
+        model_id: "sensevoice-small-int8".to_string(),
+        input_path: Some(wav_path.clone()),
+        output_path: None,
+        text_prompt: native_text,
+        language: Some("zh-CN".to_string()),
+        custom_coreai_bundle: None,
+    };
+    CoreAiRuntime::execute_into_media_map(&mut scratch, &asset.asset_id, &sensevoice_req)?;
+
+    check_cancelled()?;
+
+    // Prefer `silero-vad-v5` if registered in the catalog, otherwise fall back to canonical `silero-vad`.
+    let vad_model_id = if global_model_catalog().get("silero-vad-v5").is_some() {
+        "silero-vad-v5"
+    } else {
+        "silero-vad"
+    };
+    let vad_req = CoreAiExecutionRequest {
+        model_id: vad_model_id.to_string(),
+        input_path: Some(wav_path),
+        output_path: None,
+        text_prompt: None,
+        language: None,
+        custom_coreai_bundle: None,
+    };
+    // Non-fatal: keep speech transcription results even if VAD encounters an error.
+    let _ = CoreAiRuntime::execute_into_media_map(&mut scratch, &asset.asset_id, &vad_req);
+
+    check_cancelled()?;
+
+    let (words, analyzed_spans) = scratch
+        .assets
+        .remove(&asset.asset_id)
+        .map(|entry| (entry.words, entry.analyzed_spans))
+        .unwrap_or_default();
+
+    let asset_slug = sanitize_slug(&asset.asset_id);
+    let observations = scratch
+        .observations
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut obs)| {
+            let prefix = if obs.analysis_key == "speech.transcript" {
+                "asr"
+            } else if obs.analysis_key == "audio.vad" || obs.analysis_key == "speech.vad" {
+                "vad"
+            } else {
+                "auto"
+            };
+            obs.id = format!("obs_{prefix}_{asset_slug}_{:04}", idx + 1);
+            obs
+        })
+        .collect();
+
+    Ok(AssetAutoIngestResult {
+        asset_id: asset.asset_id.clone(),
+        words,
+        observations,
+        analyzed_spans,
+    })
+}
+
+/// Merges a background [`AssetAutoIngestResult`] into `media_map` for ONLY `res.asset_id`.
+///
+/// Returns `false` if `res.asset_id` was removed from `media_map.assets` in the meantime.
+/// Leaves every other asset and every non-speech/VAD observation completely untouched.
+pub fn merge_auto_ingest_result(media_map: &mut MediaMap, res: AssetAutoIngestResult) -> bool {
+    let Some(entry) = media_map.assets.get_mut(&res.asset_id) else {
+        return false;
+    };
+    if !res.words.is_empty() {
+        entry.words = res.words;
+    }
+    for span in res.analyzed_spans {
+        media_map.upsert_analyzed_span(&res.asset_id, span);
+    }
+    media_map.observations.retain(|o| {
+        !(o.asset_id == res.asset_id
+            && matches!(
+                o.analysis_key.as_str(),
+                "speech.transcript" | "audio.vad" | "speech.vad"
+            ))
+    });
+    for obs in res.observations {
+        if obs.asset_id == res.asset_id {
+            media_map.observations.push(obs);
+        }
+    }
+    true
+}
+
 fn is_audio_or_video_asset(asset: &MediaAssetEntry) -> bool {
+    if is_static_image_media_path(&asset.media_path)
+        || is_static_image_media_path(&asset.display_name)
+    {
+        return false;
+    }
     let ext = Path::new(&asset.media_path)
         .extension()
         .or_else(|| Path::new(&asset.display_name).extension())
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    !matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "heic" | "gif" | "svg"
-    )
+    ext != "svg"
 }
 
 fn asset_words_to_transcript_words(
@@ -618,7 +846,10 @@ impl VivaWorkbench {
         asset_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.background_job_busy || self.transcribing_asset_id.is_some() {
+        if self.background_job_busy
+            || self.transcribing_asset_id.is_some()
+            || self.timeline_ui.auto_ingest_active_asset.as_deref() == Some(asset_id.as_str())
+        {
             self.status_banner = t!("timeline.transcript.busy").into_owned();
             cx.notify();
             return;
@@ -701,6 +932,163 @@ impl VivaWorkbench {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn enqueue_auto_ingest_for_assets(
+        &mut self,
+        asset_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if !self.timeline_ui.auto_ingest_enabled {
+            return;
+        }
+        self.timeline_ui.reset_auto_ingest_counters_if_idle();
+        let mut added = false;
+        for id in asset_ids {
+            if !asset_needs_auto_ingest(&self.media_map, id) {
+                continue;
+            }
+            if self.timeline_ui.auto_ingest_active_asset.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            if self.timeline_ui.auto_ingest_queue.iter().any(|q| q == id) {
+                continue;
+            }
+            self.timeline_ui.auto_ingest_queue.push_back(id.clone());
+            self.timeline_ui.auto_ingest_total_count =
+                self.timeline_ui.auto_ingest_total_count.saturating_add(1);
+            added = true;
+        }
+        self.pump_auto_ingest_queue(cx);
+        if added {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pump_auto_ingest_queue(&mut self, cx: &mut Context<Self>) {
+        if self.timeline_ui.auto_ingest_active_asset.is_some()
+            || !self.timeline_ui.auto_ingest_enabled
+        {
+            return;
+        }
+
+        let (asset_id, asset_snapshot) = loop {
+            let Some(next_id) = self.timeline_ui.auto_ingest_queue.pop_front() else {
+                self.timeline_ui.auto_ingest_done_count = 0;
+                self.timeline_ui.auto_ingest_total_count = 0;
+                return;
+            };
+            if !asset_needs_auto_ingest(&self.media_map, &next_id) {
+                self.timeline_ui.auto_ingest_total_count =
+                    self.timeline_ui.auto_ingest_total_count.saturating_sub(1);
+                continue;
+            }
+            if let Some(asset) = self.media_map.assets.get(&next_id).cloned() {
+                break (next_id, asset);
+            }
+            self.timeline_ui.auto_ingest_total_count =
+                self.timeline_ui.auto_ingest_total_count.saturating_sub(1);
+        };
+
+        self.timeline_ui.auto_ingest_active_asset = Some(asset_id.clone());
+        let job_root = self.workspace.root.clone();
+        let job_root_bg = job_root.clone();
+        let active_id = asset_id.clone();
+        let asset_name = asset_snapshot.display_name.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    compute_asset_speech_and_vad_off_thread(&job_root_bg, &asset_snapshot, None)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.timeline_ui.auto_ingest_active_asset.as_deref() == Some(active_id.as_str())
+                {
+                    view.timeline_ui.auto_ingest_active_asset = None;
+                }
+
+                if view.workspace.root != job_root {
+                    view.timeline_ui.auto_ingest_queue.clear();
+                    view.timeline_ui.reset_auto_ingest_counters_if_idle();
+                    cx.notify();
+                    return;
+                }
+
+                view.timeline_ui.auto_ingest_done_count =
+                    view.timeline_ui.auto_ingest_done_count.saturating_add(1);
+
+                match outcome {
+                    Ok(res) => {
+                        let word_count = res.words.len();
+                        let seg_count = res
+                            .observations
+                            .iter()
+                            .filter(|o| o.analysis_key == "speech.transcript")
+                            .count();
+                        if merge_auto_ingest_result(&mut view.media_map, res) {
+                            let _ = save_media_map(&view.workspace.root, &view.media_map);
+                            view.sync_current_revision_media_map_snapshot();
+                            view.status_banner = t!(
+                                "timeline.transcript.auto_ingest_done",
+                                name = asset_name.as_str(),
+                                segments = seg_count,
+                                words = word_count
+                            )
+                            .into_owned();
+                        }
+                    }
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        view.status_banner = t!(
+                            "timeline.transcript.auto_ingest_failed",
+                            name = asset_name.as_str(),
+                            error = err_msg.as_str()
+                        )
+                        .into_owned();
+                    }
+                }
+
+                if view.timeline_ui.auto_ingest_enabled
+                    && !view.timeline_ui.auto_ingest_queue.is_empty()
+                {
+                    view.pump_auto_ingest_queue(cx);
+                } else {
+                    view.timeline_ui.reset_auto_ingest_counters_if_idle();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_auto_ingest_enabled(&mut self, cx: &mut Context<Self>) {
+        self.timeline_ui.auto_ingest_enabled = !self.timeline_ui.auto_ingest_enabled;
+        if !self.timeline_ui.auto_ingest_enabled {
+            self.timeline_ui.auto_ingest_queue.clear();
+            if self.timeline_ui.auto_ingest_active_asset.is_some() {
+                self.timeline_ui.auto_ingest_total_count =
+                    self.timeline_ui.auto_ingest_done_count.saturating_add(1);
+            } else {
+                self.timeline_ui.reset_auto_ingest_counters_if_idle();
+            }
+            self.status_banner = t!("timeline.transcript.auto_ingest_disabled").into_owned();
+            cx.notify();
+        } else {
+            self.status_banner = t!("timeline.transcript.auto_ingest_enabled").into_owned();
+            let candidate_ids: Vec<String> = self
+                .media_map
+                .assets
+                .keys()
+                .filter(|id| asset_needs_auto_ingest(&self.media_map, id))
+                .cloned()
+                .collect();
+            self.enqueue_auto_ingest_for_assets(&candidate_ids, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn select_transcript_word_and_sync(
@@ -787,6 +1175,13 @@ impl VivaWorkbench {
 
     pub(crate) fn render_transcript_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.viva_theme().clone();
+        let auto_on = self.timeline_ui.auto_ingest_enabled;
+        let auto_label = if auto_on {
+            t!("timeline.transcript.auto_ingest_on").into_owned()
+        } else {
+            t!("timeline.transcript.auto_ingest_off").into_owned()
+        };
+
         let mut panel = div()
             .w_full()
             .flex()
@@ -796,10 +1191,62 @@ impl VivaWorkbench {
             .bg(theme.colors.bg.panel)
             .child(
                 div()
-                    .text_size(theme.typography.caption)
-                    .text_color(theme.colors.text.secondary)
-                    .child(t!("timeline.transcript.subtitle").into_owned()),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.spacing.sm)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.secondary)
+                            .child(t!("timeline.transcript.subtitle").into_owned()),
+                    )
+                    .child(
+                        Button::new("transcript-auto-ingest-toggle")
+                            .variant(if auto_on {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .size(ButtonSize::Sm)
+                            .icon(IconName::Sparkles)
+                            .selected(auto_on)
+                            .label(auto_label)
+                            .tooltip(t!("timeline.transcript.auto_ingest_tooltip").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_auto_ingest_enabled(cx);
+                            })),
+                    ),
             );
+
+        // Non-blocking background auto-ingest progress strip.
+        if let Some(ref aid) = self.timeline_ui.auto_ingest_active_asset {
+            let active_name = self
+                .media_map
+                .assets
+                .get(aid)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| aid.clone());
+            let total = self.timeline_ui.auto_ingest_total_count.max(1);
+            let done = self.timeline_ui.auto_ingest_done_count.min(total);
+            let stage = t!(
+                "timeline.transcript.auto_ingest_running",
+                name = active_name.as_str(),
+                done = done,
+                total = total
+            )
+            .into_owned();
+            let fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+            panel = panel.child(
+                TaskProgress::new("transcript-auto-ingest-progress", stage)
+                    .progress(fraction)
+                    .detail(t!("timeline.transcript.auto_ingest_detail").into_owned())
+                    .compact(true),
+            );
+        }
 
         // Active transcription progress indicator (reuses shared TaskProgress pattern).
         if let Some(ref busy_id) = self.transcribing_asset_id {
@@ -935,7 +1382,8 @@ impl VivaWorkbench {
             let mut assets_row = div().flex().flex_col().gap(theme.spacing.xs);
             for asset in av_assets {
                 let aid = asset.asset_id.clone();
-                let is_busy = self.transcribing_asset_id.as_deref() == Some(aid.as_str());
+                let is_busy = self.transcribing_asset_id.as_deref() == Some(aid.as_str())
+                    || self.timeline_ui.auto_ingest_active_asset.as_deref() == Some(aid.as_str());
                 let meta = t!(
                     "timeline.transcript.asset_meta",
                     duration = format!("{:.1}", asset.duration_sec).as_str(),
@@ -1282,6 +1730,351 @@ mod tests {
         assert!(
             !root.join(".viva").join("media-map.json").exists(),
             "cancelled transcription must never write .viva/media-map.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_test_asset(asset_id: &str, media_path: &str) -> MediaAssetEntry {
+        MediaAssetEntry {
+            asset_id: asset_id.to_string(),
+            display_name: Path::new(media_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(asset_id)
+                .to_string(),
+            media_path: media_path.to_string(),
+            duration_sec: 3.0,
+            width: None,
+            height: None,
+            words: Vec::new(),
+            analyzed_spans: Vec::new(),
+            issued_receipts: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn asset_needs_auto_ingest_skips_images_and_transcribed_matches_av() {
+        for ext in [
+            "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "tiff", "tif", "PNG",
+            "JPEG",
+        ] {
+            assert!(
+                is_static_image_media_path(&format!("media/frame.{ext}")),
+                "expected .{ext} to be detected as static image"
+            );
+        }
+        assert!(!is_static_image_media_path("media/clip.mp4"));
+        assert!(!is_static_image_media_path("media/voice.wav"));
+
+        let mut map = MediaMap::default();
+        map.assets.insert(
+            "img-png".to_string(),
+            make_test_asset("img-png", "@project/media/poster.png"),
+        );
+        map.assets.insert(
+            "img-jpg".to_string(),
+            make_test_asset("img-jpg", "@project/media/thumb.JPG"),
+        );
+        map.assets.insert(
+            "vid-raw".to_string(),
+            make_test_asset("vid-raw", "@project/media/interview.mp4"),
+        );
+        map.assets.insert(
+            "aud-raw".to_string(),
+            make_test_asset("aud-raw", "@project/media/voice.wav"),
+        );
+
+        let mut with_words = make_test_asset("aud-words", "@project/media/done_words.wav");
+        with_words.words.push(WordTimestamp {
+            word_id: "w1".to_string(),
+            text: "Hello".to_string(),
+            start_sec: 0.1,
+            end_sec: 0.4,
+            confidence: 0.99,
+        });
+        map.assets.insert("aud-words".to_string(), with_words);
+
+        map.assets.insert(
+            "aud-obs".to_string(),
+            make_test_asset("aud-obs", "@project/media/done_obs.mp4"),
+        );
+        map.observations.push(MediaObservation {
+            id: "obs-1".to_string(),
+            asset_id: "aud-obs".to_string(),
+            analysis_key: "speech.transcript".to_string(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "Already transcribed".to_string(),
+            speaker: Some("S1".to_string()),
+            receipt_id: None,
+        });
+
+        assert!(!asset_needs_auto_ingest(&map, "missing-id"));
+        assert!(!asset_needs_auto_ingest(&map, "img-png"));
+        assert!(!asset_needs_auto_ingest(&map, "img-jpg"));
+        assert!(!asset_needs_auto_ingest(&map, "aud-words"));
+        assert!(!asset_needs_auto_ingest(&map, "aud-obs"));
+        assert!(asset_needs_auto_ingest(&map, "vid-raw"));
+        assert!(asset_needs_auto_ingest(&map, "aud-raw"));
+    }
+
+    #[test]
+    fn merge_auto_ingest_result_preserves_other_assets_and_unrelated_observations() {
+        let mut map = MediaMap::default();
+        let mut target = make_test_asset("a1", "media/a1.wav");
+        target.analyzed_spans.push(AnalyzedSpan {
+            analysis_key: "visual.ocr".to_string(),
+            model_id: "ppocr-v4".to_string(),
+            start_sec: 0.0,
+            end_sec: 3.0,
+            continuous: true,
+        });
+        map.assets.insert("a1".to_string(), target);
+
+        let mut other = make_test_asset("a2", "media/a2.mp4");
+        other.words.push(WordTimestamp {
+            word_id: "ow1".to_string(),
+            text: "Keep".to_string(),
+            start_sec: 0.2,
+            end_sec: 0.5,
+            confidence: 0.95,
+        });
+        map.assets.insert("a2".to_string(), other);
+
+        // Stale speech & VAD observations on a1 (should be replaced)
+        map.observations.push(MediaObservation {
+            id: "stale-asr".to_string(),
+            asset_id: "a1".to_string(),
+            analysis_key: "speech.transcript".to_string(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+            text: "Old transcript".to_string(),
+            speaker: None,
+            receipt_id: None,
+        });
+        map.observations.push(MediaObservation {
+            id: "stale-vad".to_string(),
+            asset_id: "a1".to_string(),
+            analysis_key: "audio.vad".to_string(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+            text: "old vad".to_string(),
+            speaker: None,
+            receipt_id: None,
+        });
+        // Non-speech observation on a1 (must be preserved)
+        map.observations.push(MediaObservation {
+            id: "a1-ocr".to_string(),
+            asset_id: "a1".to_string(),
+            analysis_key: "visual.ocr".to_string(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+            text: "Slide Title".to_string(),
+            speaker: None,
+            receipt_id: None,
+        });
+        // Speech observation on unrelated asset a2 (must be preserved)
+        map.observations.push(MediaObservation {
+            id: "a2-asr".to_string(),
+            asset_id: "a2".to_string(),
+            analysis_key: "speech.transcript".to_string(),
+            start_sec: 0.0,
+            end_sec: 2.0,
+            text: "Other clip transcript".to_string(),
+            speaker: Some("S1".to_string()),
+            receipt_id: None,
+        });
+
+        // Merging a deleted asset returns false without mutating the map.
+        let missing_res = AssetAutoIngestResult {
+            asset_id: "deleted-asset".to_string(),
+            words: Vec::new(),
+            observations: Vec::new(),
+            analyzed_spans: Vec::new(),
+        };
+        assert!(!merge_auto_ingest_result(&mut map, missing_res));
+
+        let res = AssetAutoIngestResult {
+            asset_id: "a1".to_string(),
+            words: vec![WordTimestamp {
+                word_id: "w1".to_string(),
+                text: "Fresh".to_string(),
+                start_sec: 0.3,
+                end_sec: 0.8,
+                confidence: 0.98,
+            }],
+            observations: vec![
+                MediaObservation {
+                    id: "fresh-asr".to_string(),
+                    asset_id: "a1".to_string(),
+                    analysis_key: "speech.transcript".to_string(),
+                    start_sec: 0.3,
+                    end_sec: 0.8,
+                    text: "Fresh".to_string(),
+                    speaker: Some("S1".to_string()),
+                    receipt_id: None,
+                },
+                MediaObservation {
+                    id: "fresh-vad".to_string(),
+                    asset_id: "a1".to_string(),
+                    analysis_key: "audio.vad".to_string(),
+                    start_sec: 0.25,
+                    end_sec: 0.85,
+                    text: "speech_active (p=0.91)".to_string(),
+                    speaker: None,
+                    receipt_id: None,
+                },
+            ],
+            analyzed_spans: vec![
+                AnalyzedSpan {
+                    analysis_key: "speech.transcript".to_string(),
+                    model_id: "sensevoice-small-int8".to_string(),
+                    start_sec: 0.0,
+                    end_sec: 3.0,
+                    continuous: true,
+                },
+                AnalyzedSpan {
+                    analysis_key: "audio.vad".to_string(),
+                    model_id: "silero-vad".to_string(),
+                    start_sec: 0.0,
+                    end_sec: 3.0,
+                    continuous: true,
+                },
+            ],
+        };
+
+        assert!(merge_auto_ingest_result(&mut map, res));
+
+        // Target asset updated cleanly while retaining existing visual.ocr span
+        let a1 = map.assets.get("a1").expect("a1 exists");
+        assert_eq!(a1.words.len(), 1);
+        assert_eq!(a1.words[0].text, "Fresh");
+        assert!(
+            a1.analyzed_spans
+                .iter()
+                .any(|s| s.analysis_key == "visual.ocr")
+        );
+        assert!(
+            a1.analyzed_spans
+                .iter()
+                .any(|s| s.analysis_key == "speech.transcript")
+        );
+        assert!(
+            a1.analyzed_spans
+                .iter()
+                .any(|s| s.analysis_key == "audio.vad")
+        );
+
+        // Unrelated asset a2 untouched
+        let a2 = map.assets.get("a2").expect("a2 exists");
+        assert_eq!(a2.words.len(), 1);
+        assert_eq!(a2.words[0].text, "Keep");
+
+        // Observations: stale a1 speech/vad gone; fresh a1 speech/vad + a1-ocr + a2-asr present
+        assert!(!map.observations.iter().any(|o| o.id == "stale-asr"));
+        assert!(!map.observations.iter().any(|o| o.id == "stale-vad"));
+        assert!(map.observations.iter().any(|o| o.id == "fresh-asr"));
+        assert!(map.observations.iter().any(|o| o.id == "fresh-vad"));
+        assert!(map.observations.iter().any(|o| o.id == "a1-ocr"));
+        assert!(map.observations.iter().any(|o| o.id == "a2-asr"));
+    }
+
+    #[test]
+    fn compute_asset_speech_and_vad_off_thread_runs_on_synthetic_wav_and_respects_cancel() {
+        use std::f64::consts::PI;
+        use viva_coreai::{WavAudio, write_wav_pcm16};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "viva-auto-ingest-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let media_dir = root.join("media");
+        std::fs::create_dir_all(&media_dir).expect("create temp media dir");
+
+        // Synthesize a 2.4s 16 kHz mono WAV with two harmonic voice-like bursts separated by silence.
+        let sr = 16_000u32;
+        let frames = (2.4 * f64::from(sr)) as usize;
+        let mut samples = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(sr);
+            let active = (0.25..0.95).contains(&t) || (1.35..2.10).contains(&t);
+            let val = if active {
+                let env = 0.55 + 0.45 * (2.0 * PI * 4.0 * t).sin().powi(2);
+                let tone = 0.35 * (2.0 * PI * 180.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 540.0 * t).sin()
+                    + 0.15 * (2.0 * PI * 1100.0 * t).sin();
+                (tone * env).clamp(-0.95, 0.95) as f32
+            } else {
+                0.0_f32
+            };
+            samples.push(val);
+        }
+        let wav_path = media_dir.join("synthetic_voice.wav");
+        let audio = WavAudio {
+            sample_rate: sr,
+            channels: 1,
+            bits_per_sample: 16,
+            samples,
+        };
+        write_wav_pcm16(&wav_path, &audio).expect("write synthetic 16kHz wav");
+
+        let asset = MediaAssetEntry {
+            asset_id: "synth-01".to_string(),
+            display_name: "synthetic_voice.wav".to_string(),
+            media_path: "@project/media/synthetic_voice.wav".to_string(),
+            duration_sec: 2.4,
+            width: None,
+            height: None,
+            words: Vec::new(),
+            analyzed_spans: Vec::new(),
+            issued_receipts: HashSet::new(),
+        };
+
+        // 1. Pre-cancelled flag aborts immediately with error and leaves disk untouched.
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = compute_asset_speech_and_vad_off_thread(&root, &asset, Some(&cancelled))
+            .expect_err("cancelled auto-ingest must return Err");
+        assert!(
+            cancel_err.to_string().contains("Auto-ingest cancelled"),
+            "unexpected cancel error: {cancel_err}"
+        );
+        assert!(!root.join(".viva").join("media-map.json").exists());
+
+        // 2. End-to-end execution produces transcript & VAD observations + analyzed spans without
+        // mutating `.viva/media-map.json` on disk.
+        let live = AtomicBool::new(false);
+        let res = compute_asset_speech_and_vad_off_thread(&root, &asset, Some(&live))
+            .expect("auto-ingest on synthetic 16kHz wav should succeed");
+        assert_eq!(res.asset_id, "synth-01");
+        assert!(
+            res.analyzed_spans
+                .iter()
+                .any(|s| s.analysis_key == "speech.transcript"),
+            "expected speech.transcript analyzed span, got {:?}",
+            res.analyzed_spans
+        );
+        assert!(
+            res.analyzed_spans
+                .iter()
+                .any(|s| s.analysis_key == "audio.vad"),
+            "expected audio.vad analyzed span, got {:?}",
+            res.analyzed_spans
+        );
+        assert!(
+            res.observations
+                .iter()
+                .any(|o| o.analysis_key == "audio.vad"),
+            "expected audio.vad observations from synthetic bursts, got {:?}",
+            res.observations
+        );
+        assert!(
+            !root.join(".viva").join("media-map.json").exists(),
+            "off-thread auto-ingest must never write .viva/media-map.json directly"
         );
 
         let _ = std::fs::remove_dir_all(&root);
