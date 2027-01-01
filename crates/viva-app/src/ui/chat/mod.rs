@@ -4,10 +4,12 @@ pub mod agent_manager;
 pub mod changes;
 pub mod composer;
 pub mod mentions;
+pub mod quick_chat;
 pub mod sessions;
 pub mod state;
 pub mod thread;
 
+pub use crate::chat_composer::QuickChatMessage;
 pub use agent_manager::{
     format_env_lines, join_command_args, parse_env_lines, slugify_agent_id, split_command_args,
 };
@@ -17,8 +19,10 @@ pub use changes::{
 };
 pub use mentions::{
     ActiveTrigger, ComposerTriggerKind, ContextChipItem, ContextChipKind, apply_trigger_completion,
-    compose_prompt_with_context, parse_composer_trigger,
+    compose_prompt_with_context, format_doc_mention_token, format_frame_region_reference,
+    parse_composer_trigger, scan_project_markdown_docs,
 };
+pub use quick_chat::{compose_quick_chat_prompt, format_mm_ss_ff, quick_frame_capture_path};
 pub use sessions::{
     HISTORY_PREAMBLE_MAX_CHARS, PersistedChangeCard, PersistedChangeHighlight, PersistedChangeKind,
     PersistedChangeRegion, PersistedChangeSummary, SAVED_SESSION_VERSION, SavedChatSession,
@@ -27,24 +31,35 @@ pub use sessions::{
     sanitize_session_id, save_project_session, session_file_path, sessions_dir,
 };
 pub use state::{
-    AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant, PendingTurnSnapshot,
-    ThinkingStage,
+    AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant, MAX_OPEN_SESSION_TABS,
+    PendingTurnSnapshot, ThinkingStage,
 };
+pub use thread::{TurnTickItem, extract_turn_ticks};
 
 use anyhow::anyhow;
 use gpui::{
     ClickEvent, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
+use std::path::PathBuf;
 use viva_acp::{AcpStreamEvent, load_media_map};
 
 use crate::chat_composer::{AcpTurnChannels, resolve_viva_cli_binary};
 use crate::ui::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, IconSize,
 };
+use crate::ui::shell::RightDockTab;
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::workbench::{VivaWorkbench, restore_media_map_snapshot};
+
+/// Maximum title width inside an individual browser-style session tab.
+const SESSION_TAB_MAX_WIDTH_PX: f32 = 132.0;
+/// Minimum width reserved for inline tab title renaming in the tab strip.
+const SESSION_TAB_RENAME_MIN_WIDTH_PX: f32 = 152.0;
+/// Subtle active indicator accent bar thickness on the selected session tab.
+const SESSION_TAB_ACCENT_BAR_PX: f32 = 3.0;
 
 impl VivaWorkbench {
     /// Returns the timeline change highlight for the latest non-restored agent ChangeCard.
@@ -435,6 +450,106 @@ impl VivaWorkbench {
         cx.notify();
     }
 
+    /// Attaches a Point-to-Fix annotated canvas frame region as a `FrameRegion` context chip,
+    /// ensures the right dock Assistant tab is open, and notifies.
+    #[allow(dead_code)]
+    pub(crate) fn attach_point_to_fix_chip(
+        &mut self,
+        image_path: PathBuf,
+        time_sec: f64,
+        rect_norm: [f32; 4],
+        hit_clip_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tc = format_mm_ss_ff(time_sec, self.doc.fps);
+        let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let label = t!(
+            "chat.chips.frame_region",
+            tc = tc.as_str(),
+            x = pct(rect_norm[0]),
+            y = pct(rect_norm[1]),
+            w = pct(rect_norm[2]),
+            h = pct(rect_norm[3])
+        )
+        .into_owned();
+        let reference =
+            format_frame_region_reference(&image_path, time_sec, rect_norm, hit_clip_id.as_deref());
+        let chip_id = format!(
+            "frame_region:{:.2}:{:.3}:{:.3}:{:.3}:{:.3}",
+            time_sec.max(0.0),
+            rect_norm[0],
+            rect_norm[1],
+            rect_norm[2],
+            rect_norm[3]
+        );
+        self.chat_ui.attach_chip(ContextChipItem {
+            id: chip_id,
+            kind: ContextChipKind::FrameRegion,
+            label,
+            reference,
+            auto_attached: false,
+        });
+        self.shell.layout.right_dock_open = true;
+        self.shell.layout.right_dock_tab = RightDockTab::Assistant;
+        cx.notify();
+    }
+
+    /// Attaches a Point-to-Fix `FrameRegion` chip, ensures Quick Chat is closed, and dispatches
+    /// `instruction` immediately through the standard main ACP turn submission path.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn dispatch_point_to_fix_prompt(
+        &mut self,
+        image_path: PathBuf,
+        time_sec: f64,
+        rect_norm: [f32; 4],
+        hit_clip_id: Option<String>,
+        instruction: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_point_to_fix_chip(image_path, time_sec, rect_norm, hit_clip_id, cx);
+        self.chat_ui.quick_chat_open = false;
+        self.submit_chat_prompt_text(instruction, cx);
+    }
+
+    /// Attaches a `clip:<clip_id>` context chip, ensures the right dock Assistant tab is visible,
+    /// and focuses the main chat composer (used by timeline right-click "Ask AI about clip").
+    #[allow(dead_code)]
+    pub(crate) fn focus_chat_with_clip_prompt(
+        &mut self,
+        clip_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = self
+            .doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .and_then(|c| c.label.clone())
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| clip_id.to_string());
+        if self.chat_ui.dismissed_auto_clip_id.as_deref() == Some(clip_id) {
+            self.chat_ui.dismissed_auto_clip_id = None;
+        }
+        self.chat_ui.attach_chip(ContextChipItem {
+            id: format!("clip:{clip_id}"),
+            kind: ContextChipKind::Clip,
+            label,
+            reference: format!("@clip:{clip_id}"),
+            auto_attached: false,
+        });
+        self.shell.layout.right_dock_open = true;
+        self.shell.layout.right_dock_tab = RightDockTab::Assistant;
+        self.ensure_composer_state(ComposerVariant::Compact, window, cx);
+        if let Some(ref state) = self.chat_ui.composer_state {
+            let fh = state.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
     /// Primary right chat column mounted by `AppShell`.
     pub(crate) fn render_chat_column(
         &mut self,
@@ -442,6 +557,7 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.ensure_chat_registry_and_sessions_loaded();
+        self.chat_ui.ensure_active_tab_open();
         let theme = cx.viva_theme().clone();
         let has_conversation = self.chat.messages.iter().any(|m| {
             matches!(
@@ -456,6 +572,10 @@ impl VivaWorkbench {
             .chat_ui
             .show_session_list
             .then(|| self.render_sessions_list_panel(window, cx));
+        let quick_chat_el = self
+            .chat_ui
+            .quick_chat_open
+            .then(|| self.render_quick_chat_panel(window, cx));
         let composer = self.render_composer_widget(ComposerVariant::Compact, window, cx);
         let thread_el = self.render_chat_thread(window, cx);
         let standalone_modal = if !self.chat_ui.mounted_agent_modal_at_root {
@@ -478,6 +598,10 @@ impl VivaWorkbench {
 
         if let Some(panel) = sessions_panel_el {
             column = column.child(panel);
+        }
+
+        if let Some(quick_panel) = quick_chat_el {
+            column = column.child(quick_panel);
         }
 
         if self.chat_ui.confirming_clear_chat {
@@ -546,133 +670,258 @@ impl VivaWorkbench {
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
         let active_id = self.chat_ui.active_session_id.clone();
-        let display_title = self.active_session_display_title();
+        let open_tabs = self.chat_ui.open_tab_ids.clone();
         let saved_count = self.chat_ui.saved_sessions.len();
-        let is_renaming_header = !self.chat_ui.show_session_list
-            && self.chat_ui.renaming_session_id.as_deref() == Some(active_id.as_str());
-
-        let left_el = if is_renaming_header {
-            self.render_inline_rename_box(window, cx).into_any_element()
+        let sessions_open = self.chat_ui.show_session_list;
+        let quick_open = self.chat_ui.quick_chat_open;
+        let renaming_id = if self.chat_ui.show_session_list {
+            None
         } else {
-            let rename_id = active_id;
-            let rename_title = display_title.clone();
-            let sessions_open = self.chat_ui.show_session_list;
-
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(theme.spacing.xs)
-                .child(
-                    div()
-                        .id("chat-header-session-switcher")
-                        .min_w_0()
-                        .max_w_full()
-                        .flex()
-                        .items_center()
-                        .gap(theme.spacing.xs)
-                        .px(theme.spacing.sm)
-                        .py(theme.spacing.xs)
-                        .rounded(theme.radii.md)
-                        .cursor_pointer()
-                        .bg(if sessions_open {
-                            theme.colors.bg.selected
-                        } else {
-                            theme.colors.bg.panel
-                        })
-                        .border_1()
-                        .border_color(if sessions_open {
-                            theme.colors.border.focus
-                        } else {
-                            theme.colors.border.subtle
-                        })
-                        .hover(|s| s.bg(theme.colors.bg.hover))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.chat_ui.show_session_list = !this.chat_ui.show_session_list;
-                            this.chat_ui.renaming_session_id = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(IconName::MessageSquare)
-                                .size(IconSize::Sm)
-                                .color(theme.colors.accent_text),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme.typography.label)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.colors.text.primary)
-                                .child(SharedString::from(display_title)),
-                        )
-                        .when(saved_count > 0, |row| {
-                            row.child(
-                                Badge::new(SharedString::from(saved_count.to_string()))
-                                    .variant(BadgeVariant::Neutral),
-                            )
-                        })
-                        .child(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::Sm)
-                                .color(theme.colors.text.tertiary),
-                        ),
-                )
-                .child(
-                    IconButton::new("chat-header-rename", IconName::Pencil)
-                        .sm()
-                        .tooltip(t!("chat.sessions.rename_tooltip").into_owned())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.begin_inline_rename_session(
-                                rename_id.clone(),
-                                rename_title.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .into_any_element()
+            self.chat_ui.renaming_session_id.clone()
         };
 
-        div()
-            .id("chat-header")
+        let mut tab_strip = div()
+            .id("chat-session-tabs")
+            .track_scroll(&self.chat_ui.tab_strip_scroll)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .overflow_x_scroll();
+
+        for tab_id in open_tabs {
+            let is_active = tab_id == active_id;
+            let title = self.session_tab_title(&tab_id);
+            let is_renaming = is_active && renaming_id.as_deref() == Some(tab_id.as_str());
+
+            if is_renaming {
+                tab_strip = tab_strip.child(
+                    div()
+                        .min_w(px(SESSION_TAB_RENAME_MIN_WIDTH_PX))
+                        .flex_shrink_0()
+                        .child(self.render_inline_rename_box(window, cx)),
+                );
+                continue;
+            }
+
+            let click_tab_id = tab_id.clone();
+            let rename_tab_id = tab_id.clone();
+            let rename_title = title.clone();
+            let close_tab_id = tab_id.clone();
+            let tip_label = if is_active {
+                format!("{title} · {}", t!("chat.tabs.double_click_rename"))
+            } else {
+                title.clone()
+            };
+
+            tab_strip = tab_strip.child(
+                div()
+                    .id(SharedString::from(format!("chat-tab-{tab_id}")))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .rounded_t(theme.radii.md)
+                    .bg(if is_active {
+                        theme.colors.bg.elevated
+                    } else {
+                        theme.colors.bg.panel
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.colors.border.strong
+                    } else {
+                        theme.colors.border.subtle
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.colors.bg.hover))
+                    .tooltip(move |window, cx| Tooltip::new(tip_label.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if is_active {
+                            if ev.click_count() >= 2 {
+                                this.begin_inline_rename_session(
+                                    rename_tab_id.clone(),
+                                    rename_title.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            this.switch_to_chat_tab(&click_tab_id, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .pl(theme.spacing.sm)
+                            .pr(theme.spacing.xs)
+                            .py(theme.spacing.xs)
+                            .child(
+                                div()
+                                    .max_w(px(SESSION_TAB_MAX_WIDTH_PX))
+                                    .truncate()
+                                    .text_size(theme.typography.label)
+                                    .font_weight(if is_active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active {
+                                        theme.colors.text.primary
+                                    } else {
+                                        theme.colors.text.secondary
+                                    })
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("chat-tab-close-{tab_id}")),
+                                    IconName::X,
+                                )
+                                .sm()
+                                .tooltip(t!("chat.tabs.close_tab").into_owned())
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_chat_session_tab(
+                                            &close_tab_id,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(SESSION_TAB_ACCENT_BAR_PX))
+                            .bg(if is_active {
+                                theme.colors.accent
+                            } else {
+                                gpui::transparent_black()
+                            }),
+                    ),
+            );
+        }
+
+        let tab_bar_row = div()
+            .id("chat-tab-bar-row")
             .w_full()
-            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .px(theme.spacing.sm)
+            .pt(theme.spacing.sm)
+            .pb(theme.spacing.xs)
+            .child(tab_strip)
+            .child(
+                IconButton::new("chat-header-new", IconName::Plus)
+                    .sm()
+                    .tooltip(t!("chat.sessions.new_session").into_owned())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.chat_ui.confirming_clear_chat = false;
+                        this.start_new_chat_session(Some(window), cx);
+                    })),
+            );
+
+        let action_bar_row = div()
+            .id("chat-action-bar")
+            .w_full()
             .flex()
             .items_center()
             .justify_between()
             .gap(theme.spacing.xs)
-            .px(theme.spacing.md)
-            .py(theme.spacing.sm)
-            .bg(theme.colors.bg.panel)
-            .border_b_1()
+            .px(theme.spacing.sm)
+            .py(theme.spacing.xs)
+            .border_t_1()
             .border_color(theme.colors.border.subtle)
-            .child(left_el)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        div()
+                            .id("chat-header-history")
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .px(theme.spacing.sm)
+                            .py(theme.spacing.xs)
+                            .rounded(theme.radii.md)
+                            .cursor_pointer()
+                            .bg(if sessions_open {
+                                theme.colors.bg.selected
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if sessions_open {
+                                theme.colors.border.focus
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.colors.bg.hover))
+                            .tooltip({
+                                let tip = t!("chat.tabs.history_tooltip").into_owned();
+                                move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.chat_ui.show_session_list = !this.chat_ui.show_session_list;
+                                this.chat_ui.renaming_session_id = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::RotateCcwClock)
+                                    .size(IconSize::Sm)
+                                    .color(if sessions_open {
+                                        theme.colors.accent_text
+                                    } else {
+                                        theme.colors.text.secondary
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.typography.label)
+                                    .text_color(theme.colors.text.primary)
+                                    .child(t!("chat.tabs.history").into_owned()),
+                            )
+                            .when(saved_count > 0, |row| {
+                                row.child(
+                                    Badge::new(SharedString::from(saved_count.to_string()))
+                                        .variant(BadgeVariant::Neutral),
+                                )
+                            })
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::Sm)
+                                    .color(theme.colors.text.tertiary),
+                            ),
+                    )
+                    .child(
+                        Button::new("chat-header-quick-chat")
+                            .label(t!("chat.quick.toggle_label").into_owned())
+                            .icon(IconName::Zap)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .selected(quick_open)
+                            .tooltip(t!("chat.quick.toggle_tooltip").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.toggle_quick_chat(window, cx);
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(theme.spacing.xs)
-                    .child(
-                        IconButton::new("chat-header-new", IconName::Plus)
-                            .sm()
-                            .tooltip(t!("chat.sessions.new_session").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.chat_ui.confirming_clear_chat = false;
-                                this.start_new_chat_session(Some(window), cx);
-                            })),
-                    )
-                    .child(
-                        IconButton::new("chat-header-manage-agents", IconName::Settings2)
-                            .sm()
-                            .selected(self.chat_ui.agent_manager_open)
-                            .tooltip(t!("chat.agents.manage_title").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_agent_manager_modal(window, cx);
-                            })),
-                    )
                     .when(has_conversation, |row| {
                         row.child(
                             IconButton::new("chat-header-clear", IconName::Trash)
@@ -685,8 +934,32 @@ impl VivaWorkbench {
                                     cx.notify();
                                 })),
                         )
-                    }),
-            )
+                    })
+                    .child(
+                        Button::new("chat-header-manage-agents")
+                            .label(t!("chat.tabs.agent_settings").into_owned())
+                            .icon(IconName::Settings)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .selected(self.chat_ui.agent_manager_open)
+                            .tooltip(t!("chat.agents.manage_title").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_agent_manager_modal(window, cx);
+                            })),
+                    ),
+            );
+
+        div()
+            .id("chat-header")
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.bg.panel)
+            .border_b_1()
+            .border_color(theme.colors.border.subtle)
+            .child(tab_bar_row)
+            .child(action_bar_row)
     }
 
     fn render_clear_chat_confirm_bar(
@@ -847,4 +1120,93 @@ fn render_cli_missing_notice(theme: &VivaTheme) -> impl IntoElement {
                         .child(t!("chat.header.cli_missing_body").into_owned()),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_i18n::t;
+
+    #[test]
+    fn bilingual_chat_locale_keys_resolve_in_en_and_zh_cn() {
+        let keys = [
+            "chat.catalog.mention_doc",
+            "chat.tabs.history",
+            "chat.tabs.history_tooltip",
+            "chat.tabs.close_tab",
+            "chat.tabs.double_click_rename",
+            "chat.tabs.agent_settings",
+            "chat.quick.toggle_label",
+            "chat.quick.toggle_tooltip",
+            "chat.quick.title",
+            "chat.quick.readonly_badge",
+            "chat.quick.placeholder",
+            "chat.quick.empty_hint",
+            "chat.quick.analyze_frame",
+            "chat.quick.analyze_frame_tooltip",
+            "chat.quick.default_frame_question",
+            "chat.quick.clear_tooltip",
+            "chat.quick.you",
+            "chat.quick.assistant",
+            "chat.quick.thinking",
+            "chat.quick.stopped",
+            "chat.ticks.rail_label",
+        ];
+
+        for key in keys {
+            let en = t!(key, locale = "en").into_owned();
+            let zh = t!(key, locale = "zh-CN").into_owned();
+            assert_ne!(en, key, "missing en translation for {key}");
+            assert_ne!(zh, key, "missing zh-CN translation for {key}");
+            assert!(!en.trim().is_empty(), "empty en translation for {key}");
+            assert!(!zh.trim().is_empty(), "empty zh-CN translation for {key}");
+        }
+
+        // Verify parameterized keys interpolate placeholders cleanly in both locales
+        assert!(t!("chat.quick.frame_chip", locale = "en", tc = "00:01:15").contains("00:01:15"));
+        assert!(
+            t!("chat.quick.frame_chip", locale = "zh-CN", tc = "00:01:15").contains("00:01:15")
+        );
+        assert!(
+            t!(
+                "chat.ticks.turn_edit_tooltip",
+                locale = "en",
+                turn = 2,
+                summary = "Trim pauses"
+            )
+            .contains("Trim pauses")
+        );
+        assert!(
+            t!(
+                "chat.ticks.turn_edit_tooltip",
+                locale = "zh-CN",
+                turn = 2,
+                summary = "去除停顿"
+            )
+            .contains("去除停顿")
+        );
+        assert!(
+            t!(
+                "chat.chips.frame_region",
+                locale = "en",
+                tc = "00:01:12",
+                x = 10,
+                y = 20,
+                w = 30,
+                h = 40
+            )
+            .contains("00:01:12")
+        );
+        assert!(
+            t!(
+                "chat.chips.frame_region",
+                locale = "zh-CN",
+                tc = "00:01:12",
+                x = 10,
+                y = 20,
+                w = 30,
+                h = 40
+            )
+            .contains("00:01:12")
+        );
+    }
 }

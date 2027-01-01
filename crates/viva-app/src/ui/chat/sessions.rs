@@ -453,6 +453,7 @@ fn is_leading_mention_token(token: &str) -> bool {
         || lower.starts_with("@asset:")
         || lower.starts_with("@effect:")
         || lower.starts_with("@time:")
+        || lower.starts_with("@doc:")
 }
 
 /// Derives a concise session title from the user's opening prompt:
@@ -593,7 +594,9 @@ impl VivaWorkbench {
                 self.chat_ui.active_session_created_at = now_epoch_sec();
                 self.chat_ui.needs_remote_resume = false;
             }
+            self.chat_ui.open_tab_ids.clear();
         }
+        self.chat_ui.ensure_active_tab_open();
     }
 
     /// Returns the display title for the active chat session (falling back to localized "New conversation").
@@ -603,6 +606,20 @@ impl VivaWorkbench {
         } else {
             self.chat_ui.active_session_title.clone()
         }
+    }
+
+    /// Returns the display title for any open session tab ID.
+    pub(crate) fn session_tab_title(&self, session_id: &str) -> String {
+        if self.chat_ui.active_session_id == session_id {
+            return self.active_session_display_title();
+        }
+        self.chat_ui
+            .saved_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.title.clone())
+            .filter(|t_str| !t_str.trim().is_empty())
+            .unwrap_or_else(|| t!("chat.sessions.untitled").into_owned())
     }
 
     /// Persists the active session to `<project_root>/.viva/sessions/<id>.json` when it contains
@@ -686,14 +703,26 @@ impl VivaWorkbench {
     }
 
     /// Starts a fresh chat session (saving the current non-empty thread first), resets the
-    /// persistent ACP bridge, clears the thread & ChangeCards, and optionally focuses the composer.
+    /// persistent ACP bridge, clears the thread & ChangeCards, opens the new session tab,
+    /// and optionally focuses the composer.
     pub(crate) fn start_new_chat_session(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.ensure_chat_registry_and_sessions_loaded();
+        let prev_id = self.chat_ui.active_session_id.clone();
+        let prev_has_conv = self
+            .chat
+            .messages
+            .iter()
+            .any(|m| matches!(m.role, ChatMessageRole::User | ChatMessageRole::Assistant));
+        let prev_is_custom = self.chat_ui.active_session_title_is_custom;
         self.persist_active_chat_session();
+
+        if !prev_has_conv && !prev_is_custom {
+            self.chat_ui.open_tab_ids.retain(|id| id != &prev_id);
+        }
 
         if let Some(handle) = self.active_cancel_handle.take() {
             self.acp_bridge.cancel_with_handle(handle);
@@ -704,13 +733,15 @@ impl VivaWorkbench {
 
         self.chat.replace_messages(Vec::new());
         self.chat_ui.clear_thread_ui();
-        self.chat_ui.active_session_id = new_local_session_id();
+        let next_id = new_local_session_id();
+        self.chat_ui.active_session_id = next_id.clone();
         self.chat_ui.active_session_title.clear();
         self.chat_ui.active_session_title_is_custom = false;
         self.chat_ui.active_session_created_at = now_epoch_sec();
         self.chat_ui.needs_remote_resume = false;
         self.chat_ui.show_session_list = false;
         self.chat_ui.renaming_session_id = None;
+        self.chat_ui.open_session_tab(next_id);
 
         if let Some(window) = window {
             self.ensure_composer_state(ComposerVariant::Compact, window, cx);
@@ -724,6 +755,83 @@ impl VivaWorkbench {
         cx.notify();
     }
 
+    /// Switches to an open tab by session ID, loading from disk if saved or activating a clean
+    /// empty draft tab if not yet persisted.
+    pub(crate) fn switch_to_chat_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        if self.chat_ui.active_session_id == session_id {
+            self.chat_ui.show_session_list = false;
+            self.chat_ui.renaming_session_id = None;
+            self.chat_ui.ensure_active_tab_open();
+            cx.notify();
+            return;
+        }
+        if self.acp_busy {
+            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
+            cx.notify();
+            return;
+        }
+        if self
+            .chat_ui
+            .saved_sessions
+            .iter()
+            .any(|s| s.id == session_id)
+        {
+            self.switch_to_saved_session(session_id, cx);
+            return;
+        }
+
+        self.persist_active_chat_session();
+        drop(self.acp_bridge.reset_session());
+        self.chat.replace_messages(Vec::new());
+        self.chat_ui.clear_thread_ui();
+        self.chat_ui.active_session_id = session_id.to_string();
+        self.chat_ui.active_session_title.clear();
+        self.chat_ui.active_session_title_is_custom = false;
+        self.chat_ui.active_session_created_at = now_epoch_sec();
+        self.active_acp_session_id = None;
+        self.chat_ui.needs_remote_resume = false;
+        self.chat_ui.show_session_list = false;
+        self.chat_ui.renaming_session_id = None;
+        self.chat_ui.open_session_tab(session_id.to_string());
+        cx.notify();
+    }
+
+    /// Closes a tab in the horizontal multi-session tab strip without deleting the persisted
+    /// session from History. If the active tab was closed, switches to the neighbor tab or creates
+    /// a fresh session when no tabs remain.
+    pub(crate) fn close_chat_session_tab(
+        &mut self,
+        session_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        let was_active = self.chat_ui.active_session_id == session_id;
+        if was_active && self.acp_busy {
+            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
+            cx.notify();
+            return;
+        }
+        if was_active {
+            self.persist_active_chat_session();
+        }
+        if self.chat_ui.renaming_session_id.as_deref() == Some(session_id) {
+            self.chat_ui.renaming_session_id = None;
+        }
+
+        let next_tab = self.chat_ui.close_session_tab(session_id);
+        if was_active {
+            if let Some(next_id) = next_tab {
+                self.switch_to_chat_tab(&next_id, cx);
+            } else {
+                self.start_new_chat_session(window, cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
     /// Switches the chat panel to a previously saved session without ever auto-rewinding `self.doc`.
     pub(crate) fn switch_to_saved_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.ensure_chat_registry_and_sessions_loaded();
@@ -735,6 +843,7 @@ impl VivaWorkbench {
         if self.chat_ui.active_session_id == session_id {
             self.chat_ui.show_session_list = false;
             self.chat_ui.renaming_session_id = None;
+            self.chat_ui.ensure_active_tab_open();
             cx.notify();
             return;
         }
@@ -780,6 +889,7 @@ impl VivaWorkbench {
         self.chat_ui.needs_remote_resume = true;
         self.chat_ui.show_session_list = false;
         self.chat_ui.renaming_session_id = None;
+        self.chat_ui.open_session_tab(target.id.clone());
 
         if !target.agent_id.is_empty()
             && let Some(idx) = self.acp_agents.iter().position(|a| a.id == target.agent_id)
@@ -828,7 +938,7 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Deletes a persisted session from disk and updates in-memory state.
+    /// Deletes a persisted session from disk and updates in-memory state and open tabs.
     pub(crate) fn delete_saved_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let _ = delete_project_session(&self.workspace.root, session_id);
         self.chat_ui.saved_sessions.retain(|s| s.id != session_id);
@@ -836,7 +946,10 @@ impl VivaWorkbench {
             self.chat_ui.renaming_session_id = None;
         }
 
-        if self.chat_ui.active_session_id == session_id {
+        let was_active = self.chat_ui.active_session_id == session_id;
+        let next_tab = self.chat_ui.close_session_tab(session_id);
+
+        if was_active {
             if let Some(handle) = self.active_cancel_handle.take() {
                 self.acp_bridge.cancel_with_handle(handle);
             }
@@ -845,11 +958,17 @@ impl VivaWorkbench {
             self.acp_busy = false;
             self.chat.replace_messages(Vec::new());
             self.chat_ui.clear_thread_ui();
-            self.chat_ui.active_session_id = new_local_session_id();
-            self.chat_ui.active_session_title.clear();
-            self.chat_ui.active_session_title_is_custom = false;
-            self.chat_ui.active_session_created_at = now_epoch_sec();
-            self.chat_ui.needs_remote_resume = false;
+            if let Some(next_id) = next_tab.filter(|id| id != session_id) {
+                self.chat_ui.active_session_id = String::new();
+                self.switch_to_chat_tab(&next_id, cx);
+            } else {
+                self.chat_ui.active_session_id = new_local_session_id();
+                self.chat_ui.active_session_title.clear();
+                self.chat_ui.active_session_title_is_custom = false;
+                self.chat_ui.active_session_created_at = now_epoch_sec();
+                self.chat_ui.needs_remote_resume = false;
+                self.chat_ui.ensure_active_tab_open();
+            }
         }
 
         self.status_banner = t!("chat.sessions.deleted").into_owned();

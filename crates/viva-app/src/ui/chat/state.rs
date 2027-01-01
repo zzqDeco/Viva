@@ -4,11 +4,17 @@ use gpui::{Entity, ScrollHandle, Subscription};
 use gpui_component::input::{InputState, TextareaState};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use viva_acp::AcpCancelHandle;
 use viva_timeline::TimelineDocument;
+
+use crate::chat_composer::{PersistentAcpBridge, QuickChatMessage};
 
 use super::changes::{ChangeCardEntry, TimelineChangeHighlight};
 use super::mentions::{ActiveTrigger, ContextChipItem};
 use super::sessions::{SavedChatSession, new_local_session_id, now_epoch_sec};
+
+/// Maximum number of open session tabs kept simultaneously in the horizontal tab strip.
+pub const MAX_OPEN_SESSION_TABS: usize = 8;
 
 /// Live handshake test status displayed inside the Agent Manager modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +112,10 @@ pub struct ChatUiState {
     pub saved_sessions: Vec<SavedChatSession>,
     /// Local session identifier for the currently displayed conversation.
     pub active_session_id: String,
+    /// Browser-style open session tab IDs displayed in the horizontal tab strip.
+    pub open_tab_ids: Vec<String>,
+    /// Horizontal scroll handle for the multi-session tab strip.
+    pub tab_strip_scroll: ScrollHandle,
     /// Display title for the currently active session (empty until derived or customized).
     pub active_session_title: String,
     /// Whether the user explicitly customized `active_session_title`.
@@ -158,6 +168,25 @@ pub struct ChatUiState {
     pub agent_probe_statuses: HashMap<String, AgentProbeStatus>,
     /// Resolved path to Viva's `agents.json` file for display in the Agent Manager modal.
     pub agent_manager_config_path: Option<PathBuf>,
+    /// Whether the read-only Quick Chat collapsible sub-panel is currently open.
+    pub quick_chat_open: bool,
+    /// Messages belonging strictly to the read-only Quick Chat panel.
+    pub quick_chat_messages: Vec<QuickChatMessage>,
+    /// True while a Quick Chat read-only turn is streaming.
+    pub quick_chat_busy: bool,
+    /// Single-line input state for Quick Chat questions.
+    pub quick_chat_input: Option<Entity<InputState>>,
+    /// Event subscription for `quick_chat_input`.
+    pub quick_chat_input_sub: Option<Subscription>,
+    /// Scroll handle for the Quick Chat message list.
+    pub quick_chat_scroll: ScrollHandle,
+    /// Isolated ACP worker bridge dedicated solely to Quick Chat (`PermissionMode::ReadOnly`).
+    pub quick_chat_bridge: Option<PersistentAcpBridge>,
+    /// Live cancellation handle for an in-flight Quick Chat turn.
+    pub quick_chat_cancel: Option<AcpCancelHandle>,
+    /// Optional playhead frame capture `(png_path, frame_sec)` attached to the next Quick Chat question.
+    pub quick_chat_attached_frame: Option<(PathBuf, f64)>,
+    next_quick_msg_id: usize,
     next_card_id: usize,
 }
 
@@ -169,6 +198,7 @@ impl Default for ChatUiState {
 
 impl ChatUiState {
     pub fn new() -> Self {
+        let active_session_id = new_local_session_id();
         Self {
             composer_state: None,
             composer_subscriptions: Vec::new(),
@@ -190,7 +220,9 @@ impl ChatUiState {
             agents_registry_initialized: false,
             loaded_project_root: None,
             saved_sessions: Vec::new(),
-            active_session_id: new_local_session_id(),
+            open_tab_ids: vec![active_session_id.clone()],
+            tab_strip_scroll: ScrollHandle::new(),
+            active_session_id,
             active_session_title: String::new(),
             active_session_title_is_custom: false,
             active_session_created_at: now_epoch_sec(),
@@ -216,6 +248,16 @@ impl ChatUiState {
             agent_form_probe: None,
             agent_probe_statuses: HashMap::new(),
             agent_manager_config_path: None,
+            quick_chat_open: false,
+            quick_chat_messages: Vec::new(),
+            quick_chat_busy: false,
+            quick_chat_input: None,
+            quick_chat_input_sub: None,
+            quick_chat_scroll: ScrollHandle::new(),
+            quick_chat_bridge: None,
+            quick_chat_cancel: None,
+            quick_chat_attached_frame: None,
+            next_quick_msg_id: 1,
             next_card_id: 1,
         }
     }
@@ -224,6 +266,95 @@ impl ChatUiState {
         let id = self.next_card_id;
         self.next_card_id += 1;
         id
+    }
+
+    pub fn alloc_quick_msg_id(&mut self) -> usize {
+        let id = self.next_quick_msg_id;
+        self.next_quick_msg_id += 1;
+        id
+    }
+
+    /// Ensures `active_session_id` is present in `open_tab_ids`, removes duplicate entries while
+    /// preserving order, and trims the oldest non-active tabs if the strip exceeds
+    /// [`MAX_OPEN_SESSION_TABS`].
+    pub fn ensure_active_tab_open(&mut self) {
+        let mut seen = HashSet::with_capacity(self.open_tab_ids.len() + 1);
+        self.open_tab_ids
+            .retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
+
+        if !self.active_session_id.trim().is_empty()
+            && !self
+                .open_tab_ids
+                .iter()
+                .any(|id| id == &self.active_session_id)
+        {
+            self.open_tab_ids.push(self.active_session_id.clone());
+        }
+
+        while self.open_tab_ids.len() > MAX_OPEN_SESSION_TABS {
+            if let Some(evict_pos) = self
+                .open_tab_ids
+                .iter()
+                .position(|id| id != &self.active_session_id)
+            {
+                self.open_tab_ids.remove(evict_pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Adds `session_id` to `open_tab_ids` if not already open, preserving tab order and capping
+    /// the total open tabs at [`MAX_OPEN_SESSION_TABS`] without evicting `active_session_id` or
+    /// the newly opened tab.
+    pub fn open_session_tab(&mut self, session_id: String) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        if !self.open_tab_ids.iter().any(|id| id == &session_id) {
+            self.open_tab_ids.push(session_id.clone());
+        }
+        while self.open_tab_ids.len() > MAX_OPEN_SESSION_TABS {
+            if let Some(evict_pos) = self
+                .open_tab_ids
+                .iter()
+                .position(|id| id != &self.active_session_id && id != &session_id)
+            {
+                self.open_tab_ids.remove(evict_pos);
+            } else if let Some(evict_pos) =
+                self.open_tab_ids.iter().position(|id| id != &session_id)
+            {
+                self.open_tab_ids.remove(evict_pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Closes the tab matching `session_id`.
+    ///
+    /// - If the closed tab was the active tab and other tabs remain, returns `Some(next_id)`
+    ///   (selecting the right neighbor, or the left neighbor when closing the rightmost tab).
+    /// - If the closed tab was the active tab and no tabs remain, returns `None` to signal that
+    ///   a brand-new session should be created.
+    /// - If an inactive tab was closed, keeps `active_session_id` open and returns
+    ///   `Some(active_session_id)`.
+    pub fn close_session_tab(&mut self, session_id: &str) -> Option<String> {
+        let pos = self.open_tab_ids.iter().position(|id| id == session_id)?;
+        self.open_tab_ids.remove(pos);
+
+        if self.active_session_id == session_id {
+            if self.open_tab_ids.is_empty() {
+                None
+            } else {
+                let next_idx = pos.min(self.open_tab_ids.len() - 1);
+                Some(self.open_tab_ids[next_idx].clone())
+            }
+        } else if self.open_tab_ids.is_empty() {
+            None
+        } else {
+            Some(self.active_session_id.clone())
+        }
     }
 
     /// Replaces the ChangeCard list (e.g. when switching to a saved session) and recomputes
@@ -460,5 +591,48 @@ mod tests {
         assert_eq!(st.active_highlight_card_id, None);
         assert!(!st.confirming_clear_chat);
         assert!(st.latest_change_highlight().is_none());
+    }
+
+    #[test]
+    fn open_session_tabs_deduplicate_cap_and_close_with_browser_neighbor_fallback() {
+        let mut st = ChatUiState::new();
+        let initial = st.active_session_id.clone();
+        assert_eq!(st.open_tab_ids, vec![initial.clone()]);
+
+        // Opening the active tab again does not duplicate it
+        st.open_session_tab(initial.clone());
+        assert_eq!(st.open_tab_ids.len(), 1);
+
+        // Open two additional tabs
+        st.open_session_tab("sess-b".into());
+        st.open_session_tab("sess-c".into());
+        assert_eq!(
+            st.open_tab_ids,
+            vec![initial.clone(), "sess-b".into(), "sess-c".into()]
+        );
+
+        // Closing an inactive tab keeps active session unchanged
+        assert_eq!(st.close_session_tab("sess-b"), Some(initial.clone()));
+        assert_eq!(st.open_tab_ids, vec![initial.clone(), "sess-c".into()]);
+
+        // Closing the active tab selects the next neighbor ("sess-c")
+        assert_eq!(st.close_session_tab(&initial), Some("sess-c".into()));
+        st.active_session_id = "sess-c".into();
+        assert_eq!(st.open_tab_ids, vec!["sess-c".to_string()]);
+
+        // Closing the final active tab returns None (caller must create a fresh session)
+        assert_eq!(st.close_session_tab("sess-c"), None);
+        assert!(st.open_tab_ids.is_empty());
+
+        // ensure_active_tab_open restores active tab and enforces cap without evicting active tab
+        st.active_session_id = "sess-active".into();
+        st.ensure_active_tab_open();
+        assert_eq!(st.open_tab_ids, vec!["sess-active".to_string()]);
+
+        for idx in 0..(MAX_OPEN_SESSION_TABS + 4) {
+            st.open_session_tab(format!("sess-extra-{idx}"));
+        }
+        assert_eq!(st.open_tab_ids.len(), MAX_OPEN_SESSION_TABS);
+        assert!(st.open_tab_ids.iter().any(|id| id == "sess-active"));
     }
 }

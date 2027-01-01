@@ -1,5 +1,7 @@
 //! Composer `@` mention and `/` slash command trigger parsing and completion helpers.
 
+use std::path::Path;
+
 /// Kind of autocomplete popup active inside the chat composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerTriggerKind {
@@ -132,6 +134,10 @@ pub enum ContextChipKind {
     Asset,
     Effect,
     Time,
+    /// Annotated preview canvas region created by Point-to-Fix.
+    FrameRegion,
+    /// Project Markdown document referenced via `@doc:<rel_path>`.
+    Document,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +149,94 @@ pub struct ContextChipItem {
     pub reference: String,
     /// True when automatically attached from the current canvas selection.
     pub auto_attached: bool,
+}
+
+/// Formats a Point-to-Fix annotated canvas region into a deterministic structured reference
+/// attached to the outgoing agent prompt context.
+pub fn format_frame_region_reference(
+    image_path: &Path,
+    time_sec: f64,
+    rect_norm: [f32; 4],
+    hit_clip_id: Option<&str>,
+) -> String {
+    let [x, y, w, h] = rect_norm;
+    let t = if time_sec.is_finite() {
+        time_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let path_str = image_path.to_string_lossy();
+    match hit_clip_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(clip_id) => format!(
+            "frame_region(file=\"{path_str}\", t={t:.2}, rect=[{x:.3},{y:.3},{w:.3},{h:.3}], clip=\"{clip_id}\")"
+        ),
+        None => format!(
+            "frame_region(file=\"{path_str}\", t={t:.2}, rect=[{x:.3},{y:.3},{w:.3},{h:.3}])"
+        ),
+    }
+}
+
+/// Formats a workspace-relative Markdown path into a canonical `@doc:<rel_path>` mention token.
+pub fn format_doc_mention_token(rel_path: &str) -> String {
+    let normalized = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    format!("@doc:{normalized}")
+}
+
+/// Scans `<workspace_root>/{AGENTS.md, docs/*.md, skills/*.md}` (and immediate one-level
+/// subdirectories such as `skills/<name>/SKILL.md`) for `@doc:` autocomplete candidates.
+pub fn scan_project_markdown_docs(workspace_root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+
+    let agents_md = workspace_root.join("AGENTS.md");
+    if agents_md.is_file() {
+        found.push("AGENTS.md".to_string());
+    }
+
+    for folder in ["docs", "skills"] {
+        let dir = workspace_root.join(folder);
+        collect_markdown_files_bounded(&dir, workspace_root, 2, &mut found);
+    }
+
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn collect_markdown_files_bounded(
+    dir: &Path,
+    workspace_root: &Path,
+    depth_remaining: usize,
+    out: &mut Vec<String>,
+) {
+    if depth_remaining == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_file() {
+            let is_md = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            if is_md && let Ok(rel) = path.strip_prefix(workspace_root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() {
+                    out.push(rel_str);
+                }
+            }
+        } else if path.is_dir() && depth_remaining > 1 {
+            collect_markdown_files_bounded(&path, workspace_root, depth_remaining - 1, out);
+        }
+    }
 }
 
 /// Formats the outgoing prompt with attached context chips prepended as a structured header.
@@ -216,5 +310,77 @@ mod tests {
             "[Context: @clip:shot-a]\nadd grain"
         );
         assert_eq!(compose_prompt_with_context("add grain", &[]), "add grain");
+    }
+
+    #[test]
+    fn frame_region_and_document_chips_compose_and_format_deterministically() {
+        let img = Path::new("/tmp/project/.viva/captures/p2f_123.png");
+        let with_clip =
+            format_frame_region_reference(img, 12.5, [0.1, 0.2, 0.35, 0.4], Some("shot-a"));
+        assert_eq!(
+            with_clip,
+            "frame_region(file=\"/tmp/project/.viva/captures/p2f_123.png\", t=12.50, rect=[0.100,0.200,0.350,0.400], clip=\"shot-a\")"
+        );
+
+        let without_clip = format_frame_region_reference(img, -1.0, [0.0, 0.0, 1.0, 1.0], None);
+        assert_eq!(
+            without_clip,
+            "frame_region(file=\"/tmp/project/.viva/captures/p2f_123.png\", t=0.00, rect=[0.000,0.000,1.000,1.000])"
+        );
+
+        assert_eq!(format_doc_mention_token("AGENTS.md"), "@doc:AGENTS.md");
+        assert_eq!(
+            format_doc_mention_token("./docs\\brand.md"),
+            "@doc:docs/brand.md"
+        );
+
+        let chips = vec![
+            ContextChipItem {
+                id: "frame_region:12.50".into(),
+                kind: ContextChipKind::FrameRegion,
+                label: "Frame 00:12:15".into(),
+                reference: with_clip.clone(),
+                auto_attached: false,
+            },
+            ContextChipItem {
+                id: "doc:AGENTS.md".into(),
+                kind: ContextChipKind::Document,
+                label: "AGENTS.md".into(),
+                reference: format_doc_mention_token("AGENTS.md"),
+                auto_attached: false,
+            },
+        ];
+        let prompt = compose_prompt_with_context("Fix logo contrast", &chips);
+        assert_eq!(
+            prompt,
+            format!("[Context: {with_clip}, @doc:AGENTS.md]\nFix logo contrast")
+        );
+    }
+
+    #[test]
+    fn scans_workspace_markdown_docs_in_agents_docs_and_skills() {
+        let root = std::env::temp_dir().join(format!("viva-doc-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("skills/color")).unwrap();
+
+        std::fs::write(root.join("AGENTS.md"), "# Rules\n").unwrap();
+        std::fs::write(root.join("docs/style.md"), "# Style\n").unwrap();
+        std::fs::write(root.join("docs/notes.txt"), "ignore\n").unwrap();
+        std::fs::write(root.join("skills/captions.md"), "# Captions\n").unwrap();
+        std::fs::write(root.join("skills/color/SKILL.md"), "# Color\n").unwrap();
+
+        let docs = scan_project_markdown_docs(&root);
+        assert_eq!(
+            docs,
+            vec![
+                "AGENTS.md".to_string(),
+                "docs/style.md".to_string(),
+                "skills/captions.md".to_string(),
+                "skills/color/SKILL.md".to_string(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,10 +1,12 @@
 //! Chat thread rendering: user/assistant messages, streaming output, compact collapsible
-//! tool-call step groups, inline `ChangeCard` with revision restore, and `TaskProgress` thinking UI.
+//! tool-call step groups, inline `ChangeCard` with revision restore, `TaskProgress` thinking UI,
+//! and right-edge Turn-Tick navigation rail.
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
+    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder as _, px,
 };
+use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
 
 use crate::chat_composer::{ChatMessage, ChatMessageRole};
@@ -21,6 +23,105 @@ use super::state::ThinkingStage;
 
 /// Maximum number of recent sessions shown in the compact empty-thread state.
 const RECENT_SESSIONS_LIMIT: usize = 4;
+/// Width of the sleek right-edge vertical Turn-Tick navigation rail.
+const TURN_TICK_RAIL_WIDTH_PX: f32 = 15.0;
+/// Visual height of a standard conversation turn tick mark.
+const TURN_TICK_HEIGHT_PX: f32 = 3.0;
+/// Visual height of an active or highlighted timeline-edit turn tick mark.
+const TURN_TICK_ACTIVE_HEIGHT_PX: f32 = 5.0;
+/// Visual width of a normal conversation turn tick bar.
+const TURN_TICK_WIDTH_NORMAL_PX: f32 = 7.0;
+/// Visual width of a timeline-edit or active turn tick bar.
+const TURN_TICK_WIDTH_ACTIVE_PX: f32 = 11.0;
+/// Clickable hit target height for each turn tick in the rail.
+const TURN_TICK_HIT_HEIGHT_PX: f32 = 15.0;
+/// Maximum Unicode characters shown in a turn tick tooltip summary.
+const TURN_TICK_SUMMARY_MAX_CHARS: usize = 42;
+
+/// Navigation tick representing a single user conversation turn on the right-edge rail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnTickItem {
+    pub turn_index: usize,
+    pub anchor_msg_id: usize,
+    pub summary: String,
+    pub has_timeline_edit: bool,
+    pub change_card_id: Option<usize>,
+    pub is_active_highlight: bool,
+}
+
+fn summarize_turn_prompt(body: &str) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= TURN_TICK_SUMMARY_MAX_CHARS {
+        return collapsed;
+    }
+    let prefix: String = collapsed
+        .chars()
+        .take(TURN_TICK_SUMMARY_MAX_CHARS.saturating_sub(1))
+        .collect();
+    format!("{}…", prefix.trim_end())
+}
+
+/// Extracts ordered [`TurnTickItem`] entries from `messages` and `change_cards`.
+///
+/// Turns linked to a non-restored `ChangeCardEntry` are flagged with `has_timeline_edit = true`
+/// and carry their `change_card_id`. The tick whose `change_card_id` matches the effective active
+/// highlight card receives `is_active_highlight = true`.
+pub fn extract_turn_ticks(
+    messages: &[ChatMessage],
+    change_cards: &[ChangeCardEntry],
+    active_highlight_card_id: Option<usize>,
+) -> Vec<TurnTickItem> {
+    let resolved_active_card_id = active_highlight_card_id
+        .filter(|&id| {
+            change_cards
+                .iter()
+                .any(|c| c.id == id && !c.restored && !c.highlight.regions.is_empty())
+        })
+        .or_else(|| {
+            change_cards
+                .iter()
+                .rev()
+                .find(|c| !c.restored && !c.highlight.regions.is_empty())
+                .map(|c| c.id)
+        });
+
+    let user_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| (m.role == ChatMessageRole::User).then_some(idx))
+        .collect();
+
+    let mut ticks = Vec::with_capacity(user_positions.len());
+    for (turn_index, &u_pos) in user_positions.iter().enumerate() {
+        let span_end = user_positions
+            .get(turn_index + 1)
+            .copied()
+            .unwrap_or(messages.len());
+        let user_msg = &messages[u_pos];
+
+        let non_restored_card = messages[u_pos..span_end].iter().rev().find_map(|msg| {
+            change_cards
+                .iter()
+                .find(|card| card.anchor_msg_id == msg.id && !card.restored)
+        });
+
+        let change_card_id = non_restored_card.map(|c| c.id);
+        let has_timeline_edit = change_card_id.is_some();
+        let is_active_highlight =
+            change_card_id.is_some() && change_card_id == resolved_active_card_id;
+
+        ticks.push(TurnTickItem {
+            turn_index,
+            anchor_msg_id: user_msg.id,
+            summary: summarize_turn_prompt(&user_msg.body),
+            has_timeline_edit,
+            change_card_id,
+            is_active_highlight,
+        });
+    }
+
+    ticks
+}
 
 /// A logical display item in the chat thread after collapsing consecutive tool-activity
 /// and system/diagnostic entries.
@@ -66,6 +167,35 @@ fn group_thread_messages<'a>(messages: &'a [ChatMessage]) -> Vec<ThreadItem<'a>>
 }
 
 impl VivaWorkbench {
+    /// Navigates to a specific turn tick: focuses its ChangeCard (highlighting regions and jumping
+    /// playhead to the first edit region) when present, and scrolls the chat thread to that turn.
+    pub(crate) fn navigate_to_turn_tick(
+        &mut self,
+        turn_index: usize,
+        total_turns: usize,
+        change_card_id: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(card_id) = change_card_id {
+            self.focus_change_card(card_id, cx);
+        }
+
+        if total_turns <= 1 || turn_index == 0 {
+            self.chat_ui
+                .thread_scroll
+                .set_offset(point(Pixels::ZERO, Pixels::ZERO));
+        } else if turn_index + 1 >= total_turns {
+            self.chat_ui.thread_scroll.scroll_to_bottom();
+        } else {
+            let ratio = (turn_index as f32 / (total_turns - 1) as f32).clamp(0.0, 1.0);
+            let max_y = self.chat_ui.thread_scroll.max_offset().y;
+            self.chat_ui
+                .thread_scroll
+                .set_offset(point(Pixels::ZERO, -max_y * ratio));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn render_chat_thread(
         &mut self,
         _window: &mut Window,
@@ -75,6 +205,11 @@ impl VivaWorkbench {
         let messages: Vec<&ChatMessage> = self.chat.messages.iter().rev().take(200).rev().collect();
         let owned_slice: Vec<ChatMessage> = messages.into_iter().cloned().collect();
         let items = group_thread_messages(&owned_slice);
+        let turn_ticks = extract_turn_ticks(
+            &owned_slice,
+            &self.chat_ui.change_cards,
+            self.chat_ui.active_change_highlight_card_id(),
+        );
         let has_conversation = self
             .chat
             .messages
@@ -133,13 +268,125 @@ impl VivaWorkbench {
             list = list.child(self.render_thinking_progress(&theme, cx));
         }
 
-        div()
+        let scroll_el = div()
             .id("chat-thread-scroll")
             .track_scroll(&self.chat_ui.thread_scroll)
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .child(list)
+            .child(list);
+
+        if turn_ticks.is_empty() {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(scroll_el);
+        }
+
+        let rail = self.render_turn_tick_rail(&turn_ticks, &theme, cx);
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .child(scroll_el)
+            .child(rail)
+    }
+
+    fn render_turn_tick_rail(
+        &self,
+        ticks: &[TurnTickItem],
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let total = ticks.len();
+        let mut rail = div()
+            .id("chat-turn-tick-rail")
+            .flex_shrink_0()
+            .w(px(TURN_TICK_RAIL_WIDTH_PX))
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py(theme.spacing.md)
+            .border_l_1()
+            .border_color(theme.colors.border.subtle)
+            .bg(theme.colors.bg.panel)
+            .flex()
+            .flex_col()
+            .items_center()
+            .when(total <= 16, |el| el.justify_center())
+            .gap(theme.spacing.xs);
+
+        for tick in ticks {
+            let turn_idx = tick.turn_index;
+            let card_id = tick.change_card_id;
+            let tick_height = if tick.is_active_highlight || tick.has_timeline_edit {
+                TURN_TICK_ACTIVE_HEIGHT_PX
+            } else {
+                TURN_TICK_HEIGHT_PX
+            };
+            let tick_width = if tick.is_active_highlight || tick.has_timeline_edit {
+                TURN_TICK_WIDTH_ACTIVE_PX
+            } else {
+                TURN_TICK_WIDTH_NORMAL_PX
+            };
+            let tick_color = if tick.is_active_highlight {
+                theme.colors.accent
+            } else if tick.has_timeline_edit {
+                theme.colors.accent_text
+            } else {
+                theme.colors.border.strong
+            };
+
+            let tip_text = if tick.has_timeline_edit {
+                t!(
+                    "chat.ticks.turn_edit_tooltip",
+                    turn = turn_idx + 1,
+                    summary = tick.summary.as_str()
+                )
+                .into_owned()
+            } else {
+                t!(
+                    "chat.ticks.turn_tooltip",
+                    turn = turn_idx + 1,
+                    summary = tick.summary.as_str()
+                )
+                .into_owned()
+            };
+
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-turn-tick-{}",
+                        tick.anchor_msg_id
+                    )))
+                    .w_full()
+                    .h(px(TURN_TICK_HIT_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.colors.bg.hover))
+                    .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.navigate_to_turn_tick(turn_idx, total, card_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(tick_width))
+                            .h(px(tick_height))
+                            .rounded(theme.radii.full)
+                            .bg(tick_color),
+                    ),
+            );
+        }
+
+        rail
     }
 
     fn render_welcome_state(&self, theme: &VivaTheme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -824,5 +1071,82 @@ mod tests {
             &grouped[3],
             ThreadItem::Message(m) if m.role == ChatMessageRole::Assistant
         ));
+    }
+
+    #[test]
+    fn extract_turn_ticks_tracks_edits_restored_cards_and_active_highlight() {
+        use crate::ui::chat::changes::{ChangeKind, TimelineChangeRegion, TimelineChangeSummary};
+
+        let make_card = |id: usize, anchor_msg_id: usize, restored: bool| {
+            let summary = TimelineChangeSummary {
+                modified_clips: 1,
+                regions: vec![TimelineChangeRegion {
+                    start_sec: id as f64,
+                    end_sec: id as f64 + 1.0,
+                    kind: ChangeKind::Changed,
+                    track_id: Some("video-1".into()),
+                    clip_id: Some(format!("shot-{id}")),
+                }],
+                ..Default::default()
+            };
+            let highlight = summary.to_highlight(Some(format!("rev-{id}")));
+            ChangeCardEntry {
+                id,
+                anchor_msg_id,
+                pre_revision_id: Some("rev-0".into()),
+                post_revision_id: Some(format!("rev-{id}")),
+                title: format!("turn-{id}"),
+                summary,
+                highlight,
+                restored,
+            }
+        };
+
+        let messages = vec![
+            msg(1, ChatMessageRole::System, "Ready"),
+            msg(2, ChatMessageRole::User, "Review pacing"),
+            msg(3, ChatMessageRole::Assistant, "Pacing looks tight."),
+            msg(4, ChatMessageRole::User, "Trim   long\npauses on track 1"),
+            msg(5, ChatMessageRole::Tool, "trim_silences"),
+            msg(6, ChatMessageRole::Assistant, "Trimmed 3 pauses."),
+            msg(7, ChatMessageRole::User, "Add film grain"),
+            msg(8, ChatMessageRole::Assistant, "Added film grain."),
+        ];
+
+        let cards = vec![make_card(10, 6, false), make_card(11, 8, true)];
+
+        // Card 11 is restored so only turn #1 (card 10) counts as an active timeline edit.
+        let ticks = extract_turn_ticks(&messages, &cards, None);
+        assert_eq!(ticks.len(), 3);
+
+        assert_eq!(ticks[0].turn_index, 0);
+        assert_eq!(ticks[0].anchor_msg_id, 2);
+        assert_eq!(ticks[0].summary, "Review pacing");
+        assert!(!ticks[0].has_timeline_edit);
+        assert_eq!(ticks[0].change_card_id, None);
+        assert!(!ticks[0].is_active_highlight);
+
+        assert_eq!(ticks[1].turn_index, 1);
+        assert_eq!(ticks[1].anchor_msg_id, 4);
+        assert_eq!(ticks[1].summary, "Trim long pauses on track 1");
+        assert!(ticks[1].has_timeline_edit);
+        assert_eq!(ticks[1].change_card_id, Some(10));
+        assert!(ticks[1].is_active_highlight);
+
+        assert_eq!(ticks[2].turn_index, 2);
+        assert_eq!(ticks[2].anchor_msg_id, 7);
+        assert!(!ticks[2].has_timeline_edit);
+        assert_eq!(ticks[2].change_card_id, None);
+        assert!(!ticks[2].is_active_highlight);
+
+        // With two active edit cards, explicit active_highlight_card_id selects the matching tick.
+        let two_active = vec![make_card(10, 6, false), make_card(11, 8, false)];
+        let explicit = extract_turn_ticks(&messages, &two_active, Some(10));
+        assert!(explicit[1].is_active_highlight);
+        assert!(!explicit[2].is_active_highlight);
+
+        let fallback = extract_turn_ticks(&messages, &two_active, None);
+        assert!(!fallback[1].is_active_highlight);
+        assert!(fallback[2].is_active_highlight);
     }
 }
