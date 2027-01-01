@@ -19,11 +19,27 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify};
+
+/// Maximum allowed byte length of a single JSON-RPC stdout line read from an ACP subprocess
+/// before the line is drained and skipped without allocating unbounded memory.
+pub const MAX_ACP_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Text(String),
+    OversizedSkipped(usize),
+}
+
+#[derive(Default)]
+struct BoundedLineState {
+    buf: Vec<u8>,
+    oversized_bytes: Option<usize>,
+}
 
 /// Configurable permission policy for ACP host callbacks (`session/request_permission` & `fs/*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -116,6 +132,11 @@ impl AcpSessionConfig {
         self.history_preamble = preamble;
         self
     }
+
+    pub fn with_cancel_grace_timeout(mut self, timeout: Duration) -> Self {
+        self.cancel_grace_timeout = timeout;
+        self
+    }
 }
 
 /// Result of a single conversational turn executed on an [`AcpPersistentSession`].
@@ -153,38 +174,43 @@ impl AcpCancelHandle {
         self.cancel_requested.store(true, Ordering::SeqCst);
         let active_id = self.active_request_id.load(Ordering::SeqCst);
 
-        // Send standard ACP v1 `session/cancel` notification
-        send_json_locked(
-            &self.stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": {
-                    "sessionId": self.session_id
-                }
-            }),
-        )
-        .await?;
+        let send_res = async {
+            // Send standard ACP v1 `session/cancel` notification
+            send_json_locked(
+                &self.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {
+                        "sessionId": self.session_id
+                    }
+                }),
+            )
+            .await?;
 
-        // Also send JSON-RPC `notifications/cancelled` referencing the active request ID
-        let mut cancel_params = json!({ "reason": reason, "sessionId": self.session_id });
-        if active_id > 0
-            && let Some(obj) = cancel_params.as_object_mut()
-        {
-            obj.insert("requestId".to_string(), json!(active_id));
+            // Also send JSON-RPC `notifications/cancelled` referencing the active request ID
+            let mut cancel_params = json!({ "reason": reason, "sessionId": self.session_id });
+            if active_id > 0
+                && let Some(obj) = cancel_params.as_object_mut()
+            {
+                obj.insert("requestId".to_string(), json!(active_id));
+            }
+            send_json_locked(
+                &self.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": cancel_params
+                }),
+            )
+            .await?;
+
+            Ok::<(), anyhow::Error>(())
         }
-        send_json_locked(
-            &self.stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": cancel_params
-            }),
-        )
-        .await?;
+        .await;
 
         self.cancel_notify.notify_waiters();
-        Ok(())
+        send_res
     }
 
     pub fn session_id(&self) -> &str {
@@ -200,7 +226,8 @@ impl AcpCancelHandle {
 pub struct AcpPersistentSession {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
-    lines: Lines<BufReader<ChildStdout>>,
+    stdout_reader: BufReader<ChildStdout>,
+    poisoned: bool,
     project_root: PathBuf,
     agent_id: String,
     agent_name: String,
@@ -257,7 +284,7 @@ impl AcpPersistentSession {
             child.stdin.take().context("missing ACP child stdin")?,
         ));
         let stdout = child.stdout.take().context("missing ACP child stdout")?;
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
 
         // 1. ACP v1 `initialize`
         let write_cap = config.permission_mode == PermissionMode::AutoApproveWorkspace;
@@ -284,7 +311,7 @@ impl AcpPersistentSession {
         let mut init_traces = Vec::new();
         let mut init_decisions = Vec::new();
         let init_res = wait_for_rpc_response(
-            &mut lines,
+            &mut stdout_reader,
             &stdin,
             1,
             &config.project_root,
@@ -357,7 +384,7 @@ impl AcpPersistentSession {
             // are not duplicated, while still answering permission/fs requests if needed.
             let mut discarded_replay_traces = Vec::new();
             let load_outcome = wait_for_rpc_response_raw(
-                &mut lines,
+                &mut stdout_reader,
                 &stdin,
                 load_req_id,
                 &config.project_root,
@@ -370,7 +397,7 @@ impl AcpPersistentSession {
             )
             .await;
 
-            if let Ok(Ok(load_res)) = load_outcome {
+            if let Ok(RpcResponseOutcome::Result(load_res)) = load_outcome {
                 let resolved_sid = load_res
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -403,7 +430,7 @@ impl AcpPersistentSession {
             .await?;
 
             let sess_res = wait_for_rpc_response(
-                &mut lines,
+                &mut stdout_reader,
                 &stdin,
                 new_req_id,
                 &config.project_root,
@@ -431,7 +458,8 @@ impl AcpPersistentSession {
         Ok(Self {
             child,
             stdin,
-            lines,
+            stdout_reader,
+            poisoned: false,
             project_root: config.project_root,
             agent_id: config.agent.id,
             agent_name,
@@ -457,6 +485,15 @@ impl AcpPersistentSession {
     where
         F: FnMut(AcpStreamEvent),
     {
+        if !self.is_healthy() {
+            self.poisoned = true;
+            bail!(
+                "ACP session '{}' (agent '{}') is poisoned or exited and must be respawned",
+                self.session_id,
+                self.agent_id
+            );
+        }
+
         let req_id = self.next_request_id;
         self.next_request_id += 1;
 
@@ -477,19 +514,23 @@ impl AcpPersistentSession {
         self.cancel_requested.store(false, Ordering::SeqCst);
         self.active_request_id.store(req_id, Ordering::SeqCst);
 
-        send_json_locked(
-            &self.stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "session/prompt",
-                "params": {
-                    "sessionId": self.session_id,
-                    "prompt": [{ "type": "text", "text": prompt_payload }]
-                }
-            }),
-        )
-        .await?;
+        let prompt_msg = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": self.session_id,
+                "prompt": [{ "type": "text", "text": prompt_payload }]
+            }
+        });
+        if let Err(err) = send_json_locked(&self.stdin, &prompt_msg).await {
+            self.active_request_id.store(0, Ordering::SeqCst);
+            self.cancel_requested.store(false, Ordering::SeqCst);
+            self.poisoned = true;
+            let _ = self.child.start_kill();
+            let _ = self.child.try_wait();
+            return Err(err);
+        }
 
         let mut collected_text = String::new();
         let mut turn_traces = Vec::new();
@@ -501,13 +542,14 @@ impl AcpPersistentSession {
             grace_timeout: self.cancel_grace_timeout,
         };
 
-        let rpc_res = wait_for_rpc_response(
-            &mut self.lines,
+        let rpc_res = wait_for_rpc_response_raw(
+            &mut self.stdout_reader,
             &self.stdin,
             req_id,
             &self.project_root,
             self.permission_mode,
             Some(cancel_ctx),
+            false,
             &mut turn_traces,
             &mut permission_decisions,
             &mut |ev| {
@@ -521,7 +563,40 @@ impl AcpPersistentSession {
 
         self.active_request_id.store(0, Ordering::SeqCst);
         let was_cancelled = self.cancel_requested.swap(false, Ordering::SeqCst);
-        let prompt_res = rpc_res?;
+
+        let prompt_res = match rpc_res {
+            Ok(RpcResponseOutcome::CancelGraceTimedOut) => {
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+                self.poisoned = true;
+                self.turn_count += 1;
+                self.trace_history.extend(turn_traces.iter().cloned());
+                return Ok(AcpTurnResult {
+                    turn_index,
+                    agent_name: self.agent_name.clone(),
+                    agent_version: self.agent_version.clone(),
+                    session_id: self.session_id.clone(),
+                    reply_text: collected_text,
+                    stop_reason: "cancelled".to_string(),
+                    tool_calls: turn_traces,
+                    permission_decisions,
+                    cancelled: true,
+                });
+            }
+            Ok(RpcResponseOutcome::Result(val)) => val,
+            Ok(RpcResponseOutcome::RpcError(err)) => {
+                self.poisoned = true;
+                let _ = self.child.start_kill();
+                let _ = self.child.try_wait();
+                bail!("ACP JSON-RPC error: {err}");
+            }
+            Err(err) => {
+                self.poisoned = true;
+                let _ = self.child.start_kill();
+                let _ = self.child.try_wait();
+                return Err(err);
+            }
+        };
 
         let stop_reason = prompt_res
             .get("stopReason")
@@ -626,12 +701,21 @@ impl AcpPersistentSession {
         self.child.id()
     }
 
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub fn is_healthy(&mut self) -> bool {
+        !self.poisoned && matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.is_healthy()
     }
 
     /// Gracefully terminates the underlying ACP agent process.
     pub async fn shutdown(&mut self) -> Result<()> {
+        self.poisoned = true;
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         Ok(())
@@ -653,14 +737,15 @@ impl AcpSessionPool {
         format!("{}::{}", project_root.display(), agent_id)
     }
 
-    /// Returns a live session for `config`, spawning and connecting one if missing or exited.
+    /// Returns a live healthy session for `config`, evicting and respawning if missing,
+    /// exited, or poisoned.
     pub async fn get_or_connect(
         &mut self,
         config: AcpSessionConfig,
     ) -> Result<&mut AcpPersistentSession> {
         let key = Self::session_key(&config.project_root, &config.agent.id);
         let needs_spawn = match self.sessions.get_mut(&key) {
-            Some(existing) => !existing.is_alive(),
+            Some(existing) => !existing.is_healthy(),
             None => true,
         };
         if needs_spawn {
@@ -673,6 +758,29 @@ impl AcpSessionPool {
         self.sessions
             .get_mut(&key)
             .ok_or_else(|| anyhow::anyhow!("Failed to retrieve session '{key}'"))
+    }
+
+    /// Executes one conversational turn on the pooled session for `config`.
+    ///
+    /// Transparently evicts and respawns an unhealthy/poisoned session before running the turn,
+    /// and immediately evicts the session afterward if the turn left it unhealthy or poisoned.
+    pub async fn prompt_turn<F>(
+        &mut self,
+        config: AcpSessionConfig,
+        text: &str,
+        on_event: F,
+    ) -> Result<AcpTurnResult>
+    where
+        F: FnMut(AcpStreamEvent),
+    {
+        let key = Self::session_key(&config.project_root, &config.agent.id);
+        let session = self.get_or_connect(config).await?;
+        let res = session.prompt_turn(text, on_event).await;
+        let unhealthy = self.sessions.get_mut(&key).is_some_and(|s| !s.is_healthy());
+        if unhealthy && let Some(mut dead) = self.sessions.remove(&key) {
+            let _ = dead.shutdown().await;
+        }
+        res
     }
 
     pub fn get(&self, project_root: &Path, agent_id: &str) -> Option<&AcpPersistentSession> {
@@ -729,9 +837,89 @@ async fn send_json_locked(stdin: &Arc<Mutex<ChildStdin>>, val: &Value) -> Result
     Ok(())
 }
 
+enum RpcResponseOutcome {
+    Result(Value),
+    RpcError(Value),
+    CancelGraceTimedOut,
+}
+
+fn decode_line_bytes(mut raw: Vec<u8>) -> String {
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+async fn read_bounded_rpc_line_stateful<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    state: &mut BoundedLineState,
+) -> std::io::Result<Option<BoundedLine>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if let Some(total) = state.oversized_bytes.take() {
+                state.buf.clear();
+                return Ok(Some(BoundedLine::OversizedSkipped(total)));
+            }
+            if state.buf.is_empty() {
+                return Ok(None);
+            }
+            let raw = std::mem::take(&mut state.buf);
+            return Ok(Some(BoundedLine::Text(decode_line_bytes(raw))));
+        }
+
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let (chunk, found_newline, consume_len) = match newline_pos {
+            Some(pos) => (&available[..pos], true, pos + 1),
+            None => (available, false, available.len()),
+        };
+
+        if let Some(total) = state.oversized_bytes.as_mut() {
+            *total = total.saturating_add(chunk.len());
+            reader.consume(consume_len);
+            if found_newline {
+                let final_total = state.oversized_bytes.take().unwrap_or(0);
+                return Ok(Some(BoundedLine::OversizedSkipped(final_total)));
+            }
+            continue;
+        }
+
+        let new_len = state.buf.len().saturating_add(chunk.len());
+        if new_len > max_bytes {
+            state.buf.clear();
+            state.buf.shrink_to_fit();
+            reader.consume(consume_len);
+            if found_newline {
+                return Ok(Some(BoundedLine::OversizedSkipped(new_len)));
+            }
+            state.oversized_bytes = Some(new_len);
+            continue;
+        }
+
+        state.buf.extend_from_slice(chunk);
+        reader.consume(consume_len);
+        if found_newline {
+            let raw = std::mem::take(&mut state.buf);
+            return Ok(Some(BoundedLine::Text(decode_line_bytes(raw))));
+        }
+    }
+}
+
+pub(crate) async fn read_bounded_rpc_line(
+    reader: &mut BufReader<ChildStdout>,
+    max_bytes: usize,
+) -> std::io::Result<Option<BoundedLine>> {
+    let mut state = BoundedLineState::default();
+    read_bounded_rpc_line_stateful(reader, max_bytes, &mut state).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_rpc_response<F>(
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    stdout_reader: &mut BufReader<ChildStdout>,
     stdin: &Arc<Mutex<ChildStdin>>,
     target_id: i64,
     project_root: &Path,
@@ -745,7 +933,7 @@ where
     F: FnMut(AcpStreamEvent),
 {
     match wait_for_rpc_response_raw(
-        lines,
+        stdout_reader,
         stdin,
         target_id,
         project_root,
@@ -758,14 +946,15 @@ where
     )
     .await?
     {
-        Ok(val) => Ok(val),
-        Err(err) => bail!("ACP JSON-RPC error: {err}"),
+        RpcResponseOutcome::Result(val) => Ok(val),
+        RpcResponseOutcome::RpcError(err) => bail!("ACP JSON-RPC error: {err}"),
+        RpcResponseOutcome::CancelGraceTimedOut => Ok(json!({ "stopReason": "cancelled" })),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_rpc_response_raw<F>(
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    stdout_reader: &mut BufReader<ChildStdout>,
     stdin: &Arc<Mutex<ChildStdin>>,
     target_id: i64,
     project_root: &Path,
@@ -775,11 +964,12 @@ async fn wait_for_rpc_response_raw<F>(
     tool_traces: &mut Vec<ToolCallTrace>,
     permission_decisions: &mut Vec<PermissionDecision>,
     on_event: &mut F,
-) -> Result<std::result::Result<Value, Value>>
+) -> Result<RpcResponseOutcome>
 where
     F: FnMut(AcpStreamEvent),
 {
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let mut line_state = BoundedLineState::default();
 
     loop {
         if let Some(ref ctx) = cancel_ctx
@@ -791,27 +981,52 @@ where
 
         let maybe_line = match (&cancel_ctx, cancel_deadline) {
             (Some(_), Some(deadline)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(RpcResponseOutcome::CancelGraceTimedOut);
+                }
                 tokio::select! {
-                    line_res = lines.next_line() => line_res?,
+                    biased;
                     _ = tokio::time::sleep_until(deadline) => {
-                        return Ok(Ok(json!({ "stopReason": "cancelled" })));
+                        return Ok(RpcResponseOutcome::CancelGraceTimedOut);
                     }
+                    line_res = read_bounded_rpc_line_stateful(
+                        stdout_reader,
+                        MAX_ACP_RPC_LINE_BYTES,
+                        &mut line_state,
+                    ) => line_res?,
                 }
             }
             (Some(ctx), None) => {
+                let notified = ctx.cancel_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ctx.cancel_requested.load(Ordering::SeqCst) {
+                    cancel_deadline = Some(tokio::time::Instant::now() + ctx.grace_timeout);
+                    continue;
+                }
                 tokio::select! {
-                    line_res = lines.next_line() => line_res?,
-                    _ = ctx.cancel_notify.notified() => {
+                    line_res = read_bounded_rpc_line_stateful(
+                        stdout_reader,
+                        MAX_ACP_RPC_LINE_BYTES,
+                        &mut line_state,
+                    ) => line_res?,
+                    _ = notified => {
                         cancel_deadline = Some(tokio::time::Instant::now() + ctx.grace_timeout);
                         continue;
                     }
                 }
             }
-            (None, _) => lines.next_line().await?,
+            (None, _) => read_bounded_rpc_line(stdout_reader, MAX_ACP_RPC_LINE_BYTES).await?,
         };
 
-        let Some(line) = maybe_line else {
-            bail!("ACP agent terminated unexpectedly while awaiting response id={target_id}");
+        let line = match maybe_line {
+            None => {
+                bail!("ACP agent terminated unexpectedly while awaiting response id={target_id}");
+            }
+            Some(BoundedLine::OversizedSkipped(_skipped_bytes)) => {
+                continue;
+            }
+            Some(BoundedLine::Text(text)) => text,
         };
 
         if line.trim().is_empty() {
@@ -829,11 +1044,15 @@ where
                     .map(|c| c.cancel_requested.load(Ordering::SeqCst))
                     .unwrap_or(false)
                 {
-                    return Ok(Ok(json!({ "stopReason": "cancelled" })));
+                    return Ok(RpcResponseOutcome::Result(
+                        json!({ "stopReason": "cancelled" }),
+                    ));
                 }
-                return Ok(Err(err.clone()));
+                return Ok(RpcResponseOutcome::RpcError(err.clone()));
             }
-            return Ok(Ok(msg.get("result").cloned().unwrap_or_else(|| json!({}))));
+            return Ok(RpcResponseOutcome::Result(
+                msg.get("result").cloned().unwrap_or_else(|| json!({})),
+            ));
         }
 
         // Dispatch incoming agent -> host notifications and requests
@@ -1784,6 +2003,118 @@ pub(crate) fn slice_text_lines(content: &str, line: Option<u64>, limit: Option<u
     lines[start_idx..(start_idx + take_n).min(lines.len())].join("\n")
 }
 
+pub(crate) fn is_viva_timeline_html_target(project_root: &Path, target: &Path) -> bool {
+    let canon_root = canonicalize_or_normalize(project_root);
+    let canon_target = canonicalize_or_normalize(target);
+    let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    if first != "source" {
+        return false;
+    }
+    match (comps.next(), comps.next(), comps.next()) {
+        (Some(Component::Normal(second)), None, None) => second == "flova.html",
+        (Some(Component::Normal(second)), Some(Component::Normal(file)), None)
+            if second == "timelines" =>
+        {
+            Path::new(file)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+        }
+        _ => false,
+    }
+}
+
+fn validate_viva_timeline_html_content(
+    project_root: &Path,
+    target: &Path,
+    content: &str,
+) -> std::result::Result<(), String> {
+    let raw_diags = viva_timeline::validate_raw_timeline_html(content);
+    let mut errors: Vec<String> = raw_diags
+        .into_iter()
+        .filter(|d| d.severity == viva_timeline::DiagnosticSeverity::Error)
+        .map(|d| format!("{} ({})", d.code, d.message))
+        .collect();
+
+    let canon_root = canonicalize_or_normalize(project_root);
+    let canon_target = canonicalize_or_normalize(target);
+    let is_root_flova_manifest_candidate = canon_target
+        .strip_prefix(&canon_root)
+        .is_ok_and(|rel| rel == Path::new("source").join("flova.html"))
+        && content.contains("data-fc-project")
+        && !content.contains("data-composition-id")
+        && !content.contains("<video")
+        && !content.contains("<audio")
+        && !content.contains("<section");
+
+    if is_root_flova_manifest_candidate {
+        if !content.contains("</main>") {
+            errors.push("FC1001 (Missing closing </main> tag in project manifest)".to_string());
+        }
+        match viva_timeline::parse_project_manifest_html(content) {
+            Ok(manifest) => {
+                if manifest.sequences.is_empty() {
+                    errors.push(
+                        "FC1001 (Project manifest contains no declared sequences)".to_string(),
+                    );
+                }
+            }
+            Err(err) => errors.push(format!("Failed to parse project manifest HTML: {err}")),
+        }
+    } else {
+        match viva_timeline::TimelineDocument::from_html(content) {
+            Ok(doc) => {
+                let catalog = viva_effects::global_catalog();
+                for d in doc.validate(|id| catalog.contains(id)) {
+                    if d.severity == viva_timeline::DiagnosticSeverity::Error {
+                        errors.push(format!("{} ({})", d.code, d.message));
+                    }
+                }
+            }
+            Err(err) => {
+                errors.push(format!("Timeline HTML parse error: {err}"));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Refused invalid Viva timeline HTML write: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+fn write_file_atomically(target: &Path, content: &str) -> std::io::Result<()> {
+    static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Target path has no parent directory: {}", target.display()),
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".viva-acp-write-{}-{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp_path, content) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn handle_fs_write_text_file(
     req_id: &Value,
     params: &Value,
@@ -1812,15 +2143,15 @@ fn handle_fs_write_text_file(
 
     match resolve_sandboxed_write_path(project_root, raw) {
         Ok(target) => {
-            if let Some(parent) = target.parent()
-                && let Err(e) = std::fs::create_dir_all(parent)
+            if is_viva_timeline_html_target(project_root, &target)
+                && let Err(msg) =
+                    validate_viva_timeline_html_content(project_root, &target, content)
             {
-                let msg = format!("Failed to create parent directory: {e}");
                 return (
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": { "code": -32002, "message": msg }
+                        "error": { "code": -32005, "message": msg }
                     }),
                     PermissionDecision {
                         request_method: "fs/write_text_file".to_string(),
@@ -1830,7 +2161,8 @@ fn handle_fs_write_text_file(
                     },
                 );
             }
-            match std::fs::write(&target, content) {
+
+            match write_file_atomically(&target, content) {
                 Ok(()) => (
                     json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
                     PermissionDecision {
