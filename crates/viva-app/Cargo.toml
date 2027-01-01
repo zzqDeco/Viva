@@ -9,6 +9,11 @@ description = "Viva GPUI 0.3.0 120fps Apple Metal Native Desktop Video Workbench
 name = "viva-app"
 path = "src/main.rs"
 
+[[test]]
+name = "workbench_e2e"
+path = "tests/workbench_e2e.rs"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
