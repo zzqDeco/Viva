@@ -28,8 +28,10 @@ pub use contact_sheet::{
     verify_component_determinism_with_root,
 };
 pub use interchange::{
-    AlphaExportMode, ExportFormat, ExportOutcome, export_audio_wav, export_premiere_xml,
-    export_premiere_xml_with_root, export_sequence, export_sequence_with_options, export_subtitles,
+    AlphaExportMode, ExportConfiguredOutcome, ExportFormat, ExportFpsPreset, ExportJobConfig,
+    ExportOutcome, ExportProgress, ExportResolutionPreset, ExportVideoCodec, export_audio_wav,
+    export_premiere_xml, export_premiere_xml_with_root, export_sequence,
+    export_sequence_configured, export_sequence_with_options, export_subtitles,
     export_transparent_mov, premultiply_rgba_in_place, render_premiere_xmeml,
 };
 pub use qa::{

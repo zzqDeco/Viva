@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use viva_apple_sys::{NativeVideoCodec, encode_video_avassetwriter, probe_media_file};
 use viva_timeline::{Clip, ClipKind, ComponentBackend, TimelineDocument, Track, TransitionItem};
 
@@ -64,12 +65,284 @@ pub enum AlphaExportMode {
     Premultiplied,
 }
 
+/// Video codec selection for configured native `AVAssetWriter` exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportVideoCodec {
+    H264,
+    Hevc,
+    ProRes422,
+    ProRes4444Alpha,
+}
+
+/// Output resolution preset for configured sequence exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportResolutionPreset {
+    MatchSequence,
+    Hd720p,
+    Fhd1080p,
+    Uhd4k,
+}
+
+impl ExportResolutionPreset {
+    /// Resolve even output `(width, height)` clamped to `>= 32×18` while preserving
+    /// sequence aspect ratio for preset targets (`720` / `1080` / `2160` short edge).
+    pub fn resolve_dimensions(self, seq_w: u32, seq_h: u32) -> (u32, u32) {
+        let round_even = |v: u32, min_even: u32| -> u32 {
+            let even = (v.saturating_add(1) / 2).saturating_mul(2);
+            even.max(min_even)
+        };
+        let target_short = match self {
+            Self::MatchSequence => {
+                return (round_even(seq_w, 32), round_even(seq_h, 18));
+            }
+            Self::Hd720p => 720u32,
+            Self::Fhd1080p => 1080u32,
+            Self::Uhd4k => 2160u32,
+        };
+
+        let safe_w = seq_w.max(1) as f64;
+        let safe_h = seq_h.max(1) as f64;
+        let round_even_f64 = |v: f64, min_even: u32| -> u32 {
+            let even = ((v / 2.0).round().max(1.0) as u32).saturating_mul(2);
+            even.max(min_even)
+        };
+
+        if seq_w >= seq_h {
+            let h = round_even(target_short, 18);
+            let w = round_even_f64(target_short as f64 * (safe_w / safe_h), 32);
+            (w, h)
+        } else {
+            let w = round_even(target_short, 32);
+            let h = round_even_f64(target_short as f64 * (safe_h / safe_w), 18);
+            (w, h)
+        }
+    }
+}
+
+/// Output frame-rate preset for configured sequence exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportFpsPreset {
+    MatchSequence,
+    Fps24,
+    Fps30,
+    Fps60,
+}
+
+impl ExportFpsPreset {
+    /// Resolve concrete output FPS (always `>= 1`).
+    pub fn resolve_fps(self, seq_fps: u32) -> u32 {
+        match self {
+            Self::MatchSequence => seq_fps.max(1),
+            Self::Fps24 => 24,
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+        }
+    }
+}
+
+/// Determinate progress snapshot reported during [`export_sequence_configured`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportProgress {
+    pub completed_frames: usize,
+    pub total_frames: usize,
+}
+
+impl ExportProgress {
+    /// Progress fraction clamped to `0.0..=1.0`.
+    pub fn fraction(self) -> f32 {
+        if self.total_frames == 0 {
+            0.0
+        } else {
+            (self.completed_frames as f32 / self.total_frames as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Full configuration for [`export_sequence_configured`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportJobConfig {
+    pub format: ExportFormat,
+    pub destination: PathBuf,
+    pub resolution: ExportResolutionPreset,
+    pub codec: ExportVideoCodec,
+    pub fps: ExportFpsPreset,
+    pub burn_subtitles: bool,
+    pub export_srt_sidecar: bool,
+}
+
+/// Result returned by [`export_sequence_configured`], including optional `.srt` sidecar output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportConfiguredOutcome {
+    pub primary: ExportOutcome,
+    pub srt_sidecar_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOutcome {
     pub format: ExportFormat,
     pub output_path: PathBuf,
     pub bundle_hash: String,
     pub warnings: Vec<String>,
+}
+
+/// Exports `doc` according to `config` with live frame progress callbacks, cooperative
+/// cancellation cleanup, explicit codec/resolution/FPS overrides, and optional `.srt` sidecar.
+pub fn export_sequence_configured(
+    compositor: &RouteCCompositor,
+    doc: &TimelineDocument,
+    config: &ExportJobConfig,
+    project_root: Option<&Path>,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(ExportProgress),
+) -> Result<ExportConfiguredOutcome> {
+    if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+        bail!("Export cancelled");
+    }
+
+    if let Some(parent) = config.destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut primary = match config.format {
+        ExportFormat::Mp4 | ExportFormat::Mov | ExportFormat::MovAlpha => {
+            let (w, h) = config.resolution.resolve_dimensions(doc.width, doc.height);
+            let fps = config.fps.resolve_fps(doc.fps).max(1);
+            let mut export_doc = doc.clone();
+            export_doc.width = w;
+            export_doc.height = h;
+            export_doc.fps = fps;
+
+            let codec = if config.format == ExportFormat::MovAlpha {
+                NativeVideoCodec::ProRes4444StraightAlpha
+            } else {
+                match config.codec {
+                    ExportVideoCodec::H264 => NativeVideoCodec::H264,
+                    ExportVideoCodec::Hevc => NativeVideoCodec::Hevc,
+                    ExportVideoCodec::ProRes422 => NativeVideoCodec::ProRes422,
+                    ExportVideoCodec::ProRes4444Alpha => NativeVideoCodec::ProRes4444StraightAlpha,
+                }
+            };
+            let is_alpha = matches!(
+                codec,
+                NativeVideoCodec::ProRes4444Alpha | NativeVideoCodec::ProRes4444StraightAlpha
+            );
+
+            let total_frames = ((export_doc.duration * fps as f64).ceil() as usize).max(1);
+            let audio_mix = mix_timeline_audio(&export_doc, project_root)?;
+            let stereo_f32 = if audio_mix.active_clips_mixed > 0 {
+                flatten_stereo_48k(&audio_mix.samples)
+            } else {
+                Vec::new()
+            };
+
+            if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+                bail!("Export cancelled");
+            }
+
+            let opts = CompositorOptions {
+                width: w,
+                height: h,
+                show_safe_zones: false,
+                project_root: project_root.map(Path::to_path_buf),
+            };
+
+            let mut was_cancelled = false;
+            let frame_bytes = (w as usize) * (h as usize) * 4;
+            let encode_result = encode_video_avassetwriter(
+                &config.destination,
+                codec,
+                w,
+                h,
+                fps,
+                total_frames,
+                &stereo_f32,
+                &mut |frame_idx| {
+                    if was_cancelled || cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
+                    {
+                        was_cancelled = true;
+                        return vec![0u8; frame_bytes];
+                    }
+                    let t = frame_idx as f64 / fps as f64;
+                    let frame = compositor.render_frame_ext(
+                        &export_doc,
+                        t,
+                        &opts,
+                        config.burn_subtitles,
+                        is_alpha,
+                    );
+                    on_progress(ExportProgress {
+                        completed_frames: frame_idx + 1,
+                        total_frames,
+                    });
+                    frame.data
+                },
+            );
+
+            if was_cancelled || cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+                let _ = fs::remove_file(&config.destination);
+                bail!("Export cancelled");
+            }
+            encode_result?;
+
+            ExportOutcome {
+                format: config.format,
+                output_path: config.destination.clone(),
+                bundle_hash: doc.seal_bundle_hash(),
+                warnings: Vec::new(),
+            }
+        }
+        ExportFormat::Fcpxml
+        | ExportFormat::Otio
+        | ExportFormat::PremiereXml
+        | ExportFormat::Jianying
+        | ExportFormat::Wav
+        | ExportFormat::Srt
+        | ExportFormat::Vtt
+        | ExportFormat::Png => {
+            let outcome = export_sequence_with_options(
+                compositor,
+                doc,
+                config.format,
+                &config.destination,
+                project_root,
+                config.burn_subtitles,
+            )?;
+            on_progress(ExportProgress {
+                completed_frames: 1,
+                total_frames: 1,
+            });
+            outcome
+        }
+    };
+
+    let mut srt_sidecar_path = None;
+    if config.export_srt_sidecar
+        && config.format != ExportFormat::Srt
+        && config.format != ExportFormat::Vtt
+    {
+        let srt_path = if config.format == ExportFormat::Jianying {
+            config.destination.join("subtitles.srt")
+        } else {
+            config.destination.with_extension("srt")
+        };
+        match export_subtitles_with_root(doc, ExportFormat::Srt, &srt_path, project_root) {
+            Ok(_) => {
+                srt_sidecar_path = Some(srt_path);
+            }
+            Err(e) => {
+                primary
+                    .warnings
+                    .push(format!("subtitle sidecar (.srt) skipped: {e}"));
+            }
+        }
+    }
+
+    Ok(ExportConfiguredOutcome {
+        primary,
+        srt_sidecar_path,
+    })
 }
 
 pub fn export_sequence(
@@ -5629,6 +5902,304 @@ mod tests {
                 }),
             "recursive QA must report missing image inside nested Timeline sub-comp: {:?}",
             qa_missing.issues
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_export_resolution_preset_landscape_and_portrait() {
+        // 16:9 landscape (1920x1080)
+        assert_eq!(
+            ExportResolutionPreset::MatchSequence.resolve_dimensions(1920, 1080),
+            (1920, 1080)
+        );
+        assert_eq!(
+            ExportResolutionPreset::Hd720p.resolve_dimensions(1920, 1080),
+            (1280, 720)
+        );
+        assert_eq!(
+            ExportResolutionPreset::Fhd1080p.resolve_dimensions(1920, 1080),
+            (1920, 1080)
+        );
+        assert_eq!(
+            ExportResolutionPreset::Uhd4k.resolve_dimensions(1920, 1080),
+            (3840, 2160)
+        );
+
+        // 9:16 portrait (1080x1920)
+        assert_eq!(
+            ExportResolutionPreset::MatchSequence.resolve_dimensions(1080, 1920),
+            (1080, 1920)
+        );
+        assert_eq!(
+            ExportResolutionPreset::Hd720p.resolve_dimensions(1080, 1920),
+            (720, 1280)
+        );
+        assert_eq!(
+            ExportResolutionPreset::Fhd1080p.resolve_dimensions(1080, 1920),
+            (1080, 1920)
+        );
+        assert_eq!(
+            ExportResolutionPreset::Uhd4k.resolve_dimensions(1080, 1920),
+            (2160, 3840)
+        );
+
+        // Odd & tiny dimensions clamp to even >= 32x18
+        assert_eq!(
+            ExportResolutionPreset::MatchSequence.resolve_dimensions(15, 9),
+            (32, 18)
+        );
+        assert_eq!(
+            ExportResolutionPreset::MatchSequence.resolve_dimensions(319, 179),
+            (320, 180)
+        );
+
+        // FPS resolution
+        assert_eq!(ExportFpsPreset::MatchSequence.resolve_fps(25), 25);
+        assert_eq!(ExportFpsPreset::MatchSequence.resolve_fps(0), 1);
+        assert_eq!(ExportFpsPreset::Fps24.resolve_fps(30), 24);
+        assert_eq!(ExportFpsPreset::Fps30.resolve_fps(60), 30);
+        assert_eq!(ExportFpsPreset::Fps60.resolve_fps(24), 60);
+
+        // Progress fraction clamping
+        assert_eq!(
+            ExportProgress {
+                completed_frames: 0,
+                total_frames: 0
+            }
+            .fraction(),
+            0.0
+        );
+        assert!(
+            (ExportProgress {
+                completed_frames: 5,
+                total_frames: 10
+            }
+            .fraction()
+                - 0.5)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(
+            ExportProgress {
+                completed_frames: 12,
+                total_frames: 10
+            }
+            .fraction(),
+            1.0
+        );
+    }
+
+    #[test]
+    fn test_export_sequence_configured_h264_hevc_progress_and_srt_sidecar() {
+        let tmp = unique_test_dir("configured-h264-hevc");
+        let bg_png = tmp.join("bg.png");
+        save_frame_png(
+            &viva_effects::RgbaFrame::new_solid(160, 90, [32, 64, 128, 255]),
+            &bg_png,
+        )
+        .unwrap();
+
+        let doc = TimelineDocument {
+            id: "cfg-export-doc".into(),
+            composition_id: "main".into(),
+            title: "Configured Export Test".into(),
+            format_version: 2,
+            fps: 15,
+            width: 160,
+            height: 90,
+            duration: 0.4,
+            main_magnet_track_id: Some("v1".into()),
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![
+                Track {
+                    id: "t1".into(),
+                    name: "Captions".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "cap-1".into(),
+                        label: Some("Hello Caption".into()),
+                        start: 0.0,
+                        duration: 0.4,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Component {
+                            composition_src: "components/viva-caption/index.html".into(),
+                            backend: ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([(
+                                "text".into(),
+                                serde_json::json!("Configured export subtitle"),
+                            )]),
+                        },
+                    }],
+                },
+                Track {
+                    id: "v1".into(),
+                    name: "Video".into(),
+                    hidden: false,
+                    muted: false,
+                    locked: false,
+                    duck_spans: vec![],
+                    clips: vec![Clip {
+                        id: "img-1".into(),
+                        label: Some("BG".into()),
+                        start: 0.0,
+                        duration: 0.4,
+                        playback_rate: None,
+                        volume: None,
+                        fade_in: None,
+                        fade_out: None,
+                        disabled: false,
+                        link_group: None,
+                        anchor_start: None,
+                        anchor_end: None,
+                        speed_curve: None,
+                        volume_envelope: None,
+                        effects: vec![],
+                        style: None,
+                        kind: ClipKind::Image {
+                            src: bg_png.to_string_lossy().into_owned(),
+                        },
+                    }],
+                },
+            ],
+        };
+
+        let comp = RouteCCompositor::new();
+
+        for (tag, codec, with_srt) in [
+            ("out_h264.mp4", ExportVideoCodec::H264, true),
+            ("out_hevc.mp4", ExportVideoCodec::Hevc, false),
+        ] {
+            let dest = tmp.join(tag);
+            let cfg = ExportJobConfig {
+                format: ExportFormat::Mp4,
+                destination: dest.clone(),
+                resolution: ExportResolutionPreset::MatchSequence,
+                codec,
+                fps: ExportFpsPreset::MatchSequence,
+                burn_subtitles: true,
+                export_srt_sidecar: with_srt,
+            };
+
+            let mut progress_log = Vec::new();
+            let outcome =
+                export_sequence_configured(&comp, &doc, &cfg, Some(&tmp), None, &mut |p| {
+                    progress_log.push(p);
+                })
+                .expect("configured video export must succeed");
+
+            assert!(!progress_log.is_empty(), "progress must fire for {tag}");
+            for pair in progress_log.windows(2) {
+                assert!(
+                    pair[1].completed_frames > pair[0].completed_frames
+                        && pair[1].total_frames == pair[0].total_frames,
+                    "progress must be strictly monotonic: {pair:?}"
+                );
+            }
+            let last = *progress_log.last().unwrap();
+            assert_eq!(last.completed_frames, last.total_frames);
+            assert_eq!(last.fraction(), 1.0);
+
+            let meta = fs::metadata(&dest).expect("output mp4 must exist");
+            assert!(meta.len() > 0, "output mp4 must be non-empty for {tag}");
+            let probed = probe_media_file(&dest).expect("probe exported mp4 must succeed");
+            assert!(probed.has_video);
+            assert_eq!((probed.width, probed.height), (160, 90));
+
+            if with_srt {
+                let srt_path = outcome
+                    .srt_sidecar_path
+                    .expect("srt_sidecar_path must be returned");
+                assert_eq!(srt_path, dest.with_extension("srt"));
+                let srt = fs::read_to_string(&srt_path).expect("sidecar .srt must exist");
+                assert!(
+                    srt.contains("Configured export subtitle"),
+                    "sidecar .srt must contain timeline cue:\n{srt}"
+                );
+            } else {
+                assert!(outcome.srt_sidecar_path.is_none());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_export_sequence_configured_cancel_flag_cleans_partial_output() {
+        let tmp = unique_test_dir("configured-cancel");
+        let dest = tmp.join("cancelled.mp4");
+
+        let doc = TimelineDocument {
+            id: "cfg-cancel-doc".into(),
+            composition_id: "main".into(),
+            title: "Cancel Test".into(),
+            format_version: 2,
+            fps: 15,
+            width: 160,
+            height: 90,
+            duration: 0.6,
+            main_magnet_track_id: None,
+            transitions: vec![],
+            markers: vec![],
+            tracks: vec![],
+        };
+
+        let comp = RouteCCompositor::new();
+        let cfg = ExportJobConfig {
+            format: ExportFormat::Mp4,
+            destination: dest.clone(),
+            resolution: ExportResolutionPreset::MatchSequence,
+            codec: ExportVideoCodec::H264,
+            fps: ExportFpsPreset::MatchSequence,
+            burn_subtitles: false,
+            export_srt_sidecar: true,
+        };
+
+        let cancel_flag = AtomicBool::new(false);
+        let mut reported = 0usize;
+        let res = export_sequence_configured(
+            &comp,
+            &doc,
+            &cfg,
+            Some(&tmp),
+            Some(&cancel_flag),
+            &mut |p| {
+                reported = p.completed_frames;
+                if p.completed_frames >= 2 {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+
+        assert!(res.is_err(), "cancelled export must return Err");
+        assert!(
+            (2..9).contains(&reported),
+            "cancel mid-export must stop rendering further frames (reported={reported})"
+        );
+        assert!(
+            !dest.exists(),
+            "partial output file must be removed after cancel"
+        );
+        assert!(
+            !dest.with_extension("srt").exists(),
+            "sidecar .srt must not be written when export is cancelled"
         );
 
         let _ = fs::remove_dir_all(&tmp);
