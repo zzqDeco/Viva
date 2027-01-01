@@ -4,9 +4,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use gpui::{Bounds, Pixels, ScrollHandle};
+use parking_lot::Mutex;
+
 use crate::ui::chat::{ChangeKind, TimelineChangeHighlight, TimelineChangeRegion};
 use viva_coreai::MediaMap;
-use viva_timeline::{ClipKind, TimelineDocument};
+use viva_timeline::{Clip, ClipKind, TimelineDocument, Track};
 
 /// Active mode of the collapsible canvas bottom area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,6 +70,48 @@ pub struct ResolvedWordSelection {
     pub end_sec: f64,
 }
 
+/// Active interaction tool on the multi-track timeline (`A` Select vs `B` Razor Blade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineToolMode {
+    #[default]
+    Select,
+    Blade,
+}
+
+impl TimelineToolMode {
+    pub fn as_index(self) -> usize {
+        match self {
+            Self::Select => 0,
+            Self::Blade => 1,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Blade,
+            _ => Self::Select,
+        }
+    }
+}
+
+/// Live hover preview state for the Razor Blade (`B`) tool over a specific clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BladeHoverPreview {
+    pub track_id: String,
+    pub clip_id: String,
+    pub time_sec: f64,
+}
+
+/// Anchored right-click context menu state for a timeline clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineClipContextMenu {
+    pub clip_id: String,
+    pub track_id: String,
+    pub time_sec: f64,
+    pub x_px: f32,
+    pub y_px: f32,
+}
+
 /// Per-workbench UI state for the canvas bottom area (owned by `timeline`).
 #[derive(Debug, Clone)]
 pub struct TimelineUiState {
@@ -74,9 +119,27 @@ pub struct TimelineUiState {
     pub active_tab: BottomPanelTab,
     /// Collapsed by default (`false`) to present a slim simplified strip for creators.
     pub expanded: bool,
+    /// Active timeline editing tool (`Select` vs `Blade`).
+    pub tool_mode: TimelineToolMode,
+    /// Live razor-blade hover preview indicator when hovering a clip in `Blade` mode.
+    pub blade_hover: Option<BladeHoverPreview>,
+    /// Whether magnetic snapping to playhead/markers/clip edges is enabled (default `true`).
+    pub snap_enabled: bool,
+    /// Active magnetic snap alignment guide timestamp rendered across all lanes while dragging/cutting.
+    pub active_snap_guide_sec: Option<f64>,
+    /// Open right-click context menu for a timeline clip, if any.
+    pub context_menu: Option<TimelineClipContextMenu>,
+    /// Clip ID for which the user requested the detailed Inspector (consumed by Wave 2 Slide-Over Inspector).
+    pub inspect_requested_for_clip: Option<String>,
+    /// Clip ID for which the user requested prompting the AI assistant (consumed by Wave 2 shell).
+    pub ai_prompt_requested_for_clip: Option<String>,
+    /// Scroll handle tracking horizontal offset and viewport bounds of the timeline lanes canvas.
+    pub lanes_scroll_handle: ScrollHandle,
+    /// Prepainted window bounds of the timeline panel container for context-menu viewport clamping.
+    pub timeline_container_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     /// Currently hovered clip ID for hover state styling.
     pub hovered_clip_id: Option<String>,
-    /// Currently hovered track ID (e.g. for asset drop feedback).
+    /// Currently hovered track ID (e.g. for asset drop or cross-track drag feedback).
     pub hovered_track_id: Option<String>,
     /// Whether agent-turn diff highlights are shown on the timeline.
     pub show_change_highlights: bool,
@@ -91,6 +154,15 @@ impl Default for TimelineUiState {
         Self {
             active_tab: BottomPanelTab::Timeline,
             expanded: false,
+            tool_mode: TimelineToolMode::Select,
+            blade_hover: None,
+            snap_enabled: true,
+            active_snap_guide_sec: None,
+            context_menu: None,
+            inspect_requested_for_clip: None,
+            ai_prompt_requested_for_clip: None,
+            lanes_scroll_handle: ScrollHandle::new(),
+            timeline_container_bounds: Arc::new(Mutex::new(None)),
             hovered_clip_id: None,
             hovered_track_id: None,
             show_change_highlights: true,
@@ -273,6 +345,150 @@ pub fn total_clip_count(doc: &TimelineDocument) -> usize {
 /// Counts highlight regions in `highlight` (returns `0` when `None`).
 pub fn total_change_region_count(highlight: Option<&TimelineChangeHighlight>) -> usize {
     highlight.map(|h| h.regions.len()).unwrap_or(0)
+}
+
+/// Collects sorted, deduplicated magnetic snap timestamps across the timeline:
+/// `0.0`, `playhead_sec`, all marker timestamps, and every clip's `start` and `end()` across all
+/// tracks excluding `exclude_clip_id`.
+pub fn collect_snap_candidates(
+    doc: &TimelineDocument,
+    playhead_sec: f64,
+    exclude_clip_id: Option<&str>,
+) -> Vec<f64> {
+    let mut pts = Vec::with_capacity(doc.markers.len() + 16);
+    pts.push(0.0);
+    if playhead_sec.is_finite() {
+        pts.push(playhead_sec.max(0.0));
+    }
+    for marker in &doc.markers {
+        if marker.t.is_finite() {
+            pts.push(marker.t.max(0.0));
+        }
+    }
+    for track in &doc.tracks {
+        for clip in &track.clips {
+            if exclude_clip_id == Some(clip.id.as_str()) {
+                continue;
+            }
+            if clip.start.is_finite() {
+                pts.push(clip.start.max(0.0));
+            }
+            let end = clip.end();
+            if end.is_finite() {
+                pts.push(end.max(0.0));
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut deduped: Vec<f64> = Vec::with_capacity(pts.len());
+    for t in pts {
+        if deduped.last().is_none_or(|&prev| (t - prev).abs() > 1e-6) {
+            deduped.push(t);
+        }
+    }
+    deduped
+}
+
+/// Snaps `raw_sec` to the nearest candidate in `candidates` whose screen distance is within
+/// `threshold_px` at `px_per_sec`. Returns `None` when `snap_disabled` is `true` or no candidate
+/// falls within the pixel threshold.
+pub fn compute_magnetic_snap(
+    raw_sec: f64,
+    candidates: &[f64],
+    px_per_sec: f32,
+    threshold_px: f32,
+    snap_disabled: bool,
+) -> Option<f64> {
+    if snap_disabled
+        || !raw_sec.is_finite()
+        || !px_per_sec.is_finite()
+        || px_per_sec <= 0.0
+        || !threshold_px.is_finite()
+        || threshold_px <= 0.0
+    {
+        return None;
+    }
+    let threshold_sec = (threshold_px / px_per_sec) as f64;
+    let mut best: Option<(f64, f64)> = None;
+    for &cand in candidates {
+        if !cand.is_finite() {
+            continue;
+        }
+        let dist = (cand - raw_sec).abs();
+        if dist <= threshold_sec + 1e-9 && best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, cand));
+        }
+    }
+    best.map(|(_, cand)| cand)
+}
+
+/// Returns `true` when `clip` can legally reside on `target_track`:
+/// returns `false` if `target_track.locked`; returns `true` if `target_track.clips` is empty or
+/// its first clip shares the same [`TrackColorCategory`] as `clip`.
+pub fn tracks_compatible_for_clip(target_track: &Track, clip: &Clip) -> bool {
+    if target_track.locked {
+        return false;
+    }
+    let Some(first) = target_track.clips.first() else {
+        return true;
+    };
+    TrackColorCategory::from_clip_kind(&first.kind)
+        == TrackColorCategory::from_clip_kind(&clip.kind)
+}
+
+/// Resolves the hovered destination track index during vertical clip dragging using
+/// `lane_height_px` row increments relative to drag start.
+pub fn resolve_drag_target_track_idx(
+    orig_track_idx: usize,
+    start_mouse_y: f32,
+    current_mouse_y: f32,
+    lane_height_px: f32,
+    track_count: usize,
+) -> usize {
+    if track_count == 0 || !lane_height_px.is_finite() || lane_height_px <= 0.0 {
+        return 0;
+    }
+    let dy = if current_mouse_y.is_finite() && start_mouse_y.is_finite() {
+        current_mouse_y - start_mouse_y
+    } else {
+        0.0
+    };
+    let row_delta = (dy / lane_height_px).round() as isize;
+    (orig_track_idx as isize + row_delta).clamp(0, (track_count - 1) as isize) as usize
+}
+
+/// Computes the new positive horizontal scroll offset `new_scroll_x` after zooming from
+/// `old_px_per_sec` to `new_px_per_sec` so the timeline timestamp directly under
+/// `cursor_viewport_x` remains anchored stationary on screen.
+pub fn compute_anchored_zoom_scroll_x(
+    old_scroll_x: f32,
+    cursor_viewport_x: f32,
+    old_px_per_sec: f32,
+    new_px_per_sec: f32,
+) -> f32 {
+    if !old_px_per_sec.is_finite()
+        || old_px_per_sec <= 0.0
+        || !new_px_per_sec.is_finite()
+        || new_px_per_sec <= 0.0
+    {
+        return if old_scroll_x.is_finite() {
+            old_scroll_x.max(0.0)
+        } else {
+            0.0
+        };
+    }
+    let sx = if old_scroll_x.is_finite() {
+        old_scroll_x.max(0.0)
+    } else {
+        0.0
+    };
+    let cx = if cursor_viewport_x.is_finite() {
+        cursor_viewport_x.max(0.0)
+    } else {
+        0.0
+    };
+    let anchor_sec = (sx + cx).max(0.0) / old_px_per_sec;
+    (anchor_sec * new_px_per_sec - cx).max(0.0)
 }
 
 #[cfg(test)]
@@ -520,6 +736,30 @@ mod tests {
             "timeline.transcript.busy",
             "timeline.transcript.cancelled",
             "timeline.status.import_unsupported",
+            "timeline.toolbar.tool_select",
+            "timeline.toolbar.tool_blade",
+            "timeline.toolbar.tool_mode_label",
+            "timeline.toolbar.snap",
+            "timeline.toolbar.snap_tooltip",
+            "timeline.context_menu.split_here",
+            "timeline.context_menu.duplicate",
+            "timeline.context_menu.mute",
+            "timeline.context_menu.unmute",
+            "timeline.context_menu.disable",
+            "timeline.context_menu.enable",
+            "timeline.context_menu.delete",
+            "timeline.context_menu.prompt_ai",
+            "timeline.context_menu.smart_actions_title",
+            "timeline.context_menu.action_transcribe",
+            "timeline.context_menu.action_vad",
+            "timeline.context_menu.action_denoise",
+            "timeline.context_menu.action_ocr",
+            "timeline.context_menu.action_matte",
+            "timeline.context_menu.inspect",
+            "timeline.status.tool_select",
+            "timeline.status.tool_blade",
+            "timeline.status.snap_enabled",
+            "timeline.status.snap_disabled",
         ] {
             for locale in ["en", "zh-CN"] {
                 let resolved = t!(key, locale = locale);
@@ -531,5 +771,153 @@ mod tests {
                 assert!(!resolved.trim().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn timeline_tool_mode_defaults_and_index_roundtrip() {
+        assert_eq!(TimelineToolMode::default(), TimelineToolMode::Select);
+        assert_eq!(TimelineToolMode::Select.as_index(), 0);
+        assert_eq!(TimelineToolMode::Blade.as_index(), 1);
+        assert_eq!(TimelineToolMode::from_index(0), TimelineToolMode::Select);
+        assert_eq!(TimelineToolMode::from_index(1), TimelineToolMode::Blade);
+        assert_eq!(TimelineToolMode::from_index(99), TimelineToolMode::Select);
+
+        let state = TimelineUiState::default();
+        assert_eq!(state.tool_mode, TimelineToolMode::Select);
+        assert!(state.snap_enabled);
+        assert!(state.blade_hover.is_none());
+        assert!(state.active_snap_guide_sec.is_none());
+        assert!(state.context_menu.is_none());
+        assert!(state.inspect_requested_for_clip.is_none());
+        assert!(state.ai_prompt_requested_for_clip.is_none());
+    }
+
+    #[test]
+    fn magnetic_snap_hits_misses_shift_bypass_and_excludes_dragged_clip() {
+        let mut doc = sample_doc();
+        doc.markers.push(viva_timeline::MarkerItem {
+            id: "mk-1".to_string(),
+            t: 5.5,
+            label: "Beat".to_string(),
+            kind: "beat".to_string(),
+        });
+
+        // Candidates without excluding anything: 0.0, 1.25 (playhead), 3.0 (c1 end / c2 start), 5.5 (marker), 7.0 (c2 end)
+        let all_candidates = collect_snap_candidates(&doc, 1.25, None);
+        assert!(all_candidates.iter().any(|&t| (t - 0.0).abs() < 1e-6));
+        assert!(all_candidates.iter().any(|&t| (t - 1.25).abs() < 1e-6));
+        assert!(all_candidates.iter().any(|&t| (t - 3.0).abs() < 1e-6));
+        assert!(all_candidates.iter().any(|&t| (t - 5.5).abs() < 1e-6));
+        assert!(all_candidates.iter().any(|&t| (t - 7.0).abs() < 1e-6));
+
+        // Excluding c2 removes 7.0 (while 3.0 remains because c1 ends at 3.0)
+        let excl_c2 = collect_snap_candidates(&doc, 1.25, Some("c2"));
+        assert!(!excl_c2.iter().any(|&t| (t - 7.0).abs() < 1e-6));
+        assert!(excl_c2.iter().any(|&t| (t - 3.0).abs() < 1e-6));
+
+        // At 80 px/s, 8.0 px threshold = 0.10 s
+        // Hit within 8px (0.06s away from marker 5.5)
+        let hit = compute_magnetic_snap(5.56, &all_candidates, 80.0, 8.0, false);
+        assert_eq!(hit, Some(5.5));
+
+        // Miss outside 8px (0.20s away from marker 5.5)
+        let miss = compute_magnetic_snap(5.70, &all_candidates, 80.0, 8.0, false);
+        assert_eq!(miss, None);
+
+        // Shift bypass (`snap_disabled = true`) suppresses snap even on exact hit
+        let bypassed = compute_magnetic_snap(5.50, &all_candidates, 80.0, 8.0, true);
+        assert_eq!(bypassed, None);
+    }
+
+    #[test]
+    fn tracks_compatible_for_clip_checks_lock_empty_and_category() {
+        let doc = sample_doc();
+        let video_clip = doc.tracks[0].clips[0].clone();
+        let audio_clip = doc.tracks[0].clips[1].clone();
+
+        let empty_unlocked = Track {
+            id: "empty-1".into(),
+            name: "Empty".into(),
+            hidden: false,
+            muted: false,
+            locked: false,
+            duck_spans: vec![],
+            clips: vec![],
+        };
+        assert!(tracks_compatible_for_clip(&empty_unlocked, &video_clip));
+        assert!(tracks_compatible_for_clip(&empty_unlocked, &audio_clip));
+
+        let locked_empty = Track {
+            locked: true,
+            ..empty_unlocked.clone()
+        };
+        assert!(!tracks_compatible_for_clip(&locked_empty, &video_clip));
+
+        let video_track = Track {
+            id: "v2".into(),
+            name: "Video 2".into(),
+            clips: vec![video_clip.clone()],
+            ..empty_unlocked.clone()
+        };
+        assert!(tracks_compatible_for_clip(&video_track, &video_clip));
+        assert!(!tracks_compatible_for_clip(&video_track, &audio_clip));
+
+        let image_clip = Clip {
+            id: "img-1".into(),
+            kind: ClipKind::Image {
+                src: "media/poster.png".into(),
+            },
+            ..video_clip.clone()
+        };
+        // Images share TrackColorCategory::Video with Video clips
+        assert!(tracks_compatible_for_clip(&video_track, &image_clip));
+
+        let audio_track = Track {
+            id: "a1".into(),
+            name: "Audio 1".into(),
+            clips: vec![audio_clip.clone()],
+            ..empty_unlocked
+        };
+        assert!(tracks_compatible_for_clip(&audio_track, &audio_clip));
+        assert!(!tracks_compatible_for_clip(&audio_track, &video_clip));
+    }
+
+    #[test]
+    fn resolve_drag_target_track_idx_steps_and_clamps() {
+        assert_eq!(resolve_drag_target_track_idx(1, 100.0, 100.0, 36.0, 4), 1);
+        assert_eq!(resolve_drag_target_track_idx(1, 100.0, 136.0, 36.0, 4), 2);
+        assert_eq!(resolve_drag_target_track_idx(1, 100.0, 64.0, 36.0, 4), 0);
+        assert_eq!(resolve_drag_target_track_idx(1, 100.0, 999.0, 36.0, 4), 3);
+        assert_eq!(resolve_drag_target_track_idx(1, 100.0, -500.0, 36.0, 4), 0);
+    }
+
+    #[test]
+    fn compute_anchored_zoom_scroll_x_preserves_cursor_timestamp_invariant() {
+        let old_scroll_x = 240.0_f32;
+        let cursor_x = 180.0_f32;
+        let old_pps = 56.0_f32;
+        let expected_anchor = (old_scroll_x + cursor_x) / old_pps;
+
+        // Zoom in (56 -> 112 px/sec)
+        let zoomed_in_scroll =
+            compute_anchored_zoom_scroll_x(old_scroll_x, cursor_x, old_pps, 112.0);
+        let anchor_after_in = (zoomed_in_scroll + cursor_x) / 112.0;
+        assert!(
+            (anchor_after_in - expected_anchor).abs() < 1e-3,
+            "zoom-in anchor drifted: expected {expected_anchor}, got {anchor_after_in}"
+        );
+
+        // Zoom out (112 -> 40 px/sec)
+        let zoomed_out_scroll =
+            compute_anchored_zoom_scroll_x(zoomed_in_scroll, cursor_x, 112.0, 40.0);
+        let anchor_after_out = (zoomed_out_scroll + cursor_x) / 40.0;
+        assert!(
+            (anchor_after_out - expected_anchor).abs() < 1e-3,
+            "zoom-out anchor drifted: expected {expected_anchor}, got {anchor_after_out}"
+        );
+
+        // Zooming out near timeline start clamps cleanly at 0.0 (never negative)
+        let clamped_zero = compute_anchored_zoom_scroll_x(10.0, 200.0, 100.0, 25.0);
+        assert_eq!(clamped_zero, 0.0);
     }
 }

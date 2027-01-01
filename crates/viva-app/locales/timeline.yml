@@ -43,6 +43,21 @@ timeline:
     split_tooltip:
       en: "Split selected clip at playhead (⌘B)"
       zh-CN: "在播放头分割选中片段 (⌘B)"
+    tool_select:
+      en: "Select A"
+      zh-CN: "指针 A"
+    tool_blade:
+      en: "Blade B"
+      zh-CN: "剃刀 B"
+    tool_mode_label:
+      en: "Timeline tool mode"
+      zh-CN: "时间线工具模式"
+    snap:
+      en: "Snap"
+      zh-CN: "磁吸"
+    snap_tooltip:
+      en: "Toggle magnetic snap (hold Shift to bypass temporarily)"
+      zh-CN: "切换磁吸对齐（按住 Shift 临时关闭）"
     magnet_tooltip:
       en: "Auto-close gaps on main track"
       zh-CN: "主轨磁吸对齐"
@@ -113,6 +128,61 @@ timeline:
     unlock:
       en: "Unlock track"
       zh-CN: "解锁轨道"
+    new_video_name:
+      en: "Video %{index}"
+      zh-CN: "视频轨 %{index}"
+    new_audio_name:
+      en: "Audio %{index}"
+      zh-CN: "音频轨 %{index}"
+    new_text_name:
+      en: "Titles %{index}"
+      zh-CN: "字幕轨 %{index}"
+  context_menu:
+    split_here:
+      en: "Split here"
+      zh-CN: "在此处切分"
+    duplicate:
+      en: "Duplicate clip"
+      zh-CN: "复制片段"
+    mute:
+      en: "Mute"
+      zh-CN: "静音"
+    unmute:
+      en: "Unmute"
+      zh-CN: "取消静音"
+    disable:
+      en: "Hide clip"
+      zh-CN: "隐藏片段"
+    enable:
+      en: "Show clip"
+      zh-CN: "显示片段"
+    delete:
+      en: "Delete clip"
+      zh-CN: "删除片段"
+    prompt_ai:
+      en: "Prompt AI for this clip"
+      zh-CN: "针对此片段指令 AI"
+    smart_actions_title:
+      en: "Smart actions"
+      zh-CN: "智能动作"
+    action_transcribe:
+      en: "Transcribe captions"
+      zh-CN: "转写字幕"
+    action_vad:
+      en: "Remove pauses"
+      zh-CN: "智能去停顿"
+    action_denoise:
+      en: "Denoise voice"
+      zh-CN: "人声降噪"
+    action_ocr:
+      en: "Read screen text"
+      zh-CN: "画面文字识别"
+    action_matte:
+      en: "Smart cutout"
+      zh-CN: "智能抠像"
+    inspect:
+      en: "Detailed properties (⌘I)"
+      zh-CN: "详细属性 (⌘I)"
   clip:
     fx_badge:
       en: "fx·%{count}"
@@ -200,12 +270,60 @@ timeline:
     asset_dropped:
       en: "Added '%{name}' to timeline"
       zh-CN: "已添加「%{name}」到时间线"
+    asset_dropped_at:
+      en: "Added '%{name}' on %{track} at %{time}"
+      zh-CN: "已将「%{name}」放置到轨道「%{track}」%{time}"
     effect_dropped:
       en: "Applied effect '%{name}' to %{clip}"
       zh-CN: "已为片段 %{clip} 应用特效「%{name}」"
     import_unsupported:
       en: "No supported media files found in dropped items."
       zh-CN: "拖入的文件中没有受支持的媒体格式。"
+    tool_select:
+      en: "Select tool active (A)"
+      zh-CN: "已切换至指针工具 (A)"
+    tool_blade:
+      en: "Blade tool active (B) — click any clip to split"
+      zh-CN: "已切换至剃刀工具 (B) — 单击片段即可切分"
+    snap_enabled:
+      en: "Magnetic snap enabled"
+      zh-CN: "已开启磁吸对齐"
+    snap_disabled:
+      en: "Magnetic snap disabled"
+      zh-CN: "已关闭磁吸对齐"
+    blade_split_done:
+      en: "Split clip %{clip} at %{time}"
+      zh-CN: "已在 %{time} 切分片段 %{clip}"
+    blade_split_too_close:
+      en: "Click further from the clip edge to split %{clip}."
+      zh-CN: "请点击距离片段边缘更远的位置以切分 %{clip}"
+    commit_duplicate:
+      en: "Duplicate clip %{clip} → %{copy}"
+      zh-CN: "复制片段 %{clip} → %{copy}"
+    track_locked_duplicate:
+      en: "Track '%{track}' is locked. Unlock it to duplicate clips."
+      zh-CN: "轨道「%{track}」已锁定，解锁后才可复制片段"
+    commit_mute_clip:
+      en: "Mute clip %{clip}"
+      zh-CN: "静音片段 %{clip}"
+    commit_unmute_clip:
+      en: "Unmute clip %{clip}"
+      zh-CN: "取消静音片段 %{clip}"
+    commit_hide_clip:
+      en: "Hide clip %{clip}"
+      zh-CN: "隐藏片段 %{clip}"
+    commit_show_clip:
+      en: "Show clip %{clip}"
+      zh-CN: "显示片段 %{clip}"
+    track_locked_mute:
+      en: "Track '%{track}' is locked. Unlock it to change clip audio."
+      zh-CN: "轨道「%{track}」已锁定，解锁后才可修改片段静音状态"
+    commit_move_track:
+      en: "Move clip %{clip} to %{track} at %{time}"
+      zh-CN: "移动片段 %{clip} 至轨道「%{track}」%{time}"
+    prompt_ai_clip:
+      en: "Attached clip '%{clip}' to AI assistant"
+      zh-CN: "已将片段「%{clip}」附加到 AI 助手"
   diff:
     added:
       en: "Added"

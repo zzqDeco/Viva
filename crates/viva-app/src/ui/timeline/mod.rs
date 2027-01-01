@@ -5,9 +5,12 @@ pub mod state;
 pub mod style;
 
 pub use state::{
-    BottomPanelTab, ResolvedWordSelection, TimelineUiState, TrackColorCategory,
-    TranscriptWordSelection, change_kind_for_clip, find_clip_for_time_span, normalized_span,
-    regions_for_track, total_change_region_count, total_clip_count,
+    BladeHoverPreview, BottomPanelTab, ResolvedWordSelection, TimelineClipContextMenu,
+    TimelineToolMode, TimelineUiState, TrackColorCategory, TranscriptWordSelection,
+    change_kind_for_clip, collect_snap_candidates, compute_anchored_zoom_scroll_x,
+    compute_magnetic_snap, find_clip_for_time_span, normalized_span, regions_for_track,
+    resolve_drag_target_track_idx, total_change_region_count, total_clip_count,
+    tracks_compatible_for_clip,
 };
 
 use gpui::{ClickEvent, Context, ExternalPaths, Pixels, SharedString, Window, div, prelude::*, px};
@@ -18,7 +21,9 @@ use crate::ui::components::{
     Button, ButtonSize, ButtonVariant, IconButton, IconName, SegmentItem, SegmentedControl,
 };
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
-use crate::ui::timeline::style::TOOLBAR_DIVIDER_W_PX;
+use crate::ui::timeline::style::{
+    TIMELINE_MAX_PX_PER_SEC, TIMELINE_MIN_PX_PER_SEC, TOOLBAR_DIVIDER_W_PX,
+};
 use crate::workbench::VivaWorkbench;
 
 /// Height of the single unified NLE transport and timeline control bar.
@@ -61,6 +66,8 @@ impl VivaWorkbench {
             &theme,
             active_tab,
             expanded,
+            self.timeline_ui.tool_mode,
+            self.timeline_ui.snap_enabled,
             change_count,
             self.timeline_ui.show_change_highlights,
             self.is_playing,
@@ -133,6 +140,8 @@ fn render_unified_control_bar(
     theme: &VivaTheme,
     active_tab: BottomPanelTab,
     expanded: bool,
+    tool_mode: TimelineToolMode,
+    snap_enabled: bool,
     change_count: usize,
     show_changes: bool,
     is_playing: bool,
@@ -151,6 +160,7 @@ fn render_unified_control_bar(
         .accessibility_label(t!("timeline.tab.timeline").into_owned())
         .on_change(move |idx: usize, _, cx| {
             let _ = weak_tab.update(cx, |this, cx| {
+                this.timeline_ui.context_menu = None;
                 this.timeline_ui.set_tab(BottomPanelTab::from_index(idx));
                 if !this.shell.layout.bottom_expanded {
                     this.shell.layout.bottom_expanded = true;
@@ -161,12 +171,61 @@ fn render_unified_control_bar(
             });
         });
 
+    let bar_divider = || {
+        div()
+            .w(px(TOOLBAR_DIVIDER_W_PX))
+            .h(theme.icons.sm)
+            .flex_shrink_0()
+            .bg(theme.colors.border.subtle)
+    };
+
     let mut left_group = div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(theme.spacing.xs)
         .child(tab_switch);
+
+    if active_tab == BottomPanelTab::Timeline {
+        let tool_items = vec![
+            SegmentItem::new(t!("timeline.toolbar.tool_select").into_owned())
+                .icon(IconName::MousePointer),
+            SegmentItem::new(t!("timeline.toolbar.tool_blade").into_owned())
+                .icon(IconName::Scissors),
+        ];
+        let weak_tool = cx.entity().downgrade();
+        let tool_switch = SegmentedControl::new("timeline-tool-mode-switch", tool_items)
+            .selected(tool_mode.as_index())
+            .compact(true)
+            .accessibility_label(t!("timeline.toolbar.tool_mode_label").into_owned())
+            .on_change(move |idx: usize, _, cx| {
+                let _ = weak_tool.update(cx, |this, cx| {
+                    this.timeline_ui.context_menu = None;
+                    this.set_timeline_tool_mode(TimelineToolMode::from_index(idx), cx);
+                });
+            });
+
+        let snap_toggle = Button::new("btn-tl-snap")
+            .variant(if snap_enabled {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
+            })
+            .size(ButtonSize::Sm)
+            .icon(IconName::Magnet)
+            .selected(snap_enabled)
+            .label(t!("timeline.toolbar.snap").into_owned())
+            .tooltip(t!("timeline.toolbar.snap_tooltip").into_owned())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.timeline_ui.context_menu = None;
+                this.toggle_timeline_snap(cx);
+            }));
+
+        left_group = left_group
+            .child(bar_divider())
+            .child(tool_switch)
+            .child(snap_toggle);
+    }
 
     if change_count > 0 {
         let key = if change_count == 1 {
@@ -299,14 +358,6 @@ fn render_unified_control_bar(
                 ),
         );
 
-    let bar_divider = || {
-        div()
-            .w(px(TOOLBAR_DIVIDER_W_PX))
-            .h(theme.icons.sm)
-            .flex_shrink_0()
-            .bg(theme.colors.border.subtle)
-    };
-
     let expand_tip = if expanded {
         t!("timeline.strip.collapse").into_owned()
     } else {
@@ -325,6 +376,7 @@ fn render_unified_control_bar(
                 .tooltip(t!("timeline.toolbar.split_tooltip").into_owned())
                 .accessibility_label(t!("timeline.toolbar.split").into_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.timeline_ui.context_menu = None;
                     this.split_selected_at_playhead(cx);
                 })),
         )
@@ -335,16 +387,18 @@ fn render_unified_control_bar(
                 .tooltip(t!("timeline.toolbar.marker_tooltip").into_owned())
                 .accessibility_label(t!("timeline.toolbar.add_marker").into_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.timeline_ui.context_menu = None;
                     this.add_marker_at_playhead(cx);
                 })),
         )
         .child(
-            IconButton::new("btn-tl-magnet", IconName::Magnet)
+            IconButton::new("btn-tl-magnet", IconName::FoldHorizontal)
                 .size(ButtonSize::Sm)
                 .variant(ButtonVariant::Ghost)
                 .tooltip(t!("timeline.toolbar.magnet_tooltip").into_owned())
                 .accessibility_label(t!("shell.header.auto_close_gaps").into_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.timeline_ui.context_menu = None;
                     this.doc.apply_main_track_magnet();
                     this.commit_doc(&t!("shell.status.magnet_done"));
                     cx.notify();
@@ -358,7 +412,9 @@ fn render_unified_control_bar(
                 .tooltip(t!("timeline.toolbar.zoom_out_tooltip").into_owned())
                 .accessibility_label(t!("timeline.toolbar.zoom_out").into_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.timeline_px_per_sec = (this.timeline_px_per_sec - 12.0).max(24.0);
+                    this.timeline_ui.context_menu = None;
+                    this.timeline_px_per_sec =
+                        (this.timeline_px_per_sec - 12.0).max(TIMELINE_MIN_PX_PER_SEC);
                     cx.notify();
                 })),
         )
@@ -369,7 +425,9 @@ fn render_unified_control_bar(
                 .tooltip(t!("timeline.toolbar.zoom_in_tooltip").into_owned())
                 .accessibility_label(t!("timeline.toolbar.zoom_in").into_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.timeline_px_per_sec = (this.timeline_px_per_sec + 12.0).min(140.0);
+                    this.timeline_ui.context_menu = None;
+                    this.timeline_px_per_sec =
+                        (this.timeline_px_per_sec + 12.0).min(TIMELINE_MAX_PX_PER_SEC);
                     cx.notify();
                 })),
         )
