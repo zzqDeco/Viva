@@ -1,0 +1,189 @@
+_version: 2
+
+export:
+  modal:
+    title:
+      en: "Export Sequence"
+      zh-CN: "导出序列"
+    description:
+      en: "Choose output format, video quality, subtitle options, and save location."
+      zh-CN: "选择输出格式、视频画质、字幕选项和保存位置。"
+  section:
+    format:
+      en: "Format"
+      zh-CN: "输出格式"
+    codec:
+      en: "Codec"
+      zh-CN: "视频编码"
+    resolution:
+      en: "Resolution"
+      zh-CN: "分辨率"
+    fps:
+      en: "Frame Rate"
+      zh-CN: "帧率"
+    subtitles:
+      en: "Subtitles"
+      zh-CN: "字幕选项"
+    destination:
+      en: "Save Location"
+      zh-CN: "保存位置"
+    summary:
+      en: "Output Summary"
+      zh-CN: "输出概览"
+  format:
+    mp4:
+      en: "MP4"
+      zh-CN: "MP4"
+    mov:
+      en: "MOV"
+      zh-CN: "MOV"
+    mov_alpha:
+      en: "MOV (Alpha)"
+      zh-CN: "MOV（透明通道）"
+    fcpxml:
+      en: "FCPXML"
+      zh-CN: "FCPXML"
+    premiere_xml:
+      en: "Premiere XML"
+      zh-CN: "Premiere XML"
+    otio:
+      en: "OTIO"
+      zh-CN: "OTIO"
+    jianying:
+      en: "Jianying"
+      zh-CN: "剪映草稿"
+    wav:
+      en: "WAV"
+      zh-CN: "WAV 音频"
+    png:
+      en: "PNG"
+      zh-CN: "PNG 静帧"
+    srt:
+      en: "SRT"
+      zh-CN: "SRT 字幕"
+    vtt:
+      en: "VTT"
+      zh-CN: "VTT 字幕"
+  codec:
+    h264:
+      en: "H.264"
+      zh-CN: "H.264"
+    hevc:
+      en: "HEVC"
+      zh-CN: "HEVC"
+    prores_422:
+      en: "ProRes 422"
+      zh-CN: "ProRes 422"
+    prores_4444_alpha:
+      en: "ProRes 4444 Alpha"
+      zh-CN: "ProRes 4444 透明"
+    hardware_hint:
+      en: "Hardware-accelerated on Apple Silicon"
+      zh-CN: "Apple Silicon 硬件加速编码"
+    alpha_hint:
+      en: "Preserves straight alpha transparency in MOV"
+      zh-CN: "保留直通透明通道（MOV 容器）"
+  resolution:
+    match_sequence:
+      en: "Match Sequence"
+      zh-CN: "跟随序列"
+    hd_720p:
+      en: "720p"
+      zh-CN: "720p"
+    fhd_1080p:
+      en: "1080p"
+      zh-CN: "1080p"
+    uhd_4k:
+      en: "4K"
+      zh-CN: "4K"
+  fps:
+    match_sequence:
+      en: "Match Sequence"
+      zh-CN: "跟随序列"
+    fps_24:
+      en: "24 fps"
+      zh-CN: "24 fps"
+    fps_30:
+      en: "30 fps"
+      zh-CN: "30 fps"
+    fps_60:
+      en: "60 fps"
+      zh-CN: "60 fps"
+  subtitles:
+    burn_in:
+      en: "Burn in subtitles"
+      zh-CN: "烧录硬字幕"
+    burn_in_hint:
+      en: "Render captions directly into exported video frames"
+      zh-CN: "将字幕直接渲染进导出的视频画面"
+    srt_sidecar:
+      en: "Export .srt sidecar"
+      zh-CN: "同时导出 .srt 字幕文件"
+    srt_sidecar_hint:
+      en: "Save a matching SubRip (.srt) file next to the output"
+      zh-CN: "在输出文件旁生成同名的 .srt 字幕文件"
+  badge:
+    dimensions:
+      en: "%{width}×%{height}"
+      zh-CN: "%{width}×%{height}"
+    fps_value:
+      en: "%{fps} fps"
+      zh-CN: "%{fps} fps"
+    alpha:
+      en: "Alpha"
+      zh-CN: "透明通道"
+    burn_in:
+      en: "Burned-in captions"
+      zh-CN: "含硬字幕"
+    srt_sidecar:
+      en: "+ .srt"
+      zh-CN: "+ .srt"
+  action:
+    export:
+      en: "Export"
+      zh-CN: "开始导出"
+    choose_location:
+      en: "Choose location…"
+      zh-CN: "选择位置…"
+    reveal_in_finder:
+      en: "Reveal in Finder"
+      zh-CN: "在访达中显示"
+    open:
+      en: "Open"
+      zh-CN: "打开"
+    cancel:
+      en: "Cancel"
+      zh-CN: "取消"
+    dismiss:
+      en: "Dismiss"
+      zh-CN: "关闭"
+  dialog:
+    save_prompt:
+      en: "Choose where to save the exported file"
+      zh-CN: "选择导出文件的保存位置"
+  progress:
+    exporting:
+      en: "Exporting %{filename}…"
+      zh-CN: "正在导出 %{filename}…"
+    preparing:
+      en: "Preparing export…"
+      zh-CN: "正在准备导出…"
+    detail:
+      en: "Frame %{completed} of %{total} (%{percent}%)"
+      zh-CN: "第 %{completed} / %{total} 帧 (%{percent}%)"
+    cancelled:
+      en: "Export cancelled"
+      zh-CN: "已取消导出"
+  completed:
+    title:
+      en: "Export complete"
+      zh-CN: "导出完成"
+    banner:
+      en: "Exported %{filename}"
+      zh-CN: "已导出 %{filename}"
+    banner_with_srt:
+      en: "Exported %{filename} (+ .srt)"
+      zh-CN: "已导出 %{filename}（含 .srt 字幕）"
+    path_detail:
+      en: "Saved to %{path}"
+      zh-CN: "已保存至 %{path}"
