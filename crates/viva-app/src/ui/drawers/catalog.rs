@@ -16,6 +16,8 @@ use crate::workbench::{CoreAiGroupFilter, EffectFilter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DrawerTab {
     Assets,
+    Documents,
+    Compositions,
     Effects,
     AiModels,
 }
@@ -24,6 +26,8 @@ impl DrawerTab {
     pub fn title_key(self) -> &'static str {
         match self {
             Self::Assets => "drawers.assets.title",
+            Self::Documents => "drawers.documents.title",
+            Self::Compositions => "drawers.compositions.title",
             Self::Effects => "drawers.effects.title",
             Self::AiModels => "drawers.ai.title",
         }
@@ -32,6 +36,8 @@ impl DrawerTab {
     pub fn rail_label_key(self) -> &'static str {
         match self {
             Self::Assets => "drawers.rail.assets",
+            Self::Documents => "drawers.rail.documents",
+            Self::Compositions => "drawers.rail.compositions",
             Self::Effects => "drawers.rail.effects",
             Self::AiModels => "drawers.rail.ai_models",
         }
@@ -40,6 +46,8 @@ impl DrawerTab {
     pub fn icon(self) -> IconName {
         match self {
             Self::Assets => IconName::Folder,
+            Self::Documents => IconName::FileText,
+            Self::Compositions => IconName::Layers,
             Self::Effects => IconName::Sparkles,
             Self::AiModels => IconName::WandSparkles,
         }
@@ -49,8 +57,8 @@ impl DrawerTab {
 /// Display layout toggle for the Assets drawer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AssetViewMode {
-    #[default]
     List,
+    #[default]
     Grid,
 }
 
@@ -968,5 +976,108 @@ mod tests {
             check_operator_availability(matte, Some(&hw_ready)),
             AiToolAvailability::Ready
         );
+    }
+
+    #[test]
+    fn drawer_tabs_and_bilingual_drawers_locale_have_full_parity() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // 1. All 5 DrawerTab variants resolve non-empty in both en and zh-CN
+        for tab in [
+            DrawerTab::Assets,
+            DrawerTab::Documents,
+            DrawerTab::Compositions,
+            DrawerTab::Effects,
+            DrawerTab::AiModels,
+        ] {
+            for key in [tab.title_key(), tab.rail_label_key()] {
+                let en = t!(key, locale = "en");
+                let zh = t!(key, locale = "zh-CN");
+                assert!(!en.is_empty() && en.as_ref() != key, "missing en for {key}");
+                assert!(
+                    !zh.is_empty() && zh.as_ref() != key,
+                    "missing zh-CN for {key}"
+                );
+            }
+        }
+
+        // 2. Parse locales/drawers.yml and assert 100% en <-> zh-CN key & placeholder parity
+        let raw = include_str!("../../../locales/drawers.yml");
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        let mut entries: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let key = raw_k
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            let val = raw_v.trim();
+            if indent == 0 && key == "_version" {
+                assert_eq!(val, "2");
+                continue;
+            }
+            while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+                stack.pop();
+            }
+            if val.is_empty() || val.starts_with('#') {
+                stack.push((indent, key));
+                continue;
+            }
+            if (key == "en" || key == "zh-CN") && !stack.is_empty() {
+                let dotted = stack
+                    .iter()
+                    .map(|(_, k)| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                entries
+                    .entry(dotted)
+                    .or_default()
+                    .insert(key, val.trim_matches('"').to_string());
+            } else {
+                stack.push((indent, key));
+            }
+        }
+
+        assert!(
+            entries.len() > 200,
+            "expected > 200 bilingual drawer keys, got {}",
+            entries.len()
+        );
+        let extract_placeholders = |s: &str| -> BTreeSet<String> {
+            let mut set = BTreeSet::new();
+            let mut rest = s;
+            while let Some(pos) = rest.find("%{") {
+                rest = &rest[pos + 2..];
+                if let Some(end) = rest.find('}') {
+                    set.insert(rest[..end].to_string());
+                    rest = &rest[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            set
+        };
+        for (k, langs) in &entries {
+            let en = langs
+                .get("en")
+                .unwrap_or_else(|| panic!("missing en translation for '{k}'"));
+            let zh = langs
+                .get("zh-CN")
+                .unwrap_or_else(|| panic!("missing zh-CN translation for '{k}'"));
+            assert_eq!(
+                extract_placeholders(en),
+                extract_placeholders(zh),
+                "placeholder mismatch for '{k}': en={en:?} vs zh-CN={zh:?}"
+            );
+        }
     }
 }

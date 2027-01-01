@@ -5,6 +5,12 @@ drawers:
     assets:
       en: "Assets"
       zh-CN: "素材"
+    documents:
+      en: "Documents"
+      zh-CN: "文档"
+    compositions:
+      en: "Compositions"
+      zh-CN: "合成"
     effects:
       en: "Effects"
       zh-CN: "特效"
@@ -122,6 +128,219 @@ drawers:
     error_all_tracks_locked:
       en: "All tracks are locked. Unlock at least one track before importing media."
       zh-CN: "所有轨道均已锁定，请先解锁至少一条轨道后再导入素材。"
+    filter_all:
+      en: "All"
+      zh-CN: "全部"
+    filter_liked:
+      en: "Favorites"
+      zh-CN: "收藏"
+    filter_liked_count:
+      en: "Favorites (%{count})"
+      zh-CN: "收藏 (%{count})"
+    like_tooltip:
+      en: "Favorite asset"
+      zh-CN: "收藏素材"
+    unlike_tooltip:
+      en: "Remove from favorites"
+      zh-CN: "取消收藏"
+    open_preview_tooltip:
+      en: "Open in source monitor"
+      zh-CN: "在源监视器中预览"
+    io_badge:
+      en: "In/Out"
+      zh-CN: "入/出点"
+    import_library_success:
+      en: "Added %{name} to media library"
+      zh-CN: "已将 %{name} 导入素材库"
+    import_library_count:
+      en: "Added %{count} items to media library"
+      zh-CN: "已将 %{count} 项素材导入素材库"
+    empty_liked_title:
+      en: "No favorite assets yet"
+      zh-CN: "暂无收藏素材"
+    empty_liked_description:
+      en: "Click the star on any asset to pin it to the top."
+      zh-CN: "点击任意素材上的星标即可置顶收藏。"
+    show_all_assets:
+      en: "Show all assets"
+      zh-CN: "显示全部素材"
+
+  source_monitor:
+    title:
+      en: "Source Monitor"
+      zh-CN: "源监视器"
+    back_to_composition:
+      en: "Back to Composition"
+      zh-CN: "返回主合成"
+    insert_at_playhead:
+      en: "Insert at Playhead"
+      zh-CN: "插入到时间线播放头"
+    set_in:
+      en: "Set In (I)"
+      zh-CN: "设入点 I"
+    set_out:
+      en: "Set Out (O)"
+      zh-CN: "设出点 O"
+    clear_io:
+      en: "Clear In/Out"
+      zh-CN: "清除入出点"
+    in_label:
+      en: "In %{time}"
+      zh-CN: "入点 %{time}"
+    out_label:
+      en: "Out %{time}"
+      zh-CN: "出点 %{time}"
+    range_label:
+      en: "Range %{in_time} – %{out_time}"
+      zh-CN: "区间 %{in_time} – %{out_time}"
+    full_clip_label:
+      en: "Full duration · %{duration}"
+      zh-CN: "完整时长 · %{duration}"
+    missing_title:
+      en: "Asset not found"
+      zh-CN: "未找到该素材"
+    missing_description:
+      en: "This media asset is no longer in the library."
+      zh-CN: "该素材已不在当前素材库中。"
+    inserted_commit_msg:
+      en: "Insert %{name} at playhead (%{clip_id})"
+      zh-CN: "在播放头插入 %{name}（%{clip_id}）"
+    inserted_status:
+      en: "Inserted %{name} at %{time}"
+      zh-CN: "已在 %{time} 插入 %{name}"
+    scrub_hint:
+      en: "Click or drag to scrub · I / O to mark range"
+      zh-CN: "点击或拖动预览帧 · I / O 设入出点"
+
+  documents:
+    title:
+      en: "Documents"
+      zh-CN: "项目文档"
+    count:
+      one:
+        en: "%{count} doc"
+        zh-CN: "%{count} 个文档"
+      other:
+        en: "%{count} docs"
+        zh-CN: "%{count} 个文档"
+    new_doc:
+      en: "New doc"
+      zh-CN: "新建文档"
+    refresh_tooltip:
+      en: "Refresh document list"
+      zh-CN: "刷新文档列表"
+    group_agents:
+      en: "Project rules · AGENTS"
+      zh-CN: "项目规范 · AGENTS"
+    group_docs:
+      en: "Scripts & notes · docs"
+      zh-CN: "脚本文档 · docs"
+    group_skills:
+      en: "Editing skills · skills"
+      zh-CN: "技能提示词 · skills"
+    empty_title:
+      en: "No project documents yet"
+      zh-CN: "暂无项目文档"
+    empty_description:
+      en: "Create AGENTS.md, scripts, or editing skill guides for your AI copilot."
+      zh-CN: "创建 AGENTS.md、脚本文档或剪辑技能指南供 AI 助手参考。"
+    create_placeholder:
+      en: "docs/script.md"
+      zh-CN: "docs/script.md"
+    create_confirm:
+      en: "Create"
+      zh-CN: "创建"
+    create_cancel:
+      en: "Cancel"
+      zh-CN: "取消"
+    quick_templates:
+      en: "Quick templates"
+      zh-CN: "快捷模板"
+    tpl_agents:
+      en: "AGENTS.md"
+      zh-CN: "AGENTS.md"
+    tpl_script:
+      en: "docs/script.md"
+      zh-CN: "docs/script.md"
+    tpl_skill:
+      en: "skills/editing-style.md"
+      zh-CN: "skills/editing-style.md"
+    attach_to_chat:
+      en: "Reference in chat"
+      zh-CN: "引用到当前对话"
+    attached_status:
+      en: "Attached @doc:%{path} to chat context"
+      zh-CN: "已将 @doc:%{path} 添加到对话上下文"
+    back_to_composition:
+      en: "Back to Composition"
+      zh-CN: "返回主合成"
+    save:
+      en: "Save"
+      zh-CN: "保存"
+    saved:
+      en: "Saved"
+      zh-CN: "已保存"
+    saved_banner:
+      en: "Saved %{path}"
+      zh-CN: "已保存 %{path}"
+    save_failed:
+      en: "Could not save %{path}: %{error}"
+      zh-CN: "保存 %{path} 失败：%{error}"
+    unsaved:
+      en: "Unsaved"
+      zh-CN: "未保存"
+    editor_placeholder:
+      en: "Write Markdown notes, scripts, or project rules…"
+      zh-CN: "在此编写 Markdown 脚本、分镜或项目规范…"
+    created_banner:
+      en: "Created %{path}"
+      zh-CN: "已新建文档 %{path}"
+    opened_existing_banner:
+      en: "Opened existing %{path}"
+      zh-CN: "文档 %{path} 已存在，已直接打开"
+    create_failed:
+      en: "Could not create document: %{error}"
+      zh-CN: "创建文档失败：%{error}"
+    read_failed:
+      en: "Could not read %{path}: %{error}"
+      zh-CN: "读取 %{path} 失败：%{error}"
+
+  compositions:
+    title:
+      en: "Compositions"
+      zh-CN: "合成列表"
+    count:
+      one:
+        en: "%{count} composition"
+        zh-CN: "%{count} 个合成"
+      other:
+        en: "%{count} compositions"
+        zh-CN: "%{count} 个合成"
+    new_landscape:
+      en: "16:9 Landscape"
+      zh-CN: "横屏 16:9"
+    new_portrait:
+      en: "9:16 Portrait"
+      zh-CN: "竖屏 9:16"
+    active_badge:
+      en: "Active"
+      zh-CN: "当前"
+    meta_line:
+      en: "%{width}×%{height} · %{fps}fps"
+      zh-CN: "%{width}×%{height} · %{fps}fps"
+    clips_badge:
+      one:
+        en: "%{count} clip"
+        zh-CN: "%{count} 个片段"
+      other:
+        en: "%{count} clips"
+        zh-CN: "%{count} 个片段"
+    empty_title:
+      en: "No compositions yet"
+      zh-CN: "暂无合成"
+    empty_description:
+      en: "Create a 16:9 landscape or 9:16 portrait composition to start editing."
+      zh-CN: "新建横屏 16:9 或竖屏 9:16 合成开始剪辑。"
 
   effects:
     title:
@@ -157,6 +376,18 @@ drawers:
     no_clip_selected:
       en: "Select a clip first to apply an effect."
       zh-CN: "请先选择一个片段再应用特效。"
+    compact_title:
+      en: "Add Effect or LUT"
+      zh-CN: "添加特效 / LUT"
+    compact_search_placeholder:
+      en: "Filter effects & LUTs…"
+      zh-CN: "筛选特效与 LUT…"
+    compact_empty:
+      en: "No matching effects"
+      zh-CN: "没有匹配的特效"
+    compact_filter_blur:
+      en: "Blur"
+      zh-CN: "模糊"
     preset:
       blur:
         en: "Blur & Glow"
