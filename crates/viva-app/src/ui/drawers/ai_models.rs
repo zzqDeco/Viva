@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    AppContext as _, Context, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
     div, prelude::FluentBuilder as _,
 };
@@ -239,6 +239,7 @@ impl VivaWorkbench {
         }
         let placeholder = t!("drawers.ai.search_placeholder").into_owned();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let focus_handle = input.read(cx).focus_handle(cx);
         let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.drawers_ui.ai_search_query = state.read(cx).value().to_string();
@@ -247,6 +248,7 @@ impl VivaWorkbench {
         });
         self.drawers_ui.ai_input = Some(input.clone());
         self.drawers_ui.ai_input_sub = Some(sub);
+        self.drawers_ui.ai_input_focus = Some(focus_handle);
         input
     }
 

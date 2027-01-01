@@ -13,6 +13,8 @@ use viva_coreai::{
 use viva_effects::EffectManifest;
 use viva_timeline::{Clip, ClipKind, TimelineDocument};
 
+use crate::ui::drawers::CenterSurface;
+use crate::ui::drawers::catalog::{format_duration_compact, is_supported_media_file};
 use crate::workbench::{CoreAiGroupFilter, EffectFilter, VivaWorkbench};
 
 /// Returns `true` when an effect manifest matches both the selected category filter and the
@@ -407,6 +409,259 @@ pub fn import_local_media_file(
     })
 }
 
+/// Imports a supported local media file into `<workspace_root>/media/`, probes its duration and
+/// resolution via Apple native `AVURLAsset` (`probe_media_file`) / `image`, registers it in
+/// `media_map`, and saves `.viva/media-map.json` — **WITHOUT** appending any clip to
+/// `TimelineDocument`.
+pub fn import_local_media_to_library_only(
+    workspace_root: &Path,
+    media_map: &mut MediaMap,
+    src_path: &Path,
+) -> Result<MediaAssetEntry> {
+    if !src_path.is_file() {
+        bail!(
+            "{}",
+            t!(
+                "drawers.assets.import_file_missing",
+                path = src_path.display()
+            )
+        );
+    }
+    if !is_supported_media_file(src_path) {
+        bail!("{}", t!("drawers.assets.import_unsupported"));
+    }
+
+    let file_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("imported-media")
+        .to_string();
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let media_dir = workspace_root.join("media");
+    std::fs::create_dir_all(&media_dir)?;
+
+    let mut dest_name = file_name.clone();
+    let mut dest_path = media_dir.join(&dest_name);
+    if dest_path.exists() && dest_path != src_path {
+        let stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media");
+        let mut idx = 2_usize;
+        loop {
+            dest_name = if ext.is_empty() {
+                format!("{stem}-{idx}")
+            } else {
+                format!("{stem}-{idx}.{ext}")
+            };
+            dest_path = media_dir.join(&dest_name);
+            if !dest_path.exists() {
+                break;
+            }
+            idx += 1;
+        }
+    }
+
+    let project_src = if dest_path == src_path || std::fs::copy(src_path, &dest_path).is_ok() {
+        format!("@project/media/{dest_name}")
+    } else {
+        src_path.to_string_lossy().to_string()
+    };
+
+    let (default_dur, dims) = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "heic" => {
+            let dims = image::image_dimensions(src_path).ok();
+            (4.0_f64, dims.or(Some((1920, 1080))))
+        }
+        "wav" | "mp3" | "m4a" | "aac" | "flac" | "aiff" | "aif" | "ogg" => {
+            let dur = probe_media_file(src_path)
+                .ok()
+                .map(|p| p.duration_sec)
+                .filter(|d| d.is_finite() && *d > 0.05)
+                .unwrap_or(6.0);
+            (dur, None)
+        }
+        _ => {
+            if let Ok(probed) = probe_media_file(src_path) {
+                let dur = if probed.duration_sec.is_finite() && probed.duration_sec > 0.05 {
+                    probed.duration_sec
+                } else {
+                    5.0
+                };
+                if probed.has_audio && !probed.has_video {
+                    (dur, None)
+                } else {
+                    let dims = if probed.width > 0 && probed.height > 0 {
+                        Some((probed.width, probed.height))
+                    } else {
+                        Some((1920, 1080))
+                    };
+                    (dur, dims)
+                }
+            } else {
+                (5.0_f64, Some((1920, 1080)))
+            }
+        }
+    };
+
+    let slug = sanitize_slug(
+        src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset"),
+    );
+
+    let mut asset_id = format!("local-{slug}");
+    let mut suffix = 2_usize;
+    while media_map.assets.contains_key(&asset_id) {
+        asset_id = format!("local-{slug}-{suffix}");
+        suffix += 1;
+    }
+
+    let entry = MediaAssetEntry {
+        asset_id: asset_id.clone(),
+        display_name: file_name,
+        media_path: project_src,
+        duration_sec: default_dur,
+        width: dims.map(|(w, _)| w),
+        height: dims.map(|(_, h)| h),
+        words: vec![],
+        analyzed_spans: vec![],
+        issued_receipts: HashSet::new(),
+    };
+    media_map.assets.insert(asset_id, entry.clone());
+    save_media_map(workspace_root, media_map)?;
+    Ok(entry)
+}
+
+/// Inserts an existing `MediaAssetEntry` onto the appropriate unlocked track at `playhead_sec`,
+/// honoring optional Source Monitor `in_sec` (`media_start`) and `out_sec` (`out_sec - in_sec`).
+pub fn insert_media_clip_at_time(
+    doc: &mut TimelineDocument,
+    asset: &MediaAssetEntry,
+    playhead_sec: f64,
+    in_sec: Option<f64>,
+    out_sec: Option<f64>,
+) -> Result<String> {
+    let ext = Path::new(&asset.media_path)
+        .extension()
+        .or_else(|| Path::new(&asset.display_name).extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let media_kind = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "heic" | "gif" => "image",
+        "wav" | "mp3" | "m4a" | "aac" | "flac" | "aiff" | "aif" | "ogg" | "opus" => "audio",
+        _ => "video",
+    };
+
+    let media_start = in_sec.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+    let fallback_dur = if asset.duration_sec.is_finite() && asset.duration_sec > 0.05 {
+        asset.duration_sec
+    } else if media_kind == "image" {
+        4.0
+    } else {
+        5.0
+    };
+    let duration = match out_sec.filter(|v| v.is_finite() && *v > media_start + 0.05) {
+        Some(out) => (out - media_start).max(0.1),
+        None => {
+            if in_sec.is_some() && fallback_dur > media_start + 0.05 {
+                (fallback_dur - media_start).max(0.1)
+            } else {
+                fallback_dur.max(0.1)
+            }
+        }
+    };
+
+    let mut used_ids: HashSet<String> = doc
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect();
+    let slug = sanitize_slug(&asset.asset_id);
+    let clip_id = allocate_unique_clip_id(&mut used_ids, "clip", &slug);
+
+    let target_track_idx = if media_kind == "audio" {
+        doc.tracks
+            .iter()
+            .position(|t| t.id == "bgm-1" && !t.locked)
+            .or_else(|| doc.tracks.iter().rposition(|t| !t.locked))
+    } else {
+        let main_id = doc
+            .main_magnet_track_id
+            .clone()
+            .unwrap_or_else(|| "video-1".to_string());
+        doc.tracks
+            .iter()
+            .position(|t| t.id == main_id && !t.locked)
+            .or_else(|| doc.tracks.iter().position(|t| !t.locked))
+    }
+    .with_context(|| t!("drawers.assets.error_all_tracks_locked").into_owned())?;
+
+    let start = if playhead_sec.is_finite() {
+        playhead_sec.max(0.0)
+    } else {
+        0.0
+    };
+
+    let kind = match media_kind {
+        "image" => ClipKind::Image {
+            src: asset.media_path.clone(),
+        },
+        "audio" => ClipKind::Audio {
+            src: asset.media_path.clone(),
+            media_start,
+        },
+        _ => ClipKind::Video {
+            src: asset.media_path.clone(),
+            media_start,
+            muted: false,
+        },
+    };
+
+    doc.tracks[target_track_idx].clips.push(Clip {
+        id: clip_id.clone(),
+        label: Some(asset.display_name.clone()),
+        start,
+        duration,
+        playback_rate: if media_kind == "image" {
+            None
+        } else {
+            Some(1.0)
+        },
+        volume: if media_kind == "image" {
+            None
+        } else {
+            Some(1.0)
+        },
+        fade_in: None,
+        fade_out: None,
+        disabled: false,
+        link_group: None,
+        anchor_start: None,
+        anchor_end: None,
+        speed_curve: None,
+        volume_envelope: None,
+        effects: vec![],
+        style: None,
+        kind,
+    });
+
+    if doc.main_magnet_track_id.as_deref() == Some(doc.tracks[target_track_idx].id.as_str()) {
+        doc.apply_main_track_magnet();
+    } else {
+        doc.recompute_duration();
+    }
+
+    Ok(clip_id)
+}
+
 fn append_media_clip_to_doc(
     doc: &mut TimelineDocument,
     slug: &str,
@@ -498,6 +753,120 @@ fn append_media_clip_to_doc(
 }
 
 impl VivaWorkbench {
+    /// Imports a single local media file into the project's media library (`MediaMap`) only,
+    /// without appending any clip to the active `TimelineDocument`, then refreshes poster
+    /// thumbnails.
+    pub(crate) fn import_media_to_library_only_path(
+        &mut self,
+        src_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        match import_local_media_to_library_only(
+            &self.workspace.root,
+            &mut self.media_map,
+            src_path,
+        ) {
+            Ok(entry) => {
+                self.status_banner = t!(
+                    "drawers.assets.import_library_success",
+                    name = entry.display_name.as_str()
+                )
+                .into_owned();
+                self.sync_current_revision_media_map_snapshot();
+                self.refresh_asset_thumbnails(cx);
+            }
+            Err(err) => {
+                let name = src_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("media");
+                self.status_banner =
+                    t!("drawers.assets.import_failed", name = name, error = err).into_owned();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the native macOS file picker and imports the chosen file into the project's media
+    /// library only (without modifying the timeline).
+    pub(crate) fn import_local_media_via_dialog_library_only(&mut self, cx: &mut Context<Self>) {
+        self.status_banner = t!("drawers.assets.import_opening_picker").into_owned();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { pick_local_media_via_osascript() })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match picked {
+                Ok(Some(path)) => {
+                    view.import_media_to_library_only_path(&path, cx);
+                }
+                Ok(None) => {
+                    view.status_banner = t!("drawers.assets.import_cancelled").into_owned();
+                    cx.notify();
+                }
+                Err(e) => {
+                    view.status_banner =
+                        t!("drawers.assets.import_picker_failed", error = e).into_owned();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Inserts `asset_id` at `self.playhead_sec` honoring optional Source Monitor `in_sec`/`out_sec`,
+    /// commits a revision, selects the new clip, and returns to `CenterSurface::Composition`.
+    pub(crate) fn insert_asset_at_playhead(
+        &mut self,
+        asset_id: &str,
+        in_sec: Option<f64>,
+        out_sec: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(asset) = self.media_map.assets.get(asset_id).cloned() else {
+            return;
+        };
+        let insert_t = self.playhead_sec;
+        match insert_media_clip_at_time(&mut self.doc, &asset, insert_t, in_sec, out_sec) {
+            Ok(clip_id) => {
+                self.selected_clip_id = Some(clip_id.clone());
+                if let Some(clip) = self
+                    .doc
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id)
+                {
+                    self.playhead_sec = clip.start.clamp(0.0, self.doc.duration);
+                }
+                let commit_msg = t!(
+                    "drawers.source_monitor.inserted_commit_msg",
+                    name = asset.display_name.as_str(),
+                    clip_id = clip_id.as_str()
+                )
+                .into_owned();
+                self.commit_doc(&commit_msg);
+                let time_label = format_duration_compact(self.playhead_sec);
+                self.status_banner = t!(
+                    "drawers.source_monitor.inserted_status",
+                    name = asset.display_name.as_str(),
+                    time = time_label.as_str()
+                )
+                .into_owned();
+                self.drawers_ui.active_center_surface = CenterSurface::Composition;
+                self.refresh_preview();
+                self.refresh_missing_waveforms(cx);
+            }
+            Err(e) => {
+                self.status_banner = t!("drawers.assets.append_failed", error = e).into_owned();
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn trigger_local_media_import(&mut self, cx: &mut Context<Self>) {
         self.status_banner = t!("drawers.assets.import_opening_picker").into_owned();
         cx.notify();
