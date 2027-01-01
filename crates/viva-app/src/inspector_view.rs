@@ -237,7 +237,7 @@ impl VivaWorkbench {
             }
         }
         if let Some(msg) = updated_desc {
-            self.commit_doc_coalesced(&msg, clip_id, param_name);
+            self.commit_doc_coalesced_async(&msg, clip_id, param_name, cx);
             cx.notify();
         }
     }
@@ -305,7 +305,7 @@ impl VivaWorkbench {
         }
         if let Some(msg) = updated_desc {
             if coalesce {
-                self.commit_doc_coalesced(&msg, clip_id, param_name);
+                self.commit_doc_coalesced_async(&msg, clip_id, param_name, cx);
             } else {
                 self.commit_doc(&msg);
             }
@@ -339,7 +339,7 @@ impl VivaWorkbench {
             }
         }
         if changed {
-            self.commit_doc_coalesced(
+            self.commit_doc_coalesced_async(
                 &t!(
                     "inspector.status.volume_updated",
                     clip = clip_id,
@@ -347,6 +347,7 @@ impl VivaWorkbench {
                 ),
                 clip_id,
                 PARAM_VOLUME,
+                cx,
             );
             if hot_restart_now && self.is_playing {
                 self.hot_restart_playback_audio(cx);

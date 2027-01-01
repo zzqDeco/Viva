@@ -18,7 +18,7 @@ use viva_timeline::{
     Clip, ClipKind, ProjectWorkspace, TimelineDocument, parse_clip_overrides, set_clip_overrides,
 };
 
-use crate::workbench::{VivaWorkbench, preview_dimensions_for_doc, rgba_frame_to_gpui_image};
+use crate::workbench::{VivaWorkbench, preview_dimensions_for_doc, rgba_frame_into_gpui_image};
 
 /// Minimum marquee selection edge length (in logical stage pixels) required to trigger Point-to-Fix.
 const PTF_MIN_MARQUEE_PX: f32 = 10.0;
@@ -902,7 +902,7 @@ impl VivaWorkbench {
                             break;
                         }
                     }
-                    self.refresh_preview();
+                    self.request_preview_async(cx);
                     cx.notify();
                 }
             }
@@ -949,7 +949,7 @@ impl VivaWorkbench {
                             break;
                         }
                     }
-                    self.refresh_preview();
+                    self.request_preview_async(cx);
                     cx.notify();
                 }
             }
@@ -1125,8 +1125,10 @@ impl VivaWorkbench {
                 project_root: Some(self.workspace.root.clone()),
             },
         );
-        let img = rgba_frame_to_gpui_image(&frame);
-        self.shell.canvas.compare_before_image = Some(img);
+        let img = rgba_frame_into_gpui_image(frame);
+        if let Some(old) = self.shell.canvas.compare_before_image.replace(img) {
+            self.enqueue_drop_image(old);
+        }
         self.shell.canvas.compare_before_rev_label = Some(rev_id);
         self.shell.canvas.compare_before_active = true;
         cx.notify();
@@ -1136,6 +1138,10 @@ impl VivaWorkbench {
     pub(crate) fn release_compare_before(&mut self, cx: &mut Context<Self>) {
         if self.shell.canvas.compare_before_active {
             self.shell.canvas.compare_before_active = false;
+            if let Some(old) = self.shell.canvas.compare_before_image.take() {
+                self.enqueue_drop_image(old);
+            }
+            self.shell.canvas.compare_before_rev_label = None;
             cx.notify();
         }
     }

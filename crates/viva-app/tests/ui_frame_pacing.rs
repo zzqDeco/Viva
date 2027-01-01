@@ -111,7 +111,7 @@ fn active_budgets() -> Budgets {
             stream_p99_ms: 16.67,
             stream_o_n2_ratio_limit: 2.5,
             stream_o_n2_floor_ms: 2.0,
-            rss_delta_mb: 160.0,
+            rss_delta_mb: 96.0,
         }
     }
 }
@@ -764,8 +764,9 @@ fn bench_02_cmd_scroll_anchored_zoom_sweep_60_frames(
     })
 }
 
-/// Workload 3: Playhead scrub across 60 timestamps crossing clip cuts and caption overlays.
-/// Measures pure interactive UI cursor & timecode repaint separately from optional video decode.
+/// Workload 3: Playhead scrub across 60 timestamps crossing clip cuts and caption overlays
+/// while driving the real non-blocking Latest-Wins `request_preview_async(cx)` background worker
+/// (matching live ruler dragging), proving UI pacing stays <= 8.33 ms P95 at 120Hz.
 fn bench_03_playhead_scrub_across_cuts_and_overlays_60_frames(
     cx: &mut VisualTestAppContext,
     handle: gpui::AnyWindowHandle,
@@ -783,13 +784,14 @@ fn bench_03_playhead_scrub_across_cuts_and_overlays_60_frames(
     let doc_duration = cx.read_entity(view, |wb, _| wb.doc.duration.max(10.0));
     let gpu_start = verify_metal_offscreen_frame(cx, handle, "bench_03_start")?;
 
-    // Separately time a single software/Route-C preview decode for observability without polluting
-    // pure interactive UI cursor tick timings.
+    // Separately time a single synchronous Route-C preview decode as a baseline reference.
     let preview_decode_ms = cx.update_entity(view, |wb, _| {
         let t0 = Instant::now();
         wb.refresh_preview();
         t0.elapsed().as_secs_f64() * 1000.0
     });
+    let _ = pump_interactive_frame(cx, handle, view, |_, _, _| {})?;
+    let initial_preview_img = cx.read_entity(view, |wb, _| Arc::clone(&wb.preview_image));
 
     const STEPS: usize = 60;
     let mut samples = Vec::with_capacity(STEPS);
@@ -804,15 +806,24 @@ fn bench_03_playhead_scrub_across_cuts_and_overlays_60_frames(
             format!("cap-main-c{clip_idx:02}")
         };
 
-        let (ms, quads) = pump_interactive_frame(cx, handle, view, |wb, _, _| {
+        let (ms, quads) = pump_interactive_frame(cx, handle, view, |wb, _, cx| {
             wb.playhead_sec = target_sec;
             wb.selected_clip_id = Some(active_clip);
+            wb.request_preview_async(cx);
         })?;
         if quads == 0 {
             bail!("bench_03 step {step} painted 0 quads");
         }
         min_quads = min_quads.min(quads);
         samples.push(ms);
+    }
+
+    // Drain the background Latest-Wins preview worker and flush any dropped Metal textures.
+    cx.run_until_parked();
+    let _ = pump_interactive_frame(cx, handle, view, |_, _, _| {})?;
+    let final_preview_img = cx.read_entity(view, |wb, _| Arc::clone(&wb.preview_image));
+    if Arc::ptr_eq(&initial_preview_img, &final_preview_img) {
+        bail!("bench_03 async preview worker did not deliver an updated preview RenderImage");
     }
 
     let gpu_end = verify_metal_offscreen_frame(cx, handle, "bench_03_end")?;
@@ -832,7 +843,7 @@ fn bench_03_playhead_scrub_across_cuts_and_overlays_60_frames(
         rss_delta_mb: None,
         budget_rss_delta_mb: None,
         notes: format!(
-            "60 UI scrub ticks across {doc_duration:.1}s (standalone preview_decode={preview_decode_ms:.2}ms)"
+            "60 live async-preview scrub ticks across {doc_duration:.1}s (sync baseline preview_decode={preview_decode_ms:.2}ms)"
         ),
     })
 }
@@ -1057,7 +1068,8 @@ fn bench_04_agent_streaming_200_token_deltas_with_50_turn_ticks(
 
 /// Workload 5: Populate 50 synthetic media assets, generate all 50 poster thumbnails via
 /// `test_refresh_asset_thumbnails`, switch Source Monitor across 60 timestamps, and assert
-/// macOS RSS memory growth remains under ceiling (`<= 160 MB` Release / `<= 220 MB` Debug).
+/// macOS RSS memory growth remains under ceiling (`<= 96 MB` Release / `<= 220 MB` Debug)
+/// thanks to `window.drop_image` Metal texture reclamation.
 fn bench_05_50_asset_thumbnails_and_source_monitor_rss_ceiling(
     cx: &mut VisualTestAppContext,
     handle: gpui::AnyWindowHandle,

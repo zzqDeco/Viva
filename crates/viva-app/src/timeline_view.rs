@@ -1408,7 +1408,7 @@ impl VivaWorkbench {
         );
         if (new_t - self.playhead_sec).abs() > 1e-4 {
             self.playhead_sec = new_t;
-            self.refresh_preview();
+            self.request_preview_async(cx);
             cx.notify();
         }
     }
@@ -1877,7 +1877,7 @@ impl VivaWorkbench {
         if updated {
             self.doc.recompute_duration();
             self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-            self.refresh_preview();
+            self.request_preview_async(cx);
             cx.notify();
         } else if prev_snap_guide != next_snap_guide
             || prev_hovered_track != self.timeline_ui.hovered_track_id

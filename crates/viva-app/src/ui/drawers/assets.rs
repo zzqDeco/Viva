@@ -37,7 +37,7 @@ use crate::ui::drawers::catalog::{
 };
 use crate::ui::drawers::{CenterSurface, DraggedAsset};
 use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
-use crate::workbench::{VivaWorkbench, rgba_frame_to_gpui_image};
+use crate::workbench::{VivaWorkbench, rgba_frame_into_gpui_image};
 
 /// Poster thumbnail dimensions decoded in the background for Assets drawer cards.
 const ASSET_THUMB_WIDTH: u32 = 320;
@@ -795,10 +795,25 @@ impl VivaWorkbench {
         {
             self.drawers_ui.assets_meta = load_assets_meta(&self.workspace.root);
             self.drawers_ui.assets_meta_project_root = Some(self.workspace.root.clone());
-            self.drawers_ui.asset_thumbs.clear();
+            let old_thumbs: Vec<Arc<RenderImage>> = self
+                .drawers_ui
+                .asset_thumbs
+                .drain()
+                .map(|(_, img)| img)
+                .collect();
             self.drawers_ui.asset_thumb_inflight.clear();
-            self.drawers_ui.source_monitor_frame = None;
+            let old_monitor = self
+                .drawers_ui
+                .source_monitor_frame
+                .take()
+                .map(|(_, _, img)| img);
             self.drawers_ui.source_monitor_inflight = None;
+            for old in old_thumbs {
+                self.enqueue_drop_image(old);
+            }
+            if let Some(old) = old_monitor {
+                self.enqueue_drop_image(old);
+            }
         }
     }
 
@@ -841,14 +856,16 @@ impl VivaWorkbench {
                             ASSET_THUMB_WIDTH,
                             ASSET_THUMB_HEIGHT,
                         );
-                        rgba_frame_to_gpui_image(&rgba)
+                        rgba_frame_into_gpui_image(rgba)
                     })
                     .await;
 
                 let _ = this.update(cx, |view, cx| {
                     if view.workspace.root == job_root {
                         view.drawers_ui.asset_thumb_inflight.remove(&aid);
-                        view.drawers_ui.asset_thumbs.insert(aid, render_img);
+                        if let Some(old) = view.drawers_ui.asset_thumbs.insert(aid, render_img) {
+                            view.enqueue_drop_image(old);
+                        }
                         cx.notify();
                     }
                 });
@@ -985,7 +1002,7 @@ impl VivaWorkbench {
                         SOURCE_MONITOR_WIDTH,
                         SOURCE_MONITOR_HEIGHT,
                     );
-                    rgba_frame_to_gpui_image(&rgba)
+                    rgba_frame_into_gpui_image(rgba)
                 })
                 .await;
 
@@ -1002,7 +1019,13 @@ impl VivaWorkbench {
                     CenterSurface::AssetPreview { asset_id: active } if active == &aid
                 );
                 if still_viewing_asset {
-                    view.drawers_ui.source_monitor_frame = Some((aid, bucket, render_img));
+                    if let Some((_, _, old)) = view
+                        .drawers_ui
+                        .source_monitor_frame
+                        .replace((aid, bucket, render_img))
+                    {
+                        view.enqueue_drop_image(old);
+                    }
                     cx.notify();
                 }
             });
