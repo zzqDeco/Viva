@@ -1,6 +1,6 @@
 //! UI state and pure headless helpers for the canvas bottom area (`Timeline ⇄ Transcript`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -147,6 +147,16 @@ pub struct TimelineUiState {
     pub transcript_selection: Option<TranscriptWordSelection>,
     /// Shared cancellation flag for an active speech transcription background job.
     pub transcribe_cancel: Option<Arc<AtomicBool>>,
+    /// Whether newly imported audio/video assets are automatically transcribed in the background.
+    pub auto_ingest_enabled: bool,
+    /// FIFO queue of asset IDs waiting for background auto-ingest transcription & silence detection.
+    pub auto_ingest_queue: VecDeque<String>,
+    /// Asset ID currently running in the background auto-ingest pipeline, if any.
+    pub auto_ingest_active_asset: Option<String>,
+    /// Number of assets completed in the current auto-ingest batch.
+    pub auto_ingest_done_count: usize,
+    /// Total number of assets queued in the current auto-ingest batch.
+    pub auto_ingest_total_count: usize,
 }
 
 impl Default for TimelineUiState {
@@ -168,6 +178,11 @@ impl Default for TimelineUiState {
             show_change_highlights: true,
             transcript_selection: None,
             transcribe_cancel: None,
+            auto_ingest_enabled: true,
+            auto_ingest_queue: VecDeque::new(),
+            auto_ingest_active_asset: None,
+            auto_ingest_done_count: 0,
+            auto_ingest_total_count: 0,
         }
     }
 }
@@ -179,6 +194,19 @@ impl TimelineUiState {
 
     pub fn set_tab(&mut self, tab: BottomPanelTab) {
         self.active_tab = tab;
+    }
+
+    /// Returns `true` when background auto-ingest is currently processing or has queued assets.
+    pub fn is_auto_ingest_busy(&self) -> bool {
+        self.auto_ingest_active_asset.is_some() || !self.auto_ingest_queue.is_empty()
+    }
+
+    /// Resets auto-ingest batch progress counters once no asset is active or queued.
+    pub fn reset_auto_ingest_counters_if_idle(&mut self) {
+        if !self.is_auto_ingest_busy() {
+            self.auto_ingest_done_count = 0;
+            self.auto_ingest_total_count = 0;
+        }
     }
 
     /// Selects a single word (or extends the selection when `extend` is `true` on the same asset).
@@ -919,5 +947,87 @@ mod tests {
         // Zooming out near timeline start clamps cleanly at 0.0 (never negative)
         let clamped_zero = compute_anchored_zoom_scroll_x(10.0, 200.0, 100.0, 25.0);
         assert_eq!(clamped_zero, 0.0);
+    }
+
+    #[test]
+    fn auto_ingest_state_defaults_busy_flag_and_idle_counter_reset() {
+        let mut state = TimelineUiState::default();
+        assert!(state.auto_ingest_enabled);
+        assert!(state.auto_ingest_queue.is_empty());
+        assert!(state.auto_ingest_active_asset.is_none());
+        assert_eq!(state.auto_ingest_done_count, 0);
+        assert_eq!(state.auto_ingest_total_count, 0);
+        assert!(!state.is_auto_ingest_busy());
+
+        state.auto_ingest_queue.push_back("a1".to_string());
+        state.auto_ingest_done_count = 1;
+        state.auto_ingest_total_count = 3;
+        assert!(state.is_auto_ingest_busy());
+        state.reset_auto_ingest_counters_if_idle();
+        assert_eq!(state.auto_ingest_done_count, 1);
+        assert_eq!(state.auto_ingest_total_count, 3);
+
+        state.auto_ingest_queue.clear();
+        state.auto_ingest_active_asset = Some("a1".to_string());
+        assert!(state.is_auto_ingest_busy());
+        state.reset_auto_ingest_counters_if_idle();
+        assert_eq!(state.auto_ingest_done_count, 1);
+        assert_eq!(state.auto_ingest_total_count, 3);
+
+        state.auto_ingest_active_asset = None;
+        assert!(!state.is_auto_ingest_busy());
+        state.reset_auto_ingest_counters_if_idle();
+        assert_eq!(state.auto_ingest_done_count, 0);
+        assert_eq!(state.auto_ingest_total_count, 0);
+    }
+
+    #[test]
+    fn auto_ingest_locale_keys_have_en_and_zh_cn_parity() {
+        use rust_i18n::t;
+
+        for key in [
+            "timeline.transcript.auto_ingest_on",
+            "timeline.transcript.auto_ingest_off",
+            "timeline.transcript.auto_ingest_tooltip",
+            "timeline.transcript.auto_ingest_detail",
+            "timeline.transcript.auto_ingest_enabled",
+            "timeline.transcript.auto_ingest_disabled",
+        ] {
+            for locale in ["en", "zh-CN"] {
+                let resolved = t!(key, locale = locale);
+                assert_ne!(resolved.as_ref(), key, "missing {key} ({locale})");
+                assert!(!resolved.trim().is_empty());
+            }
+        }
+        for locale in ["en", "zh-CN"] {
+            let running = t!(
+                "timeline.transcript.auto_ingest_running",
+                locale = locale,
+                name = "clip.mp4",
+                done = 1,
+                total = 3
+            );
+            assert!(running.contains("clip.mp4"));
+            assert!(running.contains("1/3"));
+
+            let done = t!(
+                "timeline.transcript.auto_ingest_done",
+                locale = locale,
+                name = "clip.mp4",
+                segments = 2,
+                words = 14
+            );
+            assert!(done.contains("clip.mp4"));
+            assert!(done.contains("14"));
+
+            let failed = t!(
+                "timeline.transcript.auto_ingest_failed",
+                locale = locale,
+                name = "clip.mp4",
+                error = "missing"
+            );
+            assert!(failed.contains("clip.mp4"));
+            assert!(failed.contains("missing"));
+        }
     }
 }

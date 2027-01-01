@@ -426,3 +426,30 @@ timeline:
     err_file_missing:
       en: "Media file not found (%{path}). Import a local file first before transcribing."
       zh-CN: "本地音视频文件不存在（%{path}），请先在素材库导入文件后再转写"
+    auto_ingest_on:
+      en: "Auto-transcribe: On"
+      zh-CN: "自动转写：开"
+    auto_ingest_off:
+      en: "Auto-transcribe: Off"
+      zh-CN: "自动转写：关"
+    auto_ingest_tooltip:
+      en: "Automatically transcribe speech and detect pauses when media is imported"
+      zh-CN: "导入音视频素材后自动在后台转写文字并检测停顿"
+    auto_ingest_running:
+      en: "Auto-transcribing %{name} (%{done}/%{total})…"
+      zh-CN: "正在后台转写「%{name}」（%{done}/%{total}）…"
+    auto_ingest_detail:
+      en: "Recognizing speech and pauses in the background"
+      zh-CN: "正在后台识别语音与停顿"
+    auto_ingest_done:
+      en: "Auto-transcribed %{name} (%{segments} phrases · %{words} words)"
+      zh-CN: "已完成「%{name}」自动转写（%{segments} 句 · %{words} 词）"
+    auto_ingest_failed:
+      en: "Auto-transcribe skipped for %{name}: %{error}"
+      zh-CN: "未能自动转写「%{name}」：%{error}"
+    auto_ingest_enabled:
+      en: "Automatic background transcription enabled"
+      zh-CN: "已开启素材导入自动转写"
+    auto_ingest_disabled:
+      en: "Automatic background transcription paused"
+      zh-CN: "已关闭素材导入自动转写"
