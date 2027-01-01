@@ -41,7 +41,7 @@ const POPUP_MAX_ITEMS: usize = 8;
 const POPUP_MAX_HEIGHT_PX: f32 = 240.0;
 const CENTERED_MAX_WIDTH_PX: f32 = 640.0;
 const AGENT_POPOVER_WIDTH_PX: f32 = 276.0;
-const AGENT_PILL_MAX_WIDTH_PX: f32 = 152.0;
+const AGENT_PILL_MAX_WIDTH_PX: f32 = 112.0;
 const HAIRLINE_PX: f32 = 1.0;
 
 #[derive(Debug, Clone)]
@@ -556,7 +556,13 @@ impl VivaWorkbench {
             })
             .unwrap_or_else(|| div().into_any_element());
 
-        let border_color = if self.chat_ui.composer_focused {
+        let is_focused = self.chat_ui.composer_focused;
+        let border_color = if is_focused {
+            theme.colors.border.focus
+        } else {
+            theme.colors.border.subtle
+        };
+        let hover_border = if is_focused {
             theme.colors.border.focus
         } else {
             theme.colors.border.strong
@@ -579,6 +585,7 @@ impl VivaWorkbench {
             .bg(theme.colors.bg.elevated)
             .border_1()
             .border_color(border_color)
+            .hover(move |s| s.border_color(hover_border))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -588,6 +595,7 @@ impl VivaWorkbench {
 
         if !chips.is_empty() {
             let mut chip_row = div()
+                .px(theme.spacing.sm)
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -636,11 +644,31 @@ impl VivaWorkbench {
 
         let agent_selector_el = self.render_composer_agent_selector(variant, &theme, cx);
 
+        let perm_control: AnyElement = match variant {
+            ComposerVariant::Compact => IconButton::new("chat-perm-toggle", perm_icon)
+                .sm()
+                .variant(ButtonVariant::Ghost)
+                .tooltip(perm_label.clone())
+                .accessibility_label(perm_label)
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                    this.toggle_acp_permission_mode(cx);
+                }))
+                .into_any_element(),
+            ComposerVariant::Centered => Button::new("chat-perm-toggle")
+                .label(perm_label)
+                .icon(perm_icon)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                    this.toggle_acp_permission_mode(cx);
+                }))
+                .into_any_element(),
+        };
+
         let left_tools = div()
             .flex_1()
             .min_w_0()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(theme.spacing.xs)
             .child(agent_selector_el)
@@ -660,16 +688,7 @@ impl VivaWorkbench {
                         this.insert_trigger_char('/', window, cx);
                     })),
             )
-            .child(
-                Button::new("chat-perm-toggle")
-                    .label(perm_label)
-                    .icon(perm_icon)
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.toggle_acp_permission_mode(cx);
-                    })),
-            );
+            .child(perm_control);
 
         let submit_btn = if self.acp_busy {
             Button::new("chat-composer-stop")
@@ -695,13 +714,12 @@ impl VivaWorkbench {
 
         box_el = box_el.child(
             div()
+                .px(theme.spacing.sm)
+                .pt(theme.spacing.xs)
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(theme.spacing.sm)
-                .pt(theme.spacing.xs)
-                .border_t_1()
-                .border_color(theme.colors.border.subtle)
                 .child(left_tools)
                 .child(submit_btn),
         );
@@ -902,6 +920,9 @@ impl VivaWorkbench {
         .secondary()
         .small()
         .rounded(theme.radii.md)
+        .bg(theme.colors.bg.panel)
+        .border_1()
+        .border_color(theme.colors.border.subtle)
         .text_size(theme.typography.label)
         .gap(theme.spacing.xs)
         .icon(

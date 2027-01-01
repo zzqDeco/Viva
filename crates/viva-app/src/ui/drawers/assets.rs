@@ -30,13 +30,14 @@ use crate::ui::components::badge::{Badge, BadgeVariant, Chip};
 use crate::ui::components::button::{Button, ButtonSize, ButtonVariant, IconButton};
 use crate::ui::components::icon::{Icon, IconName as CompIconName, IconSize};
 use crate::ui::components::panel_header::PanelHeader;
+use crate::ui::components::segmented_control::{SegmentItem, SegmentedControl};
 use crate::ui::components::states::EmptyState;
 use crate::ui::drawers::catalog::{
     AssetKind, AssetViewMode, asset_matches_query, classify_asset_kind, format_duration_compact,
     is_supported_media_file,
 };
 use crate::ui::drawers::{CenterSurface, DraggedAsset};
-use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::theme::{ActiveVivaTheme, SUBHEADER_HEIGHT_PX, VivaTheme};
 use crate::workbench::{VivaWorkbench, rgba_frame_into_gpui_image};
 
 /// Poster thumbnail dimensions decoded in the background for Assets drawer cards.
@@ -1203,39 +1204,46 @@ impl VivaWorkbench {
             .into_owned()
         };
 
-        let header = PanelHeader::new(t!("drawers.assets.title").into_owned())
-            .subtitle(subtitle)
-            .icon(CompIconName::Folder)
-            .action(
-                IconButton::new("drawer-assets-view-list", CompIconName::LayoutList)
-                    .size(ButtonSize::Sm)
-                    .icon_size(IconSize::Sm)
-                    .variant(ButtonVariant::Ghost)
-                    .selected(view_mode == AssetViewMode::List)
-                    .tooltip(t!("drawers.assets.view_list").into_owned())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.drawers_ui.asset_view_mode = AssetViewMode::List;
-                        cx.notify();
-                    })),
-            )
-            .action(
-                IconButton::new("drawer-assets-view-grid", CompIconName::LayoutGrid)
-                    .size(ButtonSize::Sm)
-                    .icon_size(IconSize::Sm)
-                    .variant(ButtonVariant::Ghost)
-                    .selected(view_mode == AssetViewMode::Grid)
-                    .tooltip(t!("drawers.assets.view_grid").into_owned())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.drawers_ui.asset_view_mode = AssetViewMode::Grid;
-                        cx.notify();
-                    })),
+        let mut header =
+            PanelHeader::new(t!("drawers.assets.title").into_owned()).subtitle(subtitle);
+        if asset_count > 0 {
+            let weak_view = cx.entity().downgrade();
+            let view_items = vec![
+                SegmentItem::new("")
+                    .icon(CompIconName::LayoutList)
+                    .tooltip(t!("drawers.assets.view_list").into_owned()),
+                SegmentItem::new("")
+                    .icon(CompIconName::LayoutGrid)
+                    .tooltip(t!("drawers.assets.view_grid").into_owned()),
+            ];
+            header = header.action(
+                SegmentedControl::new("drawer-assets-view-switch", view_items)
+                    .selected(if view_mode == AssetViewMode::Grid {
+                        1
+                    } else {
+                        0
+                    })
+                    .compact(true)
+                    .accessibility_label(t!("drawers.assets.view_grid").into_owned())
+                    .on_change(move |idx, _, cx| {
+                        let _ = weak_view.update(cx, |this, cx| {
+                            this.drawers_ui.asset_view_mode = if idx == 0 {
+                                AssetViewMode::List
+                            } else {
+                                AssetViewMode::Grid
+                            };
+                            cx.notify();
+                        });
+                    }),
             );
+        }
 
         let search_bar = div()
             .key_context("EffectSearch")
             .flex_shrink_0()
-            .px(theme.spacing.sm)
-            .pt(theme.spacing.sm)
+            .px(theme.spacing.lg)
+            .pt(theme.spacing.md)
+            .pb(theme.spacing.xs)
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -1269,8 +1277,8 @@ impl VivaWorkbench {
 
         let toolbar = div()
             .flex_shrink_0()
-            .px(theme.spacing.sm)
-            .py(theme.spacing.xs)
+            .px(theme.spacing.lg)
+            .py(theme.spacing.sm)
             .flex()
             .items_center()
             .justify_between()
@@ -1308,7 +1316,7 @@ impl VivaWorkbench {
                 Button::new("drawer-assets-import")
                     .label(t!("drawers.assets.import").into_owned())
                     .icon(CompIconName::Upload)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Secondary)
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.import_local_media_via_dialog_library_only(cx);
@@ -1319,7 +1327,7 @@ impl VivaWorkbench {
             div()
                 .flex_1()
                 .w_full()
-                .p(theme.spacing.md)
+                .p(theme.spacing.lg)
                 .flex()
                 .flex_col()
                 .child(
@@ -1332,12 +1340,12 @@ impl VivaWorkbench {
                         .border_color(if is_drag_over {
                             theme.colors.accent
                         } else {
-                            theme.colors.border.strong
+                            gpui::transparent_black()
                         })
                         .bg(if is_drag_over {
                             theme.colors.accent_muted
                         } else {
-                            theme.colors.bg.canvas
+                            gpui::transparent_black()
                         })
                         .flex()
                         .items_center()
@@ -1355,7 +1363,7 @@ impl VivaWorkbench {
                                 Button::new("drawer-assets-empty-import")
                                     .label(t!("drawers.assets.import").into_owned())
                                     .icon(CompIconName::Upload)
-                                    .variant(ButtonVariant::Primary)
+                                    .variant(ButtonVariant::Secondary)
                                     .size(ButtonSize::Sm)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.import_local_media_via_dialog_library_only(cx);
@@ -1419,10 +1427,11 @@ impl VivaWorkbench {
                 .w_full()
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .p(theme.spacing.sm)
+                .px(theme.spacing.lg)
+                .py(theme.spacing.md)
                 .flex()
                 .flex_col()
-                .gap(theme.spacing.xs);
+                .gap(theme.spacing.sm);
 
             match view_mode {
                 AssetViewMode::List => {
@@ -1625,7 +1634,6 @@ impl VivaWorkbench {
         };
 
         let aid_like = asset_id.to_string();
-        let aid_insert_top = asset_id.to_string();
         let aid_insert_bottom = asset_id.to_string();
         let aid_in = asset_id.to_string();
         let aid_out = asset_id.to_string();
@@ -1637,10 +1645,10 @@ impl VivaWorkbench {
 
         let top_bar = div()
             .id("source-monitor-top-bar")
+            .h(px(SUBHEADER_HEIGHT_PX))
             .flex_shrink_0()
             .w_full()
-            .px(theme.spacing.md)
-            .py(theme.spacing.sm)
+            .px(theme.spacing.lg)
             .bg(theme.colors.bg.panel)
             .border_b_1()
             .border_color(theme.colors.border.subtle)
@@ -1666,7 +1674,7 @@ impl VivaWorkbench {
                                 cx.notify();
                             })),
                     )
-                    .child(lucide_icon(kind.icon(), IconSize::Md, accent))
+                    .child(lucide_icon(kind.icon(), IconSize::Sm, accent))
                     .child(
                         div()
                             .min_w_0()
@@ -1714,16 +1722,6 @@ impl VivaWorkbench {
                                     theme.colors.text.secondary
                                 },
                             )),
-                    )
-                    .child(
-                        Button::new("source-monitor-insert-top")
-                            .label(t!("drawers.source_monitor.insert_at_playhead").into_owned())
-                            .icon(CompIconName::Plus)
-                            .variant(ButtonVariant::Primary)
-                            .size(ButtonSize::Sm)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.insert_asset_at_playhead(&aid_insert_top, in_sec, out_sec, cx);
-                            })),
                     ),
             );
 

@@ -149,7 +149,7 @@ impl VivaWorkbench {
             .child(
                 div()
                     .h(px(FOOTER_HEIGHT_PX))
-                    .px(theme.spacing.md)
+                    .px(theme.spacing.lg)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -158,7 +158,7 @@ impl VivaWorkbench {
                     .border_t_1()
                     .border_color(theme.colors.border.subtle)
                     .text_size(theme.typography.caption)
-                    .text_color(theme.colors.text.secondary)
+                    .text_color(theme.colors.text.tertiary)
                     .child(
                         div()
                             .flex_1()

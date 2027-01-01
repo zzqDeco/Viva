@@ -4,8 +4,9 @@ pub mod bridge;
 pub mod tokens;
 
 pub use bridge::{
-    TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX, sidebar_vibrancy_bg, sync_gpui_component_theme,
-    sync_native_window_appearance, titlebar_options, window_background_appearance,
+    SUBHEADER_HEIGHT_PX, TITLEBAR_HEIGHT_PX, TITLEBAR_LEFT_INSET_PX, sidebar_vibrancy_bg,
+    sync_gpui_component_theme, sync_native_window_appearance, titlebar_options,
+    window_background_appearance,
 };
 pub use tokens::{
     BgColors, BorderColors, ColorTokens, DiffColors, IconSizeTokens, MotionTokens, RadiiTokens,

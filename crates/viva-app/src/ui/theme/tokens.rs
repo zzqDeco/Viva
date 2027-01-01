@@ -451,7 +451,7 @@ impl ColorTokens {
         let accent_opaque = with_alpha(accent, 1.0);
         let accent_hover = shift_lightness(accent_opaque, 0.08);
         let accent_muted = with_alpha(accent_opaque, 0.16);
-        let selected = rgba_hex(0x363636, 1.0);
+        let selected = rgba_hex(0x2C2C31, 1.0);
         let accent_badge_bg = composite_over(accent_muted, selected);
         let accent_text =
             ensure_contrast_over_all(accent_opaque, &[selected, accent_badge_bg], 4.6);
@@ -468,23 +468,23 @@ impl ColorTokens {
         Self {
             bg: BgColors {
                 stage: rgb_hex(0x0E0E10),
-                window: rgb_hex(0x161618),
-                sidebar: rgb_hex(0x1A1A1D),
-                canvas: rgb_hex(0x111113),
-                panel: rgb_hex(0x1E1E22),
-                elevated: rgb_hex(0x26262B),
-                hover: rgb_hex(0x2E2E2E),
+                window: rgb_hex(0x141417),
+                sidebar: rgb_hex(0x17171B),
+                canvas: rgb_hex(0x101012),
+                panel: rgb_hex(0x1B1B20),
+                elevated: rgb_hex(0x212126),
+                hover: rgb_hex(0x27272C),
                 selected,
             },
             border: BorderColors {
-                subtle: rgb_hex(0x2A2A30),
-                strong: rgb_hex(0x3A3A42),
+                subtle: rgb_hex(0x27272C),
+                strong: rgb_hex(0x35353C),
                 focus: focus_border,
             },
             text: TextColors {
-                primary: rgba_hex(0xF0F0F0, 1.0),
-                secondary: rgba_hex(0xB8B8B8, 1.0),
-                tertiary: rgba_hex(0xA3A3A3, 1.0),
+                primary: rgba_hex(0xF3F3F5, 1.0),
+                secondary: rgba_hex(0xB4B4BC, 1.0),
+                tertiary: rgba_hex(0x96969C, 1.0),
                 on_accent: readable_on(accent_opaque),
                 on_fill: white,
             },

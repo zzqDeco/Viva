@@ -45,8 +45,8 @@ drawers:
       en: "No media yet"
       zh-CN: "暂无素材"
     empty_description:
-      en: "Drop video, audio, or image files here, or click Import media."
-      zh-CN: "拖入视频、音频或图片文件，或点击「导入素材…」。"
+      en: "Drop video, audio, or images here, or import below."
+      zh-CN: "拖入音视频或图片，或点击下方导入。"
     drop_active:
       en: "Drop to import media"
       zh-CN: "松开即可导入素材"

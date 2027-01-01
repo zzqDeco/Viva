@@ -26,6 +26,17 @@ use crate::ui::timeline::style::{
 };
 use crate::workbench::VivaWorkbench;
 
+/// Compact SMPTE timecode for the timeline control bar (`MM:SS:FF` when total `< 1h`,
+/// full `HH:MM:SS:FF` otherwise) so narrow center stages never truncate the readout.
+fn format_control_bar_tc(sec: f64, fps: u32, show_hours: bool) -> String {
+    let full = format_smpte(sec, fps);
+    if !show_hours && let Some(trimmed) = full.strip_prefix("00:") {
+        trimmed.to_string()
+    } else {
+        full
+    }
+}
+
 /// Height of the single unified NLE transport and timeline control bar.
 pub const CONTROL_BAR_HEIGHT_PX: f32 = 32.0;
 
@@ -59,8 +70,9 @@ impl VivaWorkbench {
         let expanded = self.is_bottom_panel_expanded();
         let active_tab = self.timeline_ui.active_tab;
         let change_count = total_change_region_count(self.latest_change_highlight());
-        let current_tc = format_smpte(self.playhead_sec, self.doc.fps);
-        let duration_tc = format_smpte(self.doc.duration, self.doc.fps);
+        let show_hours = self.doc.duration >= 3600.0 || self.playhead_sec >= 3600.0;
+        let current_tc = format_control_bar_tc(self.playhead_sec, self.doc.fps, show_hours);
+        let duration_tc = format_control_bar_tc(self.doc.duration, self.doc.fps, show_hours);
 
         let control_bar = render_unified_control_bar(
             &theme,
@@ -188,10 +200,12 @@ fn render_unified_control_bar(
 
     if active_tab == BottomPanelTab::Timeline {
         let tool_items = vec![
-            SegmentItem::new(t!("timeline.toolbar.tool_select").into_owned())
-                .icon(IconName::MousePointer),
-            SegmentItem::new(t!("timeline.toolbar.tool_blade").into_owned())
-                .icon(IconName::Scissors),
+            SegmentItem::new("")
+                .icon(IconName::MousePointer)
+                .tooltip(t!("timeline.toolbar.tool_select").into_owned()),
+            SegmentItem::new("")
+                .icon(IconName::Scissors)
+                .tooltip(t!("timeline.toolbar.tool_blade").into_owned()),
         ];
         let weak_tool = cx.entity().downgrade();
         let tool_switch = SegmentedControl::new("timeline-tool-mode-switch", tool_items)
@@ -205,17 +219,16 @@ fn render_unified_control_bar(
                 });
             });
 
-        let snap_toggle = Button::new("btn-tl-snap")
+        let snap_toggle = IconButton::new("btn-tl-snap", IconName::Magnet)
             .variant(if snap_enabled {
                 ButtonVariant::Secondary
             } else {
                 ButtonVariant::Ghost
             })
             .size(ButtonSize::Sm)
-            .icon(IconName::Magnet)
             .selected(snap_enabled)
-            .label(t!("timeline.toolbar.snap").into_owned())
             .tooltip(t!("timeline.toolbar.snap_tooltip").into_owned())
+            .accessibility_label(t!("timeline.toolbar.snap").into_owned())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.timeline_ui.context_menu = None;
                 this.toggle_timeline_snap(cx);
@@ -342,6 +355,7 @@ fn render_unified_control_bar(
         .child(
             div()
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .font_family("Menlo")
@@ -460,7 +474,7 @@ fn render_unified_control_bar(
         .flex()
         .items_center()
         .justify_between()
-        .gap(theme.spacing.sm)
+        .gap(theme.spacing.xs)
         .child(left_group)
         .child(center_transport)
         .child(right_controls)

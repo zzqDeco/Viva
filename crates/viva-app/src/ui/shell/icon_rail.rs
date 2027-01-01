@@ -1,9 +1,7 @@
 //! Slim `40px` pure-icon left `IconRail` for opening and toggling the purified Koda
 //! material drawers (`Assets`, `Documents`, `Compositions`).
 
-use gpui::{
-    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, div, px,
-};
+use gpui::{ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use rust_i18n::t;
 
 use crate::ui::components::{ButtonVariant, IconButton, IconName};
@@ -49,39 +47,24 @@ impl VivaWorkbench {
             .flex()
             .flex_col()
             .items_center()
-            .gap(theme.spacing.sm);
+            .gap(theme.spacing.xs);
 
         for (id, kind, icon, label, tooltip) in items {
             let selected = drawer_open && active_drawer == kind;
 
             top_group = top_group.child(
-                div()
-                    .relative()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .children(selected.then(|| {
-                        div()
-                            .absolute()
-                            .left(Pixels::ZERO)
-                            .w(theme.spacing.xs)
-                            .h(theme.icons.lg)
-                            .rounded(theme.radii.full)
-                            .bg(theme.colors.accent)
-                    }))
-                    .child(
-                        IconButton::new(id, icon)
-                            .md()
-                            .variant(ButtonVariant::Ghost)
-                            .selected(selected)
-                            .tooltip(tooltip)
-                            .accessibility_label(label)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_drawer(kind);
-                                cx.notify();
-                            })),
-                    ),
+                div().w_full().flex().items_center().justify_center().child(
+                    IconButton::new(id, icon)
+                        .md()
+                        .variant(ButtonVariant::Ghost)
+                        .selected(selected)
+                        .tooltip(tooltip)
+                        .accessibility_label(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toggle_drawer(kind);
+                            cx.notify();
+                        })),
+                ),
             );
         }
 
@@ -90,7 +73,8 @@ impl VivaWorkbench {
             .w(px(ICON_RAIL_WIDTH_PX))
             .flex_shrink_0()
             .h_full()
-            .py(theme.spacing.sm)
+            .pt(theme.spacing.xs)
+            .pb(theme.spacing.sm)
             .flex()
             .flex_col()
             .items_center()

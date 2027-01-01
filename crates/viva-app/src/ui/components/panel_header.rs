@@ -1,10 +1,10 @@
 //! Standard panel header with optional leading icon, title, subtitle, and actions slot.
 
 use crate::ui::components::icon::{Icon, IconName, IconSize};
-use crate::ui::theme::ActiveVivaTheme;
+use crate::ui::theme::{ActiveVivaTheme, SUBHEADER_HEIGHT_PX};
 use gpui::{
     AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, px,
 };
 
 /// Consistent header bar used across drawers, inspector, chat column, and timeline panel.
@@ -61,13 +61,13 @@ impl RenderOnce for PanelHeader {
 
         div()
             .w_full()
+            .h(px(SUBHEADER_HEIGHT_PX))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .gap(t.spacing.sm)
-            .px(t.spacing.md)
-            .py(t.spacing.sm)
+            .px(t.spacing.lg)
             .bg(t.colors.bg.panel)
             .when(self.bordered, |this| {
                 this.border_b_1().border_color(t.colors.border.subtle)
@@ -82,7 +82,7 @@ impl RenderOnce for PanelHeader {
                     .when_some(self.icon, |this, icon_name| {
                         this.child(
                             Icon::new(icon_name)
-                                .size(IconSize::Md)
+                                .size(IconSize::Sm)
                                 .color(t.colors.text.secondary),
                         )
                     })
@@ -90,12 +90,12 @@ impl RenderOnce for PanelHeader {
                         div()
                             .min_w_0()
                             .flex()
-                            .flex_col()
+                            .items_baseline()
+                            .gap(t.spacing.sm)
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(t.typography.title)
+                                    .flex_shrink_0()
+                                    .text_size(t.typography.body)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.colors.text.primary)
                                     .child(self.title),
@@ -106,7 +106,7 @@ impl RenderOnce for PanelHeader {
                                         .min_w_0()
                                         .truncate()
                                         .text_size(t.typography.caption)
-                                        .text_color(t.colors.text.secondary)
+                                        .text_color(t.colors.text.tertiary)
                                         .child(sub),
                                 )
                             }),

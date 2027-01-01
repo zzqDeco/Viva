@@ -21,7 +21,7 @@ use crate::ui::components::icon::{Icon, IconName as CompIconName, IconSize};
 use crate::ui::components::panel_header::PanelHeader;
 use crate::ui::components::states::EmptyState;
 use crate::ui::drawers::CenterSurface;
-use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::theme::{ActiveVivaTheme, SUBHEADER_HEIGHT_PX, VivaTheme};
 use crate::workbench::VivaWorkbench;
 
 /// Unsaved indicator dot diameter in pixels (avoids token-size collision with 2/4/8/12/14/16/20/24).
@@ -677,7 +677,6 @@ impl VivaWorkbench {
 
         let header = PanelHeader::new(t!("drawers.documents.title").into_owned())
             .subtitle(doc_count_label(doc_count))
-            .icon(CompIconName::FileText)
             .action(
                 IconButton::new("drawer-docs-refresh", CompIconName::RefreshCw)
                     .size(ButtonSize::Sm)
@@ -711,7 +710,8 @@ impl VivaWorkbench {
             Some(
                 div()
                     .flex_shrink_0()
-                    .p(theme.spacing.sm)
+                    .px(theme.spacing.lg)
+                    .py(theme.spacing.md)
                     .bg(theme.colors.bg.panel)
                     .border_b_1()
                     .border_color(theme.colors.border.subtle)
@@ -866,7 +866,8 @@ impl VivaWorkbench {
                 .w_full()
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .p(theme.spacing.sm)
+                .px(theme.spacing.lg)
+                .py(theme.spacing.md)
                 .flex()
                 .flex_col()
                 .gap(theme.spacing.md);
@@ -968,10 +969,10 @@ impl VivaWorkbench {
 
         let header_bar = div()
             .id("doc-editor-header")
+            .h(px(SUBHEADER_HEIGHT_PX))
             .flex_shrink_0()
             .w_full()
-            .px(theme.spacing.md)
-            .py(theme.spacing.sm)
+            .px(theme.spacing.lg)
             .bg(theme.colors.bg.panel)
             .border_b_1()
             .border_color(theme.colors.border.subtle)

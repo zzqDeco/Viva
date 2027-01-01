@@ -14,7 +14,7 @@ use crate::ui::timeline::state::TrackColorCategory;
 /// Subtle vertical divider width between toolbar icon groups and tick hairlines.
 pub const TOOLBAR_DIVIDER_W_PX: f32 = 1.0;
 /// Precision timecode ruler height.
-pub const RULER_HEIGHT_PX: f32 = 32.0;
+pub const RULER_HEIGHT_PX: f32 = 36.0;
 /// Sticky left track header column width (flush studio header).
 pub const TRACK_HEADER_WIDTH_PX: f32 = 192.0;
 /// Track lane row height.
@@ -30,11 +30,11 @@ pub const CLIP_ACCENT_BAR_PX: f32 = 3.0;
 /// Wide trim handle width for clips wider than `42px`.
 pub const CLIP_HANDLE_WIDE_PX: f32 = 8.0;
 /// Cut-point transition badge height.
-pub const TRANSITION_BADGE_SPAN_PX: f32 = 18.0;
+pub const TRANSITION_BADGE_SPAN_PX: f32 = 16.0;
 /// Cut-point transition badge minimum width.
-pub const TRANSITION_BADGE_MIN_W_PX: f32 = 22.0;
+pub const TRANSITION_BADGE_MIN_W_PX: f32 = 18.0;
 /// Cut-point transition badge maximum width.
-pub const TRANSITION_BADGE_MAX_W_PX: f32 = 34.0;
+pub const TRANSITION_BADGE_MAX_W_PX: f32 = 24.0;
 /// Crisp razor-sharp vertical playhead line thickness.
 pub const PLAYHEAD_WIDTH_PX: f32 = 1.5;
 /// Top playhead cap width sitting on the timecode ruler.

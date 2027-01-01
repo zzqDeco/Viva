@@ -196,7 +196,6 @@ impl Button {
         };
         let border_color = match self.variant {
             ButtonVariant::Secondary => theme.colors.border.strong,
-            ButtonVariant::Ghost if self.selected => theme.colors.border.focus.opacity(0.45),
             _ => gpui::transparent_black(),
         };
 
@@ -218,11 +217,9 @@ impl Button {
             .focus_ring(true)
             .tab_index(self.tab_index)
             .tab_stop(self.tab_stop)
-            .when(
-                matches!(self.variant, ButtonVariant::Secondary)
-                    || (matches!(self.variant, ButtonVariant::Ghost) && self.selected),
-                |this| this.border_1().border_color(border_color),
-            )
+            .when(matches!(self.variant, ButtonVariant::Secondary), |this| {
+                this.border_1().border_color(border_color)
+            })
             .when(
                 self.selected && matches!(self.variant, ButtonVariant::Primary),
                 |this| {

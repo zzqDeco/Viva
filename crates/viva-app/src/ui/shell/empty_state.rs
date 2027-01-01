@@ -1,19 +1,17 @@
 //! Empty / new-project canvas state: drop-media zone + slot for `chat`'s large composer.
 
 use gpui::{
-    ClickEvent, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
+    ClickEvent, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use rust_i18n::t;
 
-use crate::ui::components::{Button, ButtonVariant, Icon, IconName, IconSize};
+use crate::ui::components::{Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize};
 use crate::ui::theme::ActiveVivaTheme;
 use crate::workbench::VivaWorkbench;
 
 /// Maximum width of the centered empty-project hero card.
 const EMPTY_CARD_MAX_WIDTH_PX: f32 = 640.0;
-/// Minimum height of the media drop zone.
-const DROP_ZONE_MIN_HEIGHT_PX: f32 = 160.0;
 
 impl VivaWorkbench {
     /// Returns `true` when the active timeline has zero clips on every track.
@@ -146,7 +144,7 @@ impl VivaWorkbench {
                     div()
                         .id(SharedString::from(format!("shell-empty-recent-{idx}")))
                         .w_full()
-                        .px(theme.spacing.md)
+                        .px(theme.spacing.lg)
                         .py(theme.spacing.sm)
                         .rounded(theme.radii.md)
                         .bg(theme.colors.bg.panel)
@@ -221,6 +219,10 @@ impl VivaWorkbench {
             .items_center()
             .justify_center()
             .bg(theme.colors.bg.canvas)
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(accent_muted))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.import_external_paths(paths.paths(), cx);
+            }))
             .child(
                 div()
                     .w_full()
@@ -237,6 +239,7 @@ impl VivaWorkbench {
                             .child(
                                 div()
                                     .text_size(theme.typography.headline)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.colors.text.primary)
                                     .child(SharedString::from(
                                         t!("shell.empty.title").into_owned(),
@@ -253,17 +256,17 @@ impl VivaWorkbench {
                     )
                     // Large centered composer mounted from `chat` (hidden once chat column opens).
                     .children(composer_el)
-                    // Drag-and-drop media zone (`ExternalPaths`).
+                    // Compact drag-and-drop strip + symmetrical project actions (`ExternalPaths`).
                     .child(
                         div()
                             .id("shell-empty-drop-zone")
-                            .min_h(px(DROP_ZONE_MIN_HEIGHT_PX))
-                            .p(theme.spacing.xl)
+                            .px(theme.spacing.xl)
+                            .py(theme.spacing.lg)
                             .rounded(theme.radii.lg)
-                            .bg(theme.colors.bg.panel)
+                            .bg(theme.colors.bg.window)
                             .border_1()
                             .border_dashed()
-                            .border_color(theme.colors.border.strong)
+                            .border_color(theme.colors.border.subtle)
                             .drag_over::<ExternalPaths>(move |s, _, _, _| {
                                 s.bg(accent_muted).border_color(accent)
                             })
@@ -274,19 +277,25 @@ impl VivaWorkbench {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(theme.spacing.sm)
-                            .child(
-                                Icon::new(IconName::CloudUpload)
-                                    .size(IconSize::Lg)
-                                    .color(theme.colors.text.secondary),
-                            )
+                            .gap(theme.spacing.md)
                             .child(
                                 div()
-                                    .text_size(theme.typography.body)
-                                    .text_color(theme.colors.text.secondary)
-                                    .child(SharedString::from(
-                                        t!("shell.empty.drop_hint").into_owned(),
-                                    )),
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.spacing.xs)
+                                    .child(
+                                        Icon::new(IconName::Upload)
+                                            .size(IconSize::Sm)
+                                            .color(theme.colors.text.tertiary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.typography.label)
+                                            .text_color(theme.colors.text.tertiary)
+                                            .child(SharedString::from(
+                                                t!("shell.empty.drop_hint").into_owned(),
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
@@ -297,7 +306,7 @@ impl VivaWorkbench {
                                     .gap(theme.spacing.sm)
                                     .child(
                                         Button::new("shell-empty-import-btn")
-                                            .md()
+                                            .size(ButtonSize::Sm)
                                             .variant(ButtonVariant::Primary)
                                             .icon(IconName::Upload)
                                             .label(t!("shell.empty.import_button").into_owned())
@@ -309,7 +318,7 @@ impl VivaWorkbench {
                                     )
                                     .child(
                                         Button::new("shell-empty-open-project-btn")
-                                            .md()
+                                            .size(ButtonSize::Sm)
                                             .variant(ButtonVariant::Secondary)
                                             .icon(IconName::FolderOpen)
                                             .label(
@@ -323,8 +332,8 @@ impl VivaWorkbench {
                                     )
                                     .child(
                                         Button::new("shell-empty-new-project-btn")
-                                            .md()
-                                            .variant(ButtonVariant::Ghost)
+                                            .size(ButtonSize::Sm)
+                                            .variant(ButtonVariant::Secondary)
                                             .icon(IconName::Plus)
                                             .label(
                                                 t!("shell.empty.new_project_button").into_owned(),

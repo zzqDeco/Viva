@@ -91,12 +91,11 @@ impl VivaWorkbench {
         let root = self.workspace.root.clone();
 
         let header = PanelHeader::new(t!("drawers.compositions.title").into_owned())
-            .subtitle(comp_count_label(seq_count))
-            .icon(CompIconName::Layers);
+            .subtitle(comp_count_label(seq_count));
 
         let create_bar = div()
             .flex_shrink_0()
-            .px(theme.spacing.sm)
+            .px(theme.spacing.lg)
             .py(theme.spacing.sm)
             .border_b_1()
             .border_color(theme.colors.border.subtle)
@@ -155,10 +154,11 @@ impl VivaWorkbench {
                 .w_full()
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .p(theme.spacing.sm)
+                .px(theme.spacing.lg)
+                .py(theme.spacing.md)
                 .flex()
                 .flex_col()
-                .gap(theme.spacing.xs);
+                .gap(theme.spacing.sm);
 
             for entry in &sequences {
                 let is_active = entry.is_default;

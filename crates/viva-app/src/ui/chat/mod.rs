@@ -49,18 +49,16 @@ use viva_acp::{AcpStreamEvent, load_media_map};
 
 use crate::chat_composer::{AcpTurnChannels, resolve_viva_cli_binary};
 use crate::ui::components::{
-    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, IconSize,
+    Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, IconSize,
 };
 use crate::ui::shell::RightDockTab;
-use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::theme::{ActiveVivaTheme, SUBHEADER_HEIGHT_PX, VivaTheme};
 use crate::workbench::{VivaWorkbench, restore_media_map_snapshot};
 
 /// Maximum title width inside an individual browser-style session tab.
-const SESSION_TAB_MAX_WIDTH_PX: f32 = 132.0;
+const SESSION_TAB_MAX_WIDTH_PX: f32 = 124.0;
 /// Minimum width reserved for inline tab title renaming in the tab strip.
-const SESSION_TAB_RENAME_MIN_WIDTH_PX: f32 = 152.0;
-/// Subtle active indicator accent bar thickness on the selected session tab.
-const SESSION_TAB_ACCENT_BAR_PX: f32 = 3.0;
+const SESSION_TAB_RENAME_MIN_WIDTH_PX: f32 = 144.0;
 /// Maximum number of queued ACP stream events drained into a single UI repaint.
 pub(crate) const STREAM_EVENT_COALESCE_BATCH_MAX: usize = 64;
 
@@ -645,22 +643,12 @@ impl VivaWorkbench {
             column = column.child(render_cli_missing_notice(&theme));
         }
 
-        if has_conversation {
-            column = column.child(
-                div()
-                    .border_b_1()
-                    .border_color(theme.colors.border.subtle)
-                    .child(self.render_quick_actions_row(&theme, cx)),
-            );
-        }
-
         column
             .child(thread_el)
             .child(
                 div()
-                    .p(theme.spacing.sm)
-                    .border_t_1()
-                    .border_color(theme.colors.border.subtle)
+                    .px(theme.spacing.lg)
+                    .py(theme.spacing.md)
                     .bg(theme.colors.bg.panel)
                     .child(composer),
             )
@@ -718,9 +706,10 @@ impl VivaWorkbench {
             .track_scroll(&self.chat_ui.tab_strip_scroll)
             .flex_1()
             .min_w_0()
+            .h_full()
             .flex()
             .items_center()
-            .gap(theme.spacing.xs)
+            .gap_0()
             .overflow_x_scroll();
 
         for tab_id in open_tabs {
@@ -733,6 +722,7 @@ impl VivaWorkbench {
                     div()
                         .min_w(px(SESSION_TAB_RENAME_MIN_WIDTH_PX))
                         .flex_shrink_0()
+                        .px(theme.spacing.xs)
                         .child(self.render_inline_rename_box(window, cx)),
                 );
                 continue;
@@ -752,22 +742,29 @@ impl VivaWorkbench {
                 div()
                     .id(SharedString::from(format!("chat-tab-{tab_id}")))
                     .flex_shrink_0()
+                    .h_full()
                     .flex()
                     .flex_col()
-                    .rounded_t(theme.radii.md)
+                    .justify_between()
                     .bg(if is_active {
-                        theme.colors.bg.elevated
-                    } else {
                         theme.colors.bg.panel
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        theme.colors.border.strong
                     } else {
+                        gpui::transparent_black()
+                    })
+                    .border_r_1()
+                    .border_color(if is_active {
                         theme.colors.border.subtle
+                    } else {
+                        gpui::transparent_black()
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.colors.bg.hover))
+                    .hover(|s| {
+                        s.bg(if is_active {
+                            theme.colors.bg.panel
+                        } else {
+                            theme.colors.bg.hover
+                        })
+                    })
                     .tooltip(move |window, cx| Tooltip::new(tip_label.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         if is_active {
@@ -783,14 +780,19 @@ impl VivaWorkbench {
                             this.switch_to_chat_tab(&click_tab_id, cx);
                         }
                     }))
+                    .child(div().w_full().h(theme.spacing.xs).bg(if is_active {
+                        theme.colors.accent
+                    } else {
+                        gpui::transparent_black()
+                    }))
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .items_center()
                             .gap(theme.spacing.xs)
-                            .pl(theme.spacing.sm)
+                            .pl(theme.spacing.md)
                             .pr(theme.spacing.xs)
-                            .py(theme.spacing.xs)
                             .child(
                                 div()
                                     .max_w(px(SESSION_TAB_MAX_WIDTH_PX))
@@ -827,54 +829,47 @@ impl VivaWorkbench {
                                 )),
                             ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(SESSION_TAB_ACCENT_BAR_PX))
-                            .bg(if is_active {
-                                theme.colors.accent
-                            } else {
-                                gpui::transparent_black()
-                            }),
-                    ),
+                    .child(div().w_full().h(theme.spacing.xs)),
             );
         }
 
-        let tab_bar_row = div()
-            .id("chat-tab-bar-row")
+        div()
+            .id("chat-header")
             .w_full()
-            .flex()
-            .items_center()
-            .gap(theme.spacing.xs)
-            .px(theme.spacing.sm)
-            .pt(theme.spacing.sm)
-            .pb(theme.spacing.xs)
-            .child(tab_strip)
-            .child(
-                IconButton::new("chat-header-new", IconName::Plus)
-                    .sm()
-                    .tooltip(t!("chat.sessions.new_session").into_owned())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.chat_ui.confirming_clear_chat = false;
-                        this.start_new_chat_session(Some(window), cx);
-                    })),
-            );
-
-        let action_bar_row = div()
-            .id("chat-action-bar")
-            .w_full()
+            .h(px(SUBHEADER_HEIGHT_PX))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .gap(theme.spacing.xs)
-            .px(theme.spacing.sm)
-            .py(theme.spacing.xs)
-            .border_t_1()
+            .pr(theme.spacing.sm)
+            .bg(theme.colors.bg.sidebar)
+            .border_b_1()
             .border_color(theme.colors.border.subtle)
             .child(
                 div()
+                    .id("chat-tab-bar-row")
                     .flex_1()
                     .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(tab_strip)
+                    .child(
+                        IconButton::new("chat-header-new", IconName::Plus)
+                            .sm()
+                            .tooltip(t!("chat.sessions.new_session").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.chat_ui.confirming_clear_chat = false;
+                                this.start_new_chat_session(Some(window), cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("chat-action-bar")
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(theme.spacing.xs)
@@ -918,23 +913,15 @@ impl VivaWorkbench {
                                         theme.colors.text.secondary
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_size(theme.typography.label)
-                                    .text_color(theme.colors.text.primary)
-                                    .child(t!("chat.tabs.history").into_owned()),
-                            )
                             .when(saved_count > 0, |row| {
                                 row.child(
-                                    Badge::new(SharedString::from(saved_count.to_string()))
-                                        .variant(BadgeVariant::Neutral),
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(theme.typography.caption)
+                                        .text_color(theme.colors.text.tertiary)
+                                        .child(SharedString::from(saved_count.to_string())),
                                 )
-                            })
-                            .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(IconSize::Sm)
-                                    .color(theme.colors.text.tertiary),
-                            ),
+                            }),
                     )
                     .child(
                         Button::new("chat-header-quick-chat")
@@ -947,14 +934,7 @@ impl VivaWorkbench {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.toggle_quick_chat(window, cx);
                             })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(theme.spacing.xs)
+                    )
                     .when(has_conversation, |row| {
                         row.child(
                             IconButton::new("chat-header-clear", IconName::Trash)
@@ -969,30 +949,16 @@ impl VivaWorkbench {
                         )
                     })
                     .child(
-                        Button::new("chat-header-manage-agents")
-                            .label(t!("chat.tabs.agent_settings").into_owned())
-                            .icon(IconName::Settings)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Sm)
+                        IconButton::new("chat-header-manage-agents", IconName::Settings)
+                            .sm()
                             .selected(self.chat_ui.agent_manager_open)
                             .tooltip(t!("chat.agents.manage_title").into_owned())
+                            .accessibility_label(t!("chat.tabs.agent_settings").into_owned())
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_agent_manager_modal(window, cx);
                             })),
                     ),
-            );
-
-        div()
-            .id("chat-header")
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .bg(theme.colors.bg.panel)
-            .border_b_1()
-            .border_color(theme.colors.border.subtle)
-            .child(tab_bar_row)
-            .child(action_bar_row)
+            )
     }
 
     fn render_clear_chat_confirm_bar(
