@@ -124,7 +124,17 @@ enum Commands {
         project: PathBuf,
     },
     /// Run quantitative Apple Silicon hardware performance & REA parity benchmarks
-    Bench,
+    Bench {
+        /// Assert measured metrics against perf-budgets.json and exit non-zero on regression
+        #[arg(long)]
+        check: bool,
+        /// Path to performance budget JSON (defaults to embedded/workspace perf-budgets.json)
+        #[arg(long)]
+        budgets: Option<PathBuf>,
+        /// Optional file path to write the full JSON benchmark + budget report
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Package a Hardened-Runtime signed macOS Viva.app bundle (containing viva-app + viva sidecar)
     Bundle {
         #[arg(long, default_value = "target/release/Viva.app")]
@@ -323,9 +333,46 @@ async fn main() -> Result<()> {
         Commands::Mcp { project } => {
             run_mcp_stdio_server(&project)?;
         }
-        Commands::Bench => {
-            let report = bench_and_bundle::run_quantitative_benchmark()?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+        Commands::Bench {
+            check,
+            budgets,
+            output,
+        } => {
+            let outcome = bench_and_bundle::run_benchmark_command(
+                check,
+                budgets.as_deref(),
+                output.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&outcome.report)?);
+            if let Some(summary) = outcome.stderr_summary {
+                eprintln!("{summary}");
+            }
+            if check
+                && let Some(eval) = outcome.evaluation
+                && !eval.passed
+            {
+                let regressed = eval
+                    .failures
+                    .iter()
+                    .map(|f| {
+                        let op = match f.kind {
+                            bench_and_bundle::BudgetLimitKind::Max => "<=",
+                            bench_and_bundle::BudgetLimitKind::Min => ">=",
+                        };
+                        format!(
+                            "{} (actual {:.2}, required {} {:.2})",
+                            f.metric, f.actual, op, f.limit
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                anyhow::bail!(
+                    "Performance budget check failed ({}/{} metrics regressed): {}",
+                    eval.failures.len(),
+                    eval.checks.len(),
+                    regressed
+                );
+            }
         }
         Commands::Bundle {
             output,

@@ -6,25 +6,64 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   verify-macos:
-    name: Full Studio Workspace (macOS Apple Silicon)
+    name: Full Studio Workspace & Coverage (macOS Apple Silicon)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
       - name: Check Formatting
         run: cargo fmt --all -- --check
       - name: Clippy & Architecture Lint Gate
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Workspace & Architecture Boundary Tests
-        run: cargo test --workspace
       - name: UI Static Lint
         env:
           UI_LINT_ENFORCE: "1"
         run: bash scripts/ui-lint.sh
+      - name: Run Workspace Tests (Pure Rust & Studio Crates)
+        run: cargo test --workspace --exclude viva-apple-sys
+      - name: Run Apple Silicon FFI Tests (Serialized)
+        run: cargo test -p viva-apple-sys -- --test-threads=1
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Enforce Code Coverage Gate
+        run: bash scripts/qa-coverage.sh --enforce
+      - name: Upload Coverage Artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: viva-coverage-report
+          path: |
+            target/coverage/lcov.info
+            target/coverage/summary.json
+          if-no-files-found: warn
+
+  release-smoke-and-bench:
+    name: Release Smoke Test & Perf Budgets (macOS Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Release Binaries
+        run: cargo build --release -p viva-app -p viva-cli
+      - name: Desktop App Smoke Test
+        run: ./target/release/viva-app --smoke-test
+      - name: Quantitative Performance Budget Gate
+        run: ./target/release/viva bench --check --output target/bench-report.json
+      - name: Upload Benchmark Report Artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: viva-bench-report
+          path: target/bench-report.json
+          if-no-files-found: warn

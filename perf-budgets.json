@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "description": "Viva quantitative Apple Silicon performance regression budgets (Release build)",
+  "timeline_1000_clips": {
+    "to_html_ms_max": 25.0,
+    "from_html_ms_max": 35.0,
+    "validate_ms_max": 20.0,
+    "magnet_us_max": 500.0,
+    "git_pack_ms_max": 40.0
+  },
+  "gpu_and_compositor_1080p": {
+    "metal_3pass_chain_ms_max": 16.6,
+    "metal_camera_lens_blur_ms_max": 20.0,
+    "coretext_pingfang_caption_ms_max": 25.0
+  },
+  "video_io_1080p30": {
+    "cold_sequential_decode_ms_max": 22.0,
+    "avassetwriter_h264_realtime_x_min": 1.5,
+    "full_decode_composite_encode_realtime_x_min": 1.2,
+    "prores4444_alpha_realtime_x_min": 1.0
+  },
+  "audio_48khz_stereo": {
+    "zero_alloc_3node_60s_ms_max": 400.0,
+    "zero_alloc_3node_realtime_x_min": 150.0
+  },
+  "apple_silicon_ai": {
+    "metalfx_1080p_to_4k_ms_max": 65.0,
+    "vision_cjk_ocr_ms_max": 600.0,
+    "speech_analyzer_mandarin_ms_max": 3500.0
+  }
+}
