@@ -31,8 +31,9 @@ pub use sessions::{
     sanitize_session_id, save_project_session, session_file_path, sessions_dir,
 };
 pub use state::{
-    AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant, MAX_OPEN_SESSION_TABS,
-    PendingTurnSnapshot, ThinkingStage,
+    AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant,
+    DEFAULT_VISIBLE_CHAT_MESSAGES, MAX_OPEN_SESSION_TABS, PendingTurnSnapshot, ThinkingStage,
+    TurnTickCache, TurnTickCacheKey, compute_visible_window_start,
 };
 pub use thread::{TurnTickItem, extract_turn_ticks};
 
@@ -60,6 +61,27 @@ const SESSION_TAB_MAX_WIDTH_PX: f32 = 132.0;
 const SESSION_TAB_RENAME_MIN_WIDTH_PX: f32 = 152.0;
 /// Subtle active indicator accent bar thickness on the selected session tab.
 const SESSION_TAB_ACCENT_BAR_PX: f32 = 3.0;
+/// Maximum number of queued ACP stream events drained into a single UI repaint.
+pub(crate) const STREAM_EVENT_COALESCE_BATCH_MAX: usize = 64;
+
+/// Drains up to `max_batch` immediately queued ACP stream events into `batch` (seeded with
+/// `first_ev` from `recv().await`) so token bursts coalesce into one GPUI repaint.
+pub(crate) fn drain_stream_event_burst(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AcpStreamEvent>,
+    first_ev: AcpStreamEvent,
+    batch: &mut Vec<AcpStreamEvent>,
+    max_batch: usize,
+) {
+    batch.clear();
+    batch.push(first_ev);
+    let cap = max_batch.max(1);
+    while batch.len() < cap {
+        match rx.try_recv() {
+            Ok(ev) => batch.push(ev),
+            Err(_) => break,
+        }
+    }
+}
 
 impl VivaWorkbench {
     /// Returns the timeline change highlight for the latest non-restored agent ChangeCard.
@@ -253,30 +275,40 @@ impl VivaWorkbench {
         })
         .detach();
 
-        // Stream live events & update thinking stage
+        // Stream live events & update thinking stage (coalescing queued bursts into 1 UI repaint)
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = event_rx.recv().await {
+            let mut batch = Vec::with_capacity(STREAM_EVENT_COALESCE_BATCH_MAX);
+            while let Some(first_ev) = event_rx.recv().await {
+                drain_stream_event_burst(
+                    &mut event_rx,
+                    first_ev,
+                    &mut batch,
+                    STREAM_EVENT_COALESCE_BATCH_MAX,
+                );
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        match &ev {
-                            AcpStreamEvent::AgentConnected { .. } => {
-                                view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                        for ev in batch.drain(..) {
+                            match &ev {
+                                AcpStreamEvent::AgentConnected { .. } => {
+                                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                                }
+                                AcpStreamEvent::SessionStarted { session_id } => {
+                                    view.active_acp_session_id = Some(session_id.clone());
+                                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                                }
+                                AcpStreamEvent::TextDelta(_) => {
+                                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                                }
+                                AcpStreamEvent::ToolActivity(act) => {
+                                    view.chat_ui.thinking_stage =
+                                        ThinkingStage::RunningTool(act.clone());
+                                    view.status_banner =
+                                        t!("chat.thread.tool_stage", name = act.as_str())
+                                            .into_owned();
+                                }
                             }
-                            AcpStreamEvent::SessionStarted { session_id } => {
-                                view.active_acp_session_id = Some(session_id.clone());
-                                view.chat_ui.thinking_stage = ThinkingStage::Thinking;
-                            }
-                            AcpStreamEvent::TextDelta(_) => {
-                                view.chat_ui.thinking_stage = ThinkingStage::Thinking;
-                            }
-                            AcpStreamEvent::ToolActivity(act) => {
-                                view.chat_ui.thinking_stage =
-                                    ThinkingStage::RunningTool(act.clone());
-                                view.status_banner =
-                                    t!("chat.thread.tool_stage", name = act.as_str()).into_owned();
-                            }
+                            view.chat.apply_stream_event(ev);
                         }
-                        view.chat.apply_stream_event(ev);
                         cx.notify();
                         true
                     })
@@ -338,6 +370,7 @@ impl VivaWorkbench {
                                     restored: false,
                                 });
                                 view.chat_ui.active_highlight_card_id = Some(card_id);
+                                view.chat_ui.invalidate_turn_tick_cache();
                             }
                         }
 
@@ -1208,5 +1241,35 @@ mod tests {
             )
             .contains("00:01:12")
         );
+        assert_eq!(
+            t!("chat.thread.show_earlier", locale = "en", count = 24),
+            "Show 24 earlier messages"
+        );
+        assert_eq!(
+            t!("chat.thread.show_earlier", locale = "zh-CN", count = 24),
+            "展开更早的 24 条消息"
+        );
+    }
+
+    #[test]
+    fn stream_event_burst_coalescer_caps_at_batch_limit_and_drains_cleanly() {
+        use super::{STREAM_EVENT_COALESCE_BATCH_MAX, drain_stream_event_burst};
+        use viva_acp::AcpStreamEvent;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..100 {
+            tx.send(AcpStreamEvent::TextDelta(format!("t{i} ")))
+                .expect("send delta");
+        }
+
+        let mut batch = Vec::with_capacity(STREAM_EVENT_COALESCE_BATCH_MAX);
+        let first = rx.try_recv().expect("first event");
+        drain_stream_event_burst(&mut rx, first, &mut batch, STREAM_EVENT_COALESCE_BATCH_MAX);
+        assert_eq!(batch.len(), STREAM_EVENT_COALESCE_BATCH_MAX);
+
+        let next = rx.try_recv().expect("second batch first event");
+        drain_stream_event_burst(&mut rx, next, &mut batch, STREAM_EVENT_COALESCE_BATCH_MAX);
+        assert_eq!(batch.len(), 100 - STREAM_EVENT_COALESCE_BATCH_MAX);
+        assert!(rx.try_recv().is_err());
     }
 }

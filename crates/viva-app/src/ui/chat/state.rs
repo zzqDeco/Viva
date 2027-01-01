@@ -4,17 +4,188 @@ use gpui::{Entity, ScrollHandle, Subscription};
 use gpui_component::input::{InputState, TextareaState};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use viva_acp::AcpCancelHandle;
 use viva_timeline::TimelineDocument;
 
-use crate::chat_composer::{PersistentAcpBridge, QuickChatMessage};
+use crate::chat_composer::{ChatMessage, ChatMessageRole, PersistentAcpBridge, QuickChatMessage};
 
 use super::changes::{ChangeCardEntry, TimelineChangeHighlight};
 use super::mentions::{ActiveTrigger, ContextChipItem};
 use super::sessions::{SavedChatSession, new_local_session_id, now_epoch_sec};
+use super::thread::{TurnTickItem, extract_turn_ticks};
 
 /// Maximum number of open session tabs kept simultaneously in the horizontal tab strip.
 pub const MAX_OPEN_SESSION_TABS: usize = 8;
+
+/// Default maximum number of newest chat messages rendered in the thread viewport before
+/// collapsing earlier messages behind a `"Show N earlier messages"` button.
+pub const DEFAULT_VISIBLE_CHAT_MESSAGES: usize = 80;
+
+/// Computes the starting message index for rendering the newest `visible_limit` messages.
+#[inline]
+pub fn compute_visible_window_start(total_messages: usize, visible_limit: usize) -> usize {
+    total_messages.saturating_sub(visible_limit)
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Maximum prefix bytes hashed per user prompt body (strictly exceeds the 42-char tick summary).
+const TURN_TICK_FINGERPRINT_PREFIX_BYTES: usize = 168;
+
+#[inline]
+fn fnv_mix_u64(mut hash: u64, value: u64) -> u64 {
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
+fn fnv_mix_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Lightweight fingerprint identifying the exact inputs to [`extract_turn_ticks`].
+///
+/// During assistant `TextDelta` streaming, user messages and `change_cards` remain unchanged,
+/// so `TurnTickCacheKey` stays identical on every streaming token frame and [`TurnTickCache`]
+/// returns the cached `Arc<Vec<TurnTickItem>>` in O(1) with zero string summarization or heap
+/// allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnTickCacheKey {
+    pub user_msg_count: usize,
+    pub last_user_msg_id: Option<usize>,
+    pub user_fingerprint: u64,
+    pub change_cards_len: usize,
+    pub restored_count: usize,
+    pub cards_fingerprint: u64,
+    pub active_highlight_card_id: Option<usize>,
+}
+
+impl TurnTickCacheKey {
+    /// Computes the cache key from the full chat message slice, change cards, and active highlight.
+    pub fn compute(
+        messages: &[ChatMessage],
+        change_cards: &[ChangeCardEntry],
+        active_highlight_card_id: Option<usize>,
+    ) -> Self {
+        let mut user_msg_count = 0_usize;
+        let mut last_user_msg_id = None;
+        let mut user_fingerprint = FNV_OFFSET_BASIS;
+
+        for (idx, msg) in messages.iter().enumerate() {
+            if msg.role == ChatMessageRole::User {
+                user_msg_count += 1;
+                last_user_msg_id = Some(msg.id);
+                user_fingerprint = fnv_mix_u64(user_fingerprint, idx as u64);
+                user_fingerprint = fnv_mix_u64(user_fingerprint, msg.id as u64);
+                user_fingerprint = fnv_mix_u64(user_fingerprint, msg.body.len() as u64);
+                let trimmed = msg.body.trim_start().as_bytes();
+                let prefix_len = trimmed.len().min(TURN_TICK_FINGERPRINT_PREFIX_BYTES);
+                user_fingerprint = fnv_mix_bytes(user_fingerprint, &trimmed[..prefix_len]);
+            }
+        }
+
+        let mut restored_count = 0_usize;
+        let mut cards_fingerprint = FNV_OFFSET_BASIS;
+        for card in change_cards {
+            if card.restored {
+                restored_count += 1;
+            }
+            cards_fingerprint = fnv_mix_u64(cards_fingerprint, card.id as u64);
+            cards_fingerprint = fnv_mix_u64(cards_fingerprint, card.anchor_msg_id as u64);
+            let flags =
+                (u64::from(card.restored) << 1) | u64::from(!card.highlight.regions.is_empty());
+            cards_fingerprint = fnv_mix_u64(cards_fingerprint, flags);
+        }
+
+        Self {
+            user_msg_count,
+            last_user_msg_id,
+            user_fingerprint,
+            change_cards_len: change_cards.len(),
+            restored_count,
+            cards_fingerprint,
+            active_highlight_card_id,
+        }
+    }
+}
+
+/// Cached [`TurnTickItem`] extraction result stored inside [`ChatUiState`].
+#[derive(Debug, Clone)]
+pub struct TurnTickCache {
+    key: Option<TurnTickCacheKey>,
+    ticks: Arc<Vec<TurnTickItem>>,
+    hits: usize,
+    rebuilds: usize,
+}
+
+impl Default for TurnTickCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TurnTickCache {
+    pub fn new() -> Self {
+        Self {
+            key: None,
+            ticks: Arc::new(Vec::new()),
+            hits: 0,
+            rebuilds: 0,
+        }
+    }
+
+    /// Invalidates the cached key so the next lookup recomputes turn ticks.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    /// Returns the currently valid cache key, if populated.
+    pub fn cached_key(&self) -> Option<TurnTickCacheKey> {
+        self.key
+    }
+
+    /// Number of O(1) cache hits observed by this cache instance.
+    pub fn hit_count(&self) -> usize {
+        self.hits
+    }
+
+    /// Number of full [`extract_turn_ticks`] rebuilds observed by this cache instance.
+    pub fn rebuild_count(&self) -> usize {
+        self.rebuilds
+    }
+
+    /// Returns cached [`TurnTickItem`]s when inputs match (O(1) `Arc::clone` with zero string
+    /// summarization or heap allocation), or extracts and caches them on a miss.
+    pub fn get_or_extract(
+        &mut self,
+        messages: &[ChatMessage],
+        change_cards: &[ChangeCardEntry],
+        active_highlight_card_id: Option<usize>,
+    ) -> Arc<Vec<TurnTickItem>> {
+        let key = TurnTickCacheKey::compute(messages, change_cards, active_highlight_card_id);
+        if self.key == Some(key) {
+            self.hits += 1;
+            return Arc::clone(&self.ticks);
+        }
+        let extracted = Arc::new(extract_turn_ticks(
+            messages,
+            change_cards,
+            active_highlight_card_id,
+        ));
+        self.key = Some(key);
+        self.ticks = Arc::clone(&extracted);
+        self.rebuilds += 1;
+        extracted
+    }
+}
 
 /// Live handshake test status displayed inside the Agent Manager modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +275,11 @@ pub struct ChatUiState {
     pub show_agent_picker: bool,
     /// Scroll handle for auto-scrolling the chat thread.
     pub thread_scroll: ScrollHandle,
+    /// Maximum number of newest messages rendered in the chat thread before collapsing earlier
+    /// history behind a `"Show N earlier messages"` button.
+    pub visible_message_limit: usize,
+    /// Cached Turn-Tick rail items avoiding per-frame re-extraction during token streaming.
+    pub turn_tick_cache: TurnTickCache,
     /// Tracks whether `reload_acp_agents_from_registry()` has executed on startup.
     pub agents_registry_initialized: bool,
     /// Project root whose `.viva/sessions/` directory is currently loaded into `saved_sessions`.
@@ -217,6 +393,8 @@ impl ChatUiState {
             expanded_system_groups: HashSet::new(),
             show_agent_picker: false,
             thread_scroll: ScrollHandle::new(),
+            visible_message_limit: DEFAULT_VISIBLE_CHAT_MESSAGES,
+            turn_tick_cache: TurnTickCache::new(),
             agents_registry_initialized: false,
             loaded_project_root: None,
             saved_sessions: Vec::new(),
@@ -363,6 +541,41 @@ impl ChatUiState {
         self.next_card_id = cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         self.change_cards = cards;
         self.active_highlight_card_id = None;
+        self.turn_tick_cache.invalidate();
+    }
+
+    /// Invalidates the cached Turn-Tick rail entries.
+    pub fn invalidate_turn_tick_cache(&mut self) {
+        self.turn_tick_cache.invalidate();
+    }
+
+    /// Returns cached [`TurnTickItem`] entries computed over the full session `messages`.
+    pub fn cached_turn_ticks(&mut self, messages: &[ChatMessage]) -> Arc<Vec<TurnTickItem>> {
+        let active_id = self.active_change_highlight_card_id();
+        self.turn_tick_cache
+            .get_or_extract(messages, &self.change_cards, active_id)
+    }
+
+    /// Expands `visible_message_limit` when `anchor_msg_id` sits earlier than the current
+    /// visible message window so that turn becomes immediately visible in the rendered slice.
+    /// Returns `true` if `visible_message_limit` was increased.
+    pub fn ensure_message_visible(
+        &mut self,
+        messages: &[ChatMessage],
+        anchor_msg_id: usize,
+    ) -> bool {
+        let total = messages.len();
+        let window_start = compute_visible_window_start(total, self.visible_message_limit);
+        let Some(msg_idx) = messages.iter().position(|m| m.id == anchor_msg_id) else {
+            return false;
+        };
+        if msg_idx < window_start {
+            let required_limit = total.saturating_sub(msg_idx);
+            self.visible_message_limit = self.visible_message_limit.max(required_limit);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the ID of the ChangeCard currently driving timeline highlights, if any.
@@ -432,6 +645,8 @@ impl ChatUiState {
         self.expanded_system_groups.clear();
         self.pending_turn = None;
         self.thinking_stage = ThinkingStage::Thinking;
+        self.visible_message_limit = DEFAULT_VISIBLE_CHAT_MESSAGES;
+        self.turn_tick_cache.invalidate();
     }
 
     /// Toggles expansion of a compact tool-call group keyed by its anchor message ID.
@@ -462,6 +677,7 @@ impl ChatUiState {
         {
             self.active_highlight_card_id = None;
         }
+        self.turn_tick_cache.invalidate();
         Some(pre_rev_id)
     }
 }
@@ -634,5 +850,137 @@ mod tests {
         }
         assert_eq!(st.open_tab_ids.len(), MAX_OPEN_SESSION_TABS);
         assert!(st.open_tab_ids.iter().any(|id| id == "sess-active"));
+    }
+
+    #[test]
+    fn turn_tick_cache_hits_across_100_text_deltas_and_invalidates_immediately() {
+        use crate::chat_composer::ChatComposerState;
+        use viva_acp::AcpStreamEvent;
+
+        let mut chat = ChatComposerState::new(Vec::new());
+        let mut st = ChatUiState::new();
+
+        chat.push_user("fx", "Turn 1: trim pauses");
+        chat.begin_assistant_stream("fx CLI");
+        let first_asst_id = chat.active_stream_msg_id.expect("active stream id");
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("Trimmed 2 pauses.".into()));
+
+        let mut first_card = make_card(1, "rev_0", "rev_1", "shot-a");
+        first_card.anchor_msg_id = first_asst_id;
+        st.set_change_cards(vec![first_card]);
+
+        // Start a streaming turn #2.
+        chat.push_user("fx", "Turn 2: analyze pacing");
+        chat.begin_assistant_stream("fx CLI");
+        let second_asst_id = chat.active_stream_msg_id.expect("second stream id");
+
+        let baseline = st.cached_turn_ticks(&chat.messages);
+        assert_eq!(baseline.len(), 2);
+        assert_eq!(st.turn_tick_cache.rebuild_count(), 1);
+        assert_eq!(st.turn_tick_cache.hit_count(), 0);
+        assert!(baseline[0].has_timeline_edit);
+        assert!(!baseline[1].has_timeline_edit);
+
+        // 100 consecutive assistant TextDelta appends must produce 100 O(1) cache hits
+        // returning the exact same Arc<Vec<TurnTickItem>> pointer.
+        for i in 0..100 {
+            chat.apply_stream_event(AcpStreamEvent::TextDelta(format!("token-{i} ")));
+            let cached = st.cached_turn_ticks(&chat.messages);
+            assert!(
+                Arc::ptr_eq(&baseline, &cached),
+                "expected O(1) TurnTickCache hit on TextDelta #{i}"
+            );
+        }
+        assert_eq!(st.turn_tick_cache.rebuild_count(), 1);
+        assert_eq!(st.turn_tick_cache.hit_count(), 100);
+
+        // Pushing a new User message immediately invalidates & rebuilds the cache.
+        chat.push_user("fx", "Turn 3: add film grain");
+        let after_user = st.cached_turn_ticks(&chat.messages);
+        assert!(!Arc::ptr_eq(&baseline, &after_user));
+        assert_eq!(after_user.len(), 3);
+        assert_eq!(st.turn_tick_cache.rebuild_count(), 2);
+
+        // Adding a new ChangeCard immediately invalidates & flags turn #2 as edited.
+        let mut second_card = make_card(2, "rev_1", "rev_2", "shot-b");
+        second_card.anchor_msg_id = second_asst_id;
+        st.change_cards.push(second_card);
+        let after_card = st.cached_turn_ticks(&chat.messages);
+        assert!(!Arc::ptr_eq(&after_user, &after_card));
+        assert!(after_card[1].has_timeline_edit);
+        assert!(after_card[1].is_active_highlight);
+        assert_eq!(st.turn_tick_cache.rebuild_count(), 3);
+
+        // mark_restored_from explicitly clears the cached key and updates edit/highlight flags.
+        assert_eq!(st.mark_restored_from(2).as_deref(), Some("rev_1"));
+        assert!(st.turn_tick_cache.cached_key().is_none());
+        let after_restore = st.cached_turn_ticks(&chat.messages);
+        assert!(!after_restore[1].has_timeline_edit);
+        assert!(after_restore[0].is_active_highlight);
+        assert_eq!(st.turn_tick_cache.rebuild_count(), 4);
+
+        // clear_thread_ui resets visible_message_limit and invalidates the cache.
+        st.visible_message_limit = DEFAULT_VISIBLE_CHAT_MESSAGES * 3;
+        st.clear_thread_ui();
+        assert!(st.turn_tick_cache.cached_key().is_none());
+        assert_eq!(st.visible_message_limit, DEFAULT_VISIBLE_CHAT_MESSAGES);
+        let after_clear = st.cached_turn_ticks(&[]);
+        assert!(after_clear.is_empty());
+        assert_eq!(st.turn_tick_cache.rebuild_count(), 5);
+    }
+
+    #[test]
+    fn message_windowing_computes_start_and_expands_for_earlier_turn_tick() {
+        use crate::chat_composer::ChatMessageMeta;
+
+        assert_eq!(
+            compute_visible_window_start(6, DEFAULT_VISIBLE_CHAT_MESSAGES),
+            0
+        );
+        assert_eq!(
+            compute_visible_window_start(80, DEFAULT_VISIBLE_CHAT_MESSAGES),
+            0
+        );
+        assert_eq!(
+            compute_visible_window_start(150, DEFAULT_VISIBLE_CHAT_MESSAGES),
+            70
+        );
+
+        let messages: Vec<ChatMessage> = (1..=150)
+            .map(|id| ChatMessage {
+                id,
+                role: if id % 2 == 1 {
+                    ChatMessageRole::User
+                } else {
+                    ChatMessageRole::Assistant
+                },
+                header: String::new(),
+                body: format!("message {id}"),
+                streaming: false,
+                meta: ChatMessageMeta::None,
+            })
+            .collect();
+
+        let mut st = ChatUiState::new();
+        assert_eq!(st.visible_message_limit, DEFAULT_VISIBLE_CHAT_MESSAGES);
+
+        // Message #100 is already inside [70..150] -> no expansion needed.
+        assert!(!st.ensure_message_visible(&messages, 100));
+        assert_eq!(st.visible_message_limit, DEFAULT_VISIBLE_CHAT_MESSAGES);
+
+        // Message #21 (index 20 < window_start 70) expands limit to 130 so window_start == 20.
+        assert!(st.ensure_message_visible(&messages, 21));
+        assert_eq!(st.visible_message_limit, 130);
+        let new_start = compute_visible_window_start(messages.len(), st.visible_message_limit);
+        assert_eq!(new_start, 20);
+        assert_eq!(messages[new_start].id, 21);
+
+        // Navigating to an even earlier message (#1, index 0) expands to full history.
+        assert!(st.ensure_message_visible(&messages, 1));
+        assert_eq!(st.visible_message_limit, 150);
+        assert_eq!(
+            compute_visible_window_start(messages.len(), st.visible_message_limit),
+            0
+        );
     }
 }

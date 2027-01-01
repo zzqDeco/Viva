@@ -81,6 +81,9 @@ chat:
     hide_steps:
       en: "Hide steps"
       zh-CN: "收起步骤"
+    show_earlier:
+      en: "Show %{count} earlier messages"
+      zh-CN: "展开更早的 %{count} 条消息"
     empty_title:
       en: "Start a conversation"
       zh-CN: "开始对话"
