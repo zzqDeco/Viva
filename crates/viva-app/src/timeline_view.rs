@@ -63,6 +63,49 @@ pub const MIN_CLIP_DURATION_SEC: f64 = 0.2;
 pub const MIN_CLIP_WIDTH_PX: f32 = 12.0;
 const TRIM_CLICK_NUDGE_SEC: f64 = 0.25;
 const TRACK_HEADER_WIDTH: f32 = TRACK_HEADER_WIDTH_PX;
+const TIMELINE_VIEWPORT_OVERSCAN_PX: f32 = 240.0;
+const TIMELINE_FALLBACK_VIEWPORT_W_PX: f32 = 1440.0;
+const TIMELINE_MIN_VIEWPORT_W_PX: f32 = 320.0;
+const CLIP_LABEL_MIN_W_PX: f32 = 36.0;
+const RULER_STRIDE_2S_MAX_PPS: f32 = 44.0;
+const RULER_STRIDE_5S_MAX_PPS: f32 = 22.0;
+
+/// Computes the inclusive horizontal pixel culling window `[vis_min_x, vis_max_x]` from the
+/// current lanes scroll offset and viewport width, padded by [`TIMELINE_VIEWPORT_OVERSCAN_PX`]
+/// on both sides so fast trackpad flings never expose unmounted clips or ticks.
+pub(crate) fn compute_timeline_visible_x_range(scrolled_x: f32, viewport_w: f32) -> (f32, f32) {
+    let sx = if scrolled_x.is_finite() {
+        scrolled_x.max(0.0)
+    } else {
+        0.0
+    };
+    let vw = if viewport_w.is_finite() && viewport_w > 1.0 {
+        viewport_w.max(TIMELINE_MIN_VIEWPORT_W_PX)
+    } else {
+        TIMELINE_FALLBACK_VIEWPORT_W_PX
+    };
+    let min_x = (sx - TIMELINE_VIEWPORT_OVERSCAN_PX).max(0.0);
+    let max_x = sx + vw + TIMELINE_VIEWPORT_OVERSCAN_PX;
+    (min_x, max_x)
+}
+
+/// Selects a readable timecode label stride in seconds so zoomed-out rulers (`< 44 px/s`) never
+/// collide adjacent `MM:SS` labels or waste CoreText shaping on overlapping timestamps.
+#[inline]
+pub(crate) fn ruler_label_stride_secs(pps: f32) -> u32 {
+    if pps < RULER_STRIDE_5S_MAX_PPS {
+        5
+    } else if pps < RULER_STRIDE_2S_MAX_PPS {
+        2
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn is_span_horizontally_visible(left: f32, width: f32, vis_min_x: f32, vis_max_x: f32) -> bool {
+    left + width.max(0.0) >= vis_min_x && left <= vis_max_x
+}
 
 /// Strips trailing parenthetical engineering/runtime suffixes (such as `(Route-C)`,
 /// `(CoreAI)`, `(磁吸)`, `(自动闪避)`, `(Auto-Duck)`, `(Magnet)`) from track display names
@@ -2602,6 +2645,24 @@ impl VivaWorkbench {
         let total_secs = self.doc.duration.ceil() as u32 + 2;
         let ruler_width = total_secs as f32 * pps;
         let playhead_x = (self.playhead_sec as f32 * pps).clamp(0.0, ruler_width);
+        let scrolled_x = (-f32::from(self.timeline_ui.lanes_scroll_handle.offset().x)).max(0.0);
+        let lanes_viewport_w = f32::from(self.timeline_ui.lanes_scroll_handle.bounds().size.width);
+        let container_w = self
+            .timeline_ui
+            .timeline_container_bounds
+            .lock()
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(TIMELINE_FALLBACK_VIEWPORT_W_PX);
+        let viewport_w = if lanes_viewport_w > 1.0 {
+            lanes_viewport_w
+        } else {
+            container_w
+        };
+        let (vis_min_x, vis_max_x) = compute_timeline_visible_x_range(scrolled_x, viewport_w);
+        let first_vis_sec = ((vis_min_x / pps.max(1.0)).floor().max(0.0) as u32).min(total_secs);
+        let last_vis_sec =
+            (((vis_max_x / pps.max(1.0)).ceil().max(0.0) as u32) + 1).min(total_secs);
+
         let ruler_bounds_ref = self.ruler_bounds.clone();
         let container_bounds_ref = self.timeline_ui.timeline_container_bounds.clone();
         let tool_mode = self.timeline_ui.tool_mode;
@@ -2653,48 +2714,75 @@ impl VivaWorkbench {
                 }),
             );
 
-        for sec in 0..total_secs {
-            let tc_label = if sec < 60 {
-                format!("00:{sec:02}")
-            } else {
-                format!("{:02}:{:02}", sec / 60, sec % 60)
-            };
+        if first_vis_sec < last_vis_sec {
+            let ruler_major_col = theme.colors.border.strong;
+            let ruler_minor_col = theme.colors.border.subtle;
+            let draw_minor = pps >= 36.0;
             ruler_ticks = ruler_ticks.child(
-                div()
-                    .relative()
-                    .w(px(pps))
-                    .h_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .bottom_0()
-                            .w(px(TOOLBAR_DIVIDER_W_PX))
-                            .h(px(RULER_MAJOR_TICK_SPAN_PX))
-                            .bg(theme.colors.border.strong),
-                    )
-                    .when(pps >= 36.0, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left(px(pps * 0.5))
-                                .bottom_0()
-                                .w(px(TOOLBAR_DIVIDER_W_PX))
-                                .h(px(RULER_MINOR_TICK_SPAN_PX))
-                                .bg(theme.colors.border.subtle),
-                        )
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .left(theme.spacing.sm)
-                            .bottom(theme.spacing.xs)
-                            .font_family("Menlo")
-                            .text_size(theme.typography.caption)
-                            .text_color(theme.colors.text.tertiary)
-                            .child(SharedString::from(tc_label)),
-                    ),
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let left_origin = bounds.left();
+                        let bottom = bounds.bottom();
+                        let tick_w = px(TOOLBAR_DIVIDER_W_PX);
+                        let major_h = px(RULER_MAJOR_TICK_SPAN_PX);
+                        let minor_h = px(RULER_MINOR_TICK_SPAN_PX);
+                        for sec in first_vis_sec..last_vis_sec {
+                            let base_x = left_origin + px(sec as f32 * pps);
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(base_x, bottom - major_h),
+                                    gpui::size(tick_w, major_h),
+                                ),
+                                ruler_major_col,
+                            ));
+                            if draw_minor {
+                                let minor_x = base_x + px(pps * 0.5);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(minor_x, bottom - minor_h),
+                                        gpui::size(tick_w, minor_h),
+                                    ),
+                                    ruler_minor_col,
+                                ));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
             );
+
+            let label_stride = ruler_label_stride_secs(pps);
+            let first_label_sec = if label_stride <= 1 {
+                first_vis_sec
+            } else {
+                let rem = first_vis_sec % label_stride;
+                if rem == 0 {
+                    first_vis_sec
+                } else {
+                    first_vis_sec.saturating_add(label_stride - rem)
+                }
+            };
+            let mut sec = first_label_sec;
+            while sec < last_vis_sec {
+                let tc_label = if sec < 60 {
+                    format!("00:{sec:02}")
+                } else {
+                    format!("{:02}:{:02}", sec / 60, sec % 60)
+                };
+                ruler_ticks = ruler_ticks.child(
+                    div()
+                        .absolute()
+                        .left(px(sec as f32 * pps) + theme.spacing.sm)
+                        .bottom(theme.spacing.xs)
+                        .font_family("Menlo")
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.text.tertiary)
+                        .child(SharedString::from(tc_label)),
+                );
+                sec = sec.saturating_add(label_stride);
+            }
         }
 
         if let Some(hl) = active_highlight {
@@ -2702,6 +2790,9 @@ impl VivaWorkbench {
                 let left = clip_timeline_left_px(region.start_sec, pps);
                 let width = ((region.end_sec - region.start_sec).max(0.0) as f32 * pps)
                     .max(STRIP_SEGMENT_MIN_W_PX);
+                if !is_span_horizontally_visible(left, width, vis_min_x, vis_max_x) {
+                    continue;
+                }
                 let (strong, muted) = diff_colors(&theme, region.kind);
                 ruler_ticks = ruler_ticks.child(
                     div()
@@ -2720,6 +2811,9 @@ impl VivaWorkbench {
 
         for marker in &self.doc.markers {
             let marker_x = clip_timeline_left_px(marker.t, pps);
+            if !is_span_horizontally_visible(marker_x, MARKER_FLAG_MAX_W_PX, vis_min_x, vis_max_x) {
+                continue;
+            }
             let m_color = marker_theme_color(&theme, &marker.kind);
             let marker_id = marker.id.clone();
             let marker_id_right = marker.id.clone();
@@ -2791,17 +2885,43 @@ impl VivaWorkbench {
         let mut headers_col = div().flex().flex_col().gap_0();
         let mut lanes_col = div().flex().flex_col().gap_0();
 
+        let has_transitions = !self.doc.transitions.is_empty();
+        let grid_first_sec = first_vis_sec.max(1);
+        let grid_last_sec = last_vis_sec.min(total_secs);
+        let lane_grid_color = theme.colors.border.subtle.opacity(0.35);
+
         for (track_idx, track) in self.doc.tracks.iter().enumerate() {
             let is_main_magnet =
                 self.doc.main_magnet_track_id.as_deref() == Some(track.id.as_str());
-            let mut sorted_clips = track.clips.clone();
-            sorted_clips.sort_by(|a, b| {
+            let mut visible_clips: Vec<&Clip> = track
+                .clips
+                .iter()
+                .filter(|clip| {
+                    let is_sel = self.selected_clip_id.as_deref() == Some(clip.id.as_str());
+                    let is_active_drag = match self.timeline_drag.as_ref().map(|d| &d.kind) {
+                        Some(TimelineDragKind::MoveClip { clip_id, .. }) => clip_id == &clip.id,
+                        Some(TimelineDragKind::TrimClip(trim)) => trim.clip_id == clip.id,
+                        None => false,
+                    };
+                    if is_sel || is_active_drag {
+                        return true;
+                    }
+                    let clip_left = clip_timeline_left_px(clip.start, pps);
+                    let clip_w = clip_timeline_width_px(clip.duration, pps);
+                    is_span_horizontally_visible(clip_left, clip_w, vis_min_x, vis_max_x)
+                })
+                .collect();
+            visible_clips.sort_by(|a, b| {
                 a.start
                     .partial_cmp(&b.start)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            let track_clip_ids: HashSet<&str> = track.clips.iter().map(|c| c.id.as_str()).collect();
+            let track_clip_ids: HashSet<&str> = if has_transitions {
+                track.clips.iter().map(|c| c.id.as_str()).collect()
+            } else {
+                HashSet::new()
+            };
             let track_category = track
                 .clips
                 .first()
@@ -2902,16 +3022,27 @@ impl VivaWorkbench {
                 }));
 
             // Render subtle vertical second grid lines BEFORE clip cards (underneath clips in z-order)
-            // so grid ticks guide empty lane space without ever streaking through clip titles.
-            for sec in 1..total_secs {
+            // using a single zero-Taffy canvas over the visible horizontal second window.
+            if grid_first_sec < grid_last_sec {
                 lane = lane.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(sec as f32 * pps))
-                        .w(px(TOOLBAR_DIVIDER_W_PX))
-                        .bg(theme.colors.border.subtle.opacity(0.35)),
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let line_w = px(TOOLBAR_DIVIDER_W_PX);
+                            let line_h = bounds.size.height;
+                            let top = bounds.top();
+                            let left_origin = bounds.left();
+                            for sec in grid_first_sec..grid_last_sec {
+                                let x = left_origin + px(sec as f32 * pps);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(point(x, top), gpui::size(line_w, line_h)),
+                                    lane_grid_color,
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 );
             }
 
@@ -2922,6 +3053,9 @@ impl VivaWorkbench {
                 let r_left = clip_timeline_left_px(region.start_sec, pps);
                 let r_w = ((region.end_sec - region.start_sec).max(0.0) as f32 * pps)
                     .max(STRIP_SEGMENT_MIN_W_PX);
+                if !is_span_horizontally_visible(r_left, r_w, vis_min_x, vis_max_x) {
+                    continue;
+                }
                 let (strong, muted) = diff_colors(&theme, region.kind);
                 lane = lane.child(
                     div()
@@ -2940,7 +3074,7 @@ impl VivaWorkbench {
                 );
             }
 
-            for clip in sorted_clips {
+            for clip in visible_clips {
                 let clip_left = clip_timeline_left_px(clip.start, pps);
                 let clip_w = clip_timeline_width_px(clip.duration, pps);
                 let is_sel = self.selected_clip_id.as_deref() == Some(clip.id.as_str());
@@ -3009,48 +3143,7 @@ impl VivaWorkbench {
                     CursorStyle::OpenHand
                 };
 
-                let mut title_row = div()
-                    .relative()
-                    .w_full()
-                    .pt(theme.spacing.sm)
-                    .px(theme.spacing.sm)
-                    .flex()
-                    .items_center()
-                    .gap(theme.spacing.xs);
-
-                if is_anchored {
-                    title_row = title_row.child(lucide_icon(
-                        LucideIcon::Anchor,
-                        theme.icons.sm,
-                        accent_col,
-                    ));
-                }
-
-                title_row = title_row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .text_size(theme.typography.caption)
-                        .text_color(fg_color)
-                        .child(SharedString::from(title)),
-                );
-
-                if fx_count > 0 {
-                    title_row = title_row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(theme.spacing.xs)
-                            .rounded(theme.radii.sm)
-                            .bg(accent_col.opacity(0.24))
-                            .text_size(theme.typography.caption)
-                            .text_color(fg_color)
-                            .child(t!("timeline.clip.fx_badge", count = fx_count).into_owned()),
-                    );
-                }
-
+                let show_clip_label = clip_w >= CLIP_LABEL_MIN_W_PX || is_sel;
                 let mut clip_body = div()
                     .id(SharedString::from(format!("clip-body-{}", clip.id)))
                     .relative()
@@ -3123,16 +3216,60 @@ impl VivaWorkbench {
                             .right_0()
                             .h(px(CLIP_ACCENT_BAR_PX))
                             .bg(accent_col),
-                    )
-                    .child(title_row);
+                    );
+
+                if show_clip_label {
+                    let mut title_row = div()
+                        .relative()
+                        .w_full()
+                        .pt(theme.spacing.sm)
+                        .px(theme.spacing.sm)
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.xs);
+
+                    if is_anchored {
+                        title_row = title_row.child(lucide_icon(
+                            LucideIcon::Anchor,
+                            theme.icons.sm,
+                            accent_col,
+                        ));
+                    }
+
+                    title_row = title_row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(theme.typography.caption)
+                            .text_color(fg_color)
+                            .child(SharedString::from(title)),
+                    );
+
+                    if fx_count > 0 {
+                        title_row = title_row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(theme.spacing.xs)
+                                .rounded(theme.radii.sm)
+                                .bg(accent_col.opacity(0.24))
+                                .text_size(theme.typography.caption)
+                                .text_color(fg_color)
+                                .child(t!("timeline.clip.fx_badge", count = fx_count).into_owned()),
+                        );
+                    }
+
+                    clip_body = clip_body.child(title_row);
+                }
 
                 if let Some((media_src, media_start, consumed_dur)) = audio_wave_info
-                    && clip_w >= WAVEFORM_MIN_CLIP_W_PX
+                    && clip_w >= WAVEFORM_MIN_CLIP_W_PX.max(CLIP_LABEL_MIN_W_PX)
                 {
-                    let bar_count = ((clip_w - 6.0)
-                        / (f32::from(theme.spacing.xs) + WAVEFORM_GAP_PX))
-                        .floor()
-                        .clamp(2.0, 220.0) as usize;
+                    let bar_w = f32::from(theme.spacing.xs);
+                    let step = bar_w + WAVEFORM_GAP_PX;
+                    let bar_count = ((clip_w - 6.0) / step).floor().clamp(2.0, 220.0) as usize;
                     let peaks: Vec<f32> =
                         if let Some((total_dur, raw_peaks)) = self.waveform_cache.get(media_src) {
                             slice_waveform_bars_for_clip(
@@ -3146,35 +3283,44 @@ impl VivaWorkbench {
                             procedural_waveform_peaks(media_src, bar_count)
                         };
                     let wave_col = waveform_color(&theme, category, track.muted);
-                    let min_bar_h = f32::from(theme.spacing.xs);
-                    let mut wave_row = div()
-                        .absolute()
-                        .left(theme.spacing.xs)
-                        .right(theme.spacing.xs)
-                        .bottom(px(TOOLBAR_DIVIDER_W_PX))
-                        .h(px(WAVEFORM_BAND_SPAN_PX))
-                        .overflow_hidden()
-                        .flex()
-                        .items_end()
-                        .gap(px(WAVEFORM_GAP_PX));
-                    for idx in 0..bar_count {
-                        let peak = peaks.get(idx).copied().unwrap_or(0.25).clamp(0.08, 1.0);
-                        let bar_h =
-                            (peak * WAVEFORM_MAX_BAR_H_PX).clamp(min_bar_h, WAVEFORM_MAX_BAR_H_PX);
-                        wave_row = wave_row.child(
-                            div()
-                                .w(theme.spacing.xs)
-                                .flex_shrink_0()
-                                .h(px(bar_h))
-                                .bg(wave_col),
-                        );
-                    }
-                    clip_body = clip_body.child(wave_row);
+                    let min_bar_h = bar_w;
+                    let wave_canvas = gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let max_right = bounds.right();
+                            let bottom = bounds.bottom();
+                            let left = bounds.left();
+                            let bar_w_px = px(bar_w);
+                            for (idx, &raw_peak) in peaks.iter().enumerate() {
+                                let x = left + px(idx as f32 * step);
+                                if x >= max_right {
+                                    break;
+                                }
+                                let peak = raw_peak.clamp(0.08, 1.0);
+                                let bar_h = (peak * WAVEFORM_MAX_BAR_H_PX)
+                                    .clamp(min_bar_h, WAVEFORM_MAX_BAR_H_PX);
+                                let quad_w = (max_right - x).min(bar_w_px);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(x, bottom - px(bar_h)),
+                                        gpui::size(quad_w, px(bar_h)),
+                                    ),
+                                    wave_col,
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .left(theme.spacing.xs)
+                    .right(theme.spacing.xs)
+                    .bottom(px(TOOLBAR_DIVIDER_W_PX))
+                    .h(px(WAVEFORM_BAND_SPAN_PX));
+                    clip_body = clip_body.child(wave_canvas);
                 }
 
                 let handle_w = if clip_w >= CLIP_WIDE_THRESHOLD_PX {
                     CLIP_HANDLE_WIDE_PX
-                } else if clip_w >= CLIP_NARROW_THRESHOLD_PX {
+                } else if clip_w >= CLIP_NARROW_THRESHOLD_PX && is_sel {
                     f32::from(theme.spacing.xs)
                 } else {
                     0.0
@@ -3309,6 +3455,9 @@ impl VivaWorkbench {
                 let duck_left = clip_timeline_left_px(duck.start, pps);
                 let duck_w =
                     ((duck.end - duck.start) as f32 * pps).max(f32::from(theme.spacing.xs));
+                if !is_span_horizontally_visible(duck_left, duck_w, vis_min_x, vis_max_x) {
+                    continue;
+                }
                 let duck_db = if duck.gain > 1e-4 {
                     20.0 * duck.gain.log10()
                 } else {
@@ -3374,6 +3523,9 @@ impl VivaWorkbench {
                 let badge_w = tr_w.clamp(TRANSITION_BADGE_MIN_W_PX, TRANSITION_BADGE_MAX_W_PX);
                 let badge_left =
                     ((tr.start + tr.duration * 0.5) as f32 * pps - badge_w * 0.5).max(0.0);
+                if !is_span_horizontally_visible(badge_left, badge_w, vis_min_x, vis_max_x) {
+                    continue;
+                }
                 let badge_top = (LANE_HEIGHT_PX - TRANSITION_BADGE_SPAN_PX) * 0.5;
                 let tr_mid = (tr.start + tr.duration * 0.5).clamp(0.0, self.doc.duration);
                 let start_s = format!("{:.2}s", tr.start);
@@ -4116,5 +4268,36 @@ mod tests {
         assert!(x <= 800.0 - 256.0);
         assert!(y <= 300.0 - 200.0);
         assert!(x >= 0.0 && y >= 0.0);
+    }
+
+    #[test]
+    fn timeline_viewport_culling_window_includes_overscan_and_culls_offscreen_spans() {
+        let (min_x, max_x) = compute_timeline_visible_x_range(0.0, 1000.0);
+        assert!((min_x - 0.0).abs() < 1e-3);
+        assert!((max_x - 1240.0).abs() < 1e-3);
+
+        let (min_s, max_s) = compute_timeline_visible_x_range(1000.0, 1200.0);
+        assert!((min_s - 760.0).abs() < 1e-3);
+        assert!((max_s - 2440.0).abs() < 1e-3);
+
+        // Fully before visible window -> culled
+        assert!(!is_span_horizontally_visible(100.0, 200.0, min_s, max_s));
+        // Straddling left edge -> visible
+        assert!(is_span_horizontally_visible(700.0, 100.0, min_s, max_s));
+        // Inside window -> visible
+        assert!(is_span_horizontally_visible(1200.0, 150.0, min_s, max_s));
+        // Straddling right edge -> visible
+        assert!(is_span_horizontally_visible(2400.0, 200.0, min_s, max_s));
+        // Fully after visible window -> culled
+        assert!(!is_span_horizontally_visible(2500.0, 120.0, min_s, max_s));
+
+        // Non-finite inputs degrade safely without NaN
+        let (nan_min, nan_max) = compute_timeline_visible_x_range(f32::NAN, f32::INFINITY);
+        assert!(nan_min.is_finite() && nan_max.is_finite() && nan_max > nan_min);
+
+        // Ruler label stride avoids colliding timestamps when zoomed out
+        assert_eq!(ruler_label_stride_secs(14.0), 5);
+        assert_eq!(ruler_label_stride_secs(28.0), 2);
+        assert_eq!(ruler_label_stride_secs(56.0), 1);
     }
 }
