@@ -33,14 +33,30 @@ pub const MIN_CANVAS_WIDTH_PX: f32 = 320.0;
 /// Minimum height preserved for the top preview monitor.
 pub const MIN_PREVIEW_HEIGHT_PX: f32 = 180.0;
 
-/// Drawer tab selected from the left `IconRail`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Drawer tab selected from the purified 3-button left `IconRail` (`Assets` / `Documents` / `Compositions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DrawerKind {
-    Assets,
     #[default]
-    Effects,
-    AiModels,
+    Assets,
+    Documents,
+    Compositions,
+}
+
+impl<'de> Deserialize<'de> for DrawerKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "assets" => Self::Assets,
+            "documents" => Self::Documents,
+            "compositions" => Self::Compositions,
+            // Backwards compatibility for pre-v0.4.0 shell_layout.json ("effects", "ai_models", etc.)
+            _ => Self::Assets,
+        })
+    }
 }
 
 /// Active tab inside the unified collapsible Right Dock (`AI Assistant ⇄ Inspector`).
@@ -88,8 +104,8 @@ pub struct ShellLayoutState {
 impl Default for ShellLayoutState {
     fn default() -> Self {
         Self {
-            drawer_open: false,
-            active_drawer: DrawerKind::Effects,
+            drawer_open: true,
+            active_drawer: DrawerKind::Assets,
             drawer_width: DEFAULT_DRAWER_WIDTH_PX,
             right_dock_open: true,
             right_dock_tab: RightDockTab::Assistant,

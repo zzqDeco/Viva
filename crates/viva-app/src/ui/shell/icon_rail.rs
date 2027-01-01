@@ -1,4 +1,5 @@
-//! Slim `40px` pure-icon left `IconRail` for opening and toggling the Assets / Effects / AI drawers.
+//! Slim `40px` pure-icon left `IconRail` for opening and toggling the purified Koda
+//! material drawers (`Assets`, `Documents`, `Compositions`).
 
 use gpui::{
     ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, div, px,
@@ -28,18 +29,18 @@ impl VivaWorkbench {
                 t!("shell.rail.assets_tooltip").into_owned(),
             ),
             (
-                "rail-effects",
-                DrawerKind::Effects,
-                IconName::Sparkles,
-                t!("shell.rail.effects").into_owned(),
-                t!("shell.rail.effects_tooltip").into_owned(),
+                "rail-documents",
+                DrawerKind::Documents,
+                IconName::FileText,
+                t!("shell.rail.documents").into_owned(),
+                t!("shell.rail.documents_tooltip").into_owned(),
             ),
             (
-                "rail-ai-models",
-                DrawerKind::AiModels,
-                IconName::Cpu,
-                t!("shell.rail.ai_models").into_owned(),
-                t!("shell.rail.ai_models_tooltip").into_owned(),
+                "rail-compositions",
+                DrawerKind::Compositions,
+                IconName::Layers,
+                t!("shell.rail.compositions").into_owned(),
+                t!("shell.rail.compositions_tooltip").into_owned(),
             ),
         ];
 

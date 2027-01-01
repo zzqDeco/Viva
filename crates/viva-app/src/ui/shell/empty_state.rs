@@ -103,6 +103,7 @@ impl VivaWorkbench {
                 self.push_toast(2, warn);
             }
             self.refresh_missing_waveforms(cx);
+            self.refresh_asset_thumbnails(cx);
         } else if let Some(error) = last_error {
             let msg = t!("shell.status.import_failed", error = error).into_owned();
             self.status_banner = msg.clone();

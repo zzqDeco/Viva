@@ -412,12 +412,16 @@ impl VivaWorkbench {
                 window.focus(&self.focus_handle, cx);
             }
             AppActionId::FocusInspectorTab => {
-                self.focus_right_dock_tab(RightDockTab::Inspector, cx);
+                self.toggle_inspector_overlay(cx);
                 window.focus(&self.focus_handle, cx);
             }
             AppActionId::FocusAssistantTab => {
                 self.focus_right_dock_tab(RightDockTab::Assistant, cx);
-                window.focus(&self.focus_handle, cx);
+                self.ensure_composer_state(crate::ui::chat::ComposerVariant::Compact, window, cx);
+                if let Some(ref state) = self.chat_ui.composer_state {
+                    let fh = state.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
             }
             AppActionId::ToggleSafeZones => {
                 self.show_safe_zones = !self.show_safe_zones;
@@ -452,25 +456,27 @@ impl VivaWorkbench {
                 cx.notify();
             }
             AppActionId::FocusEffectSearch => {
-                self.open_drawer(LeftTab::Effects328);
-                if let Some(ref input) = self.drawers_ui.effects_input {
-                    let fh = input.read(cx).focus_handle(cx);
-                    window.focus(&fh, cx);
+                if self.selected_clip_id.is_some()
+                    && !self.is_project_empty()
+                    && self.drawers_ui.active_center_surface
+                        == crate::ui::drawers::CenterSurface::Composition
+                {
+                    self.shell.canvas.hud_popover =
+                        Some(crate::ui::shell::HudPopover::EffectPicker);
+                    if let Some(ref input) = self.drawers_ui.compact_effect_input {
+                        let fh = input.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    } else {
+                        self.pending_focus_effects_search = true;
+                    }
+                    cx.notify();
                 } else {
-                    // The Effects drawer lazily initializes `drawers_ui.effects_input` on its
-                    // first render; focus it once mounted on the next frame.
-                    let entity = cx.entity();
-                    window.on_next_frame(move |window, cx| {
-                        entity.update(cx, |this, cx| {
-                            if let Some(ref input) = this.drawers_ui.effects_input {
-                                let fh = input.read(cx).focus_handle(cx);
-                                window.focus(&fh, cx);
-                                cx.notify();
-                            }
-                        });
-                    });
+                    self.open_command_palette(window, cx);
+                    let project = self.palette_project_context();
+                    self.palette_ui
+                        .set_filter(super::catalog::PaletteFilter::Effects, &project);
+                    cx.notify();
                 }
-                cx.notify();
             }
             AppActionId::ToggleFullScreen => {
                 window.toggle_fullscreen();
