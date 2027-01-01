@@ -4140,11 +4140,10 @@ impl Render for VivaWorkbench {
 
 /// Converts an owned `RgbaFrame` into a GPUI `RenderImage` (BGRA8) **in place** with zero heap
 /// allocation by swapping R <-> B directly inside `frame.data`.
-pub fn rgba_frame_into_gpui_image(mut frame: viva_effects::RgbaFrame) -> Arc<RenderImage> {
-    for px in frame.data.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    let buf = RgbaImage::from_raw(frame.width, frame.height, frame.data)
+pub fn rgba_frame_into_gpui_image(frame: viva_effects::RgbaFrame) -> Arc<RenderImage> {
+    let (width, height) = (frame.width, frame.height);
+    let bgra = frame.into_bgra_bytes();
+    let buf = RgbaImage::from_raw(width, height, bgra)
         .expect("Valid BGRA dimensions for GPUI RenderImage");
     Arc::new(RenderImage::new(smallvec![Frame::new(buf)]))
 }
