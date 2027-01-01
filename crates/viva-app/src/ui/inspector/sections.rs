@@ -625,8 +625,14 @@ fn wrap_isolated_inspector_input(input_entity: &Entity<InputState>, disabled: bo
             cx.stop_propagation();
         })
         .on_key_down(|ev: &KeyDownEvent, _, cx| {
-            let mods = ev.keystroke.modifiers;
-            if !(mods.platform && matches!(ev.keystroke.key.as_str(), "k" | "q" | "f")) {
+            let ks = &ev.keystroke;
+            let mods = ks.modifiers;
+            if !(mods.platform && matches!(ks.key.as_str(), "k" | "q" | "f"))
+                && (ks.key_char.is_none() || mods.platform || mods.control)
+            {
+                // Keep printable characters propagating so macOS NSTextInputClient / GPUI IME
+                // delivers them to the focused `Input`; `handle_stage_key_down` is still
+                // shielded by `is_any_text_input_focused`.
                 cx.stop_propagation();
             }
         })
