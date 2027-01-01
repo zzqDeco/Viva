@@ -10,32 +10,42 @@
 //! - Drag-and-drop support for `DraggedAsset` and `DraggedEffect` from left-rail drawers
 
 use gpui::{
-    ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    SharedString, Window, div, prelude::*, px,
+    Bounds, ClickEvent, Context, CursorStyle, DragMoveEvent, Focusable, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, SharedString, Window, div,
+    point, prelude::*, px,
 };
 use gpui_kit_assets::IconName as LucideIcon;
 use rust_i18n::t;
 use std::collections::HashSet;
+use std::path::Path;
 use viva_timeline::{
-    Clip, ClipKind, MarkerItem, SpeedKey, TimelineDocument, VolumePoint,
+    Clip, ClipKind, MarkerItem, SpeedKey, TimelineDocument, Track, VolumePoint,
     slice_clip_curves_for_subspan,
 };
 
+use crate::browser_view::{allocate_unique_clip_id, sanitize_slug};
 use crate::inspector_view::slider_x_to_param_value;
-use crate::ui::components::{ButtonSize, ButtonVariant, EmptyState, IconButton, IconName};
+use crate::ui::chat::{ContextChipItem, ContextChipKind};
+use crate::ui::components::{Button, ButtonSize, ButtonVariant, EmptyState, IconButton, IconName};
 use crate::ui::drawers::{DraggedAsset, DraggedEffect};
 use crate::ui::inspector::sections::{PARAM_FADE_IN, PARAM_FADE_OUT, PARAM_SPEED, PARAM_VOLUME};
-use crate::ui::theme::ActiveVivaTheme;
+use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
 use crate::ui::timeline::state::{
-    TrackColorCategory, change_kind_for_clip, normalized_span, regions_for_track, total_clip_count,
+    BladeHoverPreview, TimelineClipContextMenu, TimelineToolMode, TrackColorCategory,
+    change_kind_for_clip, collect_snap_candidates, compute_anchored_zoom_scroll_x,
+    compute_magnetic_snap, normalized_span, regions_for_track, resolve_drag_target_track_idx,
+    total_clip_count, tracks_compatible_for_clip,
 };
 use crate::ui::timeline::style::{
-    CLIP_ACCENT_BAR_PX, CLIP_CARD_HEIGHT_PX, CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX,
-    CLIP_TOP_PX, CLIP_WIDE_THRESHOLD_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX,
-    DUCK_LABEL_MIN_W_PX, DUCK_MIN_H_PX, LANE_HEIGHT_PX, MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX,
-    PLAYHEAD_CAP_SPAN_PX, PLAYHEAD_CAP_W_PX, PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX,
-    RULER_MAJOR_TICK_SPAN_PX, RULER_MINOR_TICK_SPAN_PX, STRIP_SEGMENT_MIN_W_PX,
-    TOOLBAR_DIVIDER_W_PX, TRACK_ACCENT_STRIPE_W_PX, TRACK_HEADER_WIDTH_PX,
+    BLADE_LINE_WIDTH_PX, BLADE_PILL_MIN_W_PX, BLADE_PILL_TOP_OFFSET_PX, CLIP_ACCENT_BAR_PX,
+    CLIP_CARD_HEIGHT_PX, CLIP_HANDLE_WIDE_PX, CLIP_NARROW_THRESHOLD_PX, CLIP_TOP_PX,
+    CLIP_WIDE_THRESHOLD_PX, CONTEXT_MENU_EDGE_MARGIN_PX, CONTEXT_MENU_ESTIMATED_HEIGHT_PX,
+    CONTEXT_MENU_WIDTH_PX, DEFAULT_FALLBACK_RULER_X_PX, DIFF_STRIPE_HEIGHT_PX, DUCK_LABEL_MIN_W_PX,
+    DUCK_MIN_H_PX, LANE_HEIGHT_PX, LANE_ROW_HEIGHT_PX, MAGNETIC_SNAP_THRESHOLD_PX,
+    MARKER_FLAG_MAX_W_PX, MARKER_LINE_WIDTH_PX, PLAYHEAD_CAP_SPAN_PX, PLAYHEAD_CAP_W_PX,
+    PLAYHEAD_WIDTH_PX, RULER_HEIGHT_PX, RULER_MAJOR_TICK_SPAN_PX, RULER_MINOR_TICK_SPAN_PX,
+    SCROLL_LINE_HEIGHT_PX, SNAP_GUIDE_WIDTH_PX, STRIP_SEGMENT_MIN_W_PX, TIMELINE_MAX_PX_PER_SEC,
+    TIMELINE_MIN_PX_PER_SEC, TOOLBAR_DIVIDER_W_PX, TRACK_ACCENT_STRIPE_W_PX, TRACK_HEADER_WIDTH_PX,
     TRANSITION_BADGE_MAX_W_PX, TRANSITION_BADGE_MIN_W_PX, TRANSITION_BADGE_SPAN_PX,
     WAVEFORM_BAND_SPAN_PX, WAVEFORM_GAP_PX, WAVEFORM_MAX_BAR_H_PX, WAVEFORM_MIN_CLIP_W_PX,
     clip_accent_color, clip_bg_color, clip_border_color, clip_fg_color, clip_hover_bg_color,
@@ -43,7 +53,8 @@ use crate::ui::timeline::style::{
     waveform_color,
 };
 use crate::workbench::{
-    VivaWorkbench, WAVEFORM_DISPLAY_BARS, procedural_waveform_peaks, slice_waveform_bars_for_clip,
+    SplitClipOutcome, VivaWorkbench, WAVEFORM_DISPLAY_BARS, procedural_waveform_peaks,
+    slice_waveform_bars_for_clip, split_clip_in_doc,
 };
 
 const _: usize = WAVEFORM_DISPLAY_BARS;
@@ -136,6 +147,9 @@ pub enum TimelineDragKind {
 pub struct TimelineDragState {
     pub kind: TimelineDragKind,
     pub start_mouse_x: f32,
+    pub start_mouse_y: f32,
+    pub orig_track_idx: usize,
+    pub orig_was_main_track: bool,
     pub moved: bool,
     pub is_main_track: bool,
 }
@@ -334,6 +348,404 @@ pub fn format_smpte(sec: f64, fps: u32) -> String {
     let mins = (total_secs / 60) % 60;
     let hours = total_secs / 3600;
     format!("{hours:02}:{mins:02}:{secs:02}:{frames:02}")
+}
+
+/// Formats seconds into compact `MM:SS:FF` timecode for razor-blade cut previews.
+pub fn format_mmssff(sec: f64, fps: u32) -> String {
+    let fps = fps.max(1) as u64;
+    let clamped = if sec.is_finite() { sec.max(0.0) } else { 0.0 };
+    let total_frames = (clamped * fps as f64).floor() as u64;
+    let frames = total_frames % fps;
+    let total_secs = total_frames / fps;
+    let secs = total_secs % 60;
+    let mins = total_secs / 60;
+    format!("{mins:02}:{secs:02}:{frames:02}")
+}
+
+/// Returns `true` when `clip` carries an audio stream (`Video` or `Audio`).
+pub fn clip_has_audio(clip: &Clip) -> bool {
+    matches!(clip.kind, ClipKind::Video { .. } | ClipKind::Audio { .. })
+}
+
+/// Returns `true` when `clip` is currently muted (or hidden for non-audio clips).
+pub fn is_clip_muted(clip: &Clip) -> bool {
+    match clip.kind {
+        ClipKind::Video { muted, .. } => muted || clip.volume.is_some_and(|v| v <= 1e-4),
+        ClipKind::Audio { .. } => clip.volume.is_some_and(|v| v <= 1e-4),
+        ClipKind::Image { .. } | ClipKind::Component { .. } => clip.disabled,
+    }
+}
+
+/// Outcome of duplicating a clip immediately after its end on the same track.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DuplicateClipOutcome {
+    Duplicated { new_clip_id: String, start_sec: f64 },
+    TrackLocked(String),
+    NotFound,
+}
+
+/// Duplicates `clip_id` immediately after `clip.end()` on the same track with a unique ID,
+/// preserving non-overlapping (`FC1108`-clean) clip timing.
+pub fn duplicate_clip_in_doc(doc: &mut TimelineDocument, clip_id: &str) -> DuplicateClipOutcome {
+    let mut used_ids: HashSet<String> = doc
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect();
+
+    let found = doc.tracks.iter().enumerate().find_map(|(t_idx, tr)| {
+        tr.clips
+            .iter()
+            .position(|c| c.id == clip_id)
+            .map(|c_idx| (t_idx, c_idx))
+    });
+    let Some((track_idx, clip_idx)) = found else {
+        return DuplicateClipOutcome::NotFound;
+    };
+
+    if doc.tracks[track_idx].locked {
+        return DuplicateClipOutcome::TrackLocked(doc.tracks[track_idx].name.clone());
+    }
+
+    let orig = doc.tracks[track_idx].clips[clip_idx].clone();
+    let new_id = allocate_unique_clip_id(&mut used_ids, &orig.id, "copy");
+    let mut copy = orig.clone();
+    copy.id = new_id.clone();
+    copy.start = orig.end();
+    copy.link_group = None;
+    let copy_start = copy.start;
+    let copy_end = copy.end();
+    let copy_dur = copy.duration.max(0.0);
+
+    let is_main = doc.main_magnet_track_id.as_deref() == Some(doc.tracks[track_idx].id.as_str());
+    if is_main {
+        doc.tracks[track_idx].clips.insert(clip_idx + 1, copy);
+        doc.apply_main_track_magnet();
+    } else {
+        // Shift later overlapping clips on the same track rightward so the duplicate lands cleanly
+        // immediately after `orig.end()` with zero FC1108 overlap errors.
+        let has_overlap = doc.tracks[track_idx]
+            .clips
+            .iter()
+            .any(|c| c.id != orig.id && c.start < copy_end - 1e-4 && c.end() > copy_start + 1e-4);
+        if has_overlap {
+            for c in &mut doc.tracks[track_idx].clips {
+                if c.id != orig.id && c.start >= copy_start - 1e-4 {
+                    c.start += copy_dur;
+                }
+            }
+        }
+        doc.tracks[track_idx].clips.push(copy);
+        doc.tracks[track_idx].clips.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        doc.recompute_duration();
+    }
+
+    let actual_start = doc.tracks[track_idx]
+        .clips
+        .iter()
+        .find(|c| c.id == new_id)
+        .map(|c| c.start)
+        .unwrap_or(copy_start);
+
+    DuplicateClipOutcome::Duplicated {
+        new_clip_id: new_id,
+        start_sec: actual_start,
+    }
+}
+
+/// Outcome of toggling mute/visibility on an individual clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToggleClipMuteOutcome {
+    Muted,
+    Unmuted,
+    Hidden,
+    Shown,
+    TrackLocked(String),
+    NotFound,
+}
+
+/// Toggles mute on `<video>`/`<audio>` clips (or `disabled` on visual-only clips) in `doc`.
+pub fn toggle_clip_mute_in_doc(doc: &mut TimelineDocument, clip_id: &str) -> ToggleClipMuteOutcome {
+    for track in &mut doc.tracks {
+        if let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) {
+            if track.locked {
+                return ToggleClipMuteOutcome::TrackLocked(track.name.clone());
+            }
+            return match clip.kind {
+                ClipKind::Video { ref mut muted, .. } => {
+                    let currently_muted = *muted || clip.volume.is_some_and(|v| v <= 1e-4);
+                    if currently_muted {
+                        *muted = false;
+                        if clip.volume.is_some_and(|v| v <= 1e-4) {
+                            clip.volume = Some(1.0);
+                        }
+                        ToggleClipMuteOutcome::Unmuted
+                    } else {
+                        *muted = true;
+                        ToggleClipMuteOutcome::Muted
+                    }
+                }
+                ClipKind::Audio { .. } => {
+                    if clip.volume.is_some_and(|v| v <= 1e-4) {
+                        clip.volume = Some(1.0);
+                        ToggleClipMuteOutcome::Unmuted
+                    } else {
+                        clip.volume = Some(0.0);
+                        ToggleClipMuteOutcome::Muted
+                    }
+                }
+                ClipKind::Image { .. } | ClipKind::Component { .. } => {
+                    clip.disabled = !clip.disabled;
+                    if clip.disabled {
+                        ToggleClipMuteOutcome::Hidden
+                    } else {
+                        ToggleClipMuteOutcome::Shown
+                    }
+                }
+            };
+        }
+    }
+    ToggleClipMuteOutcome::NotFound
+}
+
+/// Clamps floating context menu coordinates strictly inside the timeline container viewport.
+pub fn clamp_context_menu_position(
+    mouse_x: f32,
+    mouse_y: f32,
+    container: Option<Bounds<Pixels>>,
+    menu_w: f32,
+    menu_h: f32,
+) -> (f32, f32) {
+    let Some(bounds) = container else {
+        return (mouse_x.max(0.0), mouse_y.max(0.0));
+    };
+    let cw = f32::from(bounds.size.width).max(0.0);
+    let ch = f32::from(bounds.size.height).max(0.0);
+    let rel_x = mouse_x - f32::from(bounds.origin.x);
+    let rel_y = mouse_y - f32::from(bounds.origin.y);
+    let max_x = (cw - menu_w - CONTEXT_MENU_EDGE_MARGIN_PX).max(0.0);
+    let max_y = (ch - menu_h - CONTEXT_MENU_EDGE_MARGIN_PX).max(0.0);
+    let min_x = CONTEXT_MENU_EDGE_MARGIN_PX.min(max_x);
+    let min_y = CONTEXT_MENU_EDGE_MARGIN_PX.min(max_y);
+    (rel_x.clamp(min_x, max_x), rel_y.clamp(min_y, max_y))
+}
+
+/// Returns `true` if `[start, start + duration]` does not overlap any clip in `clips`
+/// (excluding `exclude_clip_id`).
+fn range_is_free_on_track(
+    clips: &[Clip],
+    start: f64,
+    duration: f64,
+    exclude_clip_id: Option<&str>,
+) -> bool {
+    let end = start + duration;
+    !clips.iter().any(|c| {
+        if exclude_clip_id == Some(c.id.as_str()) {
+            return false;
+        }
+        c.start < end - 1e-4 && c.end() > start + 1e-4
+    })
+}
+
+/// Finds a non-overlapping start timestamp on `clips` at or adjacent to `desired_start`.
+/// Used during live cross-track vertical dragging to prevent `FC1108` overlap errors.
+pub fn find_non_overlapping_slot_near(
+    clips: &[Clip],
+    desired_start: f64,
+    duration: f64,
+    exclude_clip_id: Option<&str>,
+) -> Option<f64> {
+    let s = if desired_start.is_finite() {
+        desired_start.max(0.0)
+    } else {
+        0.0
+    };
+    let dur = duration.max(MIN_CLIP_DURATION_SEC);
+    if range_is_free_on_track(clips, s, dur, exclude_clip_id) {
+        return Some(s);
+    }
+    // Try snapping flush against the colliding clip's leading or trailing edge if close by.
+    let mut best: Option<(f64, f64)> = None;
+    for other in clips {
+        if exclude_clip_id == Some(other.id.as_str()) {
+            continue;
+        }
+        if other.start < s + dur - 1e-4 && other.end() > s + 1e-4 {
+            let after_cand = other.end().max(0.0);
+            if range_is_free_on_track(clips, after_cand, dur, exclude_clip_id) {
+                let d = (after_cand - s).abs();
+                if d <= 0.6 && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, after_cand));
+                }
+            }
+            if other.start >= dur {
+                let before_cand = (other.start - dur).max(0.0);
+                if range_is_free_on_track(clips, before_cand, dur, exclude_clip_id) {
+                    let d = (before_cand - s).abs();
+                    if d <= 0.6 && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, before_cand));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, pos)| pos)
+}
+
+/// Inserts a media clip at `drop_sec` on `target_track_idx` when compatible and unlocked;
+/// otherwise creates a new compatible unlocked track and places the clip directly at `drop_sec`.
+/// Returns `(clip_id, track_name, actual_start_sec)`.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_media_clip_at_track_time(
+    doc: &mut TimelineDocument,
+    target_track_idx: Option<usize>,
+    drop_sec: f64,
+    slug: &str,
+    display_name: &str,
+    src: &str,
+    media_kind: &str,
+    duration: f64,
+) -> (String, String, f64) {
+    let mut used_ids: HashSet<String> = doc
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+        .collect();
+    let clip_id = allocate_unique_clip_id(&mut used_ids, "clip", slug);
+    let dur = if duration.is_finite() {
+        duration.max(MIN_CLIP_DURATION_SEC)
+    } else {
+        3.0
+    };
+    let desired = if drop_sec.is_finite() {
+        drop_sec.max(0.0)
+    } else {
+        0.0
+    };
+
+    let kind = match media_kind {
+        "image" => ClipKind::Image {
+            src: src.to_string(),
+        },
+        "audio" => ClipKind::Audio {
+            src: src.to_string(),
+            media_start: 0.0,
+        },
+        _ => ClipKind::Video {
+            src: src.to_string(),
+            media_start: 0.0,
+            muted: false,
+        },
+    };
+
+    let mut clip = Clip {
+        id: clip_id.clone(),
+        label: Some(display_name.to_string()),
+        start: desired,
+        duration: dur,
+        playback_rate: if media_kind == "image" {
+            None
+        } else {
+            Some(1.0)
+        },
+        volume: if media_kind == "image" {
+            None
+        } else {
+            Some(1.0)
+        },
+        fade_in: None,
+        fade_out: None,
+        disabled: false,
+        link_group: None,
+        anchor_start: None,
+        anchor_end: None,
+        speed_curve: None,
+        volume_envelope: None,
+        effects: vec![],
+        style: None,
+        kind,
+    };
+
+    let dest_idx = match target_track_idx {
+        Some(idx)
+            if idx < doc.tracks.len() && tracks_compatible_for_clip(&doc.tracks[idx], &clip) =>
+        {
+            idx
+        }
+        _ => {
+            let category = TrackColorCategory::from_clip_kind(&clip.kind);
+            let existing_track_ids: HashSet<String> =
+                doc.tracks.iter().map(|t| t.id.clone()).collect();
+            let (prefix, name_key) = match category {
+                TrackColorCategory::Audio => ("audio", "timeline.track.new_audio_name"),
+                TrackColorCategory::Text => ("text", "timeline.track.new_text_name"),
+                TrackColorCategory::Video => ("video", "timeline.track.new_video_name"),
+            };
+            let mut n = doc.tracks.len() + 1;
+            let new_track_id = loop {
+                let cand = format!("{prefix}-{n}");
+                if !existing_track_ids.contains(&cand) {
+                    break cand;
+                }
+                n += 1;
+            };
+            let new_track_name = t!(name_key, index = n).into_owned();
+            doc.tracks.push(Track {
+                id: new_track_id,
+                name: new_track_name,
+                hidden: false,
+                muted: false,
+                locked: false,
+                duck_spans: vec![],
+                clips: vec![],
+            });
+            doc.tracks.len() - 1
+        }
+    };
+
+    let is_main = doc.main_magnet_track_id.as_deref() == Some(doc.tracks[dest_idx].id.as_str());
+    if !is_main {
+        let mut candidate = desired;
+        let mut guard = 0_usize;
+        while guard < doc.tracks[dest_idx].clips.len() + 2 {
+            if let Some(blocking) = doc.tracks[dest_idx]
+                .clips
+                .iter()
+                .find(|c| c.start < candidate + dur - 1e-4 && c.end() > candidate + 1e-4)
+            {
+                candidate = blocking.end();
+                guard += 1;
+            } else {
+                break;
+            }
+        }
+        clip.start = candidate;
+    }
+
+    doc.tracks[dest_idx].clips.push(clip);
+    doc.tracks[dest_idx].clips.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if is_main {
+        doc.apply_main_track_magnet();
+    } else {
+        doc.recompute_duration();
+    }
+
+    let track_name = doc.tracks[dest_idx].name.clone();
+    let actual_start = doc.tracks[dest_idx]
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .map(|c| c.start)
+        .unwrap_or(desired);
+    (clip_id, track_name, actual_start)
 }
 
 /// Maps a window-space X coordinate onto clamped timeline seconds using the ruler's origin.
@@ -536,6 +948,414 @@ impl VivaWorkbench {
             .unwrap_or(DEFAULT_FALLBACK_RULER_X_PX + TRACK_HEADER_WIDTH)
     }
 
+    /// Maps window-space pointer X onto timeline seconds using the horizontal scroll viewport's
+    /// origin and live scroll offset (`lanes_scroll_handle`), falling back to `ruler_origin_x()`.
+    fn window_x_to_scrolled_timeline_sec(&self, mouse_x: f32) -> f64 {
+        let bounds = self.timeline_ui.lanes_scroll_handle.bounds();
+        let origin_x = if f32::from(bounds.size.width) > 1.0 {
+            let scrolled_x = (-f32::from(self.timeline_ui.lanes_scroll_handle.offset().x)).max(0.0);
+            f32::from(bounds.origin.x) - scrolled_x
+        } else {
+            self.ruler_origin_x()
+        };
+        window_x_to_timeline_sec(mouse_x, origin_x, self.timeline_px_per_sec)
+    }
+
+    /// Switches the active timeline editing tool (`A` Select vs `B` Razor Blade).
+    pub(crate) fn set_timeline_tool_mode(
+        &mut self,
+        mode: TimelineToolMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.timeline_ui.tool_mode = mode;
+        if mode == TimelineToolMode::Select {
+            self.timeline_ui.blade_hover = None;
+            self.timeline_ui.active_snap_guide_sec = None;
+            self.status_banner = t!("timeline.status.tool_select").into_owned();
+        } else {
+            self.status_banner = t!("timeline.status.tool_blade").into_owned();
+        }
+        cx.notify();
+    }
+
+    /// Toggles magnetic snapping to playhead, markers, and clip edges.
+    pub(crate) fn toggle_timeline_snap(&mut self, cx: &mut Context<Self>) {
+        self.timeline_ui.snap_enabled = !self.timeline_ui.snap_enabled;
+        if !self.timeline_ui.snap_enabled {
+            self.timeline_ui.active_snap_guide_sec = None;
+            self.status_banner = t!("timeline.status.snap_disabled").into_owned();
+        } else {
+            self.status_banner = t!("timeline.status.snap_enabled").into_owned();
+        }
+        cx.notify();
+    }
+
+    /// Dismisses any open clip context menu.
+    pub(crate) fn dismiss_clip_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.timeline_ui.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Computes a snapped blade cut timestamp for a pointer X inside `[clip_start, clip_end]`.
+    fn compute_blade_cut_sec(
+        &self,
+        clip_id: &str,
+        clip_start: f64,
+        clip_end: f64,
+        mouse_x: f32,
+        shift_held: bool,
+    ) -> (f64, Option<f64>) {
+        let pps = self.timeline_px_per_sec.max(1.0);
+        let raw_sec = window_x_to_timeline_sec(mouse_x, self.ruler_origin_x(), pps)
+            .clamp(clip_start, clip_end);
+        let snap_disabled = !self.timeline_ui.snap_enabled || shift_held;
+        let candidates = collect_snap_candidates(&self.doc, self.playhead_sec, Some(clip_id));
+        if let Some(snapped) = compute_magnetic_snap(
+            raw_sec,
+            &candidates,
+            pps,
+            MAGNETIC_SNAP_THRESHOLD_PX,
+            snap_disabled,
+        ) && snapped > clip_start + 0.05
+            && snapped < clip_end - 0.05
+        {
+            return (snapped, Some(snapped));
+        }
+        (raw_sec, None)
+    }
+
+    fn update_blade_hover_for_clip(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        clip_start: f64,
+        clip_end: f64,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.timeline_ui.tool_mode != TimelineToolMode::Blade
+            || self.is_scrubbing
+            || self.timeline_drag.is_some()
+        {
+            return;
+        }
+        let (cut_sec, snap_guide) = self.compute_blade_cut_sec(
+            clip_id,
+            clip_start,
+            clip_end,
+            f32::from(event.position.x),
+            event.modifiers.shift,
+        );
+        let changed = match &self.timeline_ui.blade_hover {
+            Some(prev) => {
+                prev.clip_id != clip_id
+                    || prev.track_id != track_id
+                    || (prev.time_sec - cut_sec).abs() > 1e-4
+            }
+            None => true,
+        } || self.timeline_ui.active_snap_guide_sec != snap_guide;
+
+        if changed {
+            self.timeline_ui.blade_hover = Some(BladeHoverPreview {
+                track_id: track_id.to_string(),
+                clip_id: clip_id.to_string(),
+                time_sec: cut_sec,
+            });
+            self.timeline_ui.active_snap_guide_sec = snap_guide;
+            cx.notify();
+        }
+    }
+
+    fn handle_blade_click_on_clip(
+        &mut self,
+        clip_id: &str,
+        clip_start: f64,
+        clip_end: f64,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.timeline_ui.context_menu = None;
+        let split_sec = match &self.timeline_ui.blade_hover {
+            Some(hover) if hover.clip_id == clip_id => hover.time_sec,
+            _ => {
+                self.compute_blade_cut_sec(
+                    clip_id,
+                    clip_start,
+                    clip_end,
+                    f32::from(event.position.x),
+                    event.modifiers.shift,
+                )
+                .0
+            }
+        };
+        self.blade_split_clip_at(clip_id, split_sec, cx);
+    }
+
+    /// Splits `clip_id` at `split_sec` WITHOUT moving `self.playhead_sec`, selects the right-hand
+    /// piece, commits a revision, and refreshes preview & live playback audio.
+    pub(crate) fn blade_split_clip_at(
+        &mut self,
+        clip_id: &str,
+        split_sec: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.timeline_ui.blade_hover = None;
+        self.timeline_ui.active_snap_guide_sec = None;
+        self.timeline_ui.context_menu = None;
+
+        match split_clip_in_doc(&mut self.doc, clip_id, split_sec) {
+            SplitClipOutcome::Split { right_clip_id } => {
+                self.doc.recompute_duration();
+                self.selected_clip_id = Some(right_clip_id);
+                let time_str = format!("{split_sec:.2}s");
+                let msg = t!(
+                    "timeline.status.blade_split_done",
+                    clip = clip_id,
+                    time = time_str.as_str()
+                )
+                .into_owned();
+                self.commit_doc(&msg);
+                self.refresh_preview();
+                if self.is_playing {
+                    self.hot_restart_playback_audio(cx);
+                }
+            }
+            SplitClipOutcome::TrackLocked(track_name) => {
+                self.status_banner =
+                    t!("shell.status.track_locked", name = track_name.as_str()).into_owned();
+            }
+            SplitClipOutcome::OutOfRange | SplitClipOutcome::NotFound => {
+                self.status_banner =
+                    t!("timeline.status.blade_split_too_close", clip = clip_id).into_owned();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Duplicates `clip_id` immediately after its end on the same track and commits a revision.
+    pub(crate) fn duplicate_clip_in_timeline(&mut self, clip_id: &str, cx: &mut Context<Self>) {
+        self.timeline_ui.context_menu = None;
+        match duplicate_clip_in_doc(&mut self.doc, clip_id) {
+            DuplicateClipOutcome::Duplicated { new_clip_id, .. } => {
+                self.selected_clip_id = Some(new_clip_id.clone());
+                let msg = t!(
+                    "timeline.status.commit_duplicate",
+                    clip = clip_id,
+                    copy = new_clip_id.as_str()
+                )
+                .into_owned();
+                self.commit_doc(&msg);
+                self.refresh_missing_waveforms(cx);
+                if self.is_playing {
+                    self.hot_restart_playback_audio(cx);
+                }
+            }
+            DuplicateClipOutcome::TrackLocked(track_name) => {
+                self.status_banner = t!(
+                    "timeline.status.track_locked_duplicate",
+                    track = track_name.as_str()
+                )
+                .into_owned();
+            }
+            DuplicateClipOutcome::NotFound => {}
+        }
+        cx.notify();
+    }
+
+    /// Toggles mute (for video/audio) or visibility (for image/component) on `clip_id`.
+    pub(crate) fn toggle_clip_mute_in_timeline(&mut self, clip_id: &str, cx: &mut Context<Self>) {
+        self.timeline_ui.context_menu = None;
+        match toggle_clip_mute_in_doc(&mut self.doc, clip_id) {
+            ToggleClipMuteOutcome::Muted => {
+                let msg = t!("timeline.status.commit_mute_clip", clip = clip_id).into_owned();
+                self.commit_doc(&msg);
+                if self.is_playing {
+                    self.hot_restart_playback_audio(cx);
+                }
+            }
+            ToggleClipMuteOutcome::Unmuted => {
+                let msg = t!("timeline.status.commit_unmute_clip", clip = clip_id).into_owned();
+                self.commit_doc(&msg);
+                if self.is_playing {
+                    self.hot_restart_playback_audio(cx);
+                }
+            }
+            ToggleClipMuteOutcome::Hidden => {
+                let msg = t!("timeline.status.commit_hide_clip", clip = clip_id).into_owned();
+                self.commit_doc(&msg);
+            }
+            ToggleClipMuteOutcome::Shown => {
+                let msg = t!("timeline.status.commit_show_clip", clip = clip_id).into_owned();
+                self.commit_doc(&msg);
+            }
+            ToggleClipMuteOutcome::TrackLocked(track_name) => {
+                self.status_banner = t!(
+                    "timeline.status.track_locked_mute",
+                    track = track_name.as_str()
+                )
+                .into_owned();
+            }
+            ToggleClipMuteOutcome::NotFound => {}
+        }
+        cx.notify();
+    }
+
+    /// Attaches a `ContextChipItem` for `clip_id`, requests chat composer focus, and opens the
+    /// right AI Assistant dock.
+    pub(crate) fn prompt_ai_for_clip(
+        &mut self,
+        clip_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.timeline_ui.context_menu = None;
+        self.selected_clip_id = Some(clip_id.to_string());
+        let label = self
+            .doc
+            .tracks
+            .iter()
+            .flat_map(|tr| tr.clips.iter())
+            .find(|c| c.id == clip_id)
+            .and_then(|c| c.label.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| clip_id.to_string());
+
+        self.chat_ui.dismissed_auto_clip_id = None;
+        self.chat_ui.attach_chip(ContextChipItem {
+            id: format!("clip:{clip_id}"),
+            kind: ContextChipKind::Clip,
+            label: label.clone(),
+            reference: format!("@clip:{clip_id}"),
+            auto_attached: false,
+        });
+        self.timeline_ui.ai_prompt_requested_for_clip = Some(clip_id.to_string());
+        self.shell.layout.right_dock_open = true;
+        self.shell.layout.right_dock_tab = crate::ui::shell::RightDockTab::Assistant;
+        self.shell.layout.save_default();
+
+        if let Some(ref composer) = self.chat_ui.composer_state {
+            let fh = composer.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        self.status_banner =
+            t!("timeline.status.prompt_ai_clip", clip = label.as_str()).into_owned();
+        cx.notify();
+    }
+
+    /// Requests the detailed Inspector for `clip_id` (sets Wave 2 signal and opens Inspector).
+    pub(crate) fn inspect_clip_from_timeline(&mut self, clip_id: &str, cx: &mut Context<Self>) {
+        self.timeline_ui.context_menu = None;
+        self.selected_clip_id = Some(clip_id.to_string());
+        self.timeline_ui.inspect_requested_for_clip = Some(clip_id.to_string());
+        self.inspector_ui.reopen();
+        self.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
+    }
+
+    /// Places an existing media-library asset onto `target_track_idx` at `drop_sec` (creating a
+    /// compatible track if the target track is locked or incompatible).
+    pub(crate) fn drop_existing_asset_at_track_time(
+        &mut self,
+        asset_id: &str,
+        target_track_idx: Option<usize>,
+        drop_sec: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.timeline_ui.active_snap_guide_sec = None;
+        self.timeline_ui.hovered_track_id = None;
+        self.timeline_ui.context_menu = None;
+
+        let Some(asset) = self.media_map.assets.get(asset_id).cloned() else {
+            return;
+        };
+        let ext = Path::new(&asset.media_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let media_kind = match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "heic" => "image",
+            "wav" | "mp3" | "m4a" | "aac" | "flac" | "aiff" | "aif" | "ogg" => "audio",
+            _ => "video",
+        };
+        let slug = sanitize_slug(&asset.asset_id);
+        let dur = asset.duration_sec.clamp(1.0, 12.0);
+        let (clip_id, track_name, actual_start) = insert_media_clip_at_track_time(
+            &mut self.doc,
+            target_track_idx,
+            drop_sec,
+            &slug,
+            &asset.display_name,
+            &asset.media_path,
+            media_kind,
+            dur,
+        );
+        self.selected_clip_id = Some(clip_id);
+        let time_str = format!("{actual_start:.2}s");
+        let commit_msg = t!(
+            "timeline.status.asset_dropped_at",
+            name = asset.display_name.as_str(),
+            track = track_name.as_str(),
+            time = time_str.as_str()
+        )
+        .into_owned();
+        self.commit_doc(&commit_msg);
+        self.refresh_missing_waveforms(cx);
+        cx.notify();
+    }
+
+    /// Handles `⌘/Ctrl + Scroll` cursor-anchored zoom and `Shift + Vertical Wheel` horizontal scroll
+    /// on the timeline lanes viewport; plain two-finger horizontal trackpad scroll passes through.
+    fn handle_timeline_lanes_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(SCROLL_LINE_HEIGHT_PX));
+        let delta_x = f32::from(delta.x);
+        let delta_y = f32::from(delta.y);
+
+        if event.modifiers.platform || event.modifiers.control {
+            if delta_y.abs() > 1e-4 {
+                let factor = (1.0 + delta_y * 0.004).clamp(0.82, 1.22);
+                let old_pps = self.timeline_px_per_sec.max(1.0);
+                let new_pps =
+                    (old_pps * factor).clamp(TIMELINE_MIN_PX_PER_SEC, TIMELINE_MAX_PX_PER_SEC);
+                if (new_pps - old_pps).abs() > 1e-4 {
+                    let current_offset = self.timeline_ui.lanes_scroll_handle.offset();
+                    let old_scroll_x = (-f32::from(current_offset.x)).max(0.0);
+                    let viewport_origin_x =
+                        f32::from(self.timeline_ui.lanes_scroll_handle.bounds().origin.x);
+                    let cursor_viewport_x =
+                        (f32::from(event.position.x) - viewport_origin_x).max(0.0);
+                    let new_scroll_x = compute_anchored_zoom_scroll_x(
+                        old_scroll_x,
+                        cursor_viewport_x,
+                        old_pps,
+                        new_pps,
+                    );
+                    self.timeline_px_per_sec = new_pps;
+                    self.timeline_ui
+                        .lanes_scroll_handle
+                        .set_offset(point(px(-new_scroll_x), current_offset.y));
+                    self.timeline_ui.context_menu = None;
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if event.modifiers.shift && delta_x.abs() < 1e-4 && delta_y.abs() > 1e-4 {
+            let current_offset = self.timeline_ui.lanes_scroll_handle.offset();
+            let max_x = f32::from(self.timeline_ui.lanes_scroll_handle.max_offset().x).max(0.0);
+            let next_x = (f32::from(current_offset.x) + delta_y).clamp(-max_x, 0.0);
+            self.timeline_ui
+                .lanes_scroll_handle
+                .set_offset(point(px(next_x), current_offset.y));
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn scrub_to_window_x(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
         let origin_x = self.ruler_origin_x();
         let new_t = scrub_x_to_time(
@@ -613,6 +1433,7 @@ impl VivaWorkbench {
     ) {
         window.focus(&self.focus_handle, cx);
         self.stop_playback();
+        self.timeline_ui.context_menu = None;
         self.selected_clip_id = Some(clip_id.clone());
 
         let Some(track) = self.doc.tracks.get(track_idx) else {
@@ -625,11 +1446,11 @@ impl VivaWorkbench {
         };
         let clip_start = clip.start;
 
-        // Double-click jumps playhead cleanly to clip start and focuses the Inspector tab
+        // Double-click jumps playhead cleanly to clip start and opens the Inspector
         if event.click_count >= 2 {
             self.playhead_sec = clip_start.clamp(0.0, self.doc.duration);
             self.refresh_preview();
-            self.focus_right_dock_tab(crate::ui::shell::RightDockTab::Inspector, cx);
+            self.inspect_clip_from_timeline(&clip_id, cx);
             return;
         }
 
@@ -660,6 +1481,9 @@ impl VivaWorkbench {
                 orig_start_sec: clip_start,
             },
             start_mouse_x: f32::from(event.position.x),
+            start_mouse_y: f32::from(event.position.y),
+            orig_track_idx: track_idx,
+            orig_was_main_track: is_main_track,
             moved: false,
             is_main_track,
         });
@@ -676,10 +1500,11 @@ impl VivaWorkbench {
     ) {
         window.focus(&self.focus_handle, cx);
         self.stop_playback();
+        self.timeline_ui.context_menu = None;
         self.selected_clip_id = Some(clip_id.clone());
 
         let main_id = self.doc.main_magnet_track_id.clone();
-        for track in &self.doc.tracks {
+        for (track_idx, track) in self.doc.tracks.iter().enumerate() {
             if let Some(clip) = track.clips.iter().find(|c| c.id == clip_id) {
                 if track.locked {
                     self.status_banner = t!(
@@ -714,6 +1539,9 @@ impl VivaWorkbench {
                         shift_held: event.modifiers.shift,
                     })),
                     start_mouse_x: f32::from(event.position.x),
+                    start_mouse_y: f32::from(event.position.y),
+                    orig_track_idx: track_idx,
+                    orig_was_main_track: is_main_track,
                     moved: false,
                     is_main_track,
                 });
@@ -768,68 +1596,226 @@ impl VivaWorkbench {
 
         let origin_x = self.ruler_origin_x();
         let pps = self.timeline_px_per_sec.max(1.0);
-        if let Some(ref mut drag_state) = self.timeline_drag {
-            if !event.dragging() {
-                return;
-            }
-            let mouse_x = f32::from(event.position.x);
-            let dx_px = mouse_x - drag_state.start_mouse_x;
-            if dx_px.abs() >= 3.0 {
-                drag_state.moved = true;
-            }
-            if !drag_state.moved {
-                return;
-            }
+        let Some(mut drag_state) = self.timeline_drag.take() else {
+            return;
+        };
+        if !event.dragging() {
+            self.timeline_drag = Some(drag_state);
+            return;
+        }
+        let mouse_x = f32::from(event.position.x);
+        let mouse_y = f32::from(event.position.y);
+        let dx_px = mouse_x - drag_state.start_mouse_x;
+        let dy_px = mouse_y - drag_state.start_mouse_y;
+        if dx_px.abs() >= 3.0 || dy_px.abs() >= 3.0 {
+            drag_state.moved = true;
+        }
+        if !drag_state.moved {
+            self.timeline_drag = Some(drag_state);
+            return;
+        }
 
-            let is_main_track = drag_state.is_main_track;
-            let mut updated = false;
-            match &drag_state.kind {
-                TimelineDragKind::TrimClip(drag) => {
-                    let delta_sec = dx_px as f64 / pps as f64;
-                    let target_id = drag.clip_id.clone();
-                    let orig_clip = drag.orig_clip.clone();
-                    let edge = drag.edge;
-                    let min_start = drag.min_start;
-                    let max_end = drag.max_end;
+        let snap_disabled = !self.timeline_ui.snap_enabled || event.modifiers.shift;
+        let prev_snap_guide = self.timeline_ui.active_snap_guide_sec;
+        let prev_hovered_track = self.timeline_ui.hovered_track_id.clone();
+        let mut next_snap_guide: Option<f64> = None;
+        let mut updated = false;
 
-                    for track in &mut self.doc.tracks {
-                        if track.locked {
-                            continue;
+        match &mut drag_state.kind {
+            TimelineDragKind::TrimClip(drag) => {
+                let raw_delta_sec = dx_px as f64 / pps as f64;
+                let target_id = drag.clip_id.clone();
+                let orig_clip = drag.orig_clip.clone();
+                let edge = drag.edge;
+                let min_start = drag.min_start;
+                let max_end = drag.max_end;
+
+                let candidates =
+                    collect_snap_candidates(&self.doc, self.playhead_sec, Some(&target_id));
+                let raw_edge_sec = match edge {
+                    TrimEdge::Left => (orig_clip.start + raw_delta_sec).max(0.0),
+                    TrimEdge::Right => (orig_clip.end() + raw_delta_sec).max(0.0),
+                };
+                let effective_delta_sec = if let Some(snapped) = compute_magnetic_snap(
+                    raw_edge_sec,
+                    &candidates,
+                    pps,
+                    MAGNETIC_SNAP_THRESHOLD_PX,
+                    snap_disabled,
+                ) {
+                    next_snap_guide = Some(snapped);
+                    match edge {
+                        TrimEdge::Left => snapped - orig_clip.start,
+                        TrimEdge::Right => snapped - orig_clip.end(),
+                    }
+                } else {
+                    raw_delta_sec
+                };
+
+                for track in &mut self.doc.tracks {
+                    if track.locked {
+                        continue;
+                    }
+                    if let Some(clip) = track.clips.iter_mut().find(|c| c.id == target_id) {
+                        apply_curve_preserving_edge_trim(
+                            &orig_clip,
+                            clip,
+                            edge,
+                            effective_delta_sec,
+                            min_start,
+                            max_end,
+                        );
+                        if let Some(snapped) = next_snap_guide {
+                            let actual_edge = match edge {
+                                TrimEdge::Left => clip.start,
+                                TrimEdge::Right => clip.end(),
+                            };
+                            if (actual_edge - snapped).abs() > 1e-4 {
+                                next_snap_guide = None;
+                            }
                         }
-                        if let Some(clip) = track.clips.iter_mut().find(|c| c.id == target_id) {
-                            apply_curve_preserving_edge_trim(
-                                &orig_clip, clip, edge, delta_sec, min_start, max_end,
-                            );
-                            updated = true;
-                            break;
-                        }
+                        updated = true;
+                        break;
                     }
                 }
-                TimelineDragKind::MoveClip {
-                    track_idx,
-                    clip_id,
-                    grab_offset_sec,
-                    orig_start_sec,
-                } => {
-                    let mouse_sec = window_x_to_timeline_sec(mouse_x, origin_x, pps);
-                    let raw_new_start = (mouse_sec - *grab_offset_sec).max(0.0);
-                    let target_track_idx = *track_idx;
-                    let target_clip_id = clip_id.clone();
-                    let orig_start = *orig_start_sec;
+            }
+            TimelineDragKind::MoveClip {
+                track_idx,
+                clip_id,
+                grab_offset_sec,
+                orig_start_sec,
+            } => {
+                let mouse_sec = window_x_to_timeline_sec(mouse_x, origin_x, pps);
+                let raw_new_start = (mouse_sec - *grab_offset_sec).max(0.0);
+                let current_track_idx = *track_idx;
+                let target_clip_id = clip_id.clone();
 
-                    if let Some(track) = self.doc.tracks.get_mut(target_track_idx)
+                let clip_snapshot = self
+                    .doc
+                    .tracks
+                    .get(current_track_idx)
+                    .and_then(|t| t.clips.iter().find(|c| c.id == target_clip_id))
+                    .cloned();
+
+                if let Some(clip_snap) = clip_snapshot {
+                    let clip_dur = clip_snap.duration;
+                    let candidates = collect_snap_candidates(
+                        &self.doc,
+                        self.playhead_sec,
+                        Some(&target_clip_id),
+                    );
+                    let start_snap = compute_magnetic_snap(
+                        raw_new_start,
+                        &candidates,
+                        pps,
+                        MAGNETIC_SNAP_THRESHOLD_PX,
+                        snap_disabled,
+                    );
+                    let end_snap = compute_magnetic_snap(
+                        raw_new_start + clip_dur,
+                        &candidates,
+                        pps,
+                        MAGNETIC_SNAP_THRESHOLD_PX,
+                        snap_disabled,
+                    );
+                    let desired_start = match (start_snap, end_snap) {
+                        (Some(s_cand), Some(e_cand)) => {
+                            if (s_cand - raw_new_start).abs()
+                                <= (e_cand - (raw_new_start + clip_dur)).abs()
+                            {
+                                next_snap_guide = Some(s_cand);
+                                s_cand
+                            } else {
+                                next_snap_guide = Some(e_cand);
+                                (e_cand - clip_dur).max(0.0)
+                            }
+                        }
+                        (Some(s_cand), None) => {
+                            next_snap_guide = Some(s_cand);
+                            s_cand
+                        }
+                        (None, Some(e_cand)) => {
+                            next_snap_guide = Some(e_cand);
+                            (e_cand - clip_dur).max(0.0)
+                        }
+                        (None, None) => raw_new_start,
+                    };
+
+                    // Cross-track vertical drag resolution
+                    let hovered_idx = resolve_drag_target_track_idx(
+                        drag_state.orig_track_idx,
+                        drag_state.start_mouse_y,
+                        mouse_y,
+                        LANE_ROW_HEIGHT_PX,
+                        self.doc.tracks.len(),
+                    );
+                    if hovered_idx != current_track_idx
+                        && let Some(dest_track) = self.doc.tracks.get(hovered_idx)
+                        && tracks_compatible_for_clip(dest_track, &clip_snap)
+                    {
+                        let dest_is_main = self.doc.main_magnet_track_id.as_deref()
+                            == Some(dest_track.id.as_str());
+                        let dest_slot = if dest_is_main {
+                            Some(desired_start)
+                        } else {
+                            find_non_overlapping_slot_near(
+                                &dest_track.clips,
+                                desired_start,
+                                clip_dur,
+                                Some(&target_clip_id),
+                            )
+                        };
+                        if let Some(target_start) = dest_slot
+                            && let Some(pos) = self.doc.tracks[current_track_idx]
+                                .clips
+                                .iter()
+                                .position(|c| c.id == target_clip_id)
+                        {
+                            let mut moved_clip =
+                                self.doc.tracks[current_track_idx].clips.remove(pos);
+                            moved_clip.start = target_start;
+                            self.doc.tracks[hovered_idx].clips.push(moved_clip);
+                            self.doc.tracks[hovered_idx].clips.sort_by(|a, b| {
+                                a.start
+                                    .partial_cmp(&b.start)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            *track_idx = hovered_idx;
+                            drag_state.is_main_track = dest_is_main;
+                            self.timeline_ui.hovered_track_id =
+                                Some(self.doc.tracks[hovered_idx].id.clone());
+                            if (target_start - desired_start).abs() > 1e-4 {
+                                next_snap_guide = None;
+                            }
+                            updated = true;
+                        }
+                    }
+
+                    // Horizontal update on whichever track currently holds the clip
+                    let active_track_idx = *track_idx;
+                    let active_is_main = drag_state.is_main_track;
+                    if !updated
+                        && let Some(track) = self.doc.tracks.get_mut(active_track_idx)
                         && !track.locked
                         && let Some(pos) = track.clips.iter().position(|c| c.id == target_clip_id)
                     {
-                        let clip_dur = track.clips[pos].duration;
+                        let current_start = track.clips[pos].start;
+                        let ref_start = if active_track_idx == drag_state.orig_track_idx {
+                            *orig_start_sec
+                        } else {
+                            current_start
+                        };
                         let clamped_start = compute_clamped_move_start(
                             &track.clips,
                             &target_clip_id,
-                            orig_start,
+                            ref_start,
                             clip_dur,
-                            raw_new_start,
-                            is_main_track,
+                            desired_start,
+                            active_is_main,
                         );
+                        if (clamped_start - desired_start).abs() > 1e-4 {
+                            next_snap_guide = None;
+                        }
                         if (track.clips[pos].start - clamped_start).abs() > 1e-5 {
                             track.clips[pos].start = clamped_start;
                             updated = true;
@@ -837,13 +1823,20 @@ impl VivaWorkbench {
                     }
                 }
             }
+        }
 
-            if updated {
-                self.doc.recompute_duration();
-                self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
-                self.refresh_preview();
-                cx.notify();
-            }
+        self.timeline_ui.active_snap_guide_sec = next_snap_guide;
+        self.timeline_drag = Some(drag_state);
+
+        if updated {
+            self.doc.recompute_duration();
+            self.playhead_sec = self.playhead_sec.clamp(0.0, self.doc.duration);
+            self.refresh_preview();
+            cx.notify();
+        } else if prev_snap_guide != next_snap_guide
+            || prev_hovered_track != self.timeline_ui.hovered_track_id
+        {
+            cx.notify();
         }
     }
 
@@ -859,6 +1852,9 @@ impl VivaWorkbench {
             }
             cx.notify();
         }
+
+        let had_guide = self.timeline_ui.active_snap_guide_sec.take().is_some();
+        let had_hovered_track = self.timeline_ui.hovered_track_id.take().is_some();
 
         if let Some(drag_state) = self.timeline_drag.take() {
             match drag_state.kind {
@@ -899,7 +1895,7 @@ impl VivaWorkbench {
                     ..
                 } => {
                     if drag_state.moved {
-                        if drag_state.is_main_track {
+                        if drag_state.is_main_track || drag_state.orig_was_main_track {
                             self.doc.apply_main_track_magnet();
                         } else {
                             self.doc.recompute_duration();
@@ -912,15 +1908,35 @@ impl VivaWorkbench {
                             .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
                             .map(|c| c.start)
                             .unwrap_or(orig_start_sec);
-                        if (final_start - orig_start_sec).abs() > 1e-4 {
+                        let changed_track = track_idx != drag_state.orig_track_idx;
+                        if (final_start - orig_start_sec).abs() > 1e-4 || changed_track {
                             let t_str = format!("{final_start:.2}s");
-                            let msg = t!(
-                                "timeline.status.commit_move",
-                                clip = clip_id.as_str(),
-                                time = t_str.as_str()
-                            )
-                            .into_owned();
+                            let msg = if changed_track {
+                                let track_name = self
+                                    .doc
+                                    .tracks
+                                    .get(track_idx)
+                                    .map(|tr| clean_track_display_name(&tr.name))
+                                    .unwrap_or_default();
+                                t!(
+                                    "timeline.status.commit_move_track",
+                                    clip = clip_id.as_str(),
+                                    track = track_name.as_str(),
+                                    time = t_str.as_str()
+                                )
+                                .into_owned()
+                            } else {
+                                t!(
+                                    "timeline.status.commit_move",
+                                    clip = clip_id.as_str(),
+                                    time = t_str.as_str()
+                                )
+                                .into_owned()
+                            };
                             self.commit_doc(&msg);
+                            if self.is_playing {
+                                self.hot_restart_playback_audio(cx);
+                            }
                         } else {
                             self.refresh_preview();
                         }
@@ -930,6 +1946,8 @@ impl VivaWorkbench {
                     }
                 }
             }
+        } else if had_guide || had_hovered_track {
+            cx.notify();
         }
     }
 
@@ -1204,10 +2222,7 @@ impl VivaWorkbench {
                                             clip_start.clamp(0.0, this.doc.duration);
                                         this.refresh_preview();
                                         if event.click_count >= 2 {
-                                            this.focus_right_dock_tab(
-                                                crate::ui::shell::RightDockTab::Inspector,
-                                                cx,
-                                            );
+                                            this.inspect_clip_from_timeline(&cid, cx);
                                         } else {
                                             cx.notify();
                                         }
@@ -1290,6 +2305,285 @@ impl VivaWorkbench {
             )
     }
 
+    fn render_clip_context_menu(
+        &self,
+        menu: &TimelineClipContextMenu,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target_clip = self.doc.tracks.iter().find_map(|tr| {
+            tr.clips
+                .iter()
+                .find(|c| c.id == menu.clip_id)
+                .map(|c| (c.clone(), tr.locked))
+        });
+
+        let is_locked = target_clip.as_ref().is_some_and(|(_, locked)| *locked);
+        let has_audio = target_clip
+            .as_ref()
+            .is_some_and(|(clip, _)| clip_has_audio(clip));
+        let muted = target_clip
+            .as_ref()
+            .is_some_and(|(clip, _)| is_clip_muted(clip));
+
+        let mute_icon = if has_audio {
+            if muted {
+                LucideIcon::Volume2
+            } else {
+                LucideIcon::VolumeX
+            }
+        } else if muted {
+            LucideIcon::Eye
+        } else {
+            LucideIcon::EyeOff
+        };
+        let mute_label = if has_audio {
+            if muted {
+                t!("timeline.context_menu.unmute").into_owned()
+            } else {
+                t!("timeline.context_menu.mute").into_owned()
+            }
+        } else if muted {
+            t!("timeline.context_menu.enable").into_owned()
+        } else {
+            t!("timeline.context_menu.disable").into_owned()
+        };
+
+        let separator = || {
+            div()
+                .w_full()
+                .h(px(TOOLBAR_DIVIDER_W_PX))
+                .my(theme.spacing.xs)
+                .bg(theme.colors.border.subtle)
+        };
+
+        let cid_split = menu.clip_id.clone();
+        let split_time = menu.time_sec;
+        let cid_dup = menu.clip_id.clone();
+        let cid_mute = menu.clip_id.clone();
+        let cid_del = menu.clip_id.clone();
+        let cid_ai = menu.clip_id.clone();
+        let cid_inspect = menu.clip_id.clone();
+        let split_tc = format_mmssff(menu.time_sec, self.doc.fps);
+
+        let menu_item = |id: &'static str,
+                         icon: LucideIcon,
+                         label: String,
+                         trailing: Option<String>,
+                         danger: bool| {
+            let fg = if is_locked && danger {
+                theme.colors.text.tertiary
+            } else if danger {
+                theme.colors.danger
+            } else {
+                theme.colors.text.primary
+            };
+            let icon_col = if danger {
+                theme.colors.danger
+            } else {
+                theme.colors.text.secondary
+            };
+            let hover_bg = if danger {
+                theme.colors.danger_muted
+            } else {
+                theme.colors.bg.hover
+            };
+            div()
+                .id(SharedString::from(id))
+                .w_full()
+                .px(theme.spacing.md)
+                .py(theme.spacing.sm)
+                .rounded(theme.radii.sm)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme.spacing.md)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.md)
+                        .min_w_0()
+                        .child(lucide_icon(icon, theme.icons.sm, icon_col))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(theme.typography.label)
+                                .text_color(fg)
+                                .child(SharedString::from(label)),
+                        ),
+                )
+                .when_some(trailing, |row, meta| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family("Menlo")
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.tertiary)
+                            .child(SharedString::from(meta)),
+                    )
+                })
+        };
+
+        let smart_ops: [(&'static str, IconName, String); 5] = [
+            (
+                "transcribe",
+                IconName::Captions,
+                t!("timeline.context_menu.action_transcribe").into_owned(),
+            ),
+            (
+                "vad",
+                IconName::Mic,
+                t!("timeline.context_menu.action_vad").into_owned(),
+            ),
+            (
+                "denoise",
+                IconName::AudioLines,
+                t!("timeline.context_menu.action_denoise").into_owned(),
+            ),
+            (
+                "ocr",
+                IconName::ScanText,
+                t!("timeline.context_menu.action_ocr").into_owned(),
+            ),
+            (
+                "matte",
+                IconName::WandSparkles,
+                t!("timeline.context_menu.action_matte").into_owned(),
+            ),
+        ];
+
+        let mut smart_actions_wrap = div()
+            .w_full()
+            .px(theme.spacing.sm)
+            .pb(theme.spacing.xs)
+            .flex()
+            .flex_wrap()
+            .gap(theme.spacing.xs);
+
+        for (op_id, icon, label) in smart_ops {
+            let cid_op = menu.clip_id.clone();
+            smart_actions_wrap = smart_actions_wrap.child(
+                Button::new(SharedString::from(format!("ctx-coreai-{op_id}")))
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Sm)
+                    .icon(icon)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.timeline_ui.context_menu = None;
+                        this.selected_clip_id = Some(cid_op.clone());
+                        this.run_coreai_demo(op_id.to_string(), cx);
+                    })),
+            );
+        }
+
+        div()
+            .id("timeline-clip-context-menu")
+            .absolute()
+            .left(px(menu.x_px))
+            .top(px(menu.y_px))
+            .w(px(CONTEXT_MENU_WIDTH_PX))
+            .max_h_full()
+            .overflow_y_scroll()
+            .p(theme.spacing.sm)
+            .rounded(theme.radii.md)
+            .bg(theme.colors.bg.elevated)
+            .border_1()
+            .border_color(theme.colors.border.strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.xs)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                menu_item(
+                    "ctx-clip-split",
+                    LucideIcon::Scissors,
+                    t!("timeline.context_menu.split_here").into_owned(),
+                    Some(split_tc),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.blade_split_clip_at(&cid_split, split_time, cx);
+                })),
+            )
+            .child(
+                menu_item(
+                    "ctx-clip-duplicate",
+                    LucideIcon::Copy,
+                    t!("timeline.context_menu.duplicate").into_owned(),
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.duplicate_clip_in_timeline(&cid_dup, cx);
+                })),
+            )
+            .child(
+                menu_item("ctx-clip-mute", mute_icon, mute_label, None, false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_clip_mute_in_timeline(&cid_mute, cx);
+                    }),
+                ),
+            )
+            .child(
+                menu_item(
+                    "ctx-clip-delete",
+                    LucideIcon::Trash,
+                    t!("timeline.context_menu.delete").into_owned(),
+                    None,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.timeline_ui.context_menu = None;
+                    this.selected_clip_id = Some(cid_del.clone());
+                    this.delete_selected_clip(cx);
+                })),
+            )
+            .child(separator())
+            .child(
+                menu_item(
+                    "ctx-clip-prompt-ai",
+                    LucideIcon::Sparkles,
+                    t!("timeline.context_menu.prompt_ai").into_owned(),
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.prompt_ai_for_clip(&cid_ai, window, cx);
+                })),
+            )
+            .child(
+                div()
+                    .px(theme.spacing.md)
+                    .pt(theme.spacing.xs)
+                    .text_size(theme.typography.caption)
+                    .text_color(theme.colors.text.tertiary)
+                    .child(t!("timeline.context_menu.smart_actions_title").into_owned()),
+            )
+            .child(smart_actions_wrap)
+            .child(separator())
+            .child(
+                menu_item(
+                    "ctx-clip-inspect",
+                    LucideIcon::SlidersHorizontal,
+                    t!("timeline.context_menu.inspect").into_owned(),
+                    None,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.inspect_clip_from_timeline(&cid_inspect, cx);
+                })),
+            )
+    }
+
     pub(crate) fn render_timeline_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.viva_theme().clone();
         let pps = self.timeline_px_per_sec;
@@ -1297,6 +2591,13 @@ impl VivaWorkbench {
         let ruler_width = total_secs as f32 * pps;
         let playhead_x = (self.playhead_sec as f32 * pps).clamp(0.0, ruler_width);
         let ruler_bounds_ref = self.ruler_bounds.clone();
+        let container_bounds_ref = self.timeline_ui.timeline_container_bounds.clone();
+        let tool_mode = self.timeline_ui.tool_mode;
+        let is_blade_mode = tool_mode == TimelineToolMode::Blade;
+        let blade_hover = self.timeline_ui.blade_hover.clone();
+        let active_snap_guide = self.timeline_ui.active_snap_guide_sec;
+        let hovered_track_id = self.timeline_ui.hovered_track_id.clone();
+        let active_context_menu = self.timeline_ui.context_menu.clone();
         let active_highlight = if self.timeline_ui.show_change_highlights {
             self.latest_change_highlight()
         } else {
@@ -1319,6 +2620,7 @@ impl VivaWorkbench {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    this.timeline_ui.context_menu = None;
                     this.stop_playback();
                     this.is_scrubbing = true;
                     this.scrub_to_window_x(f32::from(event.position.x), cx);
@@ -1493,13 +2795,19 @@ impl VivaWorkbench {
                 .first()
                 .map(|c| TrackColorCategory::from_clip_kind(&c.kind))
                 .unwrap_or(TrackColorCategory::Video);
-            let lane_bg = if track.hidden {
+            let is_drop_or_drag_target = hovered_track_id.as_deref() == Some(track.id.as_str());
+            let lane_bg = if is_drop_or_drag_target {
+                theme.colors.accent_muted
+            } else if track.hidden {
                 theme.colors.bg.window
             } else if track_idx % 2 == 0 {
                 theme.colors.bg.canvas
             } else {
                 theme.colors.bg.window
             };
+            let drop_accent = theme.colors.accent;
+            let drop_accent_muted = theme.colors.accent_muted;
+            let lane_track_id_drag = track.id.clone();
 
             let mut lane = div()
                 .id(SharedString::from(format!("track-lane-{}", track.id)))
@@ -1509,21 +2817,76 @@ impl VivaWorkbench {
                 .flex_shrink_0()
                 .bg(lane_bg)
                 .border_b_1()
-                .border_color(theme.colors.border.subtle)
+                .border_color(if is_drop_or_drag_target {
+                    theme.colors.accent
+                } else {
+                    theme.colors.border.subtle
+                })
+                .drag_over::<DraggedAsset>(move |s, _, _, _| {
+                    s.bg(drop_accent_muted).border_color(drop_accent)
+                })
+                .on_drag_move::<DraggedAsset>(cx.listener(
+                    move |this, ev: &DragMoveEvent<DraggedAsset>, _, cx| {
+                        let raw_sec =
+                            this.window_x_to_scrolled_timeline_sec(f32::from(ev.event.position.x));
+                        let snap_disabled =
+                            !this.timeline_ui.snap_enabled || ev.event.modifiers.shift;
+                        let candidates =
+                            collect_snap_candidates(&this.doc, this.playhead_sec, None);
+                        let snapped = compute_magnetic_snap(
+                            raw_sec,
+                            &candidates,
+                            this.timeline_px_per_sec,
+                            MAGNETIC_SNAP_THRESHOLD_PX,
+                            snap_disabled,
+                        );
+                        let changed = this.timeline_ui.active_snap_guide_sec != snapped
+                            || this.timeline_ui.hovered_track_id.as_deref()
+                                != Some(lane_track_id_drag.as_str());
+                        if changed {
+                            this.timeline_ui.active_snap_guide_sec = snapped;
+                            this.timeline_ui.hovered_track_id = Some(lane_track_id_drag.clone());
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                    if this.timeline_ui.tool_mode == TimelineToolMode::Blade
+                        && !this.is_scrubbing
+                        && this.timeline_drag.is_none()
+                        && (this.timeline_ui.blade_hover.is_some()
+                            || this.timeline_ui.active_snap_guide_sec.is_some())
+                    {
+                        this.timeline_ui.blade_hover = None;
+                        this.timeline_ui.active_snap_guide_sec = None;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
+                        this.dismiss_clip_context_menu(cx);
                     }),
                 )
-                .on_drop(cx.listener(|this, asset: &DraggedAsset, _, cx| {
-                    this.append_existing_asset_to_timeline(&asset.asset_id, cx);
-                    this.status_banner = t!(
-                        "timeline.status.asset_dropped",
-                        name = asset.display_name.as_str()
+                .on_drop(cx.listener(move |this, asset: &DraggedAsset, window, cx| {
+                    let raw_sec = this
+                        .window_x_to_scrolled_timeline_sec(f32::from(window.mouse_position().x));
+                    let candidates = collect_snap_candidates(&this.doc, this.playhead_sec, None);
+                    let drop_sec = compute_magnetic_snap(
+                        raw_sec,
+                        &candidates,
+                        this.timeline_px_per_sec,
+                        MAGNETIC_SNAP_THRESHOLD_PX,
+                        !this.timeline_ui.snap_enabled,
                     )
-                    .into_owned();
-                    cx.notify();
+                    .unwrap_or(raw_sec);
+                    this.drop_existing_asset_at_track_time(
+                        &asset.asset_id,
+                        Some(track_idx),
+                        drop_sec,
+                        cx,
+                    );
                 }));
 
             // Render subtle vertical second grid lines BEFORE clip cards (underneath clips in z-order)
@@ -1579,9 +2942,15 @@ impl VivaWorkbench {
                 let border_color = clip_border_color(&theme, category, is_sel, change_kind);
 
                 let cid = clip.id.clone();
+                let cid_move = clip.id.clone();
+                let cid_ctx = clip.id.clone();
                 let cid_left = clip.id.clone();
                 let cid_right = clip.id.clone();
                 let cid_drop = clip.id.clone();
+                let tid_blade = track.id.clone();
+                let tid_ctx = track.id.clone();
+                let clip_start = clip.start;
+                let clip_end = clip.end();
                 let title = clip.label.clone().unwrap_or_else(|| clip.id.clone());
                 let is_anchored = clip.anchor_start.is_some();
                 let fx_count = clip.effects.len();
@@ -1620,6 +2989,8 @@ impl VivaWorkbench {
                 );
                 let body_cursor = if track.locked {
                     CursorStyle::PointingHand
+                } else if is_blade_mode {
+                    CursorStyle::Crosshair
                 } else if is_dragging_this_clip {
                     CursorStyle::ClosedHand
                 } else {
@@ -1674,11 +3045,62 @@ impl VivaWorkbench {
                     .size_full()
                     .overflow_hidden()
                     .cursor(body_cursor)
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        if this.timeline_ui.tool_mode == TimelineToolMode::Blade
+                            && !this.is_scrubbing
+                            && this.timeline_drag.is_none()
+                        {
+                            this.update_blade_hover_for_clip(
+                                &tid_blade, &cid_move, clip_start, clip_end, event, cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.begin_clip_move_drag(track_idx, cid.clone(), event, window, cx);
+                            if this.timeline_ui.tool_mode == TimelineToolMode::Blade {
+                                this.handle_blade_click_on_clip(
+                                    &cid, clip_start, clip_end, event, window, cx,
+                                );
+                            } else {
+                                this.begin_clip_move_drag(
+                                    track_idx,
+                                    cid.clone(),
+                                    event,
+                                    window,
+                                    cx,
+                                );
+                            }
                             cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            this.selected_clip_id = Some(cid_ctx.clone());
+                            let raw_sec = this
+                                .window_x_to_scrolled_timeline_sec(f32::from(event.position.x))
+                                .clamp(clip_start, clip_end);
+                            let container_bounds =
+                                *this.timeline_ui.timeline_container_bounds.lock();
+                            let (x_px, y_px) = clamp_context_menu_position(
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                container_bounds,
+                                CONTEXT_MENU_WIDTH_PX,
+                                CONTEXT_MENU_ESTIMATED_HEIGHT_PX,
+                            );
+                            this.timeline_ui.context_menu = Some(TimelineClipContextMenu {
+                                clip_id: cid_ctx.clone(),
+                                track_id: tid_ctx.clone(),
+                                time_sec: raw_sec,
+                                x_px,
+                                y_px,
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
                         }),
                     )
                     .child(
@@ -1774,7 +3196,24 @@ impl VivaWorkbench {
                     }))
                     .child(clip_body);
 
-                if handle_w > 0.0 {
+                if is_blade_mode
+                    && let Some(ref hover) = blade_hover
+                    && hover.clip_id == clip.id
+                {
+                    let cut_local_x =
+                        ((hover.time_sec - clip.start) as f32 * pps).clamp(0.0, clip_w);
+                    clip_card = clip_card.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px((cut_local_x - BLADE_LINE_WIDTH_PX * 0.5).max(0.0)))
+                            .w(px(BLADE_LINE_WIDTH_PX))
+                            .bg(theme.colors.danger),
+                    );
+                }
+
+                if handle_w > 0.0 && !is_blade_mode {
                     let left_handle = div()
                         .id(SharedString::from(format!("trim-l-{}", clip.id)))
                         .absolute()
@@ -2155,39 +3594,108 @@ impl VivaWorkbench {
             )
             .child(headers_col);
 
+        let mut lanes_inner = div()
+            .id("timeline-lanes-inner")
+            .relative()
+            .min_w_full()
+            .w(px(ruler_width))
+            .flex()
+            .flex_col()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                this.handle_timeline_lanes_scroll(event, cx);
+            }))
+            .child(ruler_wrapper)
+            .child(lanes_col);
+
+        if let Some(snap_sec) = active_snap_guide {
+            let snap_x = clip_timeline_left_px(snap_sec, pps).clamp(0.0, ruler_width);
+            lanes_inner = lanes_inner.child(
+                div()
+                    .id("timeline-snap-guide")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px((snap_x - SNAP_GUIDE_WIDTH_PX * 0.5).max(0.0)))
+                    .w(px(SNAP_GUIDE_WIDTH_PX))
+                    .bg(theme.colors.accent),
+            );
+        }
+
+        if is_blade_mode
+            && let Some(ref hover) = blade_hover
+            && let Some(hovered_track_idx) = self
+                .doc
+                .tracks
+                .iter()
+                .position(|tr| tr.id == hover.track_id)
+        {
+            let cut_x = clip_timeline_left_px(hover.time_sec, pps).clamp(0.0, ruler_width);
+            let pill_top = (RULER_HEIGHT_PX + hovered_track_idx as f32 * LANE_ROW_HEIGHT_PX
+                - BLADE_PILL_TOP_OFFSET_PX)
+                .max(0.0);
+            let pill_left = (cut_x - BLADE_PILL_MIN_W_PX * 0.5)
+                .clamp(0.0, (ruler_width - BLADE_PILL_MIN_W_PX).max(0.0));
+            let pill_tc = format_mmssff(hover.time_sec, self.doc.fps);
+            lanes_inner = lanes_inner.child(
+                div()
+                    .id("timeline-blade-time-pill")
+                    .absolute()
+                    .top(px(pill_top))
+                    .left(px(pill_left))
+                    .min_w(px(BLADE_PILL_MIN_W_PX))
+                    .px(theme.spacing.sm)
+                    .py(Pixels::ZERO)
+                    .rounded(theme.radii.sm)
+                    .bg(theme.colors.danger_fill)
+                    .text_color(theme.colors.text.on_fill)
+                    .font_family("Menlo")
+                    .text_size(theme.typography.caption)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(SharedString::from(pill_tc)),
+            );
+        }
+
+        lanes_inner = lanes_inner
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px((playhead_x - PLAYHEAD_WIDTH_PX * 0.5).max(0.0)))
+                    .w(px(PLAYHEAD_WIDTH_PX))
+                    .bg(playhead_col),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px((playhead_x - PLAYHEAD_CAP_W_PX * 0.5).max(0.0)))
+                    .w(px(PLAYHEAD_CAP_W_PX))
+                    .h(px(PLAYHEAD_CAP_SPAN_PX))
+                    .rounded_b(theme.radii.sm)
+                    .bg(playhead_col),
+            );
+
         let right_lanes_canvas = div()
             .id("timeline-lanes-scroll")
             .flex_1()
             .min_w_0()
             .overflow_x_scroll()
-            .child(
-                div()
-                    .relative()
-                    .w(px(ruler_width))
-                    .flex()
-                    .flex_col()
-                    .child(ruler_wrapper)
-                    .child(lanes_col)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px((playhead_x - PLAYHEAD_WIDTH_PX * 0.5).max(0.0)))
-                            .w(px(PLAYHEAD_WIDTH_PX))
-                            .bg(playhead_col),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px((playhead_x - PLAYHEAD_CAP_W_PX * 0.5).max(0.0)))
-                            .w(px(PLAYHEAD_CAP_W_PX))
-                            .h(px(PLAYHEAD_CAP_SPAN_PX))
-                            .rounded_b(theme.radii.sm)
-                            .bg(playhead_col),
-                    ),
-            );
+            .track_scroll(&self.timeline_ui.lanes_scroll_handle)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered
+                    && this.timeline_ui.tool_mode == TimelineToolMode::Blade
+                    && (this.timeline_ui.blade_hover.is_some()
+                        || this.timeline_ui.active_snap_guide_sec.is_some())
+                {
+                    this.timeline_ui.blade_hover = None;
+                    this.timeline_ui.active_snap_guide_sec = None;
+                    cx.notify();
+                }
+            }))
+            .child(lanes_inner);
 
         let body_area = if total_clip_count(&self.doc) == 0 && self.doc.tracks.is_empty() {
             EmptyState::new(t!("timeline.empty.title").into_owned())
@@ -2212,12 +3720,45 @@ impl VivaWorkbench {
                 .into_any_element()
         };
 
-        div()
+        let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.colors.bg.panel)
-            .child(body_area)
+            .on_children_prepainted(move |bounds_list, _, _| {
+                if let Some(first) = bounds_list.first().copied() {
+                    *container_bounds_ref.lock() = Some(first);
+                }
+            })
+            .child(body_area);
+
+        if let Some(ref menu) = active_context_menu {
+            root = root
+                .child(
+                    div()
+                        .id("timeline-context-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.dismiss_clip_context_menu(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.dismiss_clip_context_menu(cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(self.render_clip_context_menu(menu, &theme, cx));
+        }
+
+        root
     }
 }
 
@@ -2347,5 +3888,221 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn format_mmssff_formats_compact_blade_timecodes() {
+        assert_eq!(format_mmssff(0.0, 30), "00:00:00");
+        assert_eq!(format_mmssff(2.5, 30), "00:02:15");
+        assert_eq!(format_mmssff(65.25, 24), "01:05:06");
+        assert_eq!(format_mmssff(-3.0, 30), "00:00:00");
+        assert_eq!(format_mmssff(f64::NAN, 30), "00:00:00");
+    }
+
+    #[test]
+    fn duplicate_and_mute_clip_helpers_respect_locks_and_prevent_overlaps() {
+        let mut doc = TimelineDocument::default_demo("Context Menu Tests");
+        let main_track_idx = doc
+            .main_magnet_track_id
+            .as_deref()
+            .and_then(|mid| doc.tracks.iter().position(|t| t.id == mid))
+            .unwrap_or(0);
+        let first_clip_id = doc.tracks[main_track_idx].clips[0].id.clone();
+        let orig_end = doc.tracks[main_track_idx].clips[0].end();
+        let orig_count = doc.tracks[main_track_idx].clips.len();
+
+        // Duplicate on main magnet track places immediately after orig_end with unique ID
+        let dup = duplicate_clip_in_doc(&mut doc, &first_clip_id);
+        let DuplicateClipOutcome::Duplicated {
+            new_clip_id,
+            start_sec,
+        } = dup
+        else {
+            panic!("expected duplicated outcome, got {dup:?}");
+        };
+        assert_ne!(new_clip_id, first_clip_id);
+        assert!((start_sec - orig_end).abs() < 1e-4);
+        assert_eq!(doc.tracks[main_track_idx].clips.len(), orig_count + 1);
+
+        // Explicit Video, Audio, and Image clips to verify all mute/visibility toggle semantics
+        let base_clip = doc.tracks[main_track_idx].clips[0].clone();
+        doc.tracks.push(Track {
+            id: "test-media-mix".into(),
+            name: "Test Mix".into(),
+            hidden: false,
+            muted: false,
+            locked: false,
+            duck_spans: vec![],
+            clips: vec![
+                Clip {
+                    id: "vid-test".into(),
+                    start: 0.0,
+                    duration: 2.0,
+                    volume: Some(1.0),
+                    disabled: false,
+                    kind: ClipKind::Video {
+                        src: "@project/media/v.mp4".into(),
+                        media_start: 0.0,
+                        muted: false,
+                    },
+                    ..base_clip.clone()
+                },
+                Clip {
+                    id: "aud-test".into(),
+                    start: 2.5,
+                    duration: 2.0,
+                    volume: Some(1.0),
+                    disabled: false,
+                    kind: ClipKind::Audio {
+                        src: "@project/media/a.wav".into(),
+                        media_start: 0.0,
+                    },
+                    ..base_clip.clone()
+                },
+                Clip {
+                    id: "img-test".into(),
+                    start: 5.0,
+                    duration: 2.0,
+                    volume: None,
+                    disabled: false,
+                    kind: ClipKind::Image {
+                        src: "@project/media/i.png".into(),
+                    },
+                    ..base_clip
+                },
+            ],
+        });
+        let mix_idx = doc.tracks.len() - 1;
+
+        // Video mute/unmute
+        assert!(!is_clip_muted(&doc.tracks[mix_idx].clips[0]));
+        assert_eq!(
+            toggle_clip_mute_in_doc(&mut doc, "vid-test"),
+            ToggleClipMuteOutcome::Muted
+        );
+        assert!(is_clip_muted(&doc.tracks[mix_idx].clips[0]));
+        assert_eq!(
+            toggle_clip_mute_in_doc(&mut doc, "vid-test"),
+            ToggleClipMuteOutcome::Unmuted
+        );
+        assert!(!is_clip_muted(&doc.tracks[mix_idx].clips[0]));
+
+        // Audio mute/unmute (volume = 0.0 <-> 1.0)
+        assert!(!is_clip_muted(&doc.tracks[mix_idx].clips[1]));
+        assert_eq!(
+            toggle_clip_mute_in_doc(&mut doc, "aud-test"),
+            ToggleClipMuteOutcome::Muted
+        );
+        assert!(is_clip_muted(&doc.tracks[mix_idx].clips[1]));
+        assert_eq!(
+            toggle_clip_mute_in_doc(&mut doc, "aud-test"),
+            ToggleClipMuteOutcome::Unmuted
+        );
+        assert!(!is_clip_muted(&doc.tracks[mix_idx].clips[1]));
+
+        // Image hide/show (disabled = true <-> false)
+        assert!(!is_clip_muted(&doc.tracks[mix_idx].clips[2]));
+        assert_eq!(
+            toggle_clip_mute_in_doc(&mut doc, "img-test"),
+            ToggleClipMuteOutcome::Hidden
+        );
+        assert!(is_clip_muted(&doc.tracks[mix_idx].clips[2]));
+        assert_eq!(
+            toggle_clip_mute_in_doc(&mut doc, "img-test"),
+            ToggleClipMuteOutcome::Shown
+        );
+        assert!(!is_clip_muted(&doc.tracks[mix_idx].clips[2]));
+
+        // Non-magnet duplicate shifts subsequent clips rightward so zero overlap occurs
+        let non_mag_dup = duplicate_clip_in_doc(&mut doc, "vid-test");
+        assert!(matches!(
+            non_mag_dup,
+            DuplicateClipOutcome::Duplicated { .. }
+        ));
+        for pair in doc.tracks[mix_idx].clips.windows(2) {
+            assert!(
+                pair[0].end() <= pair[1].start + 1e-4,
+                "overlapping clips on non-magnet track: {} ends at {}, {} starts at {}",
+                pair[0].id,
+                pair[0].end(),
+                pair[1].id,
+                pair[1].start
+            );
+        }
+
+        // Locked track rejects both duplicate and mute
+        doc.tracks[mix_idx].locked = true;
+        assert!(matches!(
+            duplicate_clip_in_doc(&mut doc, "vid-test"),
+            DuplicateClipOutcome::TrackLocked(_)
+        ));
+        assert!(matches!(
+            toggle_clip_mute_in_doc(&mut doc, "vid-test"),
+            ToggleClipMuteOutcome::TrackLocked(_)
+        ));
+    }
+
+    #[test]
+    fn insert_media_clip_at_track_time_places_at_cursor_or_creates_compatible_track() {
+        let mut doc = TimelineDocument::default_demo("Drop At Cursor Test");
+        // Ensure a non-magnet empty track exists to test exact cursor placement
+        doc.tracks.push(Track {
+            id: "v-overlay".into(),
+            name: "Overlay Video".into(),
+            hidden: false,
+            muted: false,
+            locked: false,
+            duck_spans: vec![],
+            clips: vec![],
+        });
+        let overlay_idx = doc.tracks.len() - 1;
+
+        let (cid, _tname, actual_start) = insert_media_clip_at_track_time(
+            &mut doc,
+            Some(overlay_idx),
+            4.25,
+            "broll",
+            "broll.mp4",
+            "@project/media/broll.mp4",
+            "video",
+            2.5,
+        );
+        assert!((actual_start - 4.25).abs() < 1e-6);
+        assert!(doc.tracks[overlay_idx].clips.iter().any(|c| c.id == cid));
+
+        // Dropping an audio asset onto a video track creates a new compatible audio track at cursor
+        let tracks_before = doc.tracks.len();
+        let (audio_cid, _aname, audio_start) = insert_media_clip_at_track_time(
+            &mut doc,
+            Some(overlay_idx),
+            6.5,
+            "sfx",
+            "whoosh.wav",
+            "@project/media/whoosh.wav",
+            "audio",
+            1.5,
+        );
+        assert_eq!(doc.tracks.len(), tracks_before + 1);
+        assert!((audio_start - 6.5).abs() < 1e-6);
+        assert!(
+            doc.tracks
+                .last()
+                .unwrap()
+                .clips
+                .iter()
+                .any(|c| c.id == audio_cid)
+        );
+    }
+
+    #[test]
+    fn clamp_context_menu_position_keeps_popover_inside_bounds() {
+        let bounds = Bounds {
+            origin: point(px(100.0), px(400.0)),
+            size: gpui::size(px(800.0), px(300.0)),
+        };
+        let (x, y) = clamp_context_menu_position(890.0, 690.0, Some(bounds), 256.0, 200.0);
+        assert!(x <= 800.0 - 256.0);
+        assert!(y <= 300.0 - 200.0);
+        assert!(x >= 0.0 && y >= 0.0);
     }
 }

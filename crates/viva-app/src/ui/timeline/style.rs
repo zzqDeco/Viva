@@ -19,6 +19,8 @@ pub const RULER_HEIGHT_PX: f32 = 32.0;
 pub const TRACK_HEADER_WIDTH_PX: f32 = 192.0;
 /// Track lane row height.
 pub const LANE_HEIGHT_PX: f32 = 36.0;
+/// Alias for track lane row height used by cross-track vertical drag math.
+pub const LANE_ROW_HEIGHT_PX: f32 = LANE_HEIGHT_PX;
 /// Fixed visual height of a clip card inside its `36px` track lane.
 pub const CLIP_CARD_HEIGHT_PX: f32 = 30.0;
 /// Vertical offset of a clip card inside its track lane.
@@ -70,6 +72,28 @@ pub const CLIP_WIDE_THRESHOLD_PX: f32 = 42.0;
 pub const CLIP_NARROW_THRESHOLD_PX: f32 = 20.0;
 /// Ducking label visibility threshold.
 pub const DUCK_LABEL_MIN_W_PX: f32 = 44.0;
+/// Razor blade vertical cut-line thickness inside hovered clip.
+pub const BLADE_LINE_WIDTH_PX: f32 = 1.5;
+/// Vertical offset placing the blade `MM:SS:FF` pill cleanly above the hovered lane.
+pub const BLADE_PILL_TOP_OFFSET_PX: f32 = 18.0;
+/// Minimum width of the floating blade timestamp pill for clamping inside ruler bounds.
+pub const BLADE_PILL_MIN_W_PX: f32 = 58.0;
+/// Full-height magnetic snap alignment guide line thickness.
+pub const SNAP_GUIDE_WIDTH_PX: f32 = 1.5;
+/// Default magnetic snap capture threshold in pixels (`8.0px`).
+pub const MAGNETIC_SNAP_THRESHOLD_PX: f32 = 8.0;
+/// Width of the right-click clip context menu popover.
+pub const CONTEXT_MENU_WIDTH_PX: f32 = 256.0;
+/// Estimated height of the right-click clip context menu for viewport clamping.
+pub const CONTEXT_MENU_ESTIMATED_HEIGHT_PX: f32 = 340.0;
+/// Edge margin when clamping floating popovers inside the timeline container.
+pub const CONTEXT_MENU_EDGE_MARGIN_PX: f32 = 6.0;
+/// Line height step used to convert mouse-wheel line deltas into pixels.
+pub const SCROLL_LINE_HEIGHT_PX: f32 = 18.0;
+/// Minimum timeline horizontal zoom scale (`px/sec`, 0.25x of default `56.0`).
+pub const TIMELINE_MIN_PX_PER_SEC: f32 = 14.0;
+/// Maximum timeline horizontal zoom scale (`px/sec`, 4.0x of default `56.0`).
+pub const TIMELINE_MAX_PX_PER_SEC: f32 = 224.0;
 
 /// Renders any Lucide icon via `ui::components::Icon` constrained strictly to `VivaTheme` icon tokens.
 pub fn lucide_icon(icon: IconName, size: Pixels, color: Hsla) -> Icon {
