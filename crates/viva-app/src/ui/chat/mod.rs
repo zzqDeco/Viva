@@ -848,14 +848,18 @@ impl VivaWorkbench {
                                     view.status_banner =
                                         t!("chat.thread.tool_stage", name = act.as_str())
                                             .into_owned();
+                                    view.sync_project_documents_from_disk(cx);
                                 }
-                                AcpStreamEvent::ToolCallUpdated { title, .. } => {
+                                AcpStreamEvent::ToolCallUpdated { title, status, .. } => {
                                     if !title.trim().is_empty() {
                                         view.chat_ui.thinking_stage =
                                             ThinkingStage::RunningTool(title.clone());
                                         view.status_banner =
                                             t!("chat.thread.tool_stage", name = title.as_str())
                                                 .into_owned();
+                                    }
+                                    if status.eq_ignore_ascii_case("completed") {
+                                        view.sync_project_documents_from_disk(cx);
                                     }
                                 }
                             }
@@ -969,6 +973,7 @@ impl VivaWorkbench {
                         view.chat_ui.enqueue_prompt(fp, dp, false);
                     }
                 }
+                view.sync_project_documents_from_disk(cx);
                 view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                 view.persist_active_chat_session();
                 view.chat_ui.follow_thread_bottom_if_pinned();

@@ -261,6 +261,13 @@ palette:
       subtitle:
         en: "Open the assistant panel to select or manage connected agents"
         zh-CN: "打开右侧面板管理与切换已连接的 AI 助手"
+    open_design_blueprint:
+      title:
+        en: "Open Editing Blueprint (DESIGN.md)"
+        zh-CN: "打开剪辑设计蓝图（DESIGN.md）"
+      subtitle:
+        en: "View or edit the living project editing logic shared with the AI assistant"
+        zh-CN: "查看或手动修改与 AI 助手共同维护的项目剪辑逻辑与硬性约束"
     toggle_full_screen:
       title:
         en: "Enter / Exit Full Screen"
@@ -454,6 +461,16 @@ palette:
       prompt:
         en: "Summarize the current timeline structure, pacing, and suggest the highest-impact next edits."
         zh-CN: "总结当前时间线的结构与节奏，并给出下一步优化建议。"
+    design:
+      title:
+        en: "Sync editing blueprint (DESIGN.md)"
+        zh-CN: "同步剪辑蓝图（DESIGN.md）"
+      subtitle:
+        en: "Update DESIGN.md to document current acts, pacing, and visual/audio rules"
+        zh-CN: "根据当前时间线结构、节奏与视听包装，创建或更新项目 DESIGN.md"
+      prompt:
+        en: "Inspect the current timeline and create or update DESIGN.md so its act structure, pacing logic, visual/audio styling, and editorial decisions accurately reflect the project (strictly preserving any user-authored Hard Creative Constraints in Section 2)."
+        zh-CN: "请阅读当前时间线，创建或同步更新项目根目录的 DESIGN.md，使分幕叙事、剪辑节奏、视听包装与关键决策记录与成片一致（严格保留第 2 节用户手写的硬性创作约束）。"
 
   ai:
     prompt:

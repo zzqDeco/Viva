@@ -344,6 +344,9 @@ impl VivaWorkbench {
             AppActionId::OpenAgentManager => {
                 self.open_agent_manager_modal(window, cx);
             }
+            AppActionId::OpenDesignBlueprint => {
+                self.open_or_create_design_blueprint(window, cx);
+            }
             AppActionId::NewProjectInFolder => {
                 self.trigger_new_project_in_folder(cx);
                 window.focus(&self.focus_handle, cx);
@@ -542,6 +545,17 @@ impl VivaWorkbench {
                 let prompt = self.slash_prompt_template(cmd);
                 self.focus_right_dock_tab(RightDockTab::Assistant, cx);
                 self.insert_text_into_chat_and_focus(&prompt, window, cx);
+            }
+            SlashCommandId::SyncDesignBlueprint => {
+                let prompt = self.slash_prompt_template(cmd);
+                self.focus_right_dock_tab(RightDockTab::Assistant, cx);
+                if !self.acp_agents.is_empty() && !self.acp_busy {
+                    let display_prompt = format!("/{} · {prompt}", cmd.as_str());
+                    self.dispatch_tracked_acp_prompt(prompt, display_prompt, cx);
+                    window.focus(&self.focus_handle, cx);
+                } else {
+                    self.insert_text_into_chat_and_focus(&prompt, window, cx);
+                }
             }
             // All editorial slash commands are handled via `editorial_slash_fallback_operator`.
             SlashCommandId::RemovePauses

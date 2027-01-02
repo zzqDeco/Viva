@@ -229,6 +229,9 @@ drawers:
     refresh_tooltip:
       en: "Refresh document list"
       zh-CN: "刷新文档列表"
+    group_design:
+      en: "Editing blueprint · DESIGN"
+      zh-CN: "剪辑蓝图 · DESIGN"
     group_agents:
       en: "Project rules · AGENTS"
       zh-CN: "项目规范 · AGENTS"
@@ -238,12 +241,27 @@ drawers:
     group_skills:
       en: "Editing skills · skills"
       zh-CN: "技能提示词 · skills"
+    ai_synced_badge:
+      en: "AI Sync"
+      zh-CN: "AI 协同"
+    ai_synced_detail:
+      en: "AI-synced · Auto-followed & maintained"
+      zh-CN: "AI 协同 · 自动遵循并同步维护"
+    synced_from_ai:
+      en: "Synced from disk"
+      zh-CN: "已同步最新内容"
+    disk_updated_badge:
+      en: "Updated on disk"
+      zh-CN: "磁盘已有更新"
+    reload_from_disk:
+      en: "Load disk version"
+      zh-CN: "加载磁盘新版"
     empty_title:
       en: "No project documents yet"
       zh-CN: "暂无项目文档"
     empty_description:
-      en: "Create AGENTS.md, scripts, or editing skill guides for your AI copilot."
-      zh-CN: "创建 AGENTS.md、脚本文档或剪辑技能指南供 AI 助手参考。"
+      en: "Create DESIGN.md, scripts, or editing skill guides for your AI assistant."
+      zh-CN: "创建 DESIGN.md 剪辑蓝图、脚本文档或剪辑技能指南供 AI 助手协同维护。"
     create_placeholder:
       en: "docs/script.md"
       zh-CN: "docs/script.md"
@@ -256,6 +274,9 @@ drawers:
     quick_templates:
       en: "Quick templates"
       zh-CN: "快捷模板"
+    tpl_design:
+      en: "DESIGN.md"
+      zh-CN: "DESIGN.md"
     tpl_agents:
       en: "AGENTS.md"
       zh-CN: "AGENTS.md"

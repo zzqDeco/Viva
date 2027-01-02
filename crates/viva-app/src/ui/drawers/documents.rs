@@ -30,6 +30,7 @@ const UNSAVED_DOT_DIAMETER_PX: f32 = 6.0;
 /// Logical grouping for project Markdown documents shown in the Documents drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProjectDocCategory {
+    Design,
     Agents,
     Docs,
     Skills,
@@ -38,6 +39,7 @@ pub enum ProjectDocCategory {
 impl ProjectDocCategory {
     pub fn group_label_key(self) -> &'static str {
         match self {
+            Self::Design => "drawers.documents.group_design",
             Self::Agents => "drawers.documents.group_agents",
             Self::Docs => "drawers.documents.group_docs",
             Self::Skills => "drawers.documents.group_skills",
@@ -46,6 +48,7 @@ impl ProjectDocCategory {
 
     pub fn icon(self) -> IconName {
         match self {
+            Self::Design => IconName::WandSparkles,
             Self::Agents => IconName::FileText,
             Self::Docs => IconName::BookOpen,
             Self::Skills => IconName::Sparkles,
@@ -121,6 +124,7 @@ fn collect_markdown_recursive(
 }
 
 /// Scans `project_root` for project Markdown documents:
+/// - `DESIGN.md` at project root (`ProjectDocCategory::Design`)
 /// - `AGENTS.md` at project root (`ProjectDocCategory::Agents`)
 /// - Top-level `*.md` files (`ProjectDocCategory::Docs`)
 /// - `docs/**/*.md` (`ProjectDocCategory::Docs`)
@@ -128,6 +132,21 @@ fn collect_markdown_recursive(
 pub fn scan_project_documents(project_root: &Path) -> Vec<ProjectDocEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+
+    // 0. Root DESIGN.md (living editing blueprint)
+    let design_path = project_root.join(viva_timeline::DESIGN_DOC_FILENAME);
+    if design_path.is_file() {
+        let size_bytes = std::fs::metadata(&design_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        seen.insert(viva_timeline::DESIGN_DOC_FILENAME.to_string());
+        out.push(ProjectDocEntry {
+            rel_path: viva_timeline::DESIGN_DOC_FILENAME.to_string(),
+            display_name: viva_timeline::DESIGN_DOC_FILENAME.to_string(),
+            category: ProjectDocCategory::Design,
+            size_bytes,
+        });
+    }
 
     // 1. Root AGENTS.md
     let agents_path = project_root.join("AGENTS.md");
@@ -223,13 +242,17 @@ pub fn normalize_doc_rel_path(raw: &str) -> Result<String> {
         bail!("Document path cannot be empty");
     }
 
-    // Put bare custom filenames (other than AGENTS.md / README.md) under `docs/`.
+    // Put bare custom filenames (other than DESIGN.md / AGENTS.md / README.md) under `docs/`.
     if segments.len() == 1 {
-        let single = &segments[0];
-        let is_root_special = single.eq_ignore_ascii_case("AGENTS.md")
-            || single.eq_ignore_ascii_case("AGENTS")
-            || single.eq_ignore_ascii_case("README.md")
-            || single.eq_ignore_ascii_case("README");
+        let single = segments[0].as_str();
+        if single.eq_ignore_ascii_case("DESIGN.md") || single.eq_ignore_ascii_case("DESIGN") {
+            return Ok(viva_timeline::DESIGN_DOC_FILENAME.to_string());
+        }
+        if single.eq_ignore_ascii_case("AGENTS.md") || single.eq_ignore_ascii_case("AGENTS") {
+            return Ok(viva_timeline::AGENTS_DOC_FILENAME.to_string());
+        }
+        let is_root_special =
+            single.eq_ignore_ascii_case("README.md") || single.eq_ignore_ascii_case("README");
         if !is_root_special {
             segments.insert(0, "docs".to_string());
         }
@@ -246,6 +269,9 @@ pub fn normalize_doc_rel_path(raw: &str) -> Result<String> {
 
 fn starter_markdown_for_path(rel_path: &str) -> String {
     match rel_path {
+        "DESIGN.md" => {
+            viva_timeline::default_design_doc_markdown_for_locale("Viva", &rust_i18n::locale())
+        }
         "AGENTS.md" => "# Project Rules (AGENTS.md)\n\n\
 - Aspect ratio & pacing guidelines for this edit.\n\
 - Brand colors, caption typography, and music loudness target (-14 LUFS).\n\
@@ -346,6 +372,8 @@ impl VivaWorkbench {
             self.drawers_ui.doc_editor_loaded_path = None;
             self.drawers_ui.doc_editor_dirty = false;
             self.drawers_ui.doc_editor_status = None;
+            self.drawers_ui.doc_editor_pending_reload_text = None;
+            self.drawers_ui.doc_editor_disk_conflict = false;
         }
     }
 
@@ -439,6 +467,8 @@ impl VivaWorkbench {
         self.drawers_ui.doc_editor_loaded_path = Some(rel_path.to_string());
         self.drawers_ui.doc_editor_dirty = false;
         self.drawers_ui.doc_editor_status = None;
+        self.drawers_ui.doc_editor_pending_reload_text = None;
+        self.drawers_ui.doc_editor_disk_conflict = false;
         state.update(cx, |s, cx| {
             s.set_value(text, window, cx);
         });
@@ -454,6 +484,74 @@ impl VivaWorkbench {
             rel_path: rel_path.to_string(),
         };
         self.load_doc_into_editor(rel_path, window, cx);
+        cx.notify();
+    }
+
+    /// Ensures `<project_root>/DESIGN.md` exists, opens the Documents drawer, and displays
+    /// `DESIGN.md` in the center Markdown editor for manual editing or AI sync inspection.
+    pub(crate) fn open_or_create_design_blueprint(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = rust_i18n::locale();
+        match viva_timeline::ensure_design_doc_exists(
+            &self.workspace.root,
+            &self.doc.title,
+            &locale,
+        ) {
+            Ok((_, created_new)) => {
+                self.refresh_project_documents();
+                self.open_drawer(crate::workbench::LeftTab::Documents);
+                self.status_banner = if created_new {
+                    t!(
+                        "drawers.documents.created_banner",
+                        path = viva_timeline::DESIGN_DOC_FILENAME
+                    )
+                    .into_owned()
+                } else {
+                    t!(
+                        "drawers.documents.opened_existing_banner",
+                        path = viva_timeline::DESIGN_DOC_FILENAME
+                    )
+                    .into_owned()
+                };
+                self.open_project_document(viva_timeline::DESIGN_DOC_FILENAME, window, cx);
+            }
+            Err(err) => {
+                self.status_banner =
+                    t!("drawers.documents.create_failed", error = err).into_owned();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Refreshes the project documents list from disk and hot-reloads the currently open Markdown
+    /// editor when an AI assistant or external tool updates the file on disk (preserving unsaved
+    /// user edits behind a conflict badge if `doc_editor_dirty == true`).
+    pub(crate) fn sync_project_documents_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.refresh_project_documents();
+        let Some(loaded_rel) = self.drawers_ui.doc_editor_loaded_path.clone() else {
+            cx.notify();
+            return;
+        };
+        let Ok(disk_text) = std::fs::read_to_string(self.workspace.root.join(&loaded_rel)) else {
+            cx.notify();
+            return;
+        };
+        if disk_text == self.drawers_ui.doc_editor_saved_snapshot {
+            cx.notify();
+            return;
+        }
+        if !self.drawers_ui.doc_editor_dirty {
+            self.drawers_ui.doc_editor_saved_snapshot = disk_text.clone();
+            self.drawers_ui.doc_editor_pending_reload_text = Some(disk_text);
+            self.drawers_ui.doc_editor_disk_conflict = false;
+            self.drawers_ui.doc_editor_status =
+                Some(t!("drawers.documents.synced_from_ai").into_owned());
+        } else {
+            self.drawers_ui.doc_editor_disk_conflict = true;
+        }
         cx.notify();
     }
 
@@ -495,6 +593,8 @@ impl VivaWorkbench {
             Ok(()) => {
                 self.drawers_ui.doc_editor_saved_snapshot = content;
                 self.drawers_ui.doc_editor_dirty = false;
+                self.drawers_ui.doc_editor_pending_reload_text = None;
+                self.drawers_ui.doc_editor_disk_conflict = false;
                 self.drawers_ui.doc_editor_status =
                     Some(t!("drawers.documents.saved").into_owned());
                 self.status_banner =
@@ -609,6 +709,14 @@ impl VivaWorkbench {
                                     .text_color(theme.colors.text.primary)
                                     .child(SharedString::from(entry.display_name.clone())),
                             )
+                            .when(entry.category == ProjectDocCategory::Design, |el| {
+                                el.child(
+                                    Badge::new(
+                                        t!("drawers.documents.ai_synced_badge").into_owned(),
+                                    )
+                                    .variant(BadgeVariant::Accent),
+                                )
+                            })
                             .when(is_dirty, |el| {
                                 el.child(
                                     div()
@@ -784,6 +892,16 @@ impl VivaWorkbench {
                                     .flex_wrap()
                                     .gap(theme.spacing.xs)
                                     .child(
+                                        Button::new("drawer-docs-tpl-design")
+                                            .label(t!("drawers.documents.tpl_design").into_owned())
+                                            .icon(CompIconName::WandSparkles)
+                                            .variant(ButtonVariant::Secondary)
+                                            .size(ButtonSize::Sm)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_or_create_design_blueprint(window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("drawer-docs-tpl-agents")
                                             .label(t!("drawers.documents.tpl_agents").into_owned())
                                             .icon(CompIconName::FileText)
@@ -838,10 +956,20 @@ impl VivaWorkbench {
                 .description(t!("drawers.documents.empty_description").into_owned())
                 .compact(true)
                 .action(
+                    Button::new("drawer-docs-empty-design")
+                        .label(t!("drawers.documents.tpl_design").into_owned())
+                        .icon(CompIconName::WandSparkles)
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_or_create_design_blueprint(window, cx);
+                        })),
+                )
+                .action(
                     Button::new("drawer-docs-empty-agents")
                         .label(t!("drawers.documents.tpl_agents").into_owned())
                         .icon(CompIconName::FileText)
-                        .variant(ButtonVariant::Primary)
+                        .variant(ButtonVariant::Secondary)
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.create_and_open_project_doc("AGENTS.md", window, cx);
@@ -873,6 +1001,7 @@ impl VivaWorkbench {
                 .gap(theme.spacing.md);
 
             for cat in [
+                ProjectDocCategory::Design,
                 ProjectDocCategory::Agents,
                 ProjectDocCategory::Docs,
                 ProjectDocCategory::Skills,
@@ -952,10 +1081,16 @@ impl VivaWorkbench {
         let editor_state = self.ensure_doc_editor_state(window, cx);
         if self.drawers_ui.doc_editor_loaded_path.as_deref() != Some(rel_path) {
             self.load_doc_into_editor(rel_path, window, cx);
+        } else if let Some(reloaded) = self.drawers_ui.doc_editor_pending_reload_text.take() {
+            editor_state.update(cx, |s, cx| {
+                s.set_value(reloaded, window, cx);
+            });
         }
 
         let theme = cx.viva_theme().clone();
         let is_dirty = self.drawers_ui.doc_editor_dirty;
+        let has_disk_conflict = self.drawers_ui.doc_editor_disk_conflict;
+        let is_design_blueprint = rel_path == viva_timeline::DESIGN_DOC_FILENAME;
         let status_label = self.drawers_ui.doc_editor_status.clone();
         let display_name = Path::new(rel_path)
             .file_name()
@@ -965,6 +1100,7 @@ impl VivaWorkbench {
         let rel_for_attach = rel_path.to_string();
         let name_for_attach = display_name;
         let rel_for_save = rel_path.to_string();
+        let rel_for_reload = rel_path.to_string();
         let rel_for_key = rel_path.to_string();
 
         let header_bar = div()
@@ -1013,6 +1149,18 @@ impl VivaWorkbench {
                             .text_color(theme.colors.text.primary)
                             .child(SharedString::from(rel_path.to_string())),
                     )
+                    .when(is_design_blueprint, |row| {
+                        row.child(
+                            Badge::new(t!("drawers.documents.ai_synced_detail").into_owned())
+                                .variant(BadgeVariant::Accent),
+                        )
+                    })
+                    .when(has_disk_conflict, |row| {
+                        row.child(
+                            Badge::new(t!("drawers.documents.disk_updated_badge").into_owned())
+                                .variant(BadgeVariant::Warning),
+                        )
+                    })
                     .when(is_dirty, |row| {
                         row.child(
                             div()
@@ -1045,6 +1193,19 @@ impl VivaWorkbench {
                     .flex()
                     .items_center()
                     .gap(theme.spacing.xs)
+                    .when(has_disk_conflict, |row| {
+                        row.child(
+                            Button::new("doc-editor-reload-disk")
+                                .label(t!("drawers.documents.reload_from_disk").into_owned())
+                                .icon(CompIconName::RefreshCw)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.load_doc_into_editor(&rel_for_reload, window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("doc-editor-attach")
                             .label(t!("drawers.documents.attach_to_chat").into_owned())
@@ -1194,6 +1355,37 @@ mod tests {
 
         assert!(create_project_document(&root, "../escape.md", None).is_err());
         assert!(save_project_document(&root, "../escape.md", "bad").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_project_documents_places_design_blueprint_first_and_normalizes_root_design_md() {
+        let root = make_temp_project_dir("design-first");
+        assert_eq!(normalize_doc_rel_path("design").unwrap(), "DESIGN.md");
+        assert_eq!(normalize_doc_rel_path("DESIGN.md").unwrap(), "DESIGN.md");
+        assert_eq!(normalize_doc_rel_path("agents").unwrap(), "AGENTS.md");
+
+        let (rel, created) = create_project_document(&root, "design", None).unwrap();
+        assert_eq!(rel, "DESIGN.md");
+        assert!(created);
+        std::fs::write(root.join("AGENTS.md"), "# Rules").unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/script.md"), "# Script").unwrap();
+
+        let found = scan_project_documents(&root);
+        let pairs: Vec<(&str, ProjectDocCategory)> = found
+            .iter()
+            .map(|d| (d.rel_path.as_str(), d.category))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("DESIGN.md", ProjectDocCategory::Design),
+                ("AGENTS.md", ProjectDocCategory::Agents),
+                ("docs/script.md", ProjectDocCategory::Docs),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

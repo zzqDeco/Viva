@@ -712,17 +712,103 @@ pub(crate) fn resolve_active_timeline_relative_path(project_root: &Path) -> Stri
         .replace('\\', "/")
 }
 
-/// Builds the ACP prompt context preamble pointing at the workspace's live active sequence HTML.
+/// Builds the ACP prompt context preamble pointing at the workspace's live active sequence HTML
+/// and embedding the bidirectional `DESIGN.md` editing blueprint & optional `AGENTS.md` rules.
 pub(crate) fn format_viva_context_preamble(project_root: &Path, user_prompt: &str) -> String {
+    format_viva_context_preamble_with_mode(
+        project_root,
+        user_prompt,
+        crate::session_pool::PermissionMode::AutoApproveWorkspace,
+    )
+}
+
+/// Builds the ACP prompt context preamble with permission-mode-aware `DESIGN.md` maintenance rules.
+pub(crate) fn format_viva_context_preamble_with_mode(
+    project_root: &Path,
+    user_prompt: &str,
+    permission_mode: crate::session_pool::PermissionMode,
+) -> String {
     let rel_active = resolve_active_timeline_relative_path(project_root);
     let abs_active = project_root.join(&rel_active);
-    format!(
-        "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {} ({})\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.\n\nUser Request: {}",
+    let abs_design = project_root.join(viva_timeline::DESIGN_DOC_FILENAME);
+    let snap = viva_timeline::read_project_design_context(
+        project_root,
+        viva_timeline::MAX_DESIGN_DOC_CONTEXT_CHARS,
+    );
+
+    let mut out = format!(
+        "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {} ({})\nEditing Blueprint File: {} ({})\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.",
         project_root.display(),
         abs_active.display(),
         rel_active,
-        user_prompt
-    )
+        abs_design.display(),
+        viva_timeline::DESIGN_DOC_FILENAME,
+    );
+
+    match permission_mode {
+        crate::session_pool::PermissionMode::AutoApproveWorkspace => {
+            out.push_str(
+                "\nBlueprint Contract (DESIGN.md):\n\
+                 - Obey DESIGN.md (especially Section 2 Hard Creative Constraints) and AGENTS.md if present. Never delete or override user-authored hard constraints unless the user explicitly asks to change them.\n\
+                 - Whenever your edits establish or alter narrative/act structure, pacing logic, visual/caption/color styling, audio mix conventions, or key editorial decisions (or if DESIGN.md does not yet exist when making structural edits), create or update DESIGN.md (via Viva MCP `write_project_information` with `kind: \"design_doc\"` or direct workspace file write) so it remains the living source of truth for the project's editing logic. Skip updating DESIGN.md for read-only Q&A or trivial single-frame tweaks.",
+            );
+        }
+        crate::session_pool::PermissionMode::ReadOnly => {
+            out.push_str(
+                "\nRead-Only Mode: Treat DESIGN.md and AGENTS.md below as reference context only; do NOT modify timeline HTML, DESIGN.md, or any workspace files.",
+            );
+        }
+    }
+
+    if let Some(ref design_md) = snap.design_md {
+        out.push_str("\n\n<project_design_blueprint path=\"DESIGN.md\">\n");
+        out.push_str(design_md);
+        out.push_str("\n</project_design_blueprint>");
+    } else {
+        out.push_str(
+            "\nDESIGN.md Status: Not yet created on disk (initialize DESIGN.md when establishing project editing structure or style).",
+        );
+    }
+
+    if let Some(ref agents_md) = snap.agents_md {
+        out.push_str("\n\n<project_agents_rules path=\"AGENTS.md\">\n");
+        out.push_str(agents_md);
+        out.push_str("\n</project_agents_rules>");
+    }
+
+    out.push_str("\n\nUser Request: ");
+    out.push_str(user_prompt);
+    out
+}
+
+/// Formats a compact delta notice prepended on subsequent persistent ACP turns whenever the user
+/// edits `DESIGN.md` or `AGENTS.md` on disk between turns.
+pub(crate) fn format_updated_design_preamble(
+    snap: &viva_timeline::ProjectDesignSnapshot,
+    permission_mode: crate::session_pool::PermissionMode,
+    user_prompt: &str,
+) -> String {
+    let mut out = String::from(
+        "[Viva Notice: Project Editing Blueprint Updated on Disk — Follow Latest Constraints]",
+    );
+    if permission_mode == crate::session_pool::PermissionMode::ReadOnly {
+        out.push_str(" (Read-Only Mode: reference only, do NOT edit files)");
+    }
+    if let Some(ref design_md) = snap.design_md {
+        out.push_str("\n<project_design_blueprint path=\"DESIGN.md\">\n");
+        out.push_str(design_md);
+        out.push_str("\n</project_design_blueprint>");
+    } else {
+        out.push_str("\nDESIGN.md Status: Removed or cleared on disk.");
+    }
+    if let Some(ref agents_md) = snap.agents_md {
+        out.push_str("\n<project_agents_rules path=\"AGENTS.md\">\n");
+        out.push_str(agents_md);
+        out.push_str("\n</project_agents_rules>");
+    }
+    out.push_str("\n\nUser Request: ");
+    out.push_str(user_prompt);
+    out
 }
 
 async fn send_json(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<()> {
@@ -1362,5 +1448,40 @@ for raw in sys.stdin:
         assert!(gemini.env.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_viva_context_preamble_embeds_design_md_and_respects_permission_mode() {
+        let base =
+            std::env::temp_dir().join(format!("viva-acp-design-preamble-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _ = VivaMcpDispatcher::open(&base).expect("open workspace");
+        viva_timeline::write_design_doc_atomic(
+            &base,
+            "# 剪辑设计蓝图\n\n## 2. 硬性创作约束\n- 严禁使用闪白转场\n",
+        )
+        .unwrap();
+
+        let editable = format_viva_context_preamble_with_mode(
+            &base,
+            "帮我精剪片头",
+            crate::session_pool::PermissionMode::AutoApproveWorkspace,
+        );
+        assert!(editable.contains("Editing Blueprint File:"));
+        assert!(editable.contains("<project_design_blueprint path=\"DESIGN.md\">"));
+        assert!(editable.contains("严禁使用闪白转场"));
+        assert!(editable.contains("write_project_information"));
+
+        let readonly = format_viva_context_preamble_with_mode(
+            &base,
+            "点评当前节奏",
+            crate::session_pool::PermissionMode::ReadOnly,
+        );
+        assert!(readonly.contains("Read-Only Mode:"));
+        assert!(readonly.contains("严禁使用闪白转场"));
+        assert!(!readonly.contains("write_project_information"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

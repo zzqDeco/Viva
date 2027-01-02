@@ -13,11 +13,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod design_doc;
 pub mod git_pack;
 pub mod overrides_and_manifests;
 pub mod protocol_diagnostics;
 pub mod speech_editing;
 
+pub use design_doc::{
+    AGENTS_DOC_FILENAME, DESIGN_DOC_FILENAME, MAX_DESIGN_DOC_CONTEXT_CHARS, ProjectDesignSnapshot,
+    default_design_doc_markdown, default_design_doc_markdown_for_locale, ensure_design_doc_exists,
+    read_project_design_context, write_design_doc_atomic,
+};
 pub use git_pack::{
     GitObjectType, GitPackBundle, GitPackImportReport, GitPackObject, GitPackSummary,
     PackManifestEntry, PackManifestIndex, Sha1Hasher, UnpackedProjectBundle, git_object_id,
@@ -2144,23 +2150,41 @@ impl ProjectWorkspace {
         overrides_and_manifests::manage_sequences(self, action)
     }
 
-    /// Exports `source/` files as an immutable Git `PACK` v2 binary bundle with FIPS 180-4 SHA-1
-    /// pack checksum trailer.
-    pub fn export_git_pack(&self, message: &str) -> Result<Vec<u8>> {
+    fn collect_workspace_pack_files(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut files = BTreeMap::new();
         git_pack::collect_dir_files_recursive(&self.root, &self.root.join("source"), &mut files)?;
+        for doc_name in [DESIGN_DOC_FILENAME, AGENTS_DOC_FILENAME] {
+            let doc_path = self.root.join(doc_name);
+            if doc_path.is_file() {
+                files.insert(doc_name.to_string(), fs::read(&doc_path)?);
+            }
+        }
+        for doc_dir in ["docs", "skills"] {
+            let dir_path = self.root.join(doc_dir);
+            if dir_path.is_dir() {
+                git_pack::collect_dir_files_recursive(&self.root, &dir_path, &mut files)?;
+            }
+        }
+        Ok(files)
+    }
+
+    /// Exports `source/` (plus optional project editing docs like `DESIGN.md`, `AGENTS.md`,
+    /// `docs/`, and `skills/` when present) as an immutable Git `PACK` v2 binary bundle with
+    /// FIPS 180-4 SHA-1 pack checksum trailer.
+    pub fn export_git_pack(&self, message: &str) -> Result<Vec<u8>> {
+        let files = self.collect_workspace_pack_files()?;
         git_pack::pack_project_files(&files, message)
     }
 
-    /// Exports `source/` into a `.pack` file on disk and returns its cryptographic summary in a
-    /// single pass without redundant zlib decompression.
+    /// Exports `source/` (plus optional project editing docs when present) into a `.pack` file on
+    /// disk and returns its cryptographic summary in a single pass without redundant zlib
+    /// decompression.
     pub fn export_git_pack_file(
         &self,
         out_path: impl AsRef<Path>,
         message: &str,
     ) -> Result<GitPackSummary> {
-        let mut files = BTreeMap::new();
-        git_pack::collect_dir_files_recursive(&self.root, &self.root.join("source"), &mut files)?;
+        let files = self.collect_workspace_pack_files()?;
         let (pack_bytes, summary) = git_pack::pack_project_files_with_summary(&files, message, 0)?;
         if let Some(parent) = out_path.as_ref().parent()
             && !parent.as_os_str().is_empty()
