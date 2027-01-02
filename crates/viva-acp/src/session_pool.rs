@@ -11,8 +11,9 @@
 //! - Structured `ToolCallTrace` capture for every `tool_call` / `tool_call_update`.
 
 use crate::acp_host::{
-    AcpAgentDescriptor, AcpConfigOption, AcpStreamEvent, LEGACY_ACP_MODEL_CONFIG_ID,
-    format_acp_rpc_error, parse_acp_config_options,
+    AcpAgentDescriptor, AcpConfigOption, AcpSteerProtocol, AcpStreamEvent,
+    LEGACY_ACP_MODEL_CONFIG_ID, detect_acp_steer_protocol, format_acp_rpc_error,
+    parse_acp_config_options,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -163,9 +164,14 @@ pub struct AcpTurnResult {
     pub tool_calls: Vec<ToolCallTrace>,
     pub permission_decisions: Vec<PermissionDecision>,
     pub cancelled: bool,
+    /// Lossless in-flight steering prompts that arrived at the exact turn-completion boundary
+    /// (e.g. rejected via `idleBehavior: "promptRequired"` or unread when `PromptResponse` won),
+    /// returned so the host can dispatch them immediately as the next turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconsumed_steers: Vec<String>,
 }
 
-/// Cloneable handle that can cancel an in-flight turn from another task (e.g., UI Stop button).
+/// Cloneable handle that can cancel or losslessly steer an in-flight turn from another task.
 #[derive(Clone)]
 pub struct AcpCancelHandle {
     session_id: String,
@@ -173,6 +179,8 @@ pub struct AcpCancelHandle {
     active_request_id: Arc<AtomicI64>,
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    steer_protocol: AcpSteerProtocol,
+    in_flight_steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl AcpCancelHandle {
@@ -232,6 +240,31 @@ impl AcpCancelHandle {
     pub fn is_turn_active(&self) -> bool {
         self.active_request_id.load(Ordering::SeqCst) > 0
     }
+
+    /// Negotiated lossless mid-turn steering capability of the backing ACP agent.
+    pub fn steer_protocol(&self) -> AcpSteerProtocol {
+        self.steer_protocol
+    }
+
+    /// Returns `true` when this agent supports zero-interrupt step-boundary steering
+    /// (`_session/steering` or `_meta.fx.steering`).
+    pub fn supports_in_flight_steer(&self) -> bool {
+        self.steer_protocol.is_supported()
+    }
+
+    /// Injects a user steering prompt directly into the currently running ACP turn without
+    /// cancelling running tools (`_session/steering` or `session/prompt` with `_meta.fx.steer`).
+    pub fn steer_in_flight(&self, prompt: impl Into<String>) -> Result<()> {
+        if !self.steer_protocol.is_supported() {
+            bail!("Active ACP agent does not support protocol-level in-flight steering");
+        }
+        if !self.is_turn_active() {
+            bail!("No active ACP prompt turn to steer");
+        }
+        self.in_flight_steer_tx
+            .send(prompt.into())
+            .map_err(|_| anyhow::anyhow!("ACP session steer channel closed"))
+    }
 }
 
 /// Persistent ACP v1 agent session keeping one child process & `sessionId` alive across turns.
@@ -246,6 +279,7 @@ pub struct AcpPersistentSession {
     agent_version: String,
     session_id: String,
     config_options: Vec<AcpConfigOption>,
+    steer_protocol: AcpSteerProtocol,
     supports_load_session: bool,
     resumed_via_load: bool,
     pending_history_preamble: Option<String>,
@@ -257,6 +291,8 @@ pub struct AcpPersistentSession {
     active_request_id: Arc<AtomicI64>,
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    in_flight_steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    in_flight_steer_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
     trace_history: Vec<ToolCallTrace>,
 }
 
@@ -365,6 +401,7 @@ impl AcpPersistentSession {
                 .pointer("/agentCapabilities/loadSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let steer_protocol = detect_acp_steer_protocol(&init_res);
             on_event(AcpStreamEvent::AgentConnected {
                 name: agent_name.clone(),
                 version: agent_version.clone(),
@@ -374,6 +411,7 @@ impl AcpPersistentSession {
                 agent_name = %agent_name,
                 agent_version = %agent_version,
                 supports_load_session,
+                ?steer_protocol,
                 "Persistent ACP session connected"
             );
 
@@ -426,6 +464,7 @@ impl AcpPersistentSession {
                     &config.project_root,
                     config.permission_mode,
                     None,
+                    None,
                     true,
                     &mut discarded_replay_traces,
                     &mut init_decisions,
@@ -472,6 +511,7 @@ impl AcpPersistentSession {
                         &config.project_root,
                         config.permission_mode,
                         None,
+                        None,
                         false,
                         &mut init_traces,
                         &mut init_decisions,
@@ -509,6 +549,7 @@ impl AcpPersistentSession {
                                     auth_req_id,
                                     &config.project_root,
                                     config.permission_mode,
+                                    None,
                                     None,
                                     false,
                                     &mut init_traces,
@@ -578,6 +619,7 @@ impl AcpPersistentSession {
                 agent_name,
                 agent_version,
                 supports_load_session,
+                steer_protocol,
                 session_id,
                 resumed_via_load,
                 pending_history_preamble,
@@ -592,6 +634,7 @@ impl AcpPersistentSession {
             agent_name,
             agent_version,
             supports_load_session,
+            steer_protocol,
             session_id,
             resumed_via_load,
             pending_history_preamble,
@@ -637,6 +680,8 @@ impl AcpPersistentSession {
             on_event(AcpStreamEvent::ConfigOptionsUpdated(config_options.clone()));
         }
 
+        let (in_flight_steer_tx, in_flight_steer_rx) = tokio::sync::mpsc::unbounded_channel();
+
         Ok(Self {
             child,
             stdin,
@@ -648,6 +693,7 @@ impl AcpPersistentSession {
             agent_version,
             session_id,
             config_options,
+            steer_protocol,
             supports_load_session,
             resumed_via_load,
             pending_history_preamble,
@@ -659,6 +705,8 @@ impl AcpPersistentSession {
             active_request_id: Arc::new(AtomicI64::new(0)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
+            in_flight_steer_tx,
+            in_flight_steer_rx,
             trace_history: init_traces,
         })
     }
@@ -719,12 +767,23 @@ impl AcpPersistentSession {
         let mut turn_traces = Vec::new();
         let mut permission_decisions = Vec::new();
         let mut updated_config_options: Option<Vec<AcpConfigOption>> = None;
+        let mut unconsumed_steers: Vec<String> = Vec::new();
 
         let cancel_ctx = CancelWaitContext {
             cancel_requested: &self.cancel_requested,
             cancel_notify: &self.cancel_notify,
             grace_timeout: self.cancel_grace_timeout,
         };
+        let steer_ctx = self
+            .steer_protocol
+            .is_supported()
+            .then(|| InFlightSteerContext {
+                protocol: self.steer_protocol,
+                session_id: &self.session_id,
+                next_request_id: &mut self.next_request_id,
+                steer_rx: &mut self.in_flight_steer_rx,
+                unconsumed_steers: &mut unconsumed_steers,
+            });
 
         let rpc_res = wait_for_rpc_response_raw(
             &mut self.stdout_reader,
@@ -733,6 +792,7 @@ impl AcpPersistentSession {
             &self.project_root,
             self.permission_mode,
             Some(cancel_ctx),
+            steer_ctx,
             false,
             &mut turn_traces,
             &mut permission_decisions,
@@ -748,6 +808,9 @@ impl AcpPersistentSession {
         .await;
         if let Some(opts) = updated_config_options {
             self.config_options = opts;
+        }
+        while let Ok(pending) = self.in_flight_steer_rx.try_recv() {
+            unconsumed_steers.push(pending);
         }
 
         self.active_request_id.store(0, Ordering::SeqCst);
@@ -770,6 +833,7 @@ impl AcpPersistentSession {
                     tool_calls: turn_traces,
                     permission_decisions,
                     cancelled: true,
+                    unconsumed_steers,
                 });
             }
             Ok(RpcResponseOutcome::Result(val)) => val,
@@ -866,6 +930,7 @@ impl AcpPersistentSession {
             tool_calls: turn_traces,
             permission_decisions,
             cancelled,
+            unconsumed_steers,
         })
     }
 
@@ -882,7 +947,14 @@ impl AcpPersistentSession {
             active_request_id: Arc::clone(&self.active_request_id),
             cancel_requested: Arc::clone(&self.cancel_requested),
             cancel_notify: Arc::clone(&self.cancel_notify),
+            steer_protocol: self.steer_protocol,
+            in_flight_steer_tx: self.in_flight_steer_tx.clone(),
         }
+    }
+
+    /// Returns the negotiated lossless mid-turn steering protocol supported by this session.
+    pub fn steer_protocol(&self) -> AcpSteerProtocol {
+        self.steer_protocol
     }
 
     /// Live steering: sends a cancellation signal if needed and immediately issues a follow-up
@@ -974,6 +1046,7 @@ impl AcpPersistentSession {
             req_id,
             &self.project_root,
             self.permission_mode,
+            None,
             None,
             false,
             &mut traces,
@@ -1317,6 +1390,7 @@ where
         project_root,
         permission_mode,
         cancel_ctx,
+        None,
         false,
         tool_traces,
         permission_decisions,
@@ -1361,6 +1435,21 @@ fn select_preferred_auth_method(
     Some(methods[0].to_string())
 }
 
+struct InFlightSteerContext<'a> {
+    protocol: AcpSteerProtocol,
+    session_id: &'a str,
+    next_request_id: &'a mut i64,
+    steer_rx: &'a mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    unconsumed_steers: &'a mut Vec<String>,
+}
+
+async fn recv_in_flight_steer(ctx: &mut Option<InFlightSteerContext<'_>>) -> Option<String> {
+    match ctx.as_mut() {
+        Some(s) if s.protocol.is_supported() => s.steer_rx.recv().await,
+        _ => std::future::pending().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_rpc_response_raw<F>(
     stdout_reader: &mut BufReader<ChildStdout>,
@@ -1369,6 +1458,7 @@ async fn wait_for_rpc_response_raw<F>(
     project_root: &Path,
     permission_mode: PermissionMode,
     cancel_ctx: Option<CancelWaitContext<'_>>,
+    mut steer_ctx: Option<InFlightSteerContext<'_>>,
     suppress_session_updates: bool,
     tool_traces: &mut Vec<ToolCallTrace>,
     permission_decisions: &mut Vec<PermissionDecision>,
@@ -1379,6 +1469,10 @@ where
 {
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
     let mut line_state = BoundedLineState::default();
+    let mut current_target_id = target_id;
+    let mut pending_std_steers: Vec<(i64, String)> = Vec::new();
+    let mut pending_fx_steers: Vec<(i64, String)> = Vec::new();
+    let mut fx_user_chunks_seen: usize = 0;
 
     loop {
         if let Some(ref ctx) = cancel_ctx
@@ -1414,13 +1508,73 @@ where
                     continue;
                 }
                 tokio::select! {
+                    biased;
+                    _ = notified => {
+                        cancel_deadline = Some(tokio::time::Instant::now() + ctx.grace_timeout);
+                        continue;
+                    }
                     line_res = read_bounded_rpc_line_stateful(
                         stdout_reader,
                         MAX_ACP_RPC_LINE_BYTES,
                         &mut line_state,
                     ) => line_res?,
-                    _ = notified => {
-                        cancel_deadline = Some(tokio::time::Instant::now() + ctx.grace_timeout);
+                    Some(steer_text) = recv_in_flight_steer(&mut steer_ctx) => {
+                        if let Some(s) = steer_ctx.as_mut() {
+                            let steer_req_id = *s.next_request_id;
+                            *s.next_request_id += 1;
+                            let wire_msg = match s.protocol {
+                                AcpSteerProtocol::SessionSteeringMethod => {
+                                    pending_std_steers.push((steer_req_id, steer_text.clone()));
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": steer_req_id,
+                                        "method": "_session/steering",
+                                        "params": {
+                                            "sessionId": s.session_id,
+                                            "prompt": [{ "type": "text", "text": steer_text }],
+                                            "_meta": {
+                                                "steering": {
+                                                    "idleBehavior": "promptRequired"
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                                AcpSteerProtocol::FxMetaPromptSteer => {
+                                    pending_fx_steers.push((steer_req_id, steer_text.clone()));
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": steer_req_id,
+                                        "method": "session/prompt",
+                                        "params": {
+                                            "sessionId": s.session_id,
+                                            "prompt": [{ "type": "text", "text": steer_text }],
+                                            "_meta": {
+                                                "fx": {
+                                                    "steer": true
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                                AcpSteerProtocol::None => continue,
+                            };
+                            send_json_locked(stdin, &wire_msg).await?;
+                            tracing::info!(
+                                session_id = %s.session_id,
+                                protocol = ?s.protocol,
+                                steer_req_id,
+                                "Sent lossless in-flight steering prompt"
+                            );
+                            crate::telemetry::record_acp_wire_event(
+                                "acp",
+                                "steer_in_flight",
+                                &format!(
+                                    "session={} protocol={:?} id={steer_req_id}",
+                                    s.session_id, s.protocol
+                                ),
+                            );
+                        }
                         continue;
                     }
                 }
@@ -1430,7 +1584,9 @@ where
 
         let line = match maybe_line {
             None => {
-                bail!("ACP agent terminated unexpectedly while awaiting response id={target_id}");
+                bail!(
+                    "ACP agent terminated unexpectedly while awaiting response id={current_target_id}"
+                );
             }
             Some(BoundedLine::OversizedSkipped(_skipped_bytes)) => {
                 continue;
@@ -1445,8 +1601,22 @@ where
             continue;
         };
 
-        // Match final response to our outgoing request
-        if msg.get("id") == Some(&json!(target_id)) && msg.get("method").is_none() {
+        // Handle responses to in-flight `_session/steering` requests (`idleBehavior: "promptRequired"`).
+        if msg.get("method").is_none()
+            && let Some(resp_id) = msg.get("id").and_then(Value::as_i64)
+            && let Some(pos) = pending_std_steers.iter().position(|(id, _)| *id == resp_id)
+        {
+            let (_sid, text) = pending_std_steers.remove(pos);
+            if msg.get("error").is_some_and(|v| !v.is_null())
+                && let Some(s) = steer_ctx.as_mut()
+            {
+                s.unconsumed_steers.push(text);
+            }
+            continue;
+        }
+
+        // Match final response to our active prompt request
+        if msg.get("id") == Some(&json!(current_target_id)) && msg.get("method").is_none() {
             if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                 if cancel_ctx
                     .as_ref()
@@ -1459,6 +1629,13 @@ where
                 }
                 return Ok(RpcResponseOutcome::RpcError(err.clone()));
             }
+            // Handle the rare 0.1ms race where `fx` finished `current_target_id` just before
+            // reading an in-flight `_meta.fx.steer` prompt and started executing it as a turn.
+            if fx_user_chunks_seen < pending_fx_steers.len() {
+                current_target_id = pending_fx_steers[fx_user_chunks_seen].0;
+                fx_user_chunks_seen += 1;
+                continue;
+            }
             return Ok(RpcResponseOutcome::Result(
                 msg.get("result").cloned().unwrap_or_else(|| json!({})),
             ));
@@ -1469,6 +1646,13 @@ where
             let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
             match method {
                 "session/update" => {
+                    if params
+                        .pointer("/update/sessionUpdate")
+                        .and_then(Value::as_str)
+                        == Some("user_message_chunk")
+                    {
+                        fx_user_chunks_seen += 1;
+                    }
                     if !suppress_session_updates {
                         handle_session_update(&params, tool_traces, on_event);
                     }
@@ -5146,6 +5330,238 @@ for raw in sys.stdin:
         assert_eq!(recovered.reply_text, "OK:continue");
 
         session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&script_dir);
+    }
+
+    #[tokio::test]
+    async fn test_lossless_in_flight_steering_codex_method_and_fx_meta_prompt() {
+        let root = unique_temp_dir("lossless-steer-root");
+        let script_dir = unique_temp_dir("lossless-steer-script");
+
+        // 0. Capability detector unit assertions
+        assert_eq!(
+            detect_acp_steer_protocol(&json!({"_meta": {"steering": {"supported": true}}})),
+            AcpSteerProtocol::SessionSteeringMethod
+        );
+        assert_eq!(
+            detect_acp_steer_protocol(
+                &json!({"agentCapabilities": {"_meta": {"fx": {"steering": true}}}})
+            ),
+            AcpSteerProtocol::FxMetaPromptSteer
+        );
+        assert_eq!(
+            detect_acp_steer_protocol(&json!({"agentCapabilities": {"loadSession": true}})),
+            AcpSteerProtocol::None
+        );
+
+        // 1. Mock `_session/steering` adapter (codex-acp / claude-agent-acp)
+        let codex_script = script_dir.join("mock_codex_steering.py");
+        std::fs::write(
+            &codex_script,
+            r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+steers = []
+saw_cancel = False
+steer_evt = threading.Event()
+turn_lock = threading.Lock()
+active_turn = False
+
+def run_turn(rid, text):
+    global active_turn
+    active_turn = True
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "sess-codex-1",
+        "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "Running", "kind": "execute", "status": "in_progress"}
+    }})
+    # Wait for in-flight steer to arrive during the tool step
+    steer_evt.wait(2.0)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "sess-codex-1",
+        "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"}
+    }})
+    reply = f"MAIN={text}|STEERS={','.join(steers)}|CANCELLED={saw_cancel}"
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "sess-codex-1",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}
+    }})
+    active_turn = False
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "codex-acp", "version": "1.0"},
+            "_meta": {"steering": {"supported": True}}
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-codex-1"}})
+    elif m == "session/cancel":
+        saw_cancel = True
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        threading.Thread(target=run_turn, args=(rid, text), daemon=True).start()
+    elif m == "_session/steering":
+        idle_behavior = msg["params"].get("_meta", {}).get("steering", {}).get("idleBehavior")
+        if not active_turn and idle_behavior == "promptRequired":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "No active turn"}})
+        else:
+            steers.append(msg["params"]["prompt"][0]["text"] + f":{idle_behavior}")
+            steer_evt.set()
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#,
+        )
+        .unwrap();
+
+        let cfg = AcpSessionConfig::new(mock_agent_descriptor(&codex_script), &root)
+            .with_context_preamble(false);
+        let mut session = AcpPersistentSession::connect(cfg)
+            .await
+            .expect("connect codex steering mock");
+        assert_eq!(
+            session.steer_protocol(),
+            AcpSteerProtocol::SessionSteeringMethod
+        );
+        let handle = session.cancel_handle();
+        assert!(handle.supports_in_flight_steer());
+
+        let steer_handle = handle.clone();
+        let steer_sent = Arc::new(AtomicBool::new(false));
+        let steer_sent_cb = Arc::clone(&steer_sent);
+        let rep = session
+            .prompt_turn("Build edit", |ev| {
+                if matches!(ev, AcpStreamEvent::ToolCallUpdated { .. })
+                    && !steer_sent_cb.swap(true, Ordering::SeqCst)
+                {
+                    steer_handle
+                        .steer_in_flight("Keep legacy API")
+                        .expect("in-flight _session/steering");
+                }
+            })
+            .await
+            .expect("steered turn completes cleanly");
+        assert!(!rep.cancelled);
+        assert_eq!(rep.stop_reason, "end_turn");
+        assert!(rep.unconsumed_steers.is_empty());
+        assert!(
+            rep.reply_text
+                .contains("STEERS=Keep legacy API:promptRequired|CANCELLED=False"),
+            "unexpected reply: {}",
+            rep.reply_text
+        );
+        assert_eq!(rep.tool_calls.len(), 1);
+        assert_eq!(rep.tool_calls[0].status, "completed");
+        session.shutdown().await.unwrap();
+
+        // 2. Mock `fx acp` native `_meta.fx.steering` agent
+        let fx_script = script_dir.join("mock_fx_steering.py");
+        std::fs::write(
+            &fx_script,
+            r#"#!/usr/bin/env python3
+import json, sys, threading
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+steers = []
+saw_cancel = False
+steer_evt = threading.Event()
+
+def run_turn(rid, text):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "sess-fx-1",
+        "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-fx", "title": "Running", "kind": "execute", "status": "in_progress"}
+    }})
+    steer_evt.wait(2.0)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "sess-fx-1",
+        "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-fx", "status": "completed"}
+    }})
+    for s in steers:
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-fx-1",
+            "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": s}}
+        }})
+    reply = f"FX_MAIN={text}|FX_STEERS={','.join(steers)}|CANCELLED={saw_cancel}"
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "sess-fx-1",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}
+    }})
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "fx", "version": "0.0.21"},
+            "agentCapabilities": {"loadSession": True, "_meta": {"fx": {"steering": True}}}
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-fx-1"}})
+    elif m == "session/cancel":
+        saw_cancel = True
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        is_fx_steer = msg["params"].get("_meta", {}).get("fx", {}).get("steer") is True
+        if is_fx_steer:
+            steers.append(text)
+            steer_evt.set()
+        else:
+            threading.Thread(target=run_turn, args=(rid, text), daemon=True).start()
+"#,
+        )
+        .unwrap();
+
+        let fx_cfg = AcpSessionConfig::new(mock_agent_descriptor(&fx_script), &root)
+            .with_context_preamble(false);
+        let mut fx_session = AcpPersistentSession::connect(fx_cfg)
+            .await
+            .expect("connect fx steering mock");
+        assert_eq!(
+            fx_session.steer_protocol(),
+            AcpSteerProtocol::FxMetaPromptSteer
+        );
+        let fx_handle = fx_session.cancel_handle();
+        let fx_sent = Arc::new(AtomicBool::new(false));
+        let fx_sent_cb = Arc::clone(&fx_sent);
+        let fx_rep = fx_session
+            .prompt_turn("Canon edit", |ev| {
+                if matches!(ev, AcpStreamEvent::ToolCallUpdated { .. })
+                    && !fx_sent_cb.swap(true, Ordering::SeqCst)
+                {
+                    fx_handle
+                        .steer_in_flight("Loop seamlessly")
+                        .expect("in-flight _meta.fx.steer");
+                }
+            })
+            .await
+            .expect("fx steered turn completes cleanly");
+        assert!(!fx_rep.cancelled);
+        assert_eq!(fx_rep.stop_reason, "end_turn");
+        assert!(
+            fx_rep
+                .reply_text
+                .contains("FX_STEERS=Loop seamlessly|CANCELLED=False"),
+            "unexpected fx reply: {}",
+            fx_rep.reply_text
+        );
+        assert_eq!(fx_rep.tool_calls.len(), 1);
+        assert_eq!(fx_rep.tool_calls[0].status, "completed");
+
+        fx_session.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&script_dir);
     }

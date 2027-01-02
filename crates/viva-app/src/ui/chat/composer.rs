@@ -716,43 +716,74 @@ impl VivaWorkbench {
             )
             .child(perm_control);
 
+        let can_steer_lossless = self.chat_ui.active_steer_protocol.is_supported();
+
         let submit_btn = if self.acp_busy && has_draft {
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(theme.spacing.xs)
-                .child(
-                    Button::new("chat-composer-queue")
-                        .label(t!("chat.composer.queue").into_owned())
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Sm)
-                        .tooltip(t!("chat.composer.queue_tooltip").into_owned())
-                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                            this.submit_composer_with_mode(false, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("chat-composer-steer")
-                        .label(t!("chat.composer.insert").into_owned())
-                        .icon(IconName::ArrowUp)
-                        .variant(ButtonVariant::Primary)
-                        .size(ButtonSize::Sm)
-                        .tooltip(t!("chat.composer.insert_tooltip").into_owned())
-                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                            this.submit_composer_with_mode(true, window, cx);
-                        })),
-                )
-                .child(
-                    IconButton::new("chat-composer-stop", IconName::Square)
-                        .sm()
-                        .variant(ButtonVariant::Danger)
-                        .tooltip(t!("chat.composer.stop").into_owned())
-                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                            this.cancel_active_acp_turn(cx);
-                        })),
-                )
-                .into_any_element()
+            if can_steer_lossless {
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        Button::new("chat-composer-queue")
+                            .label(t!("chat.composer.queue").into_owned())
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .tooltip(t!("chat.composer.queue_tooltip").into_owned())
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                                this.submit_composer_with_mode(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("chat-composer-steer")
+                            .label(t!("chat.composer.insert").into_owned())
+                            .icon(IconName::ArrowUp)
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Sm)
+                            .tooltip(t!("chat.composer.insert_lossless_tooltip").into_owned())
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                                this.submit_composer_with_mode(true, window, cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("chat-composer-stop", IconName::Square)
+                            .sm()
+                            .variant(ButtonVariant::Danger)
+                            .tooltip(t!("chat.composer.stop").into_owned())
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.cancel_active_acp_turn(cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        Button::new("chat-composer-queue")
+                            .label(t!("chat.composer.queue").into_owned())
+                            .icon(IconName::ArrowUp)
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Sm)
+                            .tooltip(t!("chat.composer.queue_enter_tooltip").into_owned())
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                                this.submit_composer_with_mode(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("chat-composer-stop", IconName::Square)
+                            .sm()
+                            .variant(ButtonVariant::Danger)
+                            .tooltip(t!("chat.composer.stop").into_owned())
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.cancel_active_acp_turn(cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
         } else if self.acp_busy {
             Button::new("chat-composer-stop")
                 .label(t!("chat.composer.stop").into_owned())
@@ -813,7 +844,11 @@ impl VivaWorkbench {
 
         if variant == ComposerVariant::Compact {
             let hint_text = if self.acp_busy {
-                t!("chat.composer.hint_busy").into_owned()
+                if can_steer_lossless {
+                    t!("chat.composer.hint_busy").into_owned()
+                } else {
+                    t!("chat.composer.hint_busy_queue").into_owned()
+                }
             } else {
                 t!("chat.composer.hint_multiline").into_owned()
             };
@@ -993,6 +1028,7 @@ impl VivaWorkbench {
                     ),
             );
 
+        let can_steer_lossless = self.chat_ui.active_steer_protocol.is_supported();
         for item in &self.chat_ui.queued_prompts {
             let item_id = item.id;
             let preview: String = item
@@ -1006,6 +1042,11 @@ impl VivaWorkbench {
             } else {
                 Badge::new(t!("chat.queue.queued_badge").into_owned())
                     .variant(BadgeVariant::Neutral)
+            };
+            let promote_label = if can_steer_lossless {
+                t!("chat.queue.insert_now").into_owned()
+            } else {
+                t!("chat.queue.interrupt_now").into_owned()
             };
 
             strip = strip.child(
@@ -1049,7 +1090,7 @@ impl VivaWorkbench {
                                     Button::new(SharedString::from(format!(
                                         "chat-queue-steer-{item_id}"
                                     )))
-                                    .label(t!("chat.queue.insert_now").into_owned())
+                                    .label(promote_label)
                                     .icon(IconName::ArrowUp)
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Sm)

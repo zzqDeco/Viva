@@ -5,7 +5,7 @@ use gpui_component::input::{InputState, TextareaState};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use viva_acp::{AcpCancelHandle, AcpConfigOption};
+use viva_acp::{AcpCancelHandle, AcpConfigOption, AcpSteerProtocol};
 use viva_timeline::TimelineDocument;
 
 use crate::chat_composer::{
@@ -334,14 +334,17 @@ pub struct ComposerPopupState {
     pub selected_idx: usize,
 }
 
-/// A prompt submitted while an ACP turn is actively executing, queued either for immediate
-/// mid-turn steering (`steer_now = true`) or non-interrupting follow-up (`steer_now = false`).
+/// A prompt submitted while an ACP turn is actively executing, queued either for explicit
+/// hard-interrupt steering (`steer_now = true`) or lossless non-interrupting follow-up (`steer_now = false`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedChatPrompt {
     pub id: usize,
     pub full_prompt: String,
     pub display_prompt: String,
     pub steer_now: bool,
+    /// `true` when this prompt was already rendered as a chronological `User` bubble during an
+    /// in-flight lossless steer that arrived at the exact turn-completion boundary (`unconsumed_steers`).
+    pub user_bubble_already_rendered: bool,
 }
 
 /// Persistent UI state for Viva's chat column and centered composer (`VivaWorkbench::chat_ui`).
@@ -477,6 +480,10 @@ pub struct ChatUiState {
     pub active_connect_abort: Option<AcpConnectAbortHandle>,
     /// Live ACP session configuration options advertised by the active agent (models, providers, effort).
     pub acp_config_options: Vec<AcpConfigOption>,
+    /// Protocol-level mid-turn steering capability negotiated with the active ACP agent during `initialize`.
+    pub active_steer_protocol: AcpSteerProtocol,
+    /// Lossless steers submitted during the brief connect window before `cancel_handle_rx` resolves.
+    pub pending_early_steers: Vec<(String, String)>,
     /// Prompts submitted while `acp_busy == true` (steering items ordered ahead of queued items).
     pub queued_prompts: Vec<QueuedChatPrompt>,
     /// `true` once a mid-turn steer prompt has requested cancellation of the active ACP turn.
@@ -561,6 +568,8 @@ impl ChatUiState {
             quick_chat_attached_frame: None,
             active_connect_abort: None,
             acp_config_options: Vec::new(),
+            active_steer_protocol: AcpSteerProtocol::None,
+            pending_early_steers: Vec::new(),
             queued_prompts: Vec::new(),
             pending_steer_cancel: false,
             pending_config_updates: Vec::new(),
@@ -777,6 +786,7 @@ impl ChatUiState {
         self.pending_turn = None;
         self.thinking_stage = ThinkingStage::Thinking;
         self.queued_prompts.clear();
+        self.pending_early_steers.clear();
         self.pending_steer_cancel = false;
         self.active_connect_abort = None;
         self.visible_message_limit = DEFAULT_VISIBLE_CHAT_MESSAGES;
@@ -800,6 +810,7 @@ impl ChatUiState {
             full_prompt,
             display_prompt,
             steer_now,
+            user_bubble_already_rendered: false,
         };
         if steer_now {
             let insert_idx = self
@@ -812,6 +823,28 @@ impl ChatUiState {
             self.queued_prompts.push(item);
         }
         id
+    }
+
+    /// Prepends an unconsumed lossless steer prompt returned by `AcpTurnResult::unconsumed_steers`
+    /// so it dispatches immediately as the next turn without rendering a duplicate user bubble.
+    pub fn prepend_unconsumed_steer_prompt(&mut self, prompt: String) -> usize {
+        let id = self.next_queued_prompt_id;
+        self.next_queued_prompt_id += 1;
+        let item = QueuedChatPrompt {
+            id,
+            full_prompt: prompt.clone(),
+            display_prompt: prompt,
+            steer_now: false,
+            user_bubble_already_rendered: true,
+        };
+        self.queued_prompts.insert(0, item);
+        id
+    }
+
+    /// Removes and returns a queued prompt by its unique ID.
+    pub fn take_queued_prompt(&mut self, id: usize) -> Option<QueuedChatPrompt> {
+        let pos = self.queued_prompts.iter().position(|q| q.id == id)?;
+        Some(self.queued_prompts.remove(pos))
     }
 
     /// Pops the next queued prompt in priority order (steering prompts first, then queued prompts).

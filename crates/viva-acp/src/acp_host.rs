@@ -27,12 +27,72 @@ pub struct AcpAgentDescriptor {
     pub is_custom: bool,
 }
 
+/// Protocol-level lossless mid-turn steering capability negotiated during ACP `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpSteerProtocol {
+    /// Pure ACP v1 agent without in-flight steering (`kimi`, `dsh`, `gemini`, etc.).
+    #[default]
+    None,
+    /// Pre-standard ACP `_session/steering` extension (`@agentclientprotocol/codex-acp`,
+    /// `@agentclientprotocol/claude-agent-acp`, ACP PR #1261).
+    SessionSteeringMethod,
+    /// `fx acp` native steering (`session/prompt` with `"_meta": { "fx": { "steer": true } }`).
+    FxMetaPromptSteer,
+}
+
+impl AcpSteerProtocol {
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Detects protocol-level lossless mid-turn steering support from an ACP `initialize` result.
+pub fn detect_acp_steer_protocol(init_res: &Value) -> AcpSteerProtocol {
+    let std_steering = init_res
+        .pointer("/_meta/steering/supported")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || init_res
+            .pointer("/agentCapabilities/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || init_res
+            .pointer("/agentCapabilities/steering/supported")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || init_res.pointer("/_meta/steering").and_then(Value::as_bool) == Some(true)
+        || init_res
+            .pointer("/agentCapabilities/_meta/steering")
+            .and_then(Value::as_bool)
+            == Some(true);
+    if std_steering {
+        return AcpSteerProtocol::SessionSteeringMethod;
+    }
+
+    let fx_steering = init_res
+        .pointer("/agentCapabilities/_meta/fx/steering")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || init_res
+            .pointer("/_meta/fx/steering")
+            .and_then(Value::as_bool)
+            == Some(true);
+    if fx_steering {
+        return AcpSteerProtocol::FxMetaPromptSteer;
+    }
+
+    AcpSteerProtocol::None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcpHandshakeReport {
     pub agent_name: String,
     pub agent_version: String,
     pub supports_load_session: bool,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub steer_protocol: AcpSteerProtocol,
 }
 
 /// A single selectable choice inside an [`AcpConfigOption`].
@@ -452,6 +512,7 @@ impl AcpStudioClient {
                         .pointer("/agentCapabilities/loadSession")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let steer_protocol = detect_acp_steer_protocol(&init_res);
                     let latency_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     tracing::info!(
@@ -459,6 +520,7 @@ impl AcpStudioClient {
                         name = %agent_name,
                         version = %agent_version,
                         supports_load_session,
+                        ?steer_protocol,
                         latency_ms,
                         "ACP handshake probe succeeded"
                     );
@@ -467,6 +529,7 @@ impl AcpStudioClient {
                         agent_version,
                         supports_load_session,
                         latency_ms,
+                        steer_protocol,
                     });
                 }
             }

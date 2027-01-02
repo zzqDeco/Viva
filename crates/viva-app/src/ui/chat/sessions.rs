@@ -902,6 +902,7 @@ impl VivaWorkbench {
         {
             if self.selected_acp_idx != idx {
                 self.chat_ui.acp_config_options.clear();
+                self.chat_ui.active_steer_protocol = viva_acp::AcpSteerProtocol::None;
                 self.chat_ui.pending_config_updates.clear();
             }
             self.selected_acp_idx = idx;
