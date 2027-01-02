@@ -147,6 +147,14 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let log_mode = if matches!(cli.command, Commands::Mcp { .. }) {
+        viva_acp::VivaLogMode::McpServer
+    } else {
+        viva_acp::VivaLogMode::Cli
+    };
+    viva_acp::init_viva_telemetry(log_mode);
+    viva_acp::install_panic_crash_hook("viva-cli");
+    tracing::debug!(mode = ?log_mode, "viva-cli command started");
     match cli.command {
         Commands::Doctor => {
             let hw = query_coreai_hardware_status()?;

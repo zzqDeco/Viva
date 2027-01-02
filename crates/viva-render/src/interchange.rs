@@ -195,7 +195,17 @@ pub fn export_sequence_configured(
     cancel_flag: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<ExportConfiguredOutcome> {
+    let export_started = std::time::Instant::now();
+    tracing::info!(
+        format = ?config.format,
+        codec = ?config.codec,
+        resolution = ?config.resolution,
+        fps = ?config.fps,
+        destination = %config.destination.display(),
+        "Starting configured sequence export"
+    );
     if cancel_flag.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+        tracing::info!(destination = %config.destination.display(), "Export cancelled before start");
         bail!("Export cancelled");
     }
 
@@ -338,6 +348,15 @@ pub fn export_sequence_configured(
             }
         }
     }
+
+    tracing::info!(
+        format = ?primary.format,
+        output_path = %primary.output_path.display(),
+        has_srt = srt_sidecar_path.is_some(),
+        warnings = primary.warnings.len(),
+        elapsed_ms = export_started.elapsed().as_millis() as u64,
+        "Configured sequence export completed"
+    );
 
     Ok(ExportConfiguredOutcome {
         primary,

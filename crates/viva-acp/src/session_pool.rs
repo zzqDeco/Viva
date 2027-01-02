@@ -269,7 +269,7 @@ impl AcpPersistentSession {
             .current_dir(&config.project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| {
@@ -279,6 +279,19 @@ impl AcpPersistentSession {
                     config.agent.binary_path.display()
                 )
             })?;
+
+        if let Some(stderr) = child.stderr.take() {
+            crate::telemetry::spawn_acp_stderr_drain(config.agent.id.clone(), stderr);
+        }
+        crate::telemetry::record_acp_wire_event(
+            &config.agent.id,
+            "spawn",
+            &format!(
+                "bin={} cwd={}",
+                spawn_bin.display(),
+                config.project_root.display()
+            ),
+        );
 
         let stdin = Arc::new(Mutex::new(
             child.stdin.take().context("missing ACP child stdin")?,
@@ -341,6 +354,13 @@ impl AcpPersistentSession {
             name: agent_name.clone(),
             version: agent_version.clone(),
         });
+        tracing::info!(
+            agent_id = %config.agent.id,
+            agent_name = %agent_name,
+            agent_version = %agent_version,
+            supports_load_session,
+            "Persistent ACP session connected"
+        );
 
         // 2. ACP v1 `session/load` (if requested & supported) with seamless fallback to `session/new`
         let mcp_servers = if let Some(ref cli) = config.viva_cli_binary
@@ -611,6 +631,28 @@ impl AcpPersistentSession {
 
         self.turn_count += 1;
         self.trace_history.extend(turn_traces.iter().cloned());
+
+        tracing::info!(
+            agent = %self.agent_name,
+            session_id = %self.session_id,
+            turn_index,
+            tools = turn_traces.len(),
+            cancelled,
+            stop_reason = %stop_reason,
+            "ACP turn completed"
+        );
+        crate::telemetry::record_acp_wire_event(
+            &self.agent_name,
+            "turn_complete",
+            &format!(
+                "session={} turn={} tools={} cancelled={} stop_reason={}",
+                self.session_id,
+                turn_index,
+                turn_traces.len(),
+                cancelled,
+                stop_reason
+            ),
+        );
 
         Ok(AcpTurnResult {
             turn_index,
@@ -1304,6 +1346,15 @@ pub(crate) fn evaluate_permission_request(
             }
         }
     };
+
+    if !approved {
+        tracing::warn!(
+            tool_kind,
+            tool_title = tool_title.as_deref().unwrap_or(""),
+            reason = %reason,
+            "ACP permission request denied by sandbox policy"
+        );
+    }
 
     let options = params.get("options").and_then(Value::as_array);
     let outcome = if approved {

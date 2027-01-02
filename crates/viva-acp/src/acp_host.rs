@@ -152,7 +152,7 @@ impl AcpStudioClient {
             .envs(&child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| {
@@ -161,6 +161,10 @@ impl AcpStudioClient {
                     self.agent.binary_path.display()
                 )
             })?;
+
+        if let Some(stderr) = child.stderr.take() {
+            crate::telemetry::spawn_acp_stderr_drain(self.agent.id.clone(), stderr);
+        }
 
         let mut stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = child.stdout.take().context("missing ACP stdout")?;
@@ -209,6 +213,14 @@ impl AcpStudioClient {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(
+                    agent = %self.agent.id,
+                    name = %agent_name,
+                    version = %agent_version,
+                    supports_load_session,
+                    latency_ms,
+                    "ACP handshake probe succeeded"
+                );
                 let _ = child.kill().await;
                 return Ok(AcpHandshakeReport {
                     agent_name,
@@ -245,10 +257,14 @@ impl AcpStudioClient {
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("Failed to spawn ACP agent {}", self.agent.display_name))?;
+
+        if let Some(stderr) = child.stderr.take() {
+            crate::telemetry::spawn_acp_stderr_drain(self.agent.id.clone(), stderr);
+        }
 
         let mut stdin = child.stdin.take().context("missing ACP stdin")?;
         let stdout = child.stdout.take().context("missing ACP stdout")?;

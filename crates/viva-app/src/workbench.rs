@@ -54,7 +54,7 @@ use crate::{
     AddMarker, AutoCloseGaps, ClearRecentProjects, DeleteClip, ExportFcpxml, ExportJianying,
     ExportMp4, ExportOtio, FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, HideApp,
     HideOtherApps, ImportMedia, MinimizeWindow, NewEmptyProject, NewLandscapeSequence,
-    NewPortraitSequence, NewProjectInFolder, OpenAgentManager, OpenCommandPalette,
+    NewPortraitSequence, NewProjectInFolder, OpenAgentManager, OpenCommandPalette, OpenLogsFolder,
     OpenProjectFolder, OpenRecentProject0, OpenRecentProject1, OpenRecentProject2,
     OpenRecentProject3, OpenRecentProject4, OpenRecentProject5, RedoEdit, ReviewTimelineQa,
     SaveProjectAsFolder, SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem,
@@ -2218,6 +2218,14 @@ impl VivaWorkbench {
         self.refresh_asset_thumbnails(cx);
 
         let path_str = self.workspace.root.display().to_string();
+        tracing::info!(
+            title = %self.doc.title,
+            path = %path_str,
+            start_empty,
+            tracks = self.doc.tracks.len(),
+            duration_sec = self.doc.duration,
+            "Switched active project workspace"
+        );
         let banner = if start_empty {
             t!(
                 "shell.status.project_created",
@@ -2256,6 +2264,73 @@ impl VivaWorkbench {
         self.shell.layout.save_default();
         cx.set_menus(crate::build_macos_menus());
         cx.notify();
+    }
+
+    /// Opens Viva's macOS log directory (`~/Library/Logs/Viva`) in Finder, creating it if absent.
+    pub fn open_logs_folder_in_finder(&mut self, cx: &mut Context<Self>) {
+        let dir = viva_acp::viva_logs_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            let msg = t!("shell.footer.open_logs_failed", error = err.to_string()).into_owned();
+            tracing::warn!(path = %dir.display(), error = %err, "Failed to create logs directory");
+            self.push_toast(3, msg);
+            cx.notify();
+            return;
+        }
+        match std::process::Command::new("open").arg(&dir).spawn() {
+            Ok(_) => {
+                tracing::info!(path = %dir.display(), "Opened logs directory in Finder");
+            }
+            Err(err) => {
+                let msg = t!("shell.footer.open_logs_failed", error = err.to_string()).into_owned();
+                tracing::warn!(path = %dir.display(), error = %err, "Failed to open logs directory");
+                self.push_toast(3, msg);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Formats a structured workspace & runtime diagnostics summary and copies it to the clipboard.
+    pub fn copy_diagnostics_summary(&mut self, cx: &mut Context<Self>) -> String {
+        let logs_dir = viva_acp::viva_logs_dir();
+        let gpu = self
+            .hardware
+            .as_ref()
+            .map(|h| h.metal_device.as_str())
+            .unwrap_or("Apple Silicon");
+        let hash = self.doc.seal_bundle_hash();
+        let short_hash = &hash[..hash.len().min(16)];
+        let recent = viva_acp::recent_diagnostic_events(8);
+
+        let mut summary = format!(
+            "Viva v{}\nHardware: {}\nWorkspace: {}\nSequence: {} ({}x{} @ {}fps, {:.2}s)\nBundle: {}\nLogs: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            gpu,
+            self.workspace.root.display(),
+            self.doc.title,
+            self.doc.width,
+            self.doc.height,
+            self.doc.fps,
+            self.doc.duration,
+            short_hash,
+            logs_dir.display(),
+        );
+        if recent.is_empty() {
+            summary.push_str("Recent warnings/errors: none\n");
+        } else {
+            summary.push_str("Recent warnings/errors:\n");
+            for ev in recent {
+                summary.push_str(&format!(
+                    "- [{}] [{}] {}\n",
+                    ev.level, ev.target, ev.message
+                ));
+            }
+        }
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary.clone()));
+        let toast_msg = t!("shell.footer.diagnostics_copied").into_owned();
+        self.push_toast(1, toast_msg);
+        cx.notify();
+        summary
     }
 
     /// Queues a toast notification (`0=info, 1=success, 2=warning, 3=error`) to flush on next render.
@@ -3818,6 +3893,7 @@ impl VivaWorkbench {
                         );
                     }
                     Err(e) => {
+                        tracing::error!(error = %e, "Configured sequence export failed");
                         let msg =
                             t!("shell.status.export_failed", error = e.to_string()).into_owned();
                         view.status_banner = msg.clone();
@@ -4340,6 +4416,9 @@ impl Render for VivaWorkbench {
             }))
             .on_action(cx.listener(|_this, _: &ToggleFullScreen, window, _cx| {
                 window.toggle_fullscreen();
+            }))
+            .on_action(cx.listener(|this, _: &OpenLogsFolder, _, cx| {
+                this.open_logs_folder_in_finder(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenAgentManager, window, cx| {
                 this.open_agent_manager_modal(window, cx);

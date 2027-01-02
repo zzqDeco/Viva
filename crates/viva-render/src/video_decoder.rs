@@ -414,24 +414,47 @@ fn decode_frame_avfoundation_or_ffmpeg(
         .unwrap_or(false);
 
     if is_native_qt {
-        if let Ok(frame) = decode_frame_avfoundation_once(path, source_time_sec, width, height) {
-            return Ok(frame);
-        }
-        // Native EOF backoff retries before ever touching ffmpeg
-        if source_time_sec > 0.0 {
-            for backoff in [0.05_f64, 0.25_f64] {
-                let retry_t = (source_time_sec - backoff).max(0.0);
-                if let Ok(frame) = decode_frame_avfoundation_once(path, retry_t, width, height) {
-                    return Ok(frame);
+        match decode_frame_avfoundation_once(path, source_time_sec, width, height) {
+            Ok(frame) => return Ok(frame),
+            Err(native_err) => {
+                // Native EOF backoff retries before ever touching ffmpeg
+                if source_time_sec > 0.0 {
+                    for backoff in [0.05_f64, 0.25_f64] {
+                        let retry_t = (source_time_sec - backoff).max(0.0);
+                        if let Ok(frame) =
+                            decode_frame_avfoundation_once(path, retry_t, width, height)
+                        {
+                            return Ok(frame);
+                        }
+                    }
+                    if let Ok(frame) = decode_frame_avfoundation_once(path, 0.0, width, height) {
+                        return Ok(frame);
+                    }
                 }
-            }
-            if let Ok(frame) = decode_frame_avfoundation_once(path, 0.0, width, height) {
-                return Ok(frame);
+                tracing::warn!(
+                    path = %path.display(),
+                    time_sec = source_time_sec,
+                    width,
+                    height,
+                    error = %native_err,
+                    "Native AVFoundation video frame decode failed; falling back to ffmpeg"
+                );
             }
         }
     }
 
-    decode_frame_ffmpeg_with_eof_retry(path, source_time_sec, width, height)
+    let res = decode_frame_ffmpeg_with_eof_retry(path, source_time_sec, width, height);
+    if let Err(ref err) = res {
+        tracing::warn!(
+            path = %path.display(),
+            time_sec = source_time_sec,
+            width,
+            height,
+            error = %err,
+            "Video frame decode failed across native and ffmpeg backends"
+        );
+    }
+    res
 }
 
 fn decode_frame_ffmpeg_with_eof_retry(

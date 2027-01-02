@@ -719,7 +719,7 @@ impl RouteCCompositor {
                                 if let Some(hit) = self.webkit_cache.lock().get(&cache_key) {
                                     return hit;
                                 }
-                                if let Ok(rgba) = webkit_render_html_component_rgba_with_base_dir(
+                                match webkit_render_html_component_rgba_with_base_dir(
                                     &html,
                                     &props,
                                     comp_t,
@@ -727,13 +727,37 @@ impl RouteCCompositor {
                                     h,
                                     comp_path.parent(),
                                 ) {
-                                    let frame = RgbaFrame {
-                                        width: w,
-                                        height: h,
-                                        data: rgba,
-                                    };
-                                    self.webkit_cache.lock().insert(cache_key, frame.clone());
-                                    return frame;
+                                    Ok(rgba) => {
+                                        let frame = RgbaFrame {
+                                            width: w,
+                                            height: h,
+                                            data: rgba,
+                                        };
+                                        self.webkit_cache.lock().insert(cache_key, frame.clone());
+                                        return frame;
+                                    }
+                                    Err(err) => {
+                                        let err_str = err.to_string();
+                                        if err_str.contains(
+                                            "webkit_offscreen_requires_active_main_runloop",
+                                        ) {
+                                            tracing::debug!(
+                                                component = %composition_src,
+                                                width = w,
+                                                height = h,
+                                                error = %err_str,
+                                                "Track-2 WKWebView skipped on headless worker; using fallback"
+                                            );
+                                        } else {
+                                            tracing::warn!(
+                                                component = %composition_src,
+                                                width = w,
+                                                height = h,
+                                                error = %err_str,
+                                                "Track-2 WKWebView offscreen render failed; using fallback"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }

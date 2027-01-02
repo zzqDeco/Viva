@@ -42,6 +42,10 @@ impl VivaWorkbench {
 
         let pop_theme = theme.clone();
         let pop_gpu = gpu_label.clone();
+        let logs_dir_str = viva_acp::viva_logs_dir().display().to_string();
+        let recent_errors = viva_acp::recent_diagnostic_events(4);
+        let weak_open = cx.entity().downgrade();
+        let weak_copy = cx.entity().downgrade();
         let details_trigger = GpuiButton::new("footer-diagnostics-btn")
             .ghost()
             .xsmall()
@@ -92,6 +96,11 @@ impl VivaWorkbench {
                         t!("shell.footer.diagnostics_bundle").into_owned(),
                         short_hash.clone(),
                         &pop_theme,
+                    ))
+                    .child(diag_kv(
+                        t!("shell.footer.diagnostics_logs").into_owned(),
+                        logs_dir_str.clone(),
+                        &pop_theme,
                     ));
 
                 if !diagnostics.is_empty() {
@@ -122,7 +131,91 @@ impl VivaWorkbench {
                     rows = rows.child(env_list);
                 }
 
-                rows
+                let mut recent_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap(pop_theme.spacing.xs)
+                    .pt(pop_theme.spacing.xs)
+                    .border_t_1()
+                    .border_color(pop_theme.colors.border.subtle)
+                    .child(
+                        div()
+                            .text_size(pop_theme.typography.caption)
+                            .text_color(pop_theme.colors.text.secondary)
+                            .child(SharedString::from(
+                                t!("shell.footer.diagnostics_recent_errors").into_owned(),
+                            )),
+                    );
+
+                if recent_errors.is_empty() {
+                    recent_section = recent_section.child(
+                        div()
+                            .text_size(pop_theme.typography.caption)
+                            .text_color(pop_theme.colors.text.tertiary)
+                            .child(SharedString::from(
+                                t!("shell.footer.diagnostics_no_errors").into_owned(),
+                            )),
+                    );
+                } else {
+                    for ev in &recent_errors {
+                        let lvl_color = if ev.level == "ERROR" {
+                            pop_theme.colors.danger
+                        } else {
+                            pop_theme.colors.warning
+                        };
+                        recent_section = recent_section.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(pop_theme.typography.caption)
+                                .font_family("Menlo")
+                                .text_color(lvl_color)
+                                .child(SharedString::from(format!(
+                                    "[{}] {}",
+                                    ev.level, ev.message
+                                ))),
+                        );
+                    }
+                }
+                rows = rows.child(recent_section);
+
+                let weak_open = weak_open.clone();
+                let weak_copy = weak_copy.clone();
+                rows.child(
+                    div()
+                        .w_full()
+                        .pt(pop_theme.spacing.xs)
+                        .border_t_1()
+                        .border_color(pop_theme.colors.border.subtle)
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(pop_theme.spacing.xs)
+                        .child(
+                            Button::new("footer-open-logs")
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .icon(IconName::FolderOpen)
+                                .label(t!("shell.footer.open_logs").into_owned())
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_open.update(cx, |this, cx| {
+                                        this.open_logs_folder_in_finder(cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("footer-copy-diagnostics")
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .icon(IconName::Copy)
+                                .label(t!("shell.footer.copy_diagnostics").into_owned())
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_copy.update(cx, |this, cx| {
+                                        this.copy_diagnostics_summary(cx);
+                                    });
+                                }),
+                        ),
+                )
             });
 
         let bg_task_bar = if let Some(stage) = self.active_bg_task.clone() {

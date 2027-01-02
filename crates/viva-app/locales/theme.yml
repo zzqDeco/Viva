@@ -191,3 +191,6 @@ theme:
     zoom:
       en: "Zoom"
       zh-CN: "缩放"
+    open_logs_folder:
+      en: "Open Logs Folder"
+      zh-CN: "在访达中打开日志文件夹"
