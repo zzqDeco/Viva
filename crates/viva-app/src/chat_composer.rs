@@ -97,6 +97,11 @@ pub enum ChatMessageRole {
     User,
     Assistant,
     Tool,
+    Thought,
+}
+
+fn default_repeat_one() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +117,17 @@ pub enum ChatMessageMeta {
         turn_no: Option<usize>,
         stop_reason: Option<String>,
         cancelled: bool,
+    },
+    Tool {
+        tool_call_id: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        locations: Vec<String>,
+        #[serde(default = "default_repeat_one")]
+        repeat_count: usize,
     },
 }
 
@@ -152,6 +168,9 @@ impl ChatMessage {
             ChatMessageRole::System => t!("chat.thread.system", locale = locale).into_owned(),
             ChatMessageRole::User => t!("chat.thread.you", locale = locale).into_owned(),
             ChatMessageRole::Tool => t!("chat.thread.tool_activity", locale = locale).into_owned(),
+            ChatMessageRole::Thought => {
+                t!("chat.thread.thought_title", locale = locale).into_owned()
+            }
             ChatMessageRole::Assistant => match &self.meta {
                 ChatMessageMeta::Assistant {
                     agent_name,
@@ -234,11 +253,209 @@ impl ChatMessage {
     }
 }
 
+fn is_progress_to_completion_pair(prev: &str, next: &str) -> bool {
+    let prev_t = prev.trim();
+    let next_t = next.trim();
+    const PAIRS: &[(&str, &str)] = &[
+        ("Getting ", "Got "),
+        ("Reading ", "Read "),
+        ("Listing ", "Listed "),
+        ("Searching ", "Searched "),
+        ("Running ", "Ran "),
+        ("Checking ", "Checked "),
+    ];
+    for &(prog, done) in PAIRS {
+        if let Some(prev_rest) = prev_t.strip_prefix(prog)
+            && let Some(next_rest) = next_t.strip_prefix(done)
+            && prev_rest.trim().trim_end_matches(['.', '…'])
+                == next_rest.trim().trim_end_matches(['.', '…'])
+        {
+            return true;
+        }
+    }
+    const BARE_PAIRS: &[(&str, &str)] = &[
+        ("Getting", "Got"),
+        ("Reading", "Read"),
+        ("Listing", "Listed"),
+        ("Searching", "Searched"),
+        ("Running", "Ran"),
+        ("Checking", "Checked"),
+    ];
+    BARE_PAIRS
+        .iter()
+        .any(|&(prog, done)| prev_t == prog && next_t == done)
+}
+
+fn locations_compatible(existing: &[String], incoming: &[String]) -> bool {
+    existing.is_empty() || incoming.is_empty() || existing == incoming
+}
+
+fn merge_unique_locations(existing: &mut Vec<String>, incoming: Vec<String>) {
+    for loc in incoming {
+        if !loc.trim().is_empty() && !existing.contains(&loc) {
+            existing.push(loc);
+        }
+    }
+}
+
+fn is_meaningful_tool_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    !trimmed.is_empty() && trimmed != "tool_call"
+}
+
+fn normalized_loaded_tool_status(status: &str) -> String {
+    let trimmed = status.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "in_progress" | "updated" | "pending" | "running"
+        )
+    {
+        "completed".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalizes persisted chat messages on load by coalescing consecutive duplicate or
+/// progress-to-completion `ChatMessageRole::Tool` rows (e.g. legacy 39× `"Running"`,
+/// 12× `"Matching"`, or `"Getting X"` -> `"Got X"`) into single deduplicated `Tool` entries
+/// carrying [`ChatMessageMeta::Tool`].
+pub fn normalize_loaded_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+
+    for mut msg in messages {
+        if msg.role != ChatMessageRole::Tool {
+            out.push(msg);
+            continue;
+        }
+
+        let (tc_id, kind, status, locations, count) = match std::mem::take(&mut msg.meta) {
+            ChatMessageMeta::Tool {
+                tool_call_id,
+                kind,
+                status,
+                locations,
+                repeat_count,
+            } => (
+                tool_call_id,
+                kind,
+                normalized_loaded_tool_status(&status),
+                locations,
+                repeat_count.max(1),
+            ),
+            _ => (
+                String::new(),
+                None,
+                "completed".to_string(),
+                Vec::new(),
+                1_usize,
+            ),
+        };
+
+        // 1. Deduplicate by matching `tool_call_id` within the same turn.
+        if !tc_id.is_empty() {
+            let turn_start = out
+                .iter()
+                .rposition(|m| m.role == ChatMessageRole::User)
+                .map_or(0, |i| i + 1);
+            if let Some(existing) = out[turn_start..].iter_mut().rev().find(|m| {
+                m.role == ChatMessageRole::Tool
+                    && matches!(
+                        &m.meta,
+                        ChatMessageMeta::Tool { tool_call_id, .. } if tool_call_id == &tc_id
+                    )
+            }) {
+                if is_meaningful_tool_title(&msg.body) {
+                    existing.body = msg.body;
+                }
+                if let ChatMessageMeta::Tool {
+                    kind: ex_kind,
+                    status: ex_status,
+                    locations: ex_locs,
+                    repeat_count,
+                    ..
+                } = &mut existing.meta
+                {
+                    if kind.is_some() {
+                        *ex_kind = kind;
+                    }
+                    *ex_status = status;
+                    merge_unique_locations(ex_locs, locations);
+                    *repeat_count = repeat_count.saturating_add(count);
+                }
+                continue;
+            }
+        }
+
+        // 2. Coalesce consecutive duplicate titles or progress -> completion pairs.
+        if let Some(prev) = out.last_mut()
+            && prev.role == ChatMessageRole::Tool
+        {
+            let prev_locs = match &prev.meta {
+                ChatMessageMeta::Tool { locations, .. } => locations.as_slice(),
+                _ => &[],
+            };
+            let same_title = !msg.body.trim().is_empty()
+                && prev.body.trim() == msg.body.trim()
+                && locations_compatible(prev_locs, &locations);
+            let is_pair = is_progress_to_completion_pair(&prev.body, &msg.body);
+            if same_title || is_pair {
+                if is_meaningful_tool_title(&msg.body) {
+                    prev.body = msg.body;
+                }
+                match &mut prev.meta {
+                    ChatMessageMeta::Tool {
+                        tool_call_id: ex_id,
+                        kind: ex_kind,
+                        status: ex_status,
+                        locations: ex_locs,
+                        repeat_count,
+                    } => {
+                        if !tc_id.is_empty() {
+                            *ex_id = tc_id;
+                        }
+                        if kind.is_some() {
+                            *ex_kind = kind;
+                        }
+                        *ex_status = status;
+                        merge_unique_locations(ex_locs, locations);
+                        *repeat_count = repeat_count.saturating_add(count);
+                    }
+                    _ => {
+                        prev.meta = ChatMessageMeta::Tool {
+                            tool_call_id: tc_id,
+                            kind,
+                            status,
+                            locations,
+                            repeat_count: count.saturating_add(1),
+                        };
+                    }
+                }
+                continue;
+            }
+        }
+
+        msg.meta = ChatMessageMeta::Tool {
+            tool_call_id: tc_id,
+            kind,
+            status,
+            locations,
+            repeat_count: count,
+        };
+        out.push(msg);
+    }
+
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatComposerState {
     pub messages: Vec<ChatMessage>,
     pub active_stream_msg_id: Option<usize>,
     pub live_tool_activities: Vec<String>,
+    current_turn_agent: Option<(String, Option<String>)>,
+    current_turn_assistant_ids: Vec<usize>,
     next_msg_id: usize,
 }
 
@@ -248,6 +465,8 @@ impl ChatComposerState {
             messages: Vec::new(),
             active_stream_msg_id: None,
             live_tool_activities: Vec::new(),
+            current_turn_agent: None,
+            current_turn_assistant_ids: Vec::new(),
             next_msg_id: 1,
         };
         for note in initial_notes {
@@ -266,20 +485,44 @@ impl ChatComposerState {
     pub fn clear_messages(&mut self) {
         if let Some(active_id) = self.active_stream_msg_id {
             self.messages.retain(|m| m.id == active_id);
+            self.current_turn_assistant_ids
+                .retain(|&id| id == active_id);
         } else {
             self.messages.clear();
+            self.current_turn_agent = None;
+            self.current_turn_assistant_ids.clear();
         }
         self.live_tool_activities.clear();
     }
 
-    pub fn replace_messages(&mut self, mut messages: Vec<ChatMessage>) {
-        self.next_msg_id = messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+    pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
+        let raw_max_id = messages.iter().map(|m| m.id).max().unwrap_or(0);
+        let mut messages = normalize_loaded_messages(messages);
+        let norm_max_id = messages.iter().map(|m| m.id).max().unwrap_or(0);
+        self.next_msg_id = raw_max_id.max(norm_max_id) + 1;
         self.active_stream_msg_id = None;
         self.live_tool_activities.clear();
+        self.current_turn_agent = None;
+        self.current_turn_assistant_ids.clear();
         for msg in &mut messages {
             msg.header = msg.localized_header();
         }
         self.messages = messages;
+    }
+
+    /// Returns the message ID of the last `Assistant` message after the most recent `User`
+    /// message (if any), used to anchor `ChangeCard` entries to the final turn response.
+    pub fn last_turn_assistant_msg_id(&self) -> Option<usize> {
+        let turn_start = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatMessageRole::User)
+            .map_or(0, |idx| idx + 1);
+        self.messages[turn_start..]
+            .iter()
+            .rev()
+            .find(|m| m.role == ChatMessageRole::Assistant)
+            .map(|m| m.id)
     }
 
     pub fn push_system(&mut self, body: impl Into<String>) {
@@ -315,6 +558,9 @@ impl ChatComposerState {
     pub fn begin_assistant_stream(&mut self, agent_display: &str) {
         let id = self.alloc_id();
         self.live_tool_activities.clear();
+        self.current_turn_agent = Some((agent_display.to_string(), None));
+        self.current_turn_assistant_ids.clear();
+        self.current_turn_assistant_ids.push(id);
         self.active_stream_msg_id = Some(id);
         let mut msg = ChatMessage {
             id,
@@ -334,18 +580,221 @@ impl ChatComposerState {
         self.messages.push(msg);
     }
 
+    fn close_trailing_thought(&mut self) {
+        if let Some(last) = self.messages.last_mut()
+            && last.role == ChatMessageRole::Thought
+            && last.streaming
+        {
+            last.streaming = false;
+            last.header = last.localized_header();
+        }
+    }
+
+    fn close_all_turn_thoughts(&mut self) {
+        let turn_start = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatMessageRole::User)
+            .map_or(0, |idx| idx + 1);
+        for msg in &mut self.messages[turn_start..] {
+            if msg.role == ChatMessageRole::Thought && msg.streaming {
+                msg.streaming = false;
+                msg.header = msg.localized_header();
+            }
+        }
+    }
+
+    /// Before inserting a tool call or thought block:
+    /// - If `active_stream_msg_id` points to an empty `Assistant` placeholder, remove it so
+    ///   tools/thoughts running before any text appear chronologically first.
+    /// - If `active_stream_msg_id` points to a non-empty `Assistant` segment, finalize it so
+    ///   subsequent `TextDelta` chunks start a new chronological segment below the tool group.
+    fn seal_or_drop_active_assistant_segment(&mut self) {
+        let Some(active_id) = self.active_stream_msg_id else {
+            return;
+        };
+        let Some(pos) = self.messages.iter().position(|m| m.id == active_id) else {
+            self.active_stream_msg_id = None;
+            return;
+        };
+        if self.messages[pos].role != ChatMessageRole::Assistant {
+            self.active_stream_msg_id = None;
+            return;
+        }
+        if self.messages[pos].body.is_empty() {
+            self.messages.remove(pos);
+            self.current_turn_assistant_ids
+                .retain(|&id| id != active_id);
+            self.active_stream_msg_id = None;
+        } else {
+            self.messages[pos].streaming = false;
+            self.messages[pos].header = self.messages[pos].localized_header();
+            self.active_stream_msg_id = None;
+        }
+    }
+
+    fn record_tool_event(
+        &mut self,
+        tool_call_id: String,
+        title: String,
+        kind: Option<String>,
+        status: String,
+        locations: Vec<String>,
+    ) {
+        self.close_trailing_thought();
+        self.seal_or_drop_active_assistant_segment();
+
+        if !title.trim().is_empty()
+            && self.live_tool_activities.last().map(String::as_str) != Some(title.as_str())
+        {
+            self.live_tool_activities.push(title.clone());
+        }
+
+        // 1. In-place deduplication by `tool_call_id` within the current turn.
+        if !tool_call_id.is_empty() {
+            let turn_start = self
+                .messages
+                .iter()
+                .rposition(|m| m.role == ChatMessageRole::User)
+                .map_or(0, |i| i + 1);
+            if let Some(existing) = self.messages[turn_start..].iter_mut().rev().find(|m| {
+                m.role == ChatMessageRole::Tool
+                    && matches!(
+                        &m.meta,
+                        ChatMessageMeta::Tool {
+                            tool_call_id: existing_id,
+                            ..
+                        } if existing_id == &tool_call_id
+                    )
+            }) {
+                if is_meaningful_tool_title(&title) {
+                    existing.body = title;
+                }
+                if let ChatMessageMeta::Tool {
+                    kind: ex_kind,
+                    status: ex_status,
+                    locations: ex_locs,
+                    repeat_count,
+                    ..
+                } = &mut existing.meta
+                {
+                    if kind.is_some() {
+                        *ex_kind = kind;
+                    }
+                    if !status.is_empty() {
+                        *ex_status = status;
+                    }
+                    merge_unique_locations(ex_locs, locations);
+                    *repeat_count = repeat_count.saturating_add(1);
+                }
+                existing.header = existing.localized_header();
+                return;
+            }
+        }
+
+        // 2. Coalesce consecutive identical titles (compatible locations) or progress->completion pair.
+        if let Some(prev) = self.messages.last_mut()
+            && prev.role == ChatMessageRole::Tool
+        {
+            let prev_locs = match &prev.meta {
+                ChatMessageMeta::Tool { locations, .. } => locations.as_slice(),
+                _ => &[],
+            };
+            let same_title = !title.trim().is_empty()
+                && prev.body.trim() == title.trim()
+                && locations_compatible(prev_locs, &locations);
+            let is_pair = is_progress_to_completion_pair(&prev.body, &title);
+            if same_title || is_pair {
+                if is_meaningful_tool_title(&title) {
+                    prev.body = title;
+                }
+                match &mut prev.meta {
+                    ChatMessageMeta::Tool {
+                        tool_call_id: ex_id,
+                        kind: ex_kind,
+                        status: ex_status,
+                        locations: ex_locs,
+                        repeat_count,
+                    } => {
+                        if !tool_call_id.is_empty() {
+                            *ex_id = tool_call_id;
+                        }
+                        if kind.is_some() {
+                            *ex_kind = kind;
+                        }
+                        if !status.is_empty() {
+                            *ex_status = status;
+                        }
+                        merge_unique_locations(ex_locs, locations);
+                        *repeat_count = repeat_count.saturating_add(1);
+                    }
+                    _ => {
+                        prev.meta = ChatMessageMeta::Tool {
+                            tool_call_id,
+                            kind,
+                            status,
+                            locations,
+                            repeat_count: 2,
+                        };
+                    }
+                }
+                prev.header = prev.localized_header();
+                return;
+            }
+        }
+
+        // 3. Otherwise push a new Tool message.
+        let id = self.alloc_id();
+        let body = if title.trim().is_empty() {
+            "tool_call".to_string()
+        } else {
+            title
+        };
+        let mut msg = ChatMessage {
+            id,
+            role: ChatMessageRole::Tool,
+            header: String::new(),
+            body,
+            streaming: false,
+            meta: ChatMessageMeta::Tool {
+                tool_call_id,
+                kind,
+                status,
+                locations,
+                repeat_count: 1,
+            },
+        };
+        msg.header = msg.localized_header();
+        self.messages.push(msg);
+    }
+
     pub fn apply_stream_event(&mut self, ev: AcpStreamEvent) {
         match ev {
             AcpStreamEvent::AgentConnected { name, version } => {
-                if let Some(msg) = self.active_stream_msg_mut() {
-                    msg.meta = ChatMessageMeta::Assistant {
-                        agent_name: name,
-                        agent_version: Some(version),
-                        turn_no: None,
-                        stop_reason: None,
-                        cancelled: false,
-                    };
-                    msg.header = msg.localized_header();
+                self.current_turn_agent = Some((name.clone(), Some(version.clone())));
+                let active_id = self.active_stream_msg_id;
+                for msg in &mut self.messages {
+                    let in_turn = self.current_turn_assistant_ids.contains(&msg.id)
+                        || active_id == Some(msg.id);
+                    if in_turn && msg.role == ChatMessageRole::Assistant {
+                        let (turn_no, stop_reason, cancelled) = match &msg.meta {
+                            ChatMessageMeta::Assistant {
+                                turn_no,
+                                stop_reason,
+                                cancelled,
+                                ..
+                            } => (*turn_no, stop_reason.clone(), *cancelled),
+                            _ => (None, None, false),
+                        };
+                        msg.meta = ChatMessageMeta::Assistant {
+                            agent_name: name.clone(),
+                            agent_version: Some(version.clone()),
+                            turn_no,
+                            stop_reason,
+                            cancelled,
+                        };
+                        msg.header = msg.localized_header();
+                    }
                 }
             }
             AcpStreamEvent::SessionStarted { session_id } => {
@@ -353,12 +802,44 @@ impl ChatComposerState {
                     t!("chat.thread.session_connected", id = session_id.as_str()).into_owned(),
                 );
             }
-            AcpStreamEvent::TextDelta(chunk) => {
-                if let Some(msg) = self.active_stream_msg_mut() {
-                    msg.body.push_str(&chunk);
+            AcpStreamEvent::ThoughtDelta(chunk) => {
+                if chunk.is_empty() {
+                    return;
+                }
+                self.seal_or_drop_active_assistant_segment();
+                if let Some(last) = self.messages.last_mut()
+                    && last.role == ChatMessageRole::Thought
+                    && last.streaming
+                {
+                    last.body.push_str(&chunk);
                 } else {
                     let id = self.alloc_id();
-                    self.active_stream_msg_id = Some(id);
+                    let mut msg = ChatMessage {
+                        id,
+                        role: ChatMessageRole::Thought,
+                        header: String::new(),
+                        body: chunk,
+                        streaming: true,
+                        meta: ChatMessageMeta::None,
+                    };
+                    msg.header = msg.localized_header();
+                    self.messages.push(msg);
+                }
+            }
+            AcpStreamEvent::TextDelta(chunk) => {
+                self.close_trailing_thought();
+                if let Some(active_id) = self.active_stream_msg_id
+                    && self.messages.last().map(|m| m.id) == Some(active_id)
+                {
+                    if let Some(last) = self.messages.last_mut() {
+                        last.body.push_str(&chunk);
+                    }
+                } else {
+                    let id = self.alloc_id();
+                    let (agent_name, agent_version) = self
+                        .current_turn_agent
+                        .clone()
+                        .unwrap_or_else(|| (String::new(), None));
                     let mut msg = ChatMessage {
                         id,
                         role: ChatMessageRole::Assistant,
@@ -366,8 +847,8 @@ impl ChatComposerState {
                         body: chunk,
                         streaming: true,
                         meta: ChatMessageMeta::Assistant {
-                            agent_name: String::new(),
-                            agent_version: None,
+                            agent_name,
+                            agent_version,
                             turn_no: None,
                             stop_reason: None,
                             cancelled: false,
@@ -375,105 +856,155 @@ impl ChatComposerState {
                     };
                     msg.header = msg.localized_header();
                     self.messages.push(msg);
+                    self.current_turn_assistant_ids.push(id);
+                    self.active_stream_msg_id = Some(id);
                 }
             }
             AcpStreamEvent::ToolActivity(activity) => {
-                let entry = activity.clone();
-                if self.live_tool_activities.last() != Some(&entry) {
-                    self.live_tool_activities.push(entry);
-                }
-                let id = self.alloc_id();
-                let mut msg = ChatMessage {
-                    id,
-                    role: ChatMessageRole::Tool,
-                    header: String::new(),
-                    body: activity,
-                    streaming: false,
-                    meta: ChatMessageMeta::None,
-                };
-                msg.header = msg.localized_header();
-                self.messages.push(msg);
+                self.record_tool_event(
+                    String::new(),
+                    activity,
+                    None,
+                    "completed".to_string(),
+                    Vec::new(),
+                );
+            }
+            AcpStreamEvent::ToolCallUpdated {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+            } => {
+                self.record_tool_event(tool_call_id, title, kind, status, locations);
             }
         }
+    }
+
+    fn finalize_turn_assistant_segments(
+        &mut self,
+        agent_name: &str,
+        agent_version: &str,
+        turn_no: Option<usize>,
+        stop_reason: &str,
+        reply_text: &str,
+        cancelled: bool,
+    ) {
+        self.close_all_turn_thoughts();
+
+        let mut turn_ids = self.current_turn_assistant_ids.clone();
+        if let Some(active_id) = self.active_stream_msg_id
+            && !turn_ids.contains(&active_id)
+        {
+            turn_ids.push(active_id);
+        }
+        turn_ids.retain(|id| {
+            self.messages
+                .iter()
+                .any(|m| m.id == *id && m.role == ChatMessageRole::Assistant)
+        });
+
+        let stopped_marker = t!("chat.thread.stopped_marker").into_owned();
+        let any_non_empty = turn_ids.iter().any(|id| {
+            self.messages
+                .iter()
+                .find(|m| m.id == *id)
+                .is_some_and(|m| !m.body.trim().is_empty())
+        });
+
+        if let Some(&last_id) = turn_ids.last() {
+            for &seg_id in &turn_ids {
+                if let Some(msg) = self.messages.iter_mut().find(|m| m.id == seg_id) {
+                    let is_last = seg_id == last_id;
+                    msg.meta = ChatMessageMeta::Assistant {
+                        agent_name: agent_name.to_string(),
+                        agent_version: Some(agent_version.to_string()),
+                        turn_no: if is_last { turn_no } else { None },
+                        stop_reason: if is_last {
+                            Some(stop_reason.to_string())
+                        } else {
+                            None
+                        },
+                        cancelled: is_last && cancelled,
+                    };
+                    if is_last {
+                        if !any_non_empty {
+                            if !reply_text.trim().is_empty() {
+                                msg.body = reply_text.to_string();
+                            } else if cancelled {
+                                msg.body = stopped_marker.clone();
+                            }
+                        } else if cancelled {
+                            msg.body.push('\n');
+                            msg.body.push_str(&stopped_marker);
+                        }
+                    }
+                    msg.streaming = false;
+                    msg.header = msg.localized_header();
+                }
+            }
+        } else if !reply_text.trim().is_empty() || cancelled {
+            let id = self.alloc_id();
+            let mut msg = ChatMessage {
+                id,
+                role: ChatMessageRole::Assistant,
+                header: String::new(),
+                body: if reply_text.trim().is_empty() && cancelled {
+                    stopped_marker
+                } else {
+                    reply_text.to_string()
+                },
+                streaming: false,
+                meta: ChatMessageMeta::Assistant {
+                    agent_name: agent_name.to_string(),
+                    agent_version: Some(agent_version.to_string()),
+                    turn_no,
+                    stop_reason: Some(stop_reason.to_string()),
+                    cancelled,
+                },
+            };
+            msg.header = msg.localized_header();
+            self.messages.push(msg);
+        }
+
+        self.active_stream_msg_id = None;
+        self.current_turn_agent = None;
+        self.current_turn_assistant_ids.clear();
     }
 
     #[allow(dead_code)]
     pub fn finish_assistant_stream(&mut self, rep: &AcpPromptResult) {
-        let meta = ChatMessageMeta::Assistant {
-            agent_name: rep.agent_name.clone(),
-            agent_version: Some(rep.agent_version.clone()),
-            turn_no: None,
-            stop_reason: Some(rep.stop_reason.clone()),
-            cancelled: false,
-        };
-        if let Some(msg) = self.active_stream_msg_mut() {
-            msg.meta = meta;
-            if msg.body.trim().is_empty() && !rep.reply_text.trim().is_empty() {
-                msg.body = rep.reply_text.clone();
-            }
-            msg.streaming = false;
-            msg.header = msg.localized_header();
-        } else {
-            let id = self.alloc_id();
-            let mut msg = ChatMessage {
-                id,
-                role: ChatMessageRole::Assistant,
-                header: String::new(),
-                body: rep.reply_text.clone(),
-                streaming: false,
-                meta,
-            };
-            msg.header = msg.localized_header();
-            self.messages.push(msg);
-        }
-        self.active_stream_msg_id = None;
+        self.finalize_turn_assistant_segments(
+            &rep.agent_name,
+            &rep.agent_version,
+            None,
+            &rep.stop_reason,
+            &rep.reply_text,
+            false,
+        );
     }
 
     pub fn finish_assistant_turn(&mut self, rep: &AcpTurnResult) {
-        let turn_no = rep.turn_index + 1;
-        let stopped_marker = t!("chat.thread.stopped_marker").into_owned();
-        let meta = ChatMessageMeta::Assistant {
-            agent_name: rep.agent_name.clone(),
-            agent_version: Some(rep.agent_version.clone()),
-            turn_no: Some(turn_no),
-            stop_reason: Some(rep.stop_reason.clone()),
-            cancelled: rep.cancelled,
-        };
-        if let Some(msg) = self.active_stream_msg_mut() {
-            msg.meta = meta;
-            if msg.body.trim().is_empty() {
-                if !rep.reply_text.trim().is_empty() {
-                    msg.body = rep.reply_text.clone();
-                } else if rep.cancelled {
-                    msg.body = stopped_marker;
-                }
-            } else if rep.cancelled {
-                msg.body.push('\n');
-                msg.body.push_str(&stopped_marker);
-            }
-            msg.streaming = false;
-            msg.header = msg.localized_header();
-        } else {
-            let id = self.alloc_id();
-            let mut msg = ChatMessage {
-                id,
-                role: ChatMessageRole::Assistant,
-                header: String::new(),
-                body: if rep.reply_text.trim().is_empty() && rep.cancelled {
-                    stopped_marker
-                } else {
-                    rep.reply_text.clone()
-                },
-                streaming: false,
-                meta,
-            };
-            msg.header = msg.localized_header();
-            self.messages.push(msg);
-        }
-        self.active_stream_msg_id = None;
+        self.finalize_turn_assistant_segments(
+            &rep.agent_name,
+            &rep.agent_version,
+            Some(rep.turn_index + 1),
+            &rep.stop_reason,
+            &rep.reply_text,
+            rep.cancelled,
+        );
     }
 
     pub fn fail_assistant_stream(&mut self, err: &str) {
+        self.close_all_turn_thoughts();
+        for &seg_id in &self.current_turn_assistant_ids {
+            if Some(seg_id) != self.active_stream_msg_id
+                && let Some(msg) = self.messages.iter_mut().find(|m| m.id == seg_id)
+            {
+                msg.streaming = false;
+                msg.header = msg.localized_header();
+            }
+        }
         if let Some(msg) = self.active_stream_msg_mut() {
             msg.streaming = false;
             msg.header = msg.localized_header();
@@ -488,6 +1019,8 @@ impl ChatComposerState {
             self.push_system(t!("chat.thread.error_prefix", error = err).into_owned());
         }
         self.active_stream_msg_id = None;
+        self.current_turn_agent = None;
+        self.current_turn_assistant_ids.clear();
     }
 
     fn active_stream_msg_mut(&mut self) -> Option<&mut ChatMessage> {
@@ -1041,6 +1574,8 @@ mod tests {
         let mut chat = ChatComposerState::new(vec!["Ready".into()]);
         chat.begin_assistant_stream("Codex");
         chat.apply_stream_event(AcpStreamEvent::ToolActivity("scan_audio".into()));
+        assert!(chat.active_stream_msg_id.is_none());
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("Scanning...".into()));
         assert!(chat.active_stream_msg_id.is_some());
         assert!(!chat.live_tool_activities.is_empty());
 
@@ -1086,5 +1621,179 @@ mod tests {
         // Next allocated message ID must be strictly greater than max restored ID (12 -> 13)
         chat.push_user("codex", "Follow up");
         assert_eq!(chat.messages.last().unwrap().id, 13);
+    }
+
+    #[test]
+    fn chronological_turn_interleaving_and_in_place_tool_deduplication() {
+        let mut chat = ChatComposerState::new(Vec::new());
+        chat.push_user("fx", "Inspect repo and summarize");
+        chat.begin_assistant_stream("fx CLI");
+        chat.apply_stream_event(AcpStreamEvent::AgentConnected {
+            name: "fx".into(),
+            version: "0.9.0".into(),
+        });
+        chat.apply_stream_event(AcpStreamEvent::ThoughtDelta("Planning ".into()));
+        chat.apply_stream_event(AcpStreamEvent::ThoughtDelta("inspection.".into()));
+        chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "tc-1".into(),
+            title: "Reading README.md".into(),
+            kind: Some("read".into()),
+            status: "in_progress".into(),
+            locations: vec!["README.md".into()],
+        });
+        chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "tc-1".into(),
+            title: "Read README.md".into(),
+            kind: None,
+            status: "completed".into(),
+            locations: vec!["README.md".into(), "Cargo.toml".into()],
+        });
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("First observation.".into()));
+        chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "tc-2".into(),
+            title: "Getting commits".into(),
+            kind: Some("execute".into()),
+            status: "in_progress".into(),
+            locations: vec![],
+        });
+        chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "tc-3".into(),
+            title: "Got commits".into(),
+            kind: Some("execute".into()),
+            status: "completed".into(),
+            locations: vec![],
+        });
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("Final summary.".into()));
+
+        chat.finish_assistant_turn(&AcpTurnResult {
+            agent_name: "fx".into(),
+            agent_version: "0.9.0".into(),
+            session_id: "sess-1".into(),
+            turn_index: 0,
+            reply_text: "First observation.Final summary.".into(),
+            stop_reason: "end_turn".into(),
+            tool_calls: vec![],
+            permission_decisions: vec![],
+            cancelled: false,
+        });
+
+        let roles: Vec<ChatMessageRole> = chat.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ChatMessageRole::User,
+                ChatMessageRole::Thought,
+                ChatMessageRole::Tool,
+                ChatMessageRole::Assistant,
+                ChatMessageRole::Tool,
+                ChatMessageRole::Assistant,
+            ]
+        );
+        assert_eq!(chat.messages[1].body, "Planning inspection.");
+        assert!(!chat.messages[1].streaming);
+
+        assert_eq!(chat.messages[2].body, "Read README.md");
+        assert!(matches!(
+            &chat.messages[2].meta,
+            ChatMessageMeta::Tool {
+                tool_call_id,
+                kind,
+                status,
+                locations,
+                repeat_count: 2,
+            } if tool_call_id == "tc-1"
+                && kind.as_deref() == Some("read")
+                && status == "completed"
+                && locations == &["README.md", "Cargo.toml"]
+        ));
+
+        assert_eq!(chat.messages[3].body, "First observation.");
+        assert!(!chat.messages[3].streaming);
+        assert!(matches!(
+            &chat.messages[3].meta,
+            ChatMessageMeta::Assistant { turn_no: None, .. }
+        ));
+
+        assert_eq!(chat.messages[4].body, "Got commits");
+        assert!(matches!(
+            &chat.messages[4].meta,
+            ChatMessageMeta::Tool {
+                status,
+                repeat_count: 2,
+                ..
+            } if status == "completed"
+        ));
+
+        assert_eq!(chat.messages[5].body, "Final summary.");
+        assert!(!chat.messages[5].streaming);
+        assert!(matches!(
+            &chat.messages[5].meta,
+            ChatMessageMeta::Assistant {
+                turn_no: Some(1),
+                ..
+            }
+        ));
+        assert_eq!(chat.last_turn_assistant_msg_id(), Some(chat.messages[5].id));
+    }
+
+    #[test]
+    fn normalize_loaded_messages_collapses_legacy_repetitive_tool_rows() {
+        let mut legacy = Vec::new();
+        let mut next_id = 1_usize;
+        let mut push_msg = |role: ChatMessageRole, body: &str| {
+            let id = next_id;
+            next_id += 1;
+            legacy.push(ChatMessage {
+                id,
+                role,
+                header: String::new(),
+                body: body.to_string(),
+                streaming: false,
+                meta: ChatMessageMeta::None,
+            });
+        };
+
+        push_msg(ChatMessageRole::User, "Summarize singee");
+        for _ in 0..39 {
+            push_msg(ChatMessageRole::Tool, "Running");
+        }
+        for _ in 0..12 {
+            push_msg(ChatMessageRole::Tool, "Matching");
+        }
+        push_msg(ChatMessageRole::Tool, "Getting repo info");
+        push_msg(ChatMessageRole::Tool, "Got repo info");
+        push_msg(ChatMessageRole::Assistant, "Summary done.");
+
+        let normalized = normalize_loaded_messages(legacy);
+        assert_eq!(normalized.len(), 5);
+        assert_eq!(normalized[0].role, ChatMessageRole::User);
+        assert_eq!(normalized[1].body, "Running");
+        assert!(matches!(
+            &normalized[1].meta,
+            ChatMessageMeta::Tool {
+                repeat_count: 39,
+                status,
+                ..
+            } if status == "completed"
+        ));
+        assert_eq!(normalized[2].body, "Matching");
+        assert!(matches!(
+            &normalized[2].meta,
+            ChatMessageMeta::Tool {
+                repeat_count: 12,
+                status,
+                ..
+            } if status == "completed"
+        ));
+        assert_eq!(normalized[3].body, "Got repo info");
+        assert!(matches!(
+            &normalized[3].meta,
+            ChatMessageMeta::Tool {
+                repeat_count: 2,
+                status,
+                ..
+            } if status == "completed"
+        ));
+        assert_eq!(normalized[4].role, ChatMessageRole::Assistant);
     }
 }

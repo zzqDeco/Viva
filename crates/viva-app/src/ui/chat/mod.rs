@@ -18,7 +18,9 @@ pub use changes::{
     ChangeCardEntry, ChangeKind, TimelineChangeHighlight, TimelineChangeRegion,
     TimelineChangeSummary, diff_timelines,
 };
-pub use markdown::{MdBlock, MdInline, parse_assistant_markdown, parse_inline_spans};
+pub use markdown::{
+    MdBlock, MdBulletItem, MdInline, MdTableAlign, parse_assistant_markdown, parse_inline_spans,
+};
 pub use mentions::{
     ActiveTrigger, ComposerTriggerKind, ContextChipItem, ContextChipKind, apply_trigger_completion,
     compose_prompt_with_context, format_doc_mention_token, format_frame_region_reference,
@@ -36,6 +38,7 @@ pub use state::{
     AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant,
     DEFAULT_VISIBLE_CHAT_MESSAGES, MAX_OPEN_SESSION_TABS, PendingTurnSnapshot, ThinkingStage,
     TurnTickCache, TurnTickCacheKey, compute_visible_window_start,
+    compute_visible_window_start_turn_aware,
 };
 pub use thread::{TurnTickItem, extract_turn_ticks};
 
@@ -296,7 +299,7 @@ impl VivaWorkbench {
                                     view.active_acp_session_id = Some(session_id.clone());
                                     view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                                 }
-                                AcpStreamEvent::TextDelta(_) => {
+                                AcpStreamEvent::TextDelta(_) | AcpStreamEvent::ThoughtDelta(_) => {
                                     view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                                 }
                                 AcpStreamEvent::ToolActivity(act) => {
@@ -305,6 +308,15 @@ impl VivaWorkbench {
                                     view.status_banner =
                                         t!("chat.thread.tool_stage", name = act.as_str())
                                             .into_owned();
+                                }
+                                AcpStreamEvent::ToolCallUpdated { title, .. } => {
+                                    if !title.trim().is_empty() {
+                                        view.chat_ui.thinking_stage =
+                                            ThinkingStage::RunningTool(title.clone());
+                                        view.status_banner =
+                                            t!("chat.thread.tool_stage", name = title.as_str())
+                                                .into_owned();
+                                    }
                                 }
                             }
                             view.chat.apply_stream_event(ev);
@@ -361,7 +373,10 @@ impl VivaWorkbench {
                                 let highlight = summary.to_highlight(post_revision_id.clone());
                                 view.chat_ui.change_cards.push(ChangeCardEntry {
                                     id: card_id,
-                                    anchor_msg_id: snap.anchor_msg_id,
+                                    anchor_msg_id: view
+                                        .chat
+                                        .last_turn_assistant_msg_id()
+                                        .unwrap_or(snap.anchor_msg_id),
                                     pre_revision_id: snap.pre_revision_id,
                                     post_revision_id,
                                     title: snap.prompt_summary,
@@ -1151,6 +1166,13 @@ mod tests {
             "chat.quick.thinking",
             "chat.quick.stopped",
             "chat.ticks.rail_label",
+            "chat.thread.thought_title",
+            "chat.thread.thought_streaming",
+            "chat.thread.show_thought",
+            "chat.thread.hide_thought",
+            "chat.thread.copy_code",
+            "chat.thread.code_copied",
+            "chat.thread.code_label",
         ];
 
         for key in keys {

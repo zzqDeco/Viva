@@ -499,7 +499,9 @@ pub fn build_history_preamble(messages: &[ChatMessage], max_chars: usize) -> Opt
             let role_label = match m.role {
                 ChatMessageRole::User => "User",
                 ChatMessageRole::Assistant => "Assistant",
-                ChatMessageRole::System | ChatMessageRole::Tool => return None,
+                ChatMessageRole::System | ChatMessageRole::Tool | ChatMessageRole::Thought => {
+                    return None;
+                }
             };
             let body = m.body.trim();
             if body.is_empty() {

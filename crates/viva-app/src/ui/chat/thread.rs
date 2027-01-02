@@ -3,25 +3,31 @@
 //! and right-edge Turn-Tick navigation rail.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
+    AnyElement, ClickEvent, Context, FontStyle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, UnderlineStyle, Window, div, point,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
+use std::ops::Range;
+use std::path::Path;
+use std::rc::Rc;
 
-use crate::chat_composer::{ChatMessage, ChatMessageRole};
+use crate::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use crate::ui::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, Section,
     TaskProgress,
 };
-use crate::ui::theme::{ActiveVivaTheme, VivaTheme};
+use crate::ui::theme::{ActiveVivaTheme, HAIRLINE_PX, VivaTheme};
 use crate::workbench::VivaWorkbench;
 
 use super::changes::ChangeCardEntry;
-use super::markdown::{MdBlock, MdInline, parse_assistant_markdown};
+use super::markdown::{MdBlock, MdInline, MdTableAlign, parse_assistant_markdown};
 use super::sessions::{format_relative_time, now_epoch_sec};
-use super::state::{DEFAULT_VISIBLE_CHAT_MESSAGES, ThinkingStage, compute_visible_window_start};
+use super::state::{
+    DEFAULT_VISIBLE_CHAT_MESSAGES, ThinkingStage, compute_visible_window_start_turn_aware,
+};
 
 /// Maximum number of recent sessions shown in the compact empty-thread state.
 const RECENT_SESSIONS_LIMIT: usize = 4;
@@ -125,13 +131,17 @@ pub fn extract_turn_ticks(
     ticks
 }
 
-/// A logical display item in the chat thread after collapsing consecutive tool-activity
-/// and system/diagnostic entries.
+/// A logical display item in the chat thread after collapsing consecutive tool-activity,
+/// agent-thought, and system/diagnostic entries.
 enum ThreadItem<'a> {
     Message(&'a ChatMessage),
     ToolGroup {
         group_id: usize,
         tools: Vec<&'a ChatMessage>,
+    },
+    ThoughtGroup {
+        group_id: usize,
+        thoughts: Vec<&'a ChatMessage>,
     },
     SystemGroup {
         group_id: usize,
@@ -152,6 +162,14 @@ fn group_thread_messages<'a>(messages: &'a [ChatMessage]) -> Vec<ThreadItem<'a>>
                 idx += 1;
             }
             items.push(ThreadItem::ToolGroup { group_id, tools });
+        } else if msg.role == ChatMessageRole::Thought {
+            let group_id = msg.id;
+            let mut thoughts = Vec::new();
+            while idx < messages.len() && messages[idx].role == ChatMessageRole::Thought {
+                thoughts.push(&messages[idx]);
+                idx += 1;
+            }
+            items.push(ThreadItem::ThoughtGroup { group_id, thoughts });
         } else if msg.role == ChatMessageRole::System {
             let group_id = msg.id;
             let mut notes = Vec::new();
@@ -166,6 +184,31 @@ fn group_thread_messages<'a>(messages: &'a [ChatMessage]) -> Vec<ThreadItem<'a>>
         }
     }
     items
+}
+
+fn summarize_compact_text(body: &str, max_chars: usize) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let prefix: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn location_basename(loc: &str) -> Option<String> {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    Some(name.to_string())
 }
 
 impl VivaWorkbench {
@@ -194,9 +237,10 @@ impl VivaWorkbench {
         } else if turn_index + 1 >= total_turns {
             self.chat_ui.thread_scroll.scroll_to_bottom();
         } else {
-            let total_msgs = self.chat.messages.len();
-            let window_start =
-                compute_visible_window_start(total_msgs, self.chat_ui.visible_message_limit);
+            let window_start = compute_visible_window_start_turn_aware(
+                &self.chat.messages,
+                self.chat_ui.visible_message_limit,
+            );
             let ratio = if window_start > 0 {
                 let visible = &self.chat.messages[window_start..];
                 let pos = visible
@@ -223,9 +267,10 @@ impl VivaWorkbench {
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
         let turn_ticks = self.chat_ui.cached_turn_ticks(&self.chat.messages);
-        let total_messages = self.chat.messages.len();
-        let window_start =
-            compute_visible_window_start(total_messages, self.chat_ui.visible_message_limit);
+        let window_start = compute_visible_window_start_turn_aware(
+            &self.chat.messages,
+            self.chat_ui.visible_message_limit,
+        );
         let visible_messages = &self.chat.messages[window_start..];
         let items = group_thread_messages(visible_messages);
         let has_conversation = !turn_ticks.is_empty()
@@ -266,12 +311,16 @@ impl VivaWorkbench {
             );
         }
 
+        let mut seen_assistant_in_turn = false;
         for item in &items {
             match item {
                 ThreadItem::ToolGroup { group_id, tools } => {
                     let expanded = self.chat_ui.expanded_tool_groups.contains(group_id);
                     list = list
                         .child(self.render_tool_step_group(*group_id, tools, expanded, &theme, cx));
+                }
+                ThreadItem::ThoughtGroup { group_id, thoughts } => {
+                    list = list.child(self.render_thought_group(*group_id, thoughts, &theme, cx));
                 }
                 ThreadItem::SystemGroup { group_id, notes } => {
                     let expanded = self.chat_ui.expanded_system_groups.contains(group_id);
@@ -282,10 +331,18 @@ impl VivaWorkbench {
                 ThreadItem::Message(msg) => {
                     match msg.role {
                         ChatMessageRole::User => {
+                            seen_assistant_in_turn = false;
                             list = list.child(render_user_message(msg, &theme));
                         }
                         ChatMessageRole::Assistant => {
-                            list = list.child(self.render_assistant_message(msg, &theme, cx));
+                            let is_continuation = seen_assistant_in_turn;
+                            seen_assistant_in_turn = true;
+                            list = list.child(self.render_assistant_message(
+                                msg,
+                                is_continuation,
+                                &theme,
+                                cx,
+                            ));
                             // Render any ChangeCard anchored to this assistant turn.
                             if let Some(card) = self
                                 .chat_ui
@@ -296,7 +353,9 @@ impl VivaWorkbench {
                                 list = list.child(self.render_change_card(card, &theme, cx));
                             }
                         }
-                        ChatMessageRole::System | ChatMessageRole::Tool => {}
+                        ChatMessageRole::System
+                        | ChatMessageRole::Tool
+                        | ChatMessageRole::Thought => {}
                     }
                 }
             }
@@ -743,6 +802,74 @@ impl VivaWorkbench {
             )
     }
 
+    fn render_thought_group(
+        &self,
+        group_id: usize,
+        thoughts: &[&ChatMessage],
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_streaming = thoughts.iter().any(|m| m.streaming);
+        let user_toggled = self.chat_ui.expanded_thought_groups.contains(&group_id);
+        let expanded = if is_streaming {
+            !user_toggled
+        } else {
+            user_toggled
+        };
+
+        let title = if is_streaming {
+            t!("chat.thread.thought_streaming").into_owned()
+        } else {
+            t!("chat.thread.thought_title").into_owned()
+        };
+        let meta = if expanded {
+            t!("chat.thread.hide_thought").into_owned()
+        } else {
+            t!("chat.thread.show_thought").into_owned()
+        };
+        let joined: String = thoughts
+            .iter()
+            .map(|m| m.body.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let entity = cx.entity();
+
+        div()
+            .rounded(theme.radii.md)
+            .bg(theme.colors.bg.panel)
+            .border_1()
+            .border_color(theme.colors.border.subtle)
+            .overflow_hidden()
+            .child(
+                Section::new(
+                    SharedString::from(format!("chat-thought-group-{group_id}")),
+                    title,
+                )
+                .icon(IconName::Brain)
+                .meta(meta)
+                .open(expanded)
+                .on_toggle(move |_next, _window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.chat_ui.toggle_thought_group(group_id);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(theme.spacing.sm)
+                        .border_l_2()
+                        .border_color(theme.colors.border.strong)
+                        .text_size(theme.typography.caption)
+                        .text_color(theme.colors.text.secondary)
+                        .line_height(gpui::relative(1.5))
+                        .child(SharedString::from(joined)),
+                ),
+            )
+    }
+
     fn render_tool_step_group(
         &self,
         group_id: usize,
@@ -758,25 +885,65 @@ impl VivaWorkbench {
             "chat.thread.steps_other"
         };
         let count_label = t!(steps_key, count = count).into_owned();
-        let toggle_label = if expanded {
+        let meta_label = if expanded {
             t!("chat.thread.hide_steps").into_owned()
+        } else if let Some(last) = tools.last().filter(|m| !m.body.trim().is_empty()) {
+            summarize_compact_text(&last.body, 36)
         } else {
             t!("chat.thread.show_steps").into_owned()
         };
         let entity = cx.entity();
 
-        let mut body = div().flex().flex_col().gap(theme.spacing.xs);
+        let mut body = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.xs);
 
         for tool in tools {
+            let (status, locations, repeat_count) = match &tool.meta {
+                ChatMessageMeta::Tool {
+                    status,
+                    locations,
+                    repeat_count,
+                    ..
+                } => (
+                    status.as_str(),
+                    locations.as_slice(),
+                    (*repeat_count).max(1),
+                ),
+                _ => ("completed", &[][..], 1),
+            };
+
+            let status_lower = status.to_ascii_lowercase();
+            let (status_icon, status_color) = if matches!(
+                status_lower.as_str(),
+                "completed" | "complete" | "done" | "ok" | "succeeded" | "success"
+            ) {
+                (IconName::CircleCheck, theme.colors.success)
+            } else if matches!(
+                status_lower.as_str(),
+                "error" | "failed" | "fail" | "cancelled" | "rejected"
+            ) {
+                (IconName::CircleAlert, theme.colors.danger)
+            } else {
+                (IconName::Wrench, theme.colors.accent_text)
+            };
+
+            let loc_badge = locations.iter().find_map(|loc| location_basename(loc));
+
             body = body.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .gap(theme.spacing.xs)
                     .child(
-                        Icon::new(IconName::Check)
+                        Icon::new(status_icon)
                             .size(IconSize::Sm)
-                            .color(theme.colors.success),
+                            .color(status_color),
                     )
                     .child(
                         div()
@@ -784,8 +951,20 @@ impl VivaWorkbench {
                             .min_w_0()
                             .text_size(theme.typography.caption)
                             .text_color(theme.colors.text.secondary)
+                            .line_height(gpui::relative(1.45))
                             .child(SharedString::from(tool.body.clone())),
-                    ),
+                    )
+                    .when_some(loc_badge, |row, basename| {
+                        row.child(
+                            Badge::new(SharedString::from(basename)).variant(BadgeVariant::Neutral),
+                        )
+                    })
+                    .when(repeat_count > 1, |row| {
+                        row.child(
+                            Badge::new(SharedString::from(format!("×{repeat_count}")))
+                                .variant(BadgeVariant::Outline),
+                        )
+                    }),
             );
         }
 
@@ -801,7 +980,7 @@ impl VivaWorkbench {
                     count_label,
                 )
                 .icon(IconName::Wrench)
-                .meta(toggle_label)
+                .meta(meta_label)
                 .open(expanded)
                 .on_toggle(move |_next, _window, cx| {
                     entity.update(cx, |this, cx| {
@@ -990,37 +1169,45 @@ impl VivaWorkbench {
     fn render_assistant_message(
         &self,
         msg: &ChatMessage,
+        is_continuation: bool,
         theme: &VivaTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let root = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(theme.spacing.xs)
             .px(theme.spacing.xs)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme.spacing.xs)
-                    .child(
-                        Icon::new(IconName::Bot)
-                            .size(IconSize::Sm)
-                            .color(theme.colors.accent_text),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.typography.caption)
-                            .text_color(theme.colors.text.tertiary)
-                            .child(SharedString::from(msg.localized_header())),
-                    ),
-            );
+            .when(!is_continuation, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.xs)
+                        .child(
+                            Icon::new(IconName::Bot)
+                                .size(IconSize::Sm)
+                                .color(theme.colors.accent_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.typography.caption)
+                                .text_color(theme.colors.text.tertiary)
+                                .child(SharedString::from(msg.localized_header())),
+                        ),
+                )
+            });
 
         if msg.body.is_empty() && msg.streaming {
             return root.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(theme.typography.body)
                     .text_color(theme.colors.text.tertiary)
+                    .line_height(gpui::relative(1.58))
                     .child(t!("chat.thread.waiting_stream").into_owned()),
             );
         }
@@ -1035,8 +1222,11 @@ impl VivaWorkbench {
         {
             return root.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(theme.typography.body)
                     .text_color(theme.colors.text.primary)
+                    .line_height(gpui::relative(1.58))
                     .child(SharedString::from(text.clone())),
             );
         }
@@ -1044,17 +1234,26 @@ impl VivaWorkbench {
         if blocks.is_empty() {
             return root.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(theme.typography.body)
                     .text_color(theme.colors.text.primary)
+                    .line_height(gpui::relative(1.58))
                     .child(SharedString::from(msg.body.clone())),
             );
         }
 
-        let mut content = div().flex().flex_col().gap(theme.spacing.sm);
-        let mut pill_idx = 0_usize;
+        let mut content = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm);
+        let mut interactive_idx = 0_usize;
 
         for block in blocks {
-            content = content.child(self.render_md_block(msg.id, block, &mut pill_idx, theme, cx));
+            content =
+                content.child(self.render_md_block(msg.id, block, &mut interactive_idx, theme, cx));
         }
 
         root.child(content)
@@ -1064,7 +1263,7 @@ impl VivaWorkbench {
         &self,
         msg_id: usize,
         block: MdBlock,
-        pill_idx: &mut usize,
+        interactive_idx: &mut usize,
         theme: &VivaTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1077,7 +1276,7 @@ impl VivaWorkbench {
                     weight: FontWeight::NORMAL,
                     text_color: theme.colors.text.primary,
                 },
-                pill_idx,
+                interactive_idx,
                 theme,
                 cx,
             ),
@@ -1088,6 +1287,8 @@ impl VivaWorkbench {
                     theme.typography.body
                 };
                 div()
+                    .w_full()
+                    .min_w_0()
                     .pt(theme.spacing.xs)
                     .child(self.render_md_inlines(
                         msg_id,
@@ -1097,36 +1298,176 @@ impl VivaWorkbench {
                             weight: FontWeight::SEMIBOLD,
                             text_color: theme.colors.text.primary,
                         },
-                        pill_idx,
+                        interactive_idx,
                         theme,
                         cx,
                     ))
                     .into_any_element()
             }
+            MdBlock::HorizontalRule => div()
+                .w_full()
+                .my(theme.spacing.sm)
+                .h(HAIRLINE_PX)
+                .bg(theme.colors.border.subtle)
+                .into_any_element(),
+            MdBlock::Table {
+                headers,
+                alignments,
+                rows,
+            } => {
+                let mut table = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .rounded(theme.radii.md)
+                    .border_1()
+                    .border_color(theme.colors.border.subtle)
+                    .bg(theme.colors.bg.elevated)
+                    .overflow_hidden();
+
+                let mut header_row = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .bg(theme.colors.bg.panel)
+                    .border_b_1()
+                    .border_color(theme.colors.border.subtle);
+
+                for (col_idx, cell_inlines) in headers.into_iter().enumerate() {
+                    let align = alignments
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(MdTableAlign::Left);
+                    let cell = div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(theme.spacing.sm)
+                        .py(theme.spacing.xs)
+                        .when(col_idx > 0, |el| {
+                            el.border_l_1().border_color(theme.colors.border.subtle)
+                        })
+                        .when(align == MdTableAlign::Center, |el| el.text_center())
+                        .when(align == MdTableAlign::Right, |el| el.text_right())
+                        .child(self.render_md_inlines(
+                            msg_id,
+                            cell_inlines,
+                            MdInlineStyle {
+                                text_size: theme.typography.label,
+                                weight: FontWeight::SEMIBOLD,
+                                text_color: theme.colors.text.primary,
+                            },
+                            interactive_idx,
+                            theme,
+                            cx,
+                        ));
+                    header_row = header_row.child(cell);
+                }
+                table = table.child(header_row);
+
+                for (row_idx, row_cells) in rows.into_iter().enumerate() {
+                    let mut data_row = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .when(row_idx > 0, |el| {
+                            el.border_t_1().border_color(theme.colors.border.subtle)
+                        });
+                    for (col_idx, cell_inlines) in row_cells.into_iter().enumerate() {
+                        let align = alignments
+                            .get(col_idx)
+                            .copied()
+                            .unwrap_or(MdTableAlign::Left);
+                        let cell = div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(theme.spacing.sm)
+                            .py(theme.spacing.xs)
+                            .when(col_idx > 0, |el| {
+                                el.border_l_1().border_color(theme.colors.border.subtle)
+                            })
+                            .when(align == MdTableAlign::Center, |el| el.text_center())
+                            .when(align == MdTableAlign::Right, |el| el.text_right())
+                            .child(self.render_md_inlines(
+                                msg_id,
+                                cell_inlines,
+                                MdInlineStyle {
+                                    text_size: theme.typography.label,
+                                    weight: FontWeight::NORMAL,
+                                    text_color: theme.colors.text.primary,
+                                },
+                                interactive_idx,
+                                theme,
+                                cx,
+                            ));
+                        data_row = data_row.child(cell);
+                    }
+                    table = table.child(data_row);
+                }
+
+                table.into_any_element()
+            }
             MdBlock::BulletList(items) => {
-                let mut col = div().flex().flex_col().gap(theme.spacing.xs);
-                for item_inlines in items {
+                let mut col = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.xs);
+                for item in items {
+                    let indent_pl = match item.depth {
+                        0 => Pixels::ZERO,
+                        1 => theme.spacing.lg,
+                        2 => theme.spacing.xxl,
+                        _ => theme.spacing.xxl + theme.spacing.lg,
+                    };
+                    let marker: AnyElement = match item.checked {
+                        Some(true) => div()
+                            .flex_shrink_0()
+                            .pt(theme.spacing.xs)
+                            .child(
+                                Icon::new(IconName::SquareCheck)
+                                    .size(IconSize::Sm)
+                                    .color(theme.colors.success),
+                            )
+                            .into_any_element(),
+                        Some(false) => div()
+                            .flex_shrink_0()
+                            .pt(theme.spacing.xs)
+                            .child(
+                                Icon::new(IconName::Square)
+                                    .size(IconSize::Sm)
+                                    .color(theme.colors.text.tertiary),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .flex_shrink_0()
+                            .text_size(theme.typography.body)
+                            .line_height(gpui::relative(1.58))
+                            .text_color(theme.colors.text.tertiary)
+                            .child(if item.depth == 0 { "•" } else { "–" })
+                            .into_any_element(),
+                    };
                     col = col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .pl(indent_pl)
                             .flex()
                             .items_start()
                             .gap(theme.spacing.sm)
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(theme.typography.body)
-                                    .text_color(theme.colors.text.tertiary)
-                                    .child("•"),
-                            )
+                            .child(marker)
                             .child(div().flex_1().min_w_0().child(self.render_md_inlines(
                                 msg_id,
-                                item_inlines,
+                                item.inlines,
                                 MdInlineStyle {
                                     text_size: theme.typography.body,
                                     weight: FontWeight::NORMAL,
                                     text_color: theme.colors.text.primary,
                                 },
-                                pill_idx,
+                                interactive_idx,
                                 theme,
                                 cx,
                             ))),
@@ -1135,10 +1476,17 @@ impl VivaWorkbench {
                 col.into_any_element()
             }
             MdBlock::OrderedList(items) => {
-                let mut col = div().flex().flex_col().gap(theme.spacing.xs);
+                let mut col = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.xs);
                 for (num, item_inlines) in items {
                     col = col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_start()
                             .gap(theme.spacing.sm)
@@ -1146,6 +1494,7 @@ impl VivaWorkbench {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(theme.typography.body)
+                                    .line_height(gpui::relative(1.58))
                                     .text_color(theme.colors.text.tertiary)
                                     .child(SharedString::from(format!("{num}."))),
                             )
@@ -1157,7 +1506,7 @@ impl VivaWorkbench {
                                     weight: FontWeight::NORMAL,
                                     text_color: theme.colors.text.primary,
                                 },
-                                pill_idx,
+                                interactive_idx,
                                 theme,
                                 cx,
                             ))),
@@ -1165,32 +1514,81 @@ impl VivaWorkbench {
                 }
                 col.into_any_element()
             }
-            MdBlock::CodeBlock { language, code } => div()
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.xs)
-                .p(theme.spacing.sm)
-                .rounded(theme.radii.md)
-                .bg(theme.colors.bg.window)
-                .border_1()
-                .border_color(theme.colors.border.subtle)
-                .when_some(language, |el, lang| {
-                    el.child(
+            MdBlock::CodeBlock { language, code } => {
+                let copy_idx = *interactive_idx;
+                *interactive_idx += 1;
+                let lang_label = language
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| t!("chat.thread.code_label").into_owned());
+                let code_to_copy = code.clone();
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .rounded(theme.radii.md)
+                    .bg(theme.colors.bg.window)
+                    .border_1()
+                    .border_color(theme.colors.border.subtle)
+                    .overflow_hidden()
+                    .child(
                         div()
-                            .text_size(theme.typography.caption)
-                            .text_color(theme.colors.text.tertiary)
-                            .child(SharedString::from(lang)),
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.spacing.sm)
+                            .px(theme.spacing.sm)
+                            .py(theme.spacing.xs)
+                            .bg(theme.colors.bg.elevated)
+                            .border_b_1()
+                            .border_color(theme.colors.border.subtle)
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(theme.typography.caption)
+                                    .text_color(theme.colors.text.tertiary)
+                                    .child(SharedString::from(lang_label)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "chat-code-copy-{msg_id}-{copy_idx}"
+                                )))
+                                .label(t!("chat.thread.copy_code").into_owned())
+                                .icon(IconName::Copy)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            code_to_copy.clone(),
+                                        ));
+                                        this.push_toast(
+                                            1,
+                                            t!("chat.thread.code_copied").into_owned(),
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
-                })
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(theme.typography.caption)
-                        .text_color(theme.colors.text.primary)
-                        .child(SharedString::from(code)),
-                )
-                .into_any_element(),
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(theme.spacing.sm)
+                            .font_family("Menlo")
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.primary)
+                            .line_height(gpui::relative(1.45))
+                            .child(SharedString::from(code)),
+                    )
+                    .into_any_element()
+            }
             MdBlock::Blockquote(inlines) => div()
+                .w_full()
+                .min_w_0()
                 .pl(theme.spacing.md)
                 .border_l_2()
                 .border_color(theme.colors.accent)
@@ -1203,7 +1601,7 @@ impl VivaWorkbench {
                         weight: FontWeight::NORMAL,
                         text_color: theme.colors.text.secondary,
                     },
-                    pill_idx,
+                    interactive_idx,
                     theme,
                     cx,
                 ))
@@ -1211,184 +1609,317 @@ impl VivaWorkbench {
         }
     }
 
+    fn resolve_clip_display_label(&self, clip_id: &str) -> String {
+        self.doc
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == clip_id)
+            .and_then(|c| c.label.clone())
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| clip_id.to_string())
+    }
+
     fn render_md_inlines(
         &self,
         msg_id: usize,
         inlines: Vec<MdInline>,
         style: MdInlineStyle,
-        pill_idx: &mut usize,
+        interactive_idx: &mut usize,
         theme: &VivaTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if inlines.len() == 1
-            && let MdInline::Text(text) = &inlines[0]
-        {
-            return div()
-                .text_size(style.text_size)
-                .font_weight(style.weight)
-                .text_color(style.text_color)
-                .child(SharedString::from(text.clone()))
-                .into_any_element();
+        let built = build_styled_inline_runs(inlines, theme, |clip_id| {
+            self.resolve_clip_display_label(clip_id)
+        });
+
+        let mut styled = StyledText::new(SharedString::from(built.full_text));
+        if !built.highlights.is_empty() {
+            styled = styled.with_highlights(built.highlights);
+        }
+        if !built.font_overrides.is_empty() {
+            styled = styled.with_font_family_overrides(built.font_overrides);
         }
 
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(theme.spacing.xs)
-            .gap_y(theme.spacing.xs);
+        let container = div()
+            .w_full()
+            .min_w_0()
+            .text_size(style.text_size)
+            .font_weight(style.weight)
+            .text_color(style.text_color)
+            .line_height(gpui::relative(1.58));
 
-        for span in inlines {
-            match span {
-                MdInline::Text(s) => {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        row = row.child(
-                            div()
-                                .text_size(style.text_size)
-                                .font_weight(style.weight)
-                                .text_color(style.text_color)
-                                .child(SharedString::from(trimmed.to_string())),
-                        );
-                    }
-                }
-                MdInline::Bold(s) => {
-                    row = row.child(
-                        div()
-                            .text_size(style.text_size)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.colors.text.primary)
-                            .child(SharedString::from(s)),
-                    );
-                }
-                MdInline::Code(s) => {
-                    row = row.child(
-                        div()
-                            .px(theme.spacing.xs)
-                            .rounded(theme.radii.sm)
-                            .bg(theme.colors.bg.elevated)
-                            .font_family("Menlo")
-                            .text_size(theme.typography.label)
-                            .text_color(theme.colors.text.primary)
-                            .child(SharedString::from(s)),
-                    );
-                }
-                MdInline::Timecode { display, seconds } => {
-                    let idx = *pill_idx;
-                    *pill_idx += 1;
-                    let tip =
-                        t!("chat.thread.jump_to_timecode", time = display.as_str()).into_owned();
-                    let click_display = display.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("chat-msg-{msg_id}-tc-{idx}")))
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.xs)
-                            .px(theme.spacing.sm)
-                            .rounded(theme.radii.sm)
-                            .bg(theme.colors.accent_muted)
-                            .text_color(theme.colors.accent_text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.colors.bg.hover))
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.stop_playback();
-                                this.playhead_sec = seconds.clamp(0.0, this.doc.duration.max(0.0));
-                                this.drawers_ui.active_center_surface =
-                                    crate::ui::drawers::CenterSurface::Composition;
-                                this.refresh_preview();
-                                this.status_banner = t!(
-                                    "chat.thread.jumped_to_timecode",
-                                    time = click_display.as_str()
-                                )
+        if built.click_targets.is_empty() {
+            return container.child(styled).into_any_element();
+        }
+
+        let idx = *interactive_idx;
+        *interactive_idx += 1;
+        let ranges: Vec<Range<usize>> = built
+            .click_targets
+            .iter()
+            .map(|(range, _)| range.clone())
+            .collect();
+        let targets = Rc::new(built.click_targets);
+        let click_targets = Rc::clone(&targets);
+        let tooltip_targets = Rc::clone(&targets);
+        let entity = cx.entity();
+
+        let interactive = InteractiveText::new(
+            SharedString::from(format!("chat-msg-{msg_id}-rich-{idx}")),
+            styled,
+        )
+        .on_click(ranges, move |range_ix, _window, cx| {
+            let Some((_, action)) = click_targets.get(range_ix) else {
+                return;
+            };
+            match action {
+                InlineClickAction::SeekTimecode { display, seconds } => {
+                    let seconds = *seconds;
+                    let display = display.clone();
+                    entity.update(cx, |this, cx| {
+                        this.stop_playback();
+                        this.playhead_sec = seconds.clamp(0.0, this.doc.duration.max(0.0));
+                        this.drawers_ui.active_center_surface =
+                            crate::ui::drawers::CenterSurface::Composition;
+                        this.refresh_preview();
+                        this.status_banner =
+                            t!("chat.thread.jumped_to_timecode", time = display.as_str())
                                 .into_owned();
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(IconName::Clock)
-                                    .size(IconSize::Sm)
-                                    .color(theme.colors.accent_text),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(theme.typography.label)
-                                    .text_color(theme.colors.accent_text)
-                                    .child(SharedString::from(display)),
-                            ),
-                    );
+                        cx.notify();
+                    });
                 }
-                MdInline::ClipMention { clip_id, .. } => {
-                    let idx = *pill_idx;
-                    *pill_idx += 1;
-                    let label = self
-                        .doc
-                        .tracks
-                        .iter()
-                        .flat_map(|t| t.clips.iter())
-                        .find(|c| c.id == clip_id)
-                        .and_then(|c| c.label.clone())
-                        .filter(|l| !l.trim().is_empty())
-                        .unwrap_or_else(|| clip_id.clone());
-                    let tip =
-                        t!("chat.thread.select_clip_tooltip", label = label.as_str()).into_owned();
-                    let click_clip_id = clip_id;
-                    let click_label = label.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("chat-msg-{msg_id}-clip-{idx}")))
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.xs)
-                            .px(theme.spacing.sm)
-                            .rounded(theme.radii.sm)
-                            .bg(theme.colors.info_muted)
-                            .text_color(theme.colors.info)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.colors.bg.hover))
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.selected_clip_id = Some(click_clip_id.clone());
-                                if let Some(clip) = this
-                                    .doc
-                                    .tracks
-                                    .iter()
-                                    .flat_map(|t| t.clips.iter())
-                                    .find(|c| c.id == click_clip_id)
-                                {
-                                    let start = clip.start;
-                                    this.stop_playback();
-                                    this.playhead_sec =
-                                        start.clamp(0.0, this.doc.duration.max(0.0));
-                                }
-                                this.drawers_ui.active_center_surface =
-                                    crate::ui::drawers::CenterSurface::Composition;
-                                this.refresh_preview();
-                                this.status_banner = t!(
-                                    "chat.thread.selected_clip_status",
-                                    label = click_label.as_str()
-                                )
+                InlineClickAction::SelectClip { clip_id, label } => {
+                    let clip_id = clip_id.clone();
+                    let label = label.clone();
+                    entity.update(cx, |this, cx| {
+                        this.selected_clip_id = Some(clip_id.clone());
+                        if let Some(clip) = this
+                            .doc
+                            .tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .find(|c| c.id == clip_id)
+                        {
+                            let start = clip.start;
+                            this.stop_playback();
+                            this.playhead_sec = start.clamp(0.0, this.doc.duration.max(0.0));
+                        }
+                        this.drawers_ui.active_center_surface =
+                            crate::ui::drawers::CenterSurface::Composition;
+                        this.refresh_preview();
+                        this.status_banner =
+                            t!("chat.thread.selected_clip_status", label = label.as_str())
                                 .into_owned();
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(IconName::Film)
-                                    .size(IconSize::Sm)
-                                    .color(theme.colors.info),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.typography.label)
-                                    .text_color(theme.colors.info)
-                                    .child(SharedString::from(label)),
-                            ),
-                    );
+                        cx.notify();
+                    });
+                }
+                InlineClickAction::OpenUrl { url } => {
+                    let _ = std::process::Command::new("open").arg(url).spawn();
+                }
+            }
+        })
+        .tooltip(move |char_idx, window, cx| {
+            let (_, action) = tooltip_targets
+                .iter()
+                .find(|(range, _)| range.contains(&char_idx))?;
+            let tip = match action {
+                InlineClickAction::SeekTimecode { display, .. } => {
+                    t!("chat.thread.jump_to_timecode", time = display.as_str()).into_owned()
+                }
+                InlineClickAction::SelectClip { label, .. } => {
+                    t!("chat.thread.select_clip_tooltip", label = label.as_str()).into_owned()
+                }
+                InlineClickAction::OpenUrl { url } => {
+                    t!("chat.thread.open_link_tooltip", url = url.as_str()).into_owned()
+                }
+            };
+            Some(Tooltip::new(tip).build(window, cx))
+        });
+
+        container.child(interactive).into_any_element()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum InlineClickAction {
+    SeekTimecode { display: String, seconds: f64 },
+    SelectClip { clip_id: String, label: String },
+    OpenUrl { url: String },
+}
+
+struct BuiltInlineText {
+    full_text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    font_overrides: Vec<(Range<usize>, SharedString)>,
+    click_targets: Vec<(Range<usize>, InlineClickAction)>,
+}
+
+/// Converts parsed [`MdInline`] spans into a single flat string plus sorted, non-overlapping
+/// `HighlightStyle` runs, matching monospace `font_overrides`, and interactive click ranges.
+///
+/// GPUI invariant guaranteed by construction: every range in `font_overrides` has an exact
+/// matching `(range, HighlightStyle)` entry in `highlights`, all ranges are non-empty, sorted,
+/// non-overlapping, and aligned on UTF-8 char boundaries.
+fn build_styled_inline_runs<F>(
+    inlines: Vec<MdInline>,
+    theme: &VivaTheme,
+    mut resolve_clip_label: F,
+) -> BuiltInlineText
+where
+    F: FnMut(&str) -> String,
+{
+    let mut full_text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
+    let mut click_targets: Vec<(Range<usize>, InlineClickAction)> = Vec::new();
+    let mono_font = SharedString::from("Menlo");
+
+    for span in inlines {
+        match span {
+            MdInline::Text(s) => {
+                full_text.push_str(&s);
+            }
+            MdInline::Bold(s) => {
+                if !s.is_empty() {
+                    let start = full_text.len();
+                    full_text.push_str(&s);
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.colors.text.primary),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            MdInline::Italic(s) => {
+                if !s.is_empty() {
+                    let start = full_text.len();
+                    full_text.push_str(&s);
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            MdInline::Code(s) => {
+                if !s.is_empty() {
+                    let start = full_text.len();
+                    full_text.push('\u{00A0}');
+                    full_text.push_str(&s);
+                    full_text.push('\u{00A0}');
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.colors.text.primary),
+                            background_color: Some(theme.colors.bg.elevated),
+                            ..Default::default()
+                        },
+                    ));
+                    font_overrides.push((start..end, mono_font.clone()));
+                }
+            }
+            MdInline::BoldCode(s) => {
+                if !s.is_empty() {
+                    let start = full_text.len();
+                    full_text.push('\u{00A0}');
+                    full_text.push_str(&s);
+                    full_text.push('\u{00A0}');
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.colors.text.primary),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            background_color: Some(theme.colors.bg.elevated),
+                            ..Default::default()
+                        },
+                    ));
+                    font_overrides.push((start..end, mono_font.clone()));
+                }
+            }
+            MdInline::Link { label, url, bold } => {
+                if !label.is_empty() {
+                    let start = full_text.len();
+                    full_text.push_str(&label);
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.colors.accent_text),
+                            font_weight: bold.then_some(FontWeight::SEMIBOLD),
+                            underline: Some(UnderlineStyle {
+                                thickness: HAIRLINE_PX,
+                                color: Some(theme.colors.accent_text),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                    click_targets.push((start..end, InlineClickAction::OpenUrl { url }));
+                }
+            }
+            MdInline::Timecode { display, seconds } => {
+                if !display.is_empty() {
+                    let start = full_text.len();
+                    full_text.push('\u{00A0}');
+                    full_text.push_str(&display);
+                    full_text.push('\u{00A0}');
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.colors.accent_text),
+                            font_weight: Some(FontWeight::MEDIUM),
+                            background_color: Some(theme.colors.accent_muted),
+                            ..Default::default()
+                        },
+                    ));
+                    font_overrides.push((start..end, mono_font.clone()));
+                    click_targets.push((
+                        start..end,
+                        InlineClickAction::SeekTimecode { display, seconds },
+                    ));
+                }
+            }
+            MdInline::ClipMention { clip_id, .. } => {
+                let label = resolve_clip_label(&clip_id);
+                if !label.is_empty() {
+                    let start = full_text.len();
+                    full_text.push('\u{00A0}');
+                    full_text.push_str(&label);
+                    full_text.push('\u{00A0}');
+                    let end = full_text.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(theme.colors.info),
+                            font_weight: Some(FontWeight::MEDIUM),
+                            background_color: Some(theme.colors.info_muted),
+                            ..Default::default()
+                        },
+                    ));
+                    font_overrides.push((start..end, mono_font.clone()));
+                    click_targets
+                        .push((start..end, InlineClickAction::SelectClip { clip_id, label }));
                 }
             }
         }
+    }
 
-        row.into_any_element()
+    BuiltInlineText {
+        full_text,
+        highlights,
+        font_overrides,
+        click_targets,
     }
 }
 
@@ -1558,5 +2089,77 @@ mod tests {
         let fallback = extract_turn_ticks(&messages, &two_active, None);
         assert!(!fallback[1].is_active_highlight);
         assert!(fallback[2].is_active_highlight);
+    }
+
+    #[test]
+    fn groups_consecutive_thought_messages() {
+        let messages = vec![
+            msg(1, ChatMessageRole::User, "hello"),
+            msg(2, ChatMessageRole::Thought, "step a"),
+            msg(3, ChatMessageRole::Thought, "step b"),
+            msg(4, ChatMessageRole::Tool, "read_file"),
+            msg(5, ChatMessageRole::Assistant, "done"),
+        ];
+        let grouped = group_thread_messages(&messages);
+        assert_eq!(grouped.len(), 4);
+        assert!(matches!(
+            &grouped[1],
+            ThreadItem::ThoughtGroup { group_id: 2, thoughts } if thoughts.len() == 2
+        ));
+    }
+
+    #[test]
+    fn styled_inline_runs_satisfy_gpui_highlight_and_font_override_invariants() {
+        use super::super::markdown::parse_inline_spans;
+        use crate::ui::theme::fallback_accent;
+
+        let theme = VivaTheme::dark(fallback_accent(), false);
+        let spans = parse_inline_spans(
+            "仓库 **`zzqDeco/singee`（v0.8.0）** 参考 **[Singee](https://github.com/zzqDeco/singee)** 在 00:12 调整 @clip:shot-a 与 *斜体* `code`。",
+            30,
+        );
+        let built = build_styled_inline_runs(spans, &theme, |id| format!("Clip({id})"));
+
+        // 1. Every highlight range must be valid UTF-8 char boundaries, non-empty, sorted, non-overlapping.
+        let mut prev_end = 0_usize;
+        for (range, _) in &built.highlights {
+            assert!(range.start < range.end, "empty highlight range: {range:?}");
+            assert!(
+                range.start >= prev_end,
+                "highlights unsorted/overlapping: {range:?} after {prev_end}"
+            );
+            assert!(built.full_text.is_char_boundary(range.start));
+            assert!(built.full_text.is_char_boundary(range.end));
+            prev_end = range.end;
+        }
+        assert!(prev_end <= built.full_text.len());
+
+        // 2. Every font_override range MUST have an exact matching range in highlights.
+        assert!(!built.font_overrides.is_empty());
+        for (ov_range, family) in &built.font_overrides {
+            assert_eq!(family.as_ref(), "Menlo");
+            assert!(
+                built
+                    .highlights
+                    .iter()
+                    .any(|(h_range, _)| h_range == ov_range),
+                "font_override {ov_range:?} missing exact matching highlight range"
+            );
+        }
+
+        // 3. Click targets match expected Link, Timecode, and ClipMention spans.
+        assert_eq!(built.click_targets.len(), 3);
+        assert!(matches!(
+            &built.click_targets[0].1,
+            InlineClickAction::OpenUrl { url } if url == "https://github.com/zzqDeco/singee"
+        ));
+        assert!(matches!(
+            &built.click_targets[1].1,
+            InlineClickAction::SeekTimecode { display, .. } if display == "00:12"
+        ));
+        assert!(matches!(
+            &built.click_targets[2].1,
+            InlineClickAction::SelectClip { clip_id, label } if clip_id == "shot-a" && label == "Clip(shot-a)"
+        ));
     }
 }

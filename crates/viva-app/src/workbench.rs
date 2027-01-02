@@ -4798,13 +4798,16 @@ mod tests {
                 .iter()
                 .any(|m| m.role == ChatMessageRole::Tool)
         );
-        let assistant = chat
+        let assistants: Vec<&crate::chat_composer::ChatMessage> = chat
             .messages
             .iter()
-            .find(|m| m.role == ChatMessageRole::Assistant)
-            .unwrap();
-        assert_eq!(assistant.body, "正在分析时间线完成。");
-        assert!(assistant.streaming);
+            .filter(|m| m.role == ChatMessageRole::Assistant)
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0].body, "正在分析");
+        assert!(!assistants[0].streaming);
+        assert_eq!(assistants[1].body, "时间线完成。");
+        assert!(assistants[1].streaming);
 
         chat.finish_assistant_stream(&AcpPromptResult {
             agent_name: "fx".into(),
@@ -4813,12 +4816,12 @@ mod tests {
             reply_text: "正在分析时间线完成。".into(),
             stop_reason: "end_turn".into(),
         });
-        let assistant_done = chat
-            .messages
-            .iter()
-            .find(|m| m.role == ChatMessageRole::Assistant)
-            .unwrap();
-        assert!(!assistant_done.streaming);
+        assert!(
+            chat.messages
+                .iter()
+                .filter(|m| m.role == ChatMessageRole::Assistant)
+                .all(|m| !m.streaming)
+        );
     }
 
     #[test]

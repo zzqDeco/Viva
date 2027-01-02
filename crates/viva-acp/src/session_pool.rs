@@ -1117,36 +1117,52 @@ where
                 on_event(AcpStreamEvent::TextDelta(txt.to_string()));
             }
         }
+        "agent_thought_chunk" => {
+            if let Some(txt) = upd.pointer("/content/text").and_then(Value::as_str) {
+                on_event(AcpStreamEvent::ThoughtDelta(txt.to_string()));
+            }
+        }
         "tool_call" | "tool_call_update" => {
-            let trace_title = record_tool_call_update(upd, kind, tool_traces);
-            on_event(AcpStreamEvent::ToolActivity(trace_title));
+            let trace = record_tool_call_update(upd, kind, tool_traces);
+            on_event(AcpStreamEvent::ToolCallUpdated {
+                tool_call_id: trace.tool_call_id.clone(),
+                title: trace.title.clone(),
+                kind: trace.kind.clone(),
+                status: trace.status.clone(),
+                locations: trace.locations.clone(),
+            });
         }
         _ => {}
     }
 }
 
-fn record_tool_call_update(
+fn record_tool_call_update<'a>(
     upd: &Value,
     update_kind: &str,
-    tool_traces: &mut Vec<ToolCallTrace>,
-) -> String {
+    tool_traces: &'a mut Vec<ToolCallTrace>,
+) -> &'a ToolCallTrace {
     let tool_call_id = upd
         .get("toolCallId")
         .and_then(Value::as_str)
         .map(String::from)
         .unwrap_or_else(|| format!("tc-{}", tool_traces.len() + 1));
 
-    let incoming_title = upd.get("title").and_then(Value::as_str).map(String::from);
+    let incoming_title = upd
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
     let incoming_kind = upd.get("kind").and_then(Value::as_str).map(String::from);
     let incoming_status = upd.get("status").and_then(Value::as_str).map(String::from);
     let incoming_input = upd.get("rawInput").filter(|v| !v.is_null()).cloned();
     let incoming_output = upd.get("rawOutput").filter(|v| !v.is_null()).cloned();
     let incoming_locations = extract_locations(upd);
 
-    if let Some(existing) = tool_traces
-        .iter_mut()
-        .find(|t| t.tool_call_id == tool_call_id)
+    if let Some(pos) = tool_traces
+        .iter()
+        .position(|t| t.tool_call_id == tool_call_id)
     {
+        let existing = &mut tool_traces[pos];
         if let Some(title) = incoming_title {
             existing.title = title;
         }
@@ -1168,7 +1184,7 @@ fn record_tool_call_update(
             }
         }
         existing.updates_count += 1;
-        return existing.title.clone();
+        return &tool_traces[pos];
     }
 
     let title = incoming_title
@@ -1184,7 +1200,7 @@ fn record_tool_call_update(
 
     let trace = ToolCallTrace {
         tool_call_id,
-        title: title.clone(),
+        title,
         kind: incoming_kind,
         status,
         raw_input: incoming_input,
@@ -1193,10 +1209,12 @@ fn record_tool_call_update(
         updates_count: 1,
     };
     tool_traces.push(trace);
-    title
+    tool_traces
+        .last()
+        .expect("just pushed ToolCallTrace into tool_traces")
 }
 
-fn extract_locations(obj: &Value) -> Vec<String> {
+pub(crate) fn extract_locations(obj: &Value) -> Vec<String> {
     obj.get("locations")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -4175,11 +4193,14 @@ while True:
             session.trace_history().is_empty(),
             "Replayed historical tool_call updates must not pollute trace_history"
         );
-        // No replay TextDelta or ToolActivity events should leak during connect
+        // No replay TextDelta, ThoughtDelta, ToolActivity, or ToolCallUpdated events should leak during connect
         assert!(
             !connect_events.iter().any(|ev| matches!(
                 ev,
-                AcpStreamEvent::TextDelta(_) | AcpStreamEvent::ToolActivity(_)
+                AcpStreamEvent::TextDelta(_)
+                    | AcpStreamEvent::ThoughtDelta(_)
+                    | AcpStreamEvent::ToolActivity(_)
+                    | AcpStreamEvent::ToolCallUpdated { .. }
             )),
             "Replay session/update notifications must be drained silently, got: {connect_events:?}"
         );
@@ -4277,5 +4298,102 @@ while True:
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_dir_all(&script_dir);
         }
+    }
+
+    #[test]
+    fn test_handle_session_update_emits_thought_delta_and_structured_tool_call_updates() {
+        let mut traces = Vec::new();
+        let mut events = Vec::new();
+
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Checking timeline structure..." }
+                }
+            }),
+            &mut traces,
+            &mut |ev| events.push(ev),
+        );
+
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-read-01",
+                    "title": "Reading timeline",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "locations": [{ "path": "source/timelines/landscape-main.html" }]
+                }
+            }),
+            &mut traces,
+            &mut |ev| events.push(ev),
+        );
+
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-read-01",
+                    "title": "Read timeline",
+                    "status": "completed",
+                    "locations": ["source/timelines/landscape-main.html", "source/flova.html"]
+                }
+            }),
+            &mut traces,
+            &mut |ev| events.push(ev),
+        );
+
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].tool_call_id, "tc-read-01");
+        assert_eq!(traces[0].title, "Read timeline");
+        assert_eq!(traces[0].kind.as_deref(), Some("read"));
+        assert_eq!(traces[0].status, "completed");
+        assert_eq!(traces[0].updates_count, 2);
+        assert_eq!(
+            traces[0].locations,
+            vec![
+                "source/timelines/landscape-main.html".to_string(),
+                "source/flova.html".to_string()
+            ]
+        );
+
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0],
+            AcpStreamEvent::ThoughtDelta(t) if t == "Checking timeline structure..."
+        ));
+        assert!(matches!(
+            &events[1],
+            AcpStreamEvent::ToolCallUpdated {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+            } if tool_call_id == "tc-read-01"
+                && title == "Reading timeline"
+                && kind.as_deref() == Some("read")
+                && status == "in_progress"
+                && locations == &["source/timelines/landscape-main.html"]
+        ));
+        assert!(matches!(
+            &events[2],
+            AcpStreamEvent::ToolCallUpdated {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+            } if tool_call_id == "tc-read-01"
+                && title == "Read timeline"
+                && kind.as_deref() == Some("read")
+                && status == "completed"
+                && locations == &[
+                    "source/timelines/landscape-main.html",
+                    "source/flova.html"
+                ]
+        ));
     }
 }

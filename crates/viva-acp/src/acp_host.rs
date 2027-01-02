@@ -37,10 +37,23 @@ pub struct AcpHandshakeReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AcpStreamEvent {
-    AgentConnected { name: String, version: String },
-    SessionStarted { session_id: String },
+    AgentConnected {
+        name: String,
+        version: String,
+    },
+    SessionStarted {
+        session_id: String,
+    },
     TextDelta(String),
+    ThoughtDelta(String),
     ToolActivity(String),
+    ToolCallUpdated {
+        tool_call_id: String,
+        title: String,
+        kind: Option<String>,
+        status: String,
+        locations: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,12 +450,47 @@ where
                                     on_event(AcpStreamEvent::TextDelta(txt.to_string()));
                                 }
                             }
+                            "agent_thought_chunk" => {
+                                if let Some(txt) =
+                                    upd.pointer("/content/text").and_then(Value::as_str)
+                                {
+                                    on_event(AcpStreamEvent::ThoughtDelta(txt.to_string()));
+                                }
+                            }
                             "tool_call" | "tool_call_update" => {
+                                let tool_call_id = upd
+                                    .get("toolCallId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let tool_kind =
+                                    upd.get("kind").and_then(Value::as_str).map(String::from);
                                 let title = upd
                                     .get("title")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("tool_call");
-                                on_event(AcpStreamEvent::ToolActivity(title.to_string()));
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(String::from)
+                                    .or_else(|| tool_kind.clone())
+                                    .unwrap_or_else(|| "tool_call".to_string());
+                                let status = upd
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                                    .unwrap_or_else(|| {
+                                        if kind == "tool_call" {
+                                            "in_progress".to_string()
+                                        } else {
+                                            "updated".to_string()
+                                        }
+                                    });
+                                let locations = crate::session_pool::extract_locations(upd);
+                                on_event(AcpStreamEvent::ToolCallUpdated {
+                                    tool_call_id,
+                                    title,
+                                    kind: tool_kind,
+                                    status,
+                                    locations,
+                                });
                             }
                             _ => {}
                         }
