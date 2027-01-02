@@ -3,11 +3,12 @@
 //! and right-edge Turn-Tick navigation rail.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, UnderlineStyle, Window, div,
-    point, prelude::FluentBuilder as _, px,
+    AnyElement, ClickEvent, Context, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledText, UnderlineStyle,
+    Window, div, point, prelude::FluentBuilder as _, px,
 };
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
 use std::ops::Range;
@@ -16,17 +17,21 @@ use std::rc::Rc;
 
 use crate::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use crate::ui::components::{
-    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, Section,
-    TaskProgress,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, IconSize,
+    Section, TaskProgress,
 };
+use crate::ui::shell::RightDockTab;
 use crate::ui::theme::{ActiveVivaTheme, HAIRLINE_PX, VivaTheme};
 use crate::workbench::VivaWorkbench;
 
 use super::changes::ChangeCardEntry;
 use super::markdown::{MdBlock, MdInline, MdTableAlign, parse_assistant_markdown};
+use super::mentions::build_quote_context_chip;
+use super::selectable_text::SelectableRichText;
 use super::sessions::{format_relative_time, now_epoch_sec};
 use super::state::{
-    DEFAULT_VISIBLE_CHAT_MESSAGES, ThinkingStage, compute_visible_window_start_turn_aware,
+    ComposerVariant, DEFAULT_VISIBLE_CHAT_MESSAGES, ThinkingStage,
+    compute_visible_window_start_turn_aware,
 };
 
 /// Maximum number of recent sessions shown in the compact empty-thread state.
@@ -232,6 +237,57 @@ fn location_basename(loc: &str) -> Option<String> {
 }
 
 impl VivaWorkbench {
+    /// Copies arbitrary chat text to the system clipboard and flashes a confirmation toast.
+    pub fn copy_chat_text_to_clipboard(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_string()));
+        self.push_toast(1, t!("chat.quote.copied_toast").into_owned());
+        cx.notify();
+    }
+
+    /// Attaches `snippet` as a structured `ContextChipKind::Quote` chip in the chat composer,
+    /// ensures the right-dock Assistant panel is visible, clears any active window text selection,
+    /// and focuses the composer so the user can immediately write follow-up instructions.
+    pub fn quote_text_into_composer(
+        &mut self,
+        snippet: &str,
+        source_label: Option<&str>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chip) = build_quote_context_chip(snippet, source_label) else {
+            return;
+        };
+        self.chat_ui.attach_chip(chip);
+        self.shell.layout.right_dock_open = true;
+        self.shell.layout.right_dock_tab = RightDockTab::Assistant;
+        if let Some(window) = window {
+            gpui_base::TextSelection::clear(window, cx);
+            self.ensure_composer_state(ComposerVariant::Compact, window, cx);
+            if let Some(ref state) = self.chat_ui.composer_state {
+                let fh = state.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+        }
+        self.push_toast(1, t!("chat.quote.quoted_toast").into_owned());
+        cx.notify();
+    }
+
+    /// Reads the active window-wide text selection (if any) and quotes it into the composer (`⇧⌘'`).
+    pub fn quote_active_window_selection_to_chat(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = gpui_base::TextSelection::selected_text(window, cx);
+        if selected.trim().is_empty() {
+            return;
+        }
+        self.quote_text_into_composer(&selected, None, Some(window), cx);
+    }
+
     /// Navigates to a specific turn tick: expands the visible message window if the target turn
     /// sits earlier than `window_start`, focuses its ChangeCard (highlighting regions and jumping
     /// playhead to the first edit region) when present, and scrolls the chat thread to that turn.
@@ -284,10 +340,12 @@ impl VivaWorkbench {
 
     pub(crate) fn render_chat_thread(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
+        let active_selection = gpui_base::TextSelection::selected_text(window, cx);
+        let has_active_selection = !active_selection.trim().is_empty();
         let turn_ticks = self.chat_ui.cached_turn_ticks(&self.chat.messages);
         let window_start = compute_visible_window_start_turn_aware(
             &self.chat.messages,
@@ -360,7 +418,7 @@ impl VivaWorkbench {
                     match msg.role {
                         ChatMessageRole::User => {
                             seen_assistant_in_turn = false;
-                            list = list.child(render_user_message(msg, &theme));
+                            list = list.child(self.render_user_message(msg, &theme, cx));
                         }
                         ChatMessageRole::Assistant => {
                             if msg.body.is_empty() && msg.streaming && self.acp_busy {
@@ -439,6 +497,125 @@ impl VivaWorkbench {
             .flex()
             .flex_col()
             .child(scroll_el)
+            .when(has_active_selection, |wrap| {
+                // Capture selection text at render time and fire on `on_mouse_down` so
+                // `TextSelectionLayer`'s capture-phase left-click clear never races the action.
+                let sel_for_copy = active_selection.clone();
+                let sel_for_quote = active_selection.clone();
+                wrap.child(
+                    div()
+                        .id("chat-selection-bar")
+                        .absolute()
+                        .top(theme.spacing.sm)
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme.spacing.xs)
+                                .px(theme.spacing.sm)
+                                .py(theme.spacing.xs)
+                                .rounded(theme.radii.full)
+                                .bg(theme.colors.bg.elevated)
+                                .border_1()
+                                .border_color(theme.colors.border.strong)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("chat-selection-copy")
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme.spacing.xs)
+                                        .px(theme.spacing.sm)
+                                        .py(theme.spacing.xs * 0.5)
+                                        .rounded(theme.radii.full)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.colors.bg.hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, _: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.copy_chat_text_to_clipboard(
+                                                        &sel_for_copy,
+                                                        cx,
+                                                    );
+                                                    gpui_base::TextSelection::clear(window, cx);
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::Copy)
+                                                .size(IconSize::Sm)
+                                                .color(theme.colors.text.secondary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.typography.caption)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.colors.text.primary)
+                                                .child(
+                                                    t!("chat.quote.copy_selection_short")
+                                                        .into_owned(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(HAIRLINE_PX)
+                                        .h(theme.icons.sm)
+                                        .bg(theme.colors.border.subtle),
+                                )
+                                .child(
+                                    div()
+                                        .id("chat-selection-quote")
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme.spacing.xs)
+                                        .px(theme.spacing.sm)
+                                        .py(theme.spacing.xs * 0.5)
+                                        .rounded(theme.radii.full)
+                                        .cursor_pointer()
+                                        .bg(theme.colors.accent_muted)
+                                        .hover(|s| s.bg(theme.colors.bg.selected))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, _: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.quote_text_into_composer(
+                                                        &sel_for_quote,
+                                                        None,
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::MessageSquareQuote)
+                                                .size(IconSize::Sm)
+                                                .color(theme.colors.accent_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.typography.caption)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.colors.accent_text)
+                                                .child(
+                                                    t!("chat.quote.quote_to_chat_short")
+                                                        .into_owned(),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .when(show_jump_pill, |wrap| {
                 wrap.child(
                     div()
@@ -986,6 +1163,7 @@ impl VivaWorkbench {
                     idx += 1;
                 }
                 if !chunks.is_empty() {
+                    let thought_text = SharedString::from(chunks.join("\n\n"));
                     body = body.child(
                         div()
                             .w_full()
@@ -996,7 +1174,10 @@ impl VivaWorkbench {
                             .text_size(theme.typography.caption)
                             .text_color(theme.colors.text.secondary)
                             .line_height(gpui::relative(1.48))
-                            .child(SharedString::from(chunks.join("\n\n"))),
+                            .child(SelectableRichText::plain(
+                                SharedString::from(format!("chat-thought-{group_id}-{idx}")),
+                                thought_text,
+                            )),
                     );
                 }
             } else {
@@ -1050,7 +1231,13 @@ impl VivaWorkbench {
                                 .text_size(theme.typography.caption)
                                 .text_color(theme.colors.text.secondary)
                                 .line_height(gpui::relative(1.45))
-                                .child(SharedString::from(entry.body.clone())),
+                                .child(SelectableRichText::plain(
+                                    SharedString::from(format!(
+                                        "chat-tool-step-{group_id}-{}",
+                                        entry.id
+                                    )),
+                                    SharedString::from(entry.body.clone()),
+                                )),
                         )
                         .when_some(loc_badge, |row, basename| {
                             row.child(
@@ -1278,7 +1465,81 @@ impl VivaWorkbench {
         theme: &VivaTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let group_name = SharedString::from(format!("chat-asst-group-{}", msg.id));
+        let msg_body_full = msg.body.clone();
+        let msg_header = msg.localized_header();
+        let has_body = !msg.body.trim().is_empty();
+        let hover_copy_body = msg_body_full.clone();
+        let hover_quote_body = msg_body_full.clone();
+        let hover_quote_src = msg_header.clone();
+
+        let body_el: AnyElement = if msg.body.is_empty() && msg.streaming {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(theme.typography.body)
+                .text_color(theme.colors.text.tertiary)
+                .line_height(gpui::relative(1.58))
+                .child(t!("chat.thread.waiting_stream").into_owned())
+                .into_any_element()
+        } else {
+            let blocks = parse_assistant_markdown(&msg.body, self.doc.fps);
+
+            // Fast path: single plain-text paragraph avoids extra wrapper nesting during 120Hz streaming.
+            if blocks.len() == 1
+                && let MdBlock::Paragraph(inlines) = &blocks[0]
+                && inlines.len() == 1
+                && let MdInline::Text(text) = &inlines[0]
+            {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(theme.typography.body)
+                    .text_color(theme.colors.text.primary)
+                    .line_height(gpui::relative(1.58))
+                    .child(SelectableRichText::plain(
+                        SharedString::from(format!("chat-asst-plain-{}", msg.id)),
+                        SharedString::from(text.clone()),
+                    ))
+                    .into_any_element()
+            } else if blocks.is_empty() {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(theme.typography.body)
+                    .text_color(theme.colors.text.primary)
+                    .line_height(gpui::relative(1.58))
+                    .child(SelectableRichText::plain(
+                        SharedString::from(format!("chat-asst-raw-{}", msg.id)),
+                        SharedString::from(msg.body.clone()),
+                    ))
+                    .into_any_element()
+            } else {
+                let mut content = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.sm);
+                let mut interactive_idx = 0_usize;
+
+                for block in blocks {
+                    content = content.child(self.render_md_block(
+                        msg.id,
+                        block,
+                        &mut interactive_idx,
+                        theme,
+                        cx,
+                    ));
+                }
+
+                content.into_any_element()
+            }
+        };
+
         let root = div()
+            .id(SharedString::from(format!("chat-asst-msg-{}", msg.id)))
+            .group(group_name.clone())
             .w_full()
             .min_w_0()
             .flex()
@@ -1288,80 +1549,175 @@ impl VivaWorkbench {
             .when(!is_continuation, |el| {
                 el.child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(theme.spacing.xs)
                         .child(
-                            Icon::new(IconName::Bot)
-                                .size(IconSize::Sm)
-                                .color(theme.colors.accent_text),
-                        )
-                        .child(
                             div()
-                                .text_size(theme.typography.caption)
-                                .text_color(theme.colors.text.tertiary)
-                                .child(SharedString::from(msg.localized_header())),
-                        ),
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(theme.spacing.xs)
+                                .child(
+                                    Icon::new(IconName::Bot)
+                                        .size(IconSize::Sm)
+                                        .color(theme.colors.accent_text),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme.typography.caption)
+                                        .text_color(theme.colors.text.tertiary)
+                                        .child(SharedString::from(msg_header.clone())),
+                                ),
+                        )
+                        .when(has_body, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.spacing.xs * 0.5)
+                                    .opacity(0.0)
+                                    .group_hover(group_name.clone(), |s| s.opacity(1.0))
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!(
+                                                "chat-asst-copy-{}",
+                                                msg.id
+                                            )),
+                                            IconName::Copy,
+                                        )
+                                        .sm()
+                                        .tooltip(t!("chat.quote.copy_message").into_owned())
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                this.copy_chat_text_to_clipboard(
+                                                    &hover_copy_body,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!(
+                                                "chat-asst-quote-{}",
+                                                msg.id
+                                            )),
+                                            IconName::MessageSquareQuote,
+                                        )
+                                        .sm()
+                                        .tooltip(t!("chat.quote.quote_message").into_owned())
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                this.quote_text_into_composer(
+                                                    &hover_quote_body,
+                                                    Some(&hover_quote_src),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
                 )
-            });
+            })
+            .child(body_el);
 
-        if msg.body.is_empty() && msg.streaming {
-            return root.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(theme.typography.body)
-                    .text_color(theme.colors.text.tertiary)
-                    .line_height(gpui::relative(1.58))
-                    .child(t!("chat.thread.waiting_stream").into_owned()),
-            );
+        if !has_body {
+            return root.into_any_element();
         }
 
-        let blocks = parse_assistant_markdown(&msg.body, self.doc.fps);
+        let wb_entity = cx.entity();
+        let menu_theme = theme.clone();
+        let ctx_body = msg_body_full;
+        let ctx_src = msg_header;
+        root.context_menu(move |mut menu, window, cx| {
+            let sel = gpui_base::TextSelection::selected_text(window, cx);
+            if !sel.trim().is_empty() {
+                let wb_copy_sel = wb_entity.clone();
+                let wb_quote_sel = wb_entity.clone();
+                let sel_copy = sel.clone();
+                let sel_quote = sel;
+                let src_sel = ctx_src.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("chat.quote.copy_selection").into_owned())
+                            .icon(
+                                Icon::new(IconName::Copy)
+                                    .size(IconSize::Sm)
+                                    .into_gpui_icon(&menu_theme),
+                            )
+                            .on_click(move |_, window, cx| {
+                                wb_copy_sel.update(cx, |this, cx| {
+                                    this.copy_chat_text_to_clipboard(&sel_copy, cx);
+                                });
+                                gpui_base::TextSelection::clear(window, cx);
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("chat.quote.quote_selection").into_owned())
+                            .icon(
+                                Icon::new(IconName::MessageSquareQuote)
+                                    .size(IconSize::Sm)
+                                    .into_gpui_icon(&menu_theme),
+                            )
+                            .on_click(move |_, window, cx| {
+                                wb_quote_sel.update(cx, |this, cx| {
+                                    this.quote_text_into_composer(
+                                        &sel_quote,
+                                        Some(&src_sel),
+                                        Some(window),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .separator();
+            }
 
-        // Fast path: single plain-text paragraph avoids extra wrapper nesting during 120Hz streaming.
-        if blocks.len() == 1
-            && let MdBlock::Paragraph(inlines) = &blocks[0]
-            && inlines.len() == 1
-            && let MdInline::Text(text) = &inlines[0]
-        {
-            return root.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(theme.typography.body)
-                    .text_color(theme.colors.text.primary)
-                    .line_height(gpui::relative(1.58))
-                    .child(SharedString::from(text.clone())),
-            );
-        }
-
-        if blocks.is_empty() {
-            return root.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(theme.typography.body)
-                    .text_color(theme.colors.text.primary)
-                    .line_height(gpui::relative(1.58))
-                    .child(SharedString::from(msg.body.clone())),
-            );
-        }
-
-        let mut content = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.sm);
-        let mut interactive_idx = 0_usize;
-
-        for block in blocks {
-            content =
-                content.child(self.render_md_block(msg.id, block, &mut interactive_idx, theme, cx));
-        }
-
-        root.child(content)
+            let wb_copy_msg = wb_entity.clone();
+            let wb_quote_msg = wb_entity.clone();
+            let full_copy = ctx_body.clone();
+            let full_quote = ctx_body.clone();
+            let src_full = ctx_src.clone();
+            menu.item(
+                PopupMenuItem::new(t!("chat.quote.copy_message").into_owned())
+                    .icon(
+                        Icon::new(IconName::Copy)
+                            .size(IconSize::Sm)
+                            .into_gpui_icon(&menu_theme),
+                    )
+                    .on_click(move |_, _, cx| {
+                        wb_copy_msg.update(cx, |this, cx| {
+                            this.copy_chat_text_to_clipboard(&full_copy, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(t!("chat.quote.quote_message").into_owned())
+                    .icon(
+                        Icon::new(IconName::MessageSquareQuote)
+                            .size(IconSize::Sm)
+                            .into_gpui_icon(&menu_theme),
+                    )
+                    .on_click(move |_, window, cx| {
+                        wb_quote_msg.update(cx, |this, cx| {
+                            this.quote_text_into_composer(
+                                &full_quote,
+                                Some(&src_full),
+                                Some(window),
+                                cx,
+                            );
+                        });
+                    }),
+            )
+        })
+        .into_any_element()
     }
 
     fn render_md_block(
@@ -1622,10 +1978,20 @@ impl VivaWorkbench {
             MdBlock::CodeBlock { language, code } => {
                 let copy_idx = *interactive_idx;
                 *interactive_idx += 1;
-                let lang_label = language
-                    .filter(|s| !s.trim().is_empty())
+                let lang_tag = language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let lang_label = lang_tag
+                    .clone()
                     .unwrap_or_else(|| t!("chat.thread.code_label").into_owned());
                 let code_to_copy = code.clone();
+                let fenced_quote = match lang_tag.as_deref() {
+                    Some(lang) => format!("```{lang}\n{code}\n```"),
+                    None => format!("```\n{code}\n```"),
+                };
+                let code_src_label = lang_label.clone();
 
                 div()
                     .w_full()
@@ -1657,25 +2023,52 @@ impl VivaWorkbench {
                                     .child(SharedString::from(lang_label)),
                             )
                             .child(
-                                Button::new(SharedString::from(format!(
-                                    "chat-code-copy-{msg_id}-{copy_idx}"
-                                )))
-                                .label(t!("chat.thread.copy_code").into_owned())
-                                .icon(IconName::Copy)
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            code_to_copy.clone(),
-                                        ));
-                                        this.push_toast(
-                                            1,
-                                            t!("chat.thread.code_copied").into_owned(),
-                                        );
-                                        cx.notify();
-                                    },
-                                )),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.spacing.xs)
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "chat-code-quote-{msg_id}-{copy_idx}"
+                                        )))
+                                        .label(t!("chat.quote.quote_code").into_owned())
+                                        .icon(IconName::MessageSquareQuote)
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Sm)
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                this.quote_text_into_composer(
+                                                    &fenced_quote,
+                                                    Some(&code_src_label),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "chat-code-copy-{msg_id}-{copy_idx}"
+                                        )))
+                                        .label(t!("chat.thread.copy_code").into_owned())
+                                        .icon(IconName::Copy)
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Sm)
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        code_to_copy.clone(),
+                                                    ),
+                                                );
+                                                this.push_toast(
+                                                    1,
+                                                    t!("chat.thread.code_copied").into_owned(),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -1687,7 +2080,10 @@ impl VivaWorkbench {
                             .text_size(theme.typography.caption)
                             .text_color(theme.colors.text.primary)
                             .line_height(gpui::relative(1.45))
-                            .child(SharedString::from(code)),
+                            .child(SelectableRichText::plain(
+                                SharedString::from(format!("chat-code-body-{msg_id}-{copy_idx}")),
+                                SharedString::from(code),
+                            )),
                     )
                     .into_any_element()
             }
@@ -1738,7 +2134,8 @@ impl VivaWorkbench {
             self.resolve_clip_display_label(clip_id)
         });
 
-        let mut styled = StyledText::new(SharedString::from(built.full_text));
+        let full_text_shared = SharedString::from(built.full_text);
+        let mut styled = StyledText::new(full_text_shared.clone());
         if !built.highlights.is_empty() {
             styled = styled.with_highlights(built.highlights);
         }
@@ -1754,95 +2151,257 @@ impl VivaWorkbench {
             .text_color(style.text_color)
             .line_height(gpui::relative(1.58));
 
-        if built.click_targets.is_empty() {
-            return container.child(styled).into_any_element();
-        }
-
         let idx = *interactive_idx;
         *interactive_idx += 1;
+        let elem_id = SharedString::from(format!("chat-msg-{msg_id}-rich-{idx}"));
+
+        if built.click_targets.is_empty() {
+            return container
+                .child(SelectableRichText::styled(
+                    elem_id,
+                    full_text_shared,
+                    styled,
+                ))
+                .into_any_element();
+        }
+
         let ranges: Vec<Range<usize>> = built
             .click_targets
             .iter()
             .map(|(range, _)| range.clone())
             .collect();
-        let targets = Rc::new(built.click_targets);
-        let click_targets = Rc::clone(&targets);
-        let tooltip_targets = Rc::clone(&targets);
+        let click_targets = Rc::new(built.click_targets);
         let entity = cx.entity();
 
-        let interactive = InteractiveText::new(
-            SharedString::from(format!("chat-msg-{msg_id}-rich-{idx}")),
-            styled,
-        )
-        .on_click(ranges, move |range_ix, _window, cx| {
-            let Some((_, action)) = click_targets.get(range_ix) else {
-                return;
-            };
-            match action {
-                InlineClickAction::SeekTimecode { display, seconds } => {
-                    let seconds = *seconds;
-                    let display = display.clone();
-                    entity.update(cx, |this, cx| {
-                        this.stop_playback();
-                        this.playhead_sec = seconds.clamp(0.0, this.doc.duration.max(0.0));
-                        this.drawers_ui.active_center_surface =
-                            crate::ui::drawers::CenterSurface::Composition;
-                        this.refresh_preview();
-                        this.status_banner =
-                            t!("chat.thread.jumped_to_timecode", time = display.as_str())
-                                .into_owned();
-                        cx.notify();
-                    });
-                }
-                InlineClickAction::SelectClip { clip_id, label } => {
-                    let clip_id = clip_id.clone();
-                    let label = label.clone();
-                    entity.update(cx, |this, cx| {
-                        this.selected_clip_id = Some(clip_id.clone());
-                        if let Some(clip) = this
-                            .doc
-                            .tracks
-                            .iter()
-                            .flat_map(|t| t.clips.iter())
-                            .find(|c| c.id == clip_id)
-                        {
-                            let start = clip.start;
+        let selectable = SelectableRichText::styled(elem_id, full_text_shared, styled)
+            .on_click_ranges(ranges, move |range_ix, _window, cx| {
+                let Some((_, action)) = click_targets.get(range_ix) else {
+                    return;
+                };
+                match action {
+                    InlineClickAction::SeekTimecode { display, seconds } => {
+                        let seconds = *seconds;
+                        let display = display.clone();
+                        entity.update(cx, |this, cx| {
                             this.stop_playback();
-                            this.playhead_sec = start.clamp(0.0, this.doc.duration.max(0.0));
-                        }
-                        this.drawers_ui.active_center_surface =
-                            crate::ui::drawers::CenterSurface::Composition;
-                        this.refresh_preview();
-                        this.status_banner =
-                            t!("chat.thread.selected_clip_status", label = label.as_str())
-                                .into_owned();
-                        cx.notify();
-                    });
+                            this.playhead_sec = seconds.clamp(0.0, this.doc.duration.max(0.0));
+                            this.drawers_ui.active_center_surface =
+                                crate::ui::drawers::CenterSurface::Composition;
+                            this.refresh_preview();
+                            this.status_banner =
+                                t!("chat.thread.jumped_to_timecode", time = display.as_str())
+                                    .into_owned();
+                            cx.notify();
+                        });
+                    }
+                    InlineClickAction::SelectClip { clip_id, label } => {
+                        let clip_id = clip_id.clone();
+                        let label = label.clone();
+                        entity.update(cx, |this, cx| {
+                            this.selected_clip_id = Some(clip_id.clone());
+                            if let Some(clip) = this
+                                .doc
+                                .tracks
+                                .iter()
+                                .flat_map(|t| t.clips.iter())
+                                .find(|c| c.id == clip_id)
+                            {
+                                let start = clip.start;
+                                this.stop_playback();
+                                this.playhead_sec = start.clamp(0.0, this.doc.duration.max(0.0));
+                            }
+                            this.drawers_ui.active_center_surface =
+                                crate::ui::drawers::CenterSurface::Composition;
+                            this.refresh_preview();
+                            this.status_banner =
+                                t!("chat.thread.selected_clip_status", label = label.as_str())
+                                    .into_owned();
+                            cx.notify();
+                        });
+                    }
+                    InlineClickAction::OpenUrl { url } => {
+                        let _ = std::process::Command::new("open").arg(url).spawn();
+                    }
                 }
-                InlineClickAction::OpenUrl { url } => {
-                    let _ = std::process::Command::new("open").arg(url).spawn();
-                }
-            }
-        })
-        .tooltip(move |char_idx, window, cx| {
-            let (_, action) = tooltip_targets
-                .iter()
-                .find(|(range, _)| range.contains(&char_idx))?;
-            let tip = match action {
-                InlineClickAction::SeekTimecode { display, .. } => {
-                    t!("chat.thread.jump_to_timecode", time = display.as_str()).into_owned()
-                }
-                InlineClickAction::SelectClip { label, .. } => {
-                    t!("chat.thread.select_clip_tooltip", label = label.as_str()).into_owned()
-                }
-                InlineClickAction::OpenUrl { url } => {
-                    t!("chat.thread.open_link_tooltip", url = url.as_str()).into_owned()
-                }
-            };
-            Some(Tooltip::new(tip).build(window, cx))
-        });
+            });
 
-        container.child(interactive).into_any_element()
+        container.child(selectable).into_any_element()
+    }
+
+    fn render_user_message(
+        &self,
+        msg: &ChatMessage,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let group_name = SharedString::from(format!("chat-user-group-{}", msg.id));
+        let msg_header = msg.localized_header();
+        let msg_body = msg.body.clone();
+        let hover_copy_body = msg_body.clone();
+        let hover_quote_body = msg_body.clone();
+        let hover_quote_src = msg_header.clone();
+        let wb_entity = cx.entity();
+        let menu_theme = theme.clone();
+        let ctx_body = msg_body.clone();
+        let ctx_src = msg_header.clone();
+
+        div()
+            .id(SharedString::from(format!("chat-user-msg-{}", msg.id)))
+            .group(group_name.clone())
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(theme.spacing.xs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs * 0.5)
+                            .opacity(0.0)
+                            .group_hover(group_name, |s| s.opacity(1.0))
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("chat-user-copy-{}", msg.id)),
+                                    IconName::Copy,
+                                )
+                                .sm()
+                                .tooltip(t!("chat.quote.copy_message").into_owned())
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.copy_chat_text_to_clipboard(&hover_copy_body, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("chat-user-quote-{}", msg.id)),
+                                    IconName::MessageSquareQuote,
+                                )
+                                .sm()
+                                .tooltip(t!("chat.quote.quote_message").into_owned())
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        this.quote_text_into_composer(
+                                            &hover_quote_body,
+                                            Some(&hover_quote_src),
+                                            Some(window),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(theme.spacing.xs)
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.tertiary)
+                            .child(SharedString::from(msg_header)),
+                    ),
+            )
+            .child(
+                div()
+                    .max_w_5_6()
+                    .px(theme.spacing.md)
+                    .py(theme.spacing.sm)
+                    .rounded(theme.radii.lg)
+                    .bg(theme.colors.accent_muted)
+                    .border_1()
+                    .border_color(theme.colors.border.subtle)
+                    .text_size(theme.typography.body)
+                    .text_color(theme.colors.text.primary)
+                    .child(SelectableRichText::plain(
+                        SharedString::from(format!("chat-user-text-{}", msg.id)),
+                        SharedString::from(msg_body),
+                    )),
+            )
+            .context_menu(move |mut menu, window, cx| {
+                let sel = gpui_base::TextSelection::selected_text(window, cx);
+                if !sel.trim().is_empty() {
+                    let wb_copy_sel = wb_entity.clone();
+                    let wb_quote_sel = wb_entity.clone();
+                    let sel_copy = sel.clone();
+                    let sel_quote = sel;
+                    let src_sel = ctx_src.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(t!("chat.quote.copy_selection").into_owned())
+                                .icon(
+                                    Icon::new(IconName::Copy)
+                                        .size(IconSize::Sm)
+                                        .into_gpui_icon(&menu_theme),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    wb_copy_sel.update(cx, |this, cx| {
+                                        this.copy_chat_text_to_clipboard(&sel_copy, cx);
+                                    });
+                                    gpui_base::TextSelection::clear(window, cx);
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("chat.quote.quote_selection").into_owned())
+                                .icon(
+                                    Icon::new(IconName::MessageSquareQuote)
+                                        .size(IconSize::Sm)
+                                        .into_gpui_icon(&menu_theme),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    wb_quote_sel.update(cx, |this, cx| {
+                                        this.quote_text_into_composer(
+                                            &sel_quote,
+                                            Some(&src_sel),
+                                            Some(window),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .separator();
+                }
+
+                let wb_copy_msg = wb_entity.clone();
+                let wb_quote_msg = wb_entity.clone();
+                let full_copy = ctx_body.clone();
+                let full_quote = ctx_body.clone();
+                let src_full = ctx_src.clone();
+                menu.item(
+                    PopupMenuItem::new(t!("chat.quote.copy_message").into_owned())
+                        .icon(
+                            Icon::new(IconName::Copy)
+                                .size(IconSize::Sm)
+                                .into_gpui_icon(&menu_theme),
+                        )
+                        .on_click(move |_, _, cx| {
+                            wb_copy_msg.update(cx, |this, cx| {
+                                this.copy_chat_text_to_clipboard(&full_copy, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("chat.quote.quote_message").into_owned())
+                        .icon(
+                            Icon::new(IconName::MessageSquareQuote)
+                                .size(IconSize::Sm)
+                                .into_gpui_icon(&menu_theme),
+                        )
+                        .on_click(move |_, window, cx| {
+                            wb_quote_msg.update(cx, |this, cx| {
+                                this.quote_text_into_composer(
+                                    &full_quote,
+                                    Some(&src_full),
+                                    Some(window),
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+            })
     }
 }
 
@@ -2035,34 +2594,6 @@ struct MdInlineStyle {
     text_color: Hsla,
 }
 
-fn render_user_message(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(theme.spacing.xs)
-        .child(
-            div()
-                .px(theme.spacing.xs)
-                .text_size(theme.typography.caption)
-                .text_color(theme.colors.text.tertiary)
-                .child(SharedString::from(msg.localized_header())),
-        )
-        .child(
-            div()
-                .max_w_5_6()
-                .px(theme.spacing.md)
-                .py(theme.spacing.sm)
-                .rounded(theme.radii.lg)
-                .bg(theme.colors.accent_muted)
-                .border_1()
-                .border_color(theme.colors.border.subtle)
-                .text_size(theme.typography.body)
-                .text_color(theme.colors.text.primary)
-                .child(SharedString::from(msg.body.clone())),
-        )
-}
-
 fn render_system_notice(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElement {
     div()
         .px(theme.spacing.sm)
@@ -2071,7 +2602,10 @@ fn render_system_notice(msg: &ChatMessage, theme: &VivaTheme) -> impl IntoElemen
         .bg(theme.colors.bg.hover)
         .text_size(theme.typography.caption)
         .text_color(theme.colors.text.secondary)
-        .child(SharedString::from(msg.body.clone()))
+        .child(SelectableRichText::plain(
+            SharedString::from(format!("chat-sys-note-{}", msg.id)),
+            SharedString::from(msg.body.clone()),
+        ))
 }
 
 #[cfg(test)]

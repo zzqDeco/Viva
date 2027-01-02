@@ -664,7 +664,10 @@ fn render_quick_chat_message(
                         div()
                             .text_size(theme.typography.label)
                             .text_color(theme.colors.text.primary)
-                            .child(SharedString::from(body)),
+                            .child(super::selectable_text::SelectableRichText::plain(
+                                SharedString::from(format!("quick-chat-msg-text-{}", msg.id)),
+                                SharedString::from(body),
+                            )),
                     ),
             )
     } else {
@@ -703,7 +706,10 @@ fn render_quick_chat_message(
                     } else {
                         theme.colors.text.primary
                     })
-                    .child(SharedString::from(body)),
+                    .child(super::selectable_text::SelectableRichText::plain(
+                        SharedString::from(format!("quick-chat-msg-text-{}", msg.id)),
+                        SharedString::from(body),
+                    )),
             )
     }
 }

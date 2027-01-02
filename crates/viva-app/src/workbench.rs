@@ -51,16 +51,17 @@ use crate::ui::export::{
 use crate::ui::shell::{RightDockTab, ShellState, next_jkl_shuttle_rate};
 use crate::ui::theme::{ActiveVivaTheme, ThemeMode};
 use crate::{
-    AddMarker, AutoCloseGaps, ClearRecentProjects, DeleteClip, ExportFcpxml, ExportJianying,
-    ExportMp4, ExportOtio, FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, HideApp,
-    HideOtherApps, ImportMedia, MinimizeWindow, NewEmptyProject, NewLandscapeSequence,
-    NewPortraitSequence, NewProjectInFolder, OpenAgentManager, OpenCommandPalette, OpenLogsFolder,
-    OpenProjectFolder, OpenRecentProject0, OpenRecentProject1, OpenRecentProject2,
-    OpenRecentProject3, OpenRecentProject4, OpenRecentProject5, OpenSettings, RedoEdit,
-    ReviewTimelineQa, SaveProjectAsFolder, SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight,
-    SetThemeSystem, ShowAllApps, SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer,
-    ToggleDocumentsDrawer, ToggleFullScreen, TogglePlay, ToggleRightDock, ToggleSafeZones,
-    ToggleTimelinePanel, UndoEdit, ZoomInTimeline, ZoomOutTimeline, ZoomWindow,
+    AddMarker, AutoCloseGaps, ClearCurrentSequence, ClearRecentProjects, DeleteClip, ExportFcpxml,
+    ExportJianying, ExportMp4, ExportOtio, FocusAssistantTab, FocusEffectSearch, FocusInspectorTab,
+    HideApp, HideOtherApps, ImportMedia, MinimizeWindow, NewEmptyProject, NewLandscapeSequence,
+    NewPortraitSequence, NewProjectInFolder, NextChatTab, OpenAgentManager, OpenCommandPalette,
+    OpenLogsFolder, OpenProjectFolder, OpenRecentProject0, OpenRecentProject1, OpenRecentProject2,
+    OpenRecentProject3, OpenRecentProject4, OpenRecentProject5, OpenSettings, PrevChatTab,
+    QuoteSelectionToChat, RedoEdit, RevealProjectInFinder, ReviewTimelineQa, SaveProjectAsFolder,
+    SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem, ShowAllApps,
+    SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer, ToggleDocumentsDrawer,
+    ToggleFullScreen, TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel, UndoEdit,
+    ZoomInTimeline, ZoomOutTimeline, ZoomWindow,
 };
 use rust_i18n::t;
 
@@ -1635,6 +1636,11 @@ impl VivaWorkbench {
                 &wb.doc.title,
                 &rust_i18n::locale(),
             );
+            wb.shell.layout.record_opened_project(&wb.workspace.root);
+            wb.shell.save_layout();
+            cx.set_menus(crate::build_macos_menus_with_appearance(
+                cx.viva_theme().appearance_override,
+            ));
         }
         wb.attach_main_window(window, !start_empty, cx);
         wb
@@ -1753,6 +1759,10 @@ impl VivaWorkbench {
             self.shell.save_layout();
         }
         self.persist_active_chat_session();
+        let detached_ids: Vec<String> = self.chat_ui.detached_sessions.keys().cloned().collect();
+        for sid in detached_ids {
+            self.persist_detached_session_slot(&sid);
+        }
         self.persist_project_workbench_state(cx);
     }
 
@@ -1881,7 +1891,9 @@ impl VivaWorkbench {
     ) -> Self {
         let project_title = if seed_demo_if_new {
             t!("shell.project.demo_title").into_owned()
-        } else if crate::ui::shell::layout_store::is_scratch_or_demo_project_dir(&project_root) {
+        } else if crate::ui::shell::layout_store::is_scratch_or_demo_project_dir(&project_root)
+            || crate::ui::shell::layout_store::is_auto_allocated_project_dir(&project_root)
+        {
             t!("shell.project.untitled").into_owned()
         } else {
             project_root
@@ -2448,6 +2460,25 @@ impl VivaWorkbench {
         .detach();
     }
 
+    /// Allocates a brand-new isolated project workspace directory (`~/Movies/VivaProjects/project-<8hex>`)
+    /// and switches the workbench to it immediately (`⌘N`).
+    pub fn create_new_isolated_project(&mut self, cx: &mut Context<Self>) {
+        let base_dir = crate::ui::shell::layout_store::default_projects_base_dir();
+        let target_dir = crate::ui::shell::layout_store::allocate_isolated_project_dir(&base_dir);
+        self.switch_project_workspace(target_dir, true, cx);
+    }
+
+    /// Reveals the active project's isolated workspace directory in macOS Finder.
+    pub fn reveal_project_in_finder(&mut self, cx: &mut Context<Self>) {
+        let dir = self.workspace.root.clone();
+        if let Err(err) = std::process::Command::new("open").arg(&dir).spawn() {
+            let msg = t!("shell.status.project_open_failed", error = err.to_string()).into_owned();
+            self.status_banner = msg.clone();
+            self.push_toast(3, msg);
+            cx.notify();
+        }
+    }
+
     /// Switches the active workbench to the project workspace at `dir`, optionally clearing the
     /// initial sequence for a clean new-project workflow.
     pub fn switch_project_workspace(
@@ -2457,13 +2488,19 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.flush_all_persistent_state(None, cx);
+        self.shutdown_all_detached_sessions();
         self.stop_playback();
-        let fallback_title = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| t!("shell.project.untitled").into_owned());
+        let fallback_title = if crate::ui::shell::layout_store::is_scratch_or_demo_project_dir(&dir)
+            || crate::ui::shell::layout_store::is_auto_allocated_project_dir(&dir)
+        {
+            t!("shell.project.untitled").into_owned()
+        } else {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| t!("shell.project.untitled").into_owned())
+        };
 
         let workspace = match ProjectWorkspace::init_empty_or_open(&dir, &fallback_title) {
             Ok(ws) => ws,
@@ -4817,6 +4854,9 @@ impl Render for VivaWorkbench {
                 this.trigger_new_project_in_folder(cx);
             }))
             .on_action(cx.listener(|this, _: &NewEmptyProject, _, cx| {
+                this.create_new_isolated_project(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearCurrentSequence, _, cx| {
                 this.reset_to_empty_project(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenProjectFolder, _, cx| {
@@ -4825,6 +4865,25 @@ impl Render for VivaWorkbench {
             .on_action(cx.listener(|this, _: &SaveProjectAsFolder, _, cx| {
                 this.trigger_save_project_as_folder(cx);
             }))
+            .on_action(cx.listener(|this, _: &RevealProjectInFinder, _, cx| {
+                this.reveal_project_in_finder(cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuoteSelectionToChat, window, cx| {
+                this.quote_active_window_selection_to_chat(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextChatTab, _, cx| {
+                this.cycle_open_chat_tab(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevChatTab, _, cx| {
+                this.cycle_open_chat_tab(-1, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &gpui_component::input::SelectAll, window, cx| {
+                    if !this.is_any_text_input_focused(window, cx) {
+                        gpui_base::TextSelection::select_all(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ClearRecentProjects, _, cx| {
                 this.clear_recent_projects_menu(cx);
             }))

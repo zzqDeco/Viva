@@ -162,6 +162,7 @@ fn resolve_canonical_path(path: &Path) -> PathBuf {
 /// cloning a workspace to a new project folder.
 fn is_transient_viva_cache_entry(name: &str) -> bool {
     name == "asr-cache"
+        || name == "scratch"
         || (name.starts_with("preview-mix-") && name.ends_with(".wav"))
         || name.ends_with(".tmp")
         || name.ends_with(".viva-tmp")
@@ -247,23 +248,30 @@ pub fn clone_workspace_to_project_folder(src_root: &Path, dst_root: &Path) -> Re
         )
     })?;
 
-    for dir_name in ["source", "media", "docs", "skills"] {
+    for dir_name in ["source", "media", "docs", "skills", "outputs"] {
         let src_dir = src_root.join(dir_name);
         if src_dir.is_dir() {
             copy_dir_recursive(&src_dir, &dst_root.join(dir_name), false)?;
         }
     }
 
-    let agents_md = src_root.join("AGENTS.md");
-    if agents_md.is_file() {
-        let dst_agents = dst_root.join("AGENTS.md");
-        std::fs::copy(&agents_md, &dst_agents).with_context(|| {
-            format!(
-                "Failed to copy {} to {}",
-                agents_md.display(),
-                dst_agents.display()
-            )
-        })?;
+    if let Ok(entries) = std::fs::read_dir(src_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_top_md = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            if is_top_md && let Some(name) = path.file_name() {
+                let dst_md = dst_root.join(name);
+                std::fs::copy(&path, &dst_md).with_context(|| {
+                    format!("Failed to copy {} to {}", path.display(), dst_md.display())
+                })?;
+            }
+        }
     }
 
     let src_viva = src_root.join(".viva");
@@ -581,16 +589,20 @@ mod tests {
         std::fs::create_dir_all(src.join("media")).unwrap();
         std::fs::create_dir_all(src.join("docs")).unwrap();
         std::fs::create_dir_all(src.join("skills/editing")).unwrap();
+        std::fs::create_dir_all(src.join("outputs/exports")).unwrap();
         std::fs::create_dir_all(src.join(".viva/chat_sessions")).unwrap();
         std::fs::create_dir_all(src.join(".viva/revisions")).unwrap();
         std::fs::create_dir_all(src.join(".viva/annotations")).unwrap();
         std::fs::create_dir_all(src.join(".viva/captures")).unwrap();
         std::fs::create_dir_all(src.join(".viva/asr-cache")).unwrap();
+        std::fs::create_dir_all(src.join(".viva/scratch")).unwrap();
 
         std::fs::write(src.join("source/flova.html"), "<timeline/>").unwrap();
         std::fs::write(src.join("media/clip.mp4"), b"video-bytes").unwrap();
         std::fs::write(src.join("docs/brief.md"), "# Brief").unwrap();
         std::fs::write(src.join("skills/editing/SKILL.md"), "# Skill").unwrap();
+        std::fs::write(src.join("outputs/exports/cut.mp4"), b"export-bytes").unwrap();
+        std::fs::write(src.join("DESIGN.md"), "# Design").unwrap();
         std::fs::write(src.join("AGENTS.md"), "# Rules").unwrap();
         std::fs::write(src.join(".viva/media-map.json"), r#"{"assets":[]}"#).unwrap();
         std::fs::write(src.join(".viva/assets_meta.json"), r#"{}"#).unwrap();
@@ -602,6 +614,7 @@ mod tests {
         std::fs::write(src.join(".viva/preview-mix-0.wav"), b"wav-cache").unwrap();
         std::fs::write(src.join(".viva/preview-mix-1.wav"), b"wav-cache-1").unwrap();
         std::fs::write(src.join(".viva/asr-cache/seg-0.json"), b"asr-cache").unwrap();
+        std::fs::write(src.join(".viva/scratch/tmp.bin"), b"scratch").unwrap();
 
         // Self and nested destinations must be rejected
         assert!(clone_workspace_to_project_folder(&src, &src).is_err());
@@ -621,6 +634,8 @@ mod tests {
         );
         assert!(dst.join("docs/brief.md").is_file());
         assert!(dst.join("skills/editing/SKILL.md").is_file());
+        assert!(dst.join("outputs/exports/cut.mp4").is_file());
+        assert!(dst.join("DESIGN.md").is_file());
         assert!(dst.join("AGENTS.md").is_file());
         assert!(dst.join(".viva/media-map.json").is_file());
         assert!(dst.join(".viva/assets_meta.json").is_file());
@@ -633,6 +648,7 @@ mod tests {
         assert!(!dst.join(".viva/preview-mix-0.wav").exists());
         assert!(!dst.join(".viva/preview-mix-1.wav").exists());
         assert!(!dst.join(".viva/asr-cache").exists());
+        assert!(!dst.join(".viva/scratch").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

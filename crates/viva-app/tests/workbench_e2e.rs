@@ -44,8 +44,8 @@ use viva_app::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use viva_app::timeline_view::is_clip_muted;
 use viva_app::ui::chat::{
     ContextChipKind, PersistedInFlightTurn, PersistedQueuedPrompt, SavedChatSession,
-    compute_visible_window_start_turn_aware, load_project_sessions, save_project_session,
-    scroll_distance_from_bottom_px,
+    compose_prompt_with_context, compute_visible_window_start_turn_aware, load_project_sessions,
+    save_project_session, scroll_distance_from_bottom_px,
 };
 use viva_app::ui::drawers::{
     AssetUiMeta, CenterSurface, create_project_document, generate_asset_thumbnail_frame,
@@ -54,6 +54,11 @@ use viva_app::ui::drawers::{
 use viva_app::ui::i18n::{AppLocale, current_locale, set_locale};
 use viva_app::ui::palette::{
     AppActionId, CatalogLocale, CatalogPayload, PaletteFilter, ProjectContext, StaticCatalog,
+};
+use viva_app::ui::shell::layout_store::{
+    ShellLayoutState, allocate_isolated_project_dir, is_auto_allocated_project_dir,
+    is_scratch_or_demo_project_dir, migrate_legacy_default_workspace,
+    project_display_label_for_dir,
 };
 use viva_app::ui::shell::{
     CanvasToolMode, DrawerKind, HudPopover, SavedWindowMode, SavedWindowPlacement,
@@ -2996,6 +3001,219 @@ for line in sys.stdin:
     Ok(())
 }
 
+/// Scenario 16: Selectable/quotable chat context (`SelectableRichText` + `ContextChipKind::Quote` +
+/// transcript copy), modern multi-session parallel background execution tabs (`DetachedSessionSlot`
+/// parking/unparking + reorder/cycle/bulk-close), and zero-default-workspace isolated allocation &
+/// legacy Singee migration.
+fn e2e_16_chat_quote_chips_parallel_background_tabs_and_isolated_workspaces(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    focus_workbench_root(cx, h.handle, &h.view)?;
+
+    // 1. Render rich markdown + code block via SelectableRichText, verify copy + quote chip + transcript copy.
+    let tab1_id = cx.update_window(h.handle, |_, win, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.shell.layout.right_dock_open = true;
+            wb.shell.layout.right_dock_tab = viva_app::ui::shell::RightDockTab::Assistant;
+            wb.chat.replace_messages(Vec::new());
+            wb.chat_ui.clear_thread_ui();
+            wb.chat.push_user("fx", "Review Singee opening piano prelude");
+            wb.chat.begin_assistant_stream("fx CLI");
+            wb.chat.apply_stream_event(AcpStreamEvent::TextDelta(
+                "### Pacing Notes\n\nKeep the **1.3s piano prelude** intact around 00:02.\n\n```rust\nlet prelude_sec = 1.3;\n```"
+                    .into(),
+            ));
+            wb.chat.finish_assistant_turn(&AcpTurnResult {
+                agent_name: "fx CLI".into(),
+                agent_version: "0.0.21".into(),
+                session_id: "sess-quote-1".into(),
+                turn_index: 1,
+                reply_text: String::new(),
+                stop_reason: "end_turn".into(),
+                tool_calls: Vec::new(),
+                permission_decisions: Vec::new(),
+                cancelled: false,
+                unconsumed_steers: Vec::new(),
+            });
+            wb.copy_chat_text_to_clipboard("Singee intro hook", cx);
+            wb.quote_text_into_composer(
+                "Keep the 1.3s piano prelude intact",
+                Some("fx CLI"),
+                Some(win),
+                cx,
+            );
+            wb.chat_ui.active_session_id.clone()
+        })
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let (copied_clip, chips_after_quote) = cx.update(|cx| {
+        let clip_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let chips = h.view.read(cx).chat_ui.attached_chips.clone();
+        (clip_text, chips)
+    });
+    ensure!(
+        copied_clip == "Singee intro hook",
+        "expected clipboard to contain copied chat text, got {copied_clip:?}"
+    );
+    ensure!(
+        chips_after_quote
+            .iter()
+            .any(|c| c.kind == ContextChipKind::Quote),
+        "expected ContextChipKind::Quote to attach into composer, got {chips_after_quote:?}"
+    );
+    let composed = compose_prompt_with_context("Tighten transition", &chips_after_quote);
+    ensure!(
+        composed.contains("<quoted_context source=\"fx CLI\">")
+            && composed.contains("Keep the 1.3s piano prelude intact")
+            && composed.ends_with("\nTighten transition"),
+        "unexpected composed prompt with quote chip:\n{composed}"
+    );
+
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.copy_session_transcript(&tab1_id, cx);
+    });
+    let transcript = cx.update(|cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    });
+    ensure!(
+        transcript.contains("Review Singee opening piano prelude")
+            && transcript.contains("Keep the **1.3s piano prelude** intact"),
+        "expected Markdown transcript on clipboard, got:\n{transcript}"
+    );
+
+    // 2. Parallel background session execution: mark Tab 1 busy, click `+` -> Tab 1 parks instead of cancelling!
+    let tab2_id = cx.update_window(h.handle, |_, win, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.test_set_acp_busy(true);
+            wb.start_new_chat_session(Some(win), cx);
+            wb.chat_ui.active_session_id.clone()
+        })
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let (tab2_busy, tab1_still_busy_in_bg, tab1_parked, open_count_2) =
+        cx.read_entity(&h.view, |wb, _| {
+            (
+                wb.acp_busy_for_test(),
+                wb.chat_ui.is_session_busy(&tab1_id, wb.acp_busy_for_test()),
+                wb.chat_ui.detached_sessions.contains_key(&tab1_id),
+                wb.chat_ui.open_tab_ids.len(),
+            )
+        });
+    ensure!(
+        !tab2_busy && tab1_still_busy_in_bg && tab1_parked && open_count_2 == 2,
+        "expected Tab 1 parked running in background while Tab 2 starts idle (tab2_busy={tab2_busy}, tab1_bg={tab1_still_busy_in_bg}, parked={tab1_parked}, tabs={open_count_2})"
+    );
+
+    // Switch back to Tab 1 -> unparks live busy state + messages seamlessly.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.switch_to_chat_tab(&tab1_id, cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let (tab1_active_again, tab1_busy_restored, tab1_msg_count) =
+        cx.read_entity(&h.view, |wb, _| {
+            (
+                wb.chat_ui.active_session_id == tab1_id,
+                wb.acp_busy_for_test(),
+                wb.chat.messages.len(),
+            )
+        });
+    ensure!(
+        tab1_active_again && tab1_busy_restored && tab1_msg_count >= 2,
+        "expected switching back to Tab 1 to restore live busy state & messages (active={tab1_active_again}, busy={tab1_busy_restored}, msgs={tab1_msg_count})"
+    );
+
+    // Tab reorder, cycle (NextChatTab / PrevChatTab), and close-other-tabs.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_set_acp_busy(false);
+        wb.reorder_chat_session_tab(&tab2_id, &tab1_id, cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let reordered = cx.read_entity(&h.view, |wb, _| wb.chat_ui.open_tab_ids.clone());
+    ensure!(
+        reordered == vec![tab2_id.clone(), tab1_id.clone()],
+        "expected reorder_chat_session_tab to place tab2 before tab1, got {reordered:?}"
+    );
+
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.cycle_open_chat_tab(1, cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let cycled_active = cx.read_entity(&h.view, |wb, _| wb.chat_ui.active_session_id.clone());
+    ensure!(
+        cycled_active == tab2_id,
+        "expected cycle_open_chat_tab(+1) to wrap back to tab2, got {cycled_active}"
+    );
+
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.close_other_chat_tabs(&tab2_id, cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let remaining_tabs = cx.read_entity(&h.view, |wb, _| wb.chat_ui.open_tab_ids.clone());
+    ensure!(
+        remaining_tabs == vec![tab2_id],
+        "expected close_other_chat_tabs to leave only tab2, got {remaining_tabs:?}"
+    );
+
+    // 3. Isolated per-project workspace allocation & legacy Singee migration end-to-end.
+    let ws_sandbox = h.project_root.join("_e2e_ws_isolation");
+    let projects_base = ws_sandbox.join("VivaProjects");
+    let legacy_ws = ws_sandbox.join("Application Support/Viva/workspace");
+
+    let alloc_a = allocate_isolated_project_dir(&projects_base);
+    let alloc_b = allocate_isolated_project_dir(&projects_base);
+    ensure!(
+        alloc_a != alloc_b
+            && alloc_a.is_dir()
+            && alloc_b.is_dir()
+            && is_auto_allocated_project_dir(&alloc_a)
+            && !is_scratch_or_demo_project_dir(&alloc_a),
+        "expected unique auto-allocated project directories"
+    );
+
+    std::fs::create_dir_all(legacy_ws.join("source"))?;
+    std::fs::create_dir_all(legacy_ws.join("outputs/exports"))?;
+    std::fs::create_dir_all(legacy_ws.join(".viva/sessions"))?;
+    std::fs::create_dir_all(legacy_ws.join(".viva/scratch"))?;
+    std::fs::write(
+        legacy_ws.join("source/flova.html"),
+        "<!DOCTYPE html><html><head><title>Singee — 录歌，本该如此纯粹</title></head></html>",
+    )?;
+    std::fs::write(legacy_ws.join("DESIGN.md"), "# Singee Design\n")?;
+    std::fs::write(legacy_ws.join("outputs/exports/singee.mp4"), b"mp4-data")?;
+    std::fs::write(legacy_ws.join(".viva/sessions/s1.json"), r#"{"id":"s1"}"#)?;
+    std::fs::write(legacy_ws.join(".viva/scratch/tmp.pcm"), b"junk")?;
+    std::fs::write(legacy_ws.join(".viva/preview-mix-0.wav"), b"wav")?;
+
+    let mut layout = ShellLayoutState::default();
+    let migrated = migrate_legacy_default_workspace(&legacy_ws, &projects_base, &mut layout)
+        .context("expected legacy Singee workspace migration to succeed")?;
+    ensure!(
+        migrated == projects_base.join("singee-showcase")
+            && !legacy_ws.exists()
+            && migrated.join("DESIGN.md").is_file()
+            && migrated.join("outputs/exports/singee.mp4").is_file()
+            && migrated.join(".viva/sessions/s1.json").is_file()
+            && !migrated.join(".viva/scratch").exists()
+            && !migrated.join(".viva/preview-mix-0.wav").exists()
+            && layout.last_project_dir.as_ref() == Some(&migrated)
+            && project_display_label_for_dir(&migrated)
+                == "Singee — 录歌，本该如此纯粹 (singee-showcase)",
+        "migrated workspace assertions failed for {}",
+        migrated.display()
+    );
+    let _ = std::fs::remove_dir_all(&ws_sandbox);
+
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -3058,6 +3276,10 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_15_window_placement_workbench_restore_and_interrupted_turn_resume",
         e2e_15_window_placement_workbench_restore_and_interrupted_turn_resume,
+    ),
+    (
+        "e2e_16_chat_quote_chips_parallel_background_tabs_and_isolated_workspaces",
+        e2e_16_chat_quote_chips_parallel_background_tabs_and_isolated_workspaces,
     ),
 ];
 

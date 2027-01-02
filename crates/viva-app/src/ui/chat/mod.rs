@@ -6,6 +6,7 @@ pub mod composer;
 pub mod markdown;
 pub mod mentions;
 pub mod quick_chat;
+pub mod selectable_text;
 pub mod sessions;
 pub mod state;
 pub mod thread;
@@ -23,10 +24,11 @@ pub use markdown::{
 };
 pub use mentions::{
     ActiveTrigger, ComposerTriggerKind, ContextChipItem, ContextChipKind, apply_trigger_completion,
-    compose_prompt_with_context, format_doc_mention_token, format_frame_region_reference,
-    parse_composer_trigger, scan_project_markdown_docs,
+    build_quote_context_chip, compose_prompt_with_context, format_doc_mention_token,
+    format_frame_region_reference, parse_composer_trigger, scan_project_markdown_docs,
 };
 pub use quick_chat::{compose_quick_chat_prompt, format_mm_ss_ff, quick_frame_capture_path};
+pub use selectable_text::SelectableRichText;
 pub use sessions::{
     HISTORY_PREAMBLE_MAX_CHARS, PersistedChangeCard, PersistedChangeHighlight, PersistedChangeKind,
     PersistedChangeRegion, PersistedChangeSummary, PersistedInFlightTurn, PersistedQueuedPrompt,
@@ -46,9 +48,11 @@ pub use thread::{TurnTickItem, extract_turn_ticks};
 
 use anyhow::anyhow;
 use gpui::{
-    ClickEvent, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, ClickEvent, Context, Focusable, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
 use std::path::PathBuf;
@@ -72,6 +76,37 @@ pub(crate) const STREAM_EVENT_COALESCE_BATCH_MAX: usize = 64;
 const STREAM_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Maximum automatic continuations attempted for a single interrupted turn before pausing.
 const MAX_AUTO_RESUME_ATTEMPTS: u8 = 1;
+
+/// Drag-and-drop ghost payload for reordering open chat session tabs inside `#chat-session-tabs`.
+#[derive(Clone)]
+struct ChatTabDrag {
+    session_id: String,
+    title: String,
+}
+
+impl Render for ChatTabDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.viva_theme().clone();
+        div()
+            .h(theme.icons.lg + theme.spacing.xs)
+            .px(theme.spacing.sm)
+            .rounded(theme.radii.md)
+            .bg(theme.colors.bg.elevated)
+            .border_1()
+            .border_color(theme.colors.border.focus)
+            .flex()
+            .items_center()
+            .max_w(px(SESSION_TAB_MAX_WIDTH_PX))
+            .text_size(theme.typography.label)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.colors.text.primary)
+            .child(
+                div()
+                    .truncate()
+                    .child(SharedString::from(self.title.clone())),
+            )
+    }
+}
 
 /// Builds the automatic continuation instruction dispatched when Viva reopens after closing
 /// mid-turn, summarizing the original request and any mid-turn lossless steers so the assistant
@@ -808,6 +843,7 @@ impl VivaWorkbench {
         let saved_overrides = self.saved_overrides_for_agent(&agent.id);
         let pending_config_updates = std::mem::take(&mut self.chat_ui.pending_config_updates);
 
+        let turn_session_id = local_session_id.clone();
         let dispatched = match self.acp_bridge.send_prompt_for_session(
             agent.clone(),
             project_root,
@@ -833,16 +869,9 @@ impl VivaWorkbench {
             }
         };
 
-        let AcpTurnChannels {
-            mut event_rx,
-            cancel_handle_rx,
-            result_rx,
-            connect_abort,
-        } = dispatched;
-
         self.acp_busy = true;
         self.active_cancel_handle = None;
-        self.chat_ui.active_connect_abort = Some(connect_abort);
+        self.chat_ui.active_connect_abort = Some(dispatched.connect_abort.clone());
         self.chat_ui.needs_remote_resume = false;
         self.chat_ui.confirming_clear_chat = false;
         self.chat_ui.thinking_stage = ThinkingStage::Connecting;
@@ -893,38 +922,195 @@ impl VivaWorkbench {
         .into_owned();
         cx.notify();
 
+        self.spawn_tracked_acp_turn_tasks(turn_session_id, dispatched, cx);
+    }
+
+    fn dispatch_detached_queued_prompt(
+        &mut self,
+        turn_session_id: String,
+        next_q: QueuedChatPrompt,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(slot_agent_idx) = self
+            .chat_ui
+            .detached_sessions
+            .get(&turn_session_id)
+            .map(|s| s.selected_acp_idx)
+        else {
+            return false;
+        };
+        let Some(agent) = self
+            .acp_agents
+            .get(slot_agent_idx)
+            .or_else(|| self.acp_agents.first())
+            .cloned()
+        else {
+            return false;
+        };
+        let project_root = self.workspace.root.clone();
+        let viva_cli = self
+            .resolved_viva_cli
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(resolve_viva_cli_binary);
+        self.resolved_viva_cli = viva_cli.clone();
+        let pre_revision_id = self.workspace.list_revisions().ok().and_then(|revs| {
+            if revs.is_empty() {
+                None
+            } else {
+                let idx = self
+                    .revision_cursor
+                    .unwrap_or(revs.len() - 1)
+                    .min(revs.len() - 1);
+                Some(revs[idx].revision_id.clone())
+            }
+        });
+        let before_doc = self.doc.clone();
+        let saved_overrides = self.saved_overrides_for_agent(&agent.id);
+        let perm_mode = self.acp_permission_mode;
+
+        let dispatched = {
+            let Some(slot) = self.chat_ui.detached_sessions.get_mut(&turn_session_id) else {
+                return false;
+            };
+            let (resume_remote, preamble) = if slot.needs_remote_resume {
+                (
+                    slot.active_acp_session_id.clone(),
+                    build_history_preamble(&slot.chat.messages, HISTORY_PREAMBLE_MAX_CHARS),
+                )
+            } else {
+                (None, None)
+            };
+            let pending_cfgs = std::mem::take(&mut slot.pending_config_updates);
+            match slot.acp_bridge.send_prompt_for_session(
+                agent.clone(),
+                project_root,
+                viva_cli,
+                next_q.full_prompt.clone(),
+                perm_mode,
+                turn_session_id.clone(),
+                resume_remote,
+                preamble,
+                saved_overrides,
+                pending_cfgs,
+            ) {
+                Ok(channels) => {
+                    slot.acp_busy = true;
+                    slot.active_cancel_handle = None;
+                    slot.active_connect_abort = Some(channels.connect_abort.clone());
+                    slot.needs_remote_resume = false;
+                    slot.thinking_stage = ThinkingStage::Connecting;
+                    if !next_q.user_bubble_already_rendered {
+                        slot.chat.push_user(&agent.id, &next_q.display_prompt);
+                    }
+                    slot.chat.begin_assistant_stream(&agent.display_name);
+                    let anchor_msg_id = slot.chat.active_stream_msg_id.unwrap_or(0);
+                    slot.active_in_flight_turn = Some(PersistedInFlightTurn {
+                        full_prompt: next_q.full_prompt,
+                        display_prompt: next_q.display_prompt.clone(),
+                        injected_steers: Vec::new(),
+                        queued_followups: slot
+                            .queued_prompts
+                            .iter()
+                            .map(|q| PersistedQueuedPrompt {
+                                full_prompt: q.full_prompt.clone(),
+                                display_prompt: q.display_prompt.clone(),
+                            })
+                            .collect(),
+                        pre_revision_id: pre_revision_id.clone(),
+                        started_at_epoch_sec: now_epoch_sec(),
+                        auto_resume_count: 0,
+                    });
+                    slot.last_stream_persist_at = Some(std::time::Instant::now());
+                    slot.pending_turn = Some(PendingTurnSnapshot {
+                        anchor_msg_id,
+                        pre_revision_id,
+                        before_doc,
+                        prompt_summary: next_q.display_prompt,
+                    });
+                    Some(channels)
+                }
+                Err(err) => {
+                    slot.chat.push_system(
+                        t!("chat.status.dispatch_failed", error = err.to_string()).into_owned(),
+                    );
+                    None
+                }
+            }
+        };
+
+        let Some(channels) = dispatched else {
+            self.persist_detached_session_slot(&turn_session_id);
+            return false;
+        };
+
+        self.persist_detached_session_slot(&turn_session_id);
+        self.spawn_tracked_acp_turn_tasks(turn_session_id, channels, cx);
+        true
+    }
+
+    fn spawn_tracked_acp_turn_tasks(
+        &mut self,
+        turn_session_id: String,
+        dispatched: AcpTurnChannels,
+        cx: &mut Context<Self>,
+    ) {
+        let AcpTurnChannels {
+            mut event_rx,
+            cancel_handle_rx,
+            result_rx,
+            connect_abort: _,
+        } = dispatched;
+
+        let cancel_sid = turn_session_id.clone();
         // Capture live cancellation/steering handle as soon as session starts
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = cancel_handle_rx.await {
                 let sid = handle.session_id().to_string();
                 let steer_proto = handle.steer_protocol();
                 let _ = this.update(cx, |view, cx| {
-                    view.chat_ui.active_steer_protocol = steer_proto;
-                    if view.acp_busy {
-                        view.active_cancel_handle = Some(handle.clone());
-                        view.active_acp_session_id = Some(sid);
-                        if view.chat_ui.pending_steer_cancel {
-                            view.acp_bridge.cancel_with_reason(
-                                handle,
-                                "Interrupted by user steering input in Viva",
-                            );
-                        } else if !view.chat_ui.pending_early_steers.is_empty() {
-                            let early = std::mem::take(&mut view.chat_ui.pending_early_steers);
-                            for (fp, dp) in early {
-                                if let Err((fp, dp)) =
-                                    view.try_inject_lossless_in_flight_steer(fp, dp, cx)
-                                {
-                                    view.chat_ui.enqueue_prompt(fp, dp, false);
+                    if view.chat_ui.active_session_id == cancel_sid {
+                        view.chat_ui.active_steer_protocol = steer_proto;
+                        if view.acp_busy {
+                            view.active_cancel_handle = Some(handle.clone());
+                            view.active_acp_session_id = Some(sid);
+                            if view.chat_ui.pending_steer_cancel {
+                                view.acp_bridge.cancel_with_reason(
+                                    handle,
+                                    "Interrupted by user steering input in Viva",
+                                );
+                            } else if !view.chat_ui.pending_early_steers.is_empty() {
+                                let early = std::mem::take(&mut view.chat_ui.pending_early_steers);
+                                for (fp, dp) in early {
+                                    if let Err((fp, dp)) =
+                                        view.try_inject_lossless_in_flight_steer(fp, dp, cx)
+                                    {
+                                        view.chat_ui.enqueue_prompt(fp, dp, false);
+                                    }
                                 }
                             }
+                            cx.notify();
                         }
-                        cx.notify();
+                    } else if let Some(slot) = view.chat_ui.detached_sessions.get_mut(&cancel_sid) {
+                        slot.active_steer_protocol = steer_proto;
+                        if slot.acp_busy {
+                            slot.active_cancel_handle = Some(handle.clone());
+                            slot.active_acp_session_id = Some(sid);
+                            if slot.pending_steer_cancel {
+                                slot.acp_bridge.cancel_with_reason(
+                                    handle,
+                                    "Interrupted by user steering input in Viva",
+                                );
+                            }
+                            cx.notify();
+                        }
                     }
                 });
             }
         })
         .detach();
 
+        let stream_sid = turn_session_id.clone();
         // Stream live events & update thinking stage (coalescing queued bursts into 1 UI repaint)
         cx.spawn(async move |this, cx| {
             let mut batch = Vec::with_capacity(STREAM_EVENT_COALESCE_BATCH_MAX);
@@ -937,61 +1123,129 @@ impl VivaWorkbench {
                 );
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        let mut saw_completed_tool = false;
-                        for ev in batch.drain(..) {
-                            match &ev {
-                                AcpStreamEvent::AgentConnected { .. } => {
-                                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
-                                }
-                                AcpStreamEvent::SessionStarted { session_id } => {
-                                    view.active_acp_session_id = Some(session_id.clone());
-                                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
-                                }
-                                AcpStreamEvent::ConfigOptionsUpdated(opts) => {
-                                    if !opts.is_empty() {
-                                        view.chat_ui.acp_config_options = opts.clone();
+                        if view.chat_ui.active_session_id == stream_sid {
+                            let mut saw_completed_tool = false;
+                            for ev in batch.drain(..) {
+                                match &ev {
+                                    AcpStreamEvent::AgentConnected { .. } => {
+                                        view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                                     }
-                                }
-                                AcpStreamEvent::TextDelta(_) | AcpStreamEvent::ThoughtDelta(_) => {
-                                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
-                                }
-                                AcpStreamEvent::ToolActivity(act) => {
-                                    view.chat_ui.thinking_stage =
-                                        ThinkingStage::RunningTool(act.clone());
-                                    view.status_banner =
-                                        t!("chat.thread.tool_stage", name = act.as_str())
-                                            .into_owned();
-                                    view.sync_project_documents_from_disk(cx);
-                                    saw_completed_tool = true;
-                                }
-                                AcpStreamEvent::ToolCallUpdated { title, status, .. } => {
-                                    if !title.trim().is_empty() {
+                                    AcpStreamEvent::SessionStarted { session_id } => {
+                                        view.active_acp_session_id = Some(session_id.clone());
+                                        view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                                    }
+                                    AcpStreamEvent::ConfigOptionsUpdated(opts) => {
+                                        if !opts.is_empty() {
+                                            view.chat_ui.acp_config_options = opts.clone();
+                                        }
+                                    }
+                                    AcpStreamEvent::TextDelta(_)
+                                    | AcpStreamEvent::ThoughtDelta(_) => {
+                                        view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                                    }
+                                    AcpStreamEvent::ToolActivity(act) => {
                                         view.chat_ui.thinking_stage =
-                                            ThinkingStage::RunningTool(title.clone());
+                                            ThinkingStage::RunningTool(act.clone());
                                         view.status_banner =
-                                            t!("chat.thread.tool_stage", name = title.as_str())
+                                            t!("chat.thread.tool_stage", name = act.as_str())
                                                 .into_owned();
-                                    }
-                                    if status.eq_ignore_ascii_case("completed") {
                                         view.sync_project_documents_from_disk(cx);
                                         saw_completed_tool = true;
                                     }
+                                    AcpStreamEvent::ToolCallUpdated { title, status, .. } => {
+                                        if !title.trim().is_empty() {
+                                            view.chat_ui.thinking_stage =
+                                                ThinkingStage::RunningTool(title.clone());
+                                            view.status_banner =
+                                                t!("chat.thread.tool_stage", name = title.as_str())
+                                                    .into_owned();
+                                        }
+                                        if status.eq_ignore_ascii_case("completed") {
+                                            view.sync_project_documents_from_disk(cx);
+                                            saw_completed_tool = true;
+                                        }
+                                    }
+                                }
+                                view.chat.apply_stream_event(ev);
+                            }
+                            if view.acp_busy
+                                && (saw_completed_tool
+                                    || view
+                                        .chat_ui
+                                        .last_stream_persist_at
+                                        .is_none_or(|t| t.elapsed() >= STREAM_PERSIST_INTERVAL))
+                            {
+                                view.persist_active_chat_session();
+                                view.chat_ui.last_stream_persist_at =
+                                    Some(std::time::Instant::now());
+                            }
+                            view.chat_ui.follow_thread_bottom_if_pinned();
+                            cx.notify();
+                            return true;
+                        }
+
+                        if view.chat_ui.detached_sessions.contains_key(&stream_sid) {
+                            let mut saw_completed_tool = false;
+                            let mut should_persist = false;
+                            if let Some(slot) = view.chat_ui.detached_sessions.get_mut(&stream_sid)
+                            {
+                                for ev in batch.drain(..) {
+                                    match &ev {
+                                        AcpStreamEvent::AgentConnected { .. } => {
+                                            slot.thinking_stage = ThinkingStage::Thinking;
+                                        }
+                                        AcpStreamEvent::SessionStarted { session_id } => {
+                                            slot.active_acp_session_id = Some(session_id.clone());
+                                            slot.thinking_stage = ThinkingStage::Thinking;
+                                        }
+                                        AcpStreamEvent::ConfigOptionsUpdated(opts) => {
+                                            if !opts.is_empty() {
+                                                slot.acp_config_options = opts.clone();
+                                            }
+                                        }
+                                        AcpStreamEvent::TextDelta(_)
+                                        | AcpStreamEvent::ThoughtDelta(_) => {
+                                            slot.thinking_stage = ThinkingStage::Thinking;
+                                        }
+                                        AcpStreamEvent::ToolActivity(act) => {
+                                            slot.thinking_stage =
+                                                ThinkingStage::RunningTool(act.clone());
+                                            saw_completed_tool = true;
+                                        }
+                                        AcpStreamEvent::ToolCallUpdated {
+                                            title, status, ..
+                                        } => {
+                                            if !title.trim().is_empty() {
+                                                slot.thinking_stage =
+                                                    ThinkingStage::RunningTool(title.clone());
+                                            }
+                                            if status.eq_ignore_ascii_case("completed") {
+                                                saw_completed_tool = true;
+                                            }
+                                        }
+                                    }
+                                    slot.chat.apply_stream_event(ev);
+                                }
+                                if slot.acp_busy
+                                    && (saw_completed_tool
+                                        || slot
+                                            .last_stream_persist_at
+                                            .is_none_or(|t| t.elapsed() >= STREAM_PERSIST_INTERVAL))
+                                {
+                                    slot.last_stream_persist_at = Some(std::time::Instant::now());
+                                    should_persist = true;
                                 }
                             }
-                            view.chat.apply_stream_event(ev);
+                            if saw_completed_tool {
+                                view.sync_project_documents_from_disk(cx);
+                            }
+                            if should_persist {
+                                view.persist_detached_session_slot(&stream_sid);
+                            }
+                            return true;
                         }
-                        if view.acp_busy
-                            && (saw_completed_tool
-                                || view
-                                    .chat_ui
-                                    .last_stream_persist_at
-                                    .is_none_or(|t| t.elapsed() >= STREAM_PERSIST_INTERVAL))
-                        {
-                            view.persist_active_chat_session();
-                            view.chat_ui.last_stream_persist_at = Some(std::time::Instant::now());
-                        }
-                        view.chat_ui.follow_thread_bottom_if_pinned();
-                        cx.notify();
+
+                        batch.clear();
                         true
                     })
                     .unwrap_or(false);
@@ -1010,45 +1264,224 @@ impl VivaWorkbench {
             };
 
             let _ = this.update(cx, |view, cx| {
-                view.acp_busy = false;
-                view.active_cancel_handle = None;
-                view.chat_ui.active_connect_abort = None;
-                let was_steer_interrupt = std::mem::take(&mut view.chat_ui.pending_steer_cancel);
+                if view.chat_ui.active_session_id == turn_session_id {
+                    view.acp_busy = false;
+                    view.active_cancel_handle = None;
+                    view.chat_ui.active_connect_abort = None;
+                    let was_steer_interrupt =
+                        std::mem::take(&mut view.chat_ui.pending_steer_cancel);
+                    let outcome_failed = outcome.is_err();
+                    view.chat_ui.thinking_stage = ThinkingStage::ApplyingChanges;
+                    let pending = view.chat_ui.pending_turn.take();
+
+                    match outcome {
+                        Ok(rep) => {
+                            if !rep.session_id.is_empty() {
+                                view.active_acp_session_id = Some(rep.session_id.clone());
+                            }
+                            if let Ok(manifest) = view.workspace.load_manifest() {
+                                view.sequences = manifest.sequences;
+                            }
+                            if let Ok(reloaded) = view.workspace.load_active_timeline() {
+                                view.doc = reloaded;
+                                view.playhead_sec = view.playhead_sec.clamp(0.0, view.doc.duration);
+                                view.refresh_preview();
+                            }
+                            let revs = view.workspace.list_revisions().unwrap_or_default();
+                            view.revision_cursor = revs.len().checked_sub(1);
+                            let post_revision_id = revs.last().map(|r| r.revision_id.clone());
+
+                            view.last_param_edit = None;
+                            view.media_map = load_media_map(&view.workspace.root);
+                            view.sync_current_revision_media_map_snapshot();
+                            view.refresh_missing_waveforms(cx);
+                            view.chat.finish_assistant_turn(&rep);
+
+                            if let Some(snap) = pending {
+                                let summary = diff_timelines(&snap.before_doc, &view.doc);
+                                if summary.has_changes() {
+                                    let card_id = view.chat_ui.alloc_card_id();
+                                    let highlight = summary.to_highlight(post_revision_id.clone());
+                                    view.chat_ui.change_cards.push(ChangeCardEntry {
+                                        id: card_id,
+                                        anchor_msg_id: view
+                                            .chat
+                                            .last_turn_assistant_msg_id()
+                                            .unwrap_or(snap.anchor_msg_id),
+                                        pre_revision_id: snap.pre_revision_id,
+                                        post_revision_id,
+                                        title: snap.prompt_summary,
+                                        summary,
+                                        highlight,
+                                        restored: false,
+                                    });
+                                    view.chat_ui.active_highlight_card_id = Some(card_id);
+                                    view.chat_ui.invalidate_turn_tick_cache();
+                                }
+                            }
+
+                            view.status_banner = if rep.cancelled {
+                                t!("chat.status.turn_stopped").into_owned()
+                            } else {
+                                t!("chat.status.turn_completed").into_owned()
+                            };
+
+                            if !rep.unconsumed_steers.is_empty() {
+                                for unconsumed in rep.unconsumed_steers.into_iter().rev() {
+                                    view.chat_ui.prepend_unconsumed_steer_prompt(unconsumed);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            view.chat.fail_assistant_stream(&e.to_string());
+                            view.status_banner =
+                                t!("chat.thread.error_prefix", error = e.to_string()).into_owned();
+                            let has_prior_turns = view.chat.messages.iter().any(|m| {
+                                matches!(
+                                    m.role,
+                                    crate::chat_composer::ChatMessageRole::User
+                                        | crate::chat_composer::ChatMessageRole::Assistant
+                                )
+                            });
+                            if view.active_acp_session_id.is_some() || has_prior_turns {
+                                view.chat_ui.needs_remote_resume = true;
+                            }
+                        }
+                    }
+                    if !view.chat_ui.pending_early_steers.is_empty() {
+                        let early = std::mem::take(&mut view.chat_ui.pending_early_steers);
+                        for (fp, dp) in early {
+                            view.chat_ui.enqueue_prompt(fp, dp, false);
+                        }
+                    }
+                    view.sync_project_documents_from_disk(cx);
+                    view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                    view.chat_ui.active_in_flight_turn = None;
+                    view.chat_ui.last_stream_persist_at = None;
+                    view.persist_active_chat_session();
+                    view.persist_project_workbench_state(cx);
+                    view.chat_ui.follow_thread_bottom_if_pinned();
+                    if let Some(next_q) = view.chat_ui.pop_next_queued_prompt() {
+                        if (outcome_failed || was_steer_interrupt)
+                            && view.active_acp_session_id.is_some()
+                        {
+                            view.chat_ui.needs_remote_resume = true;
+                        }
+                        view.dispatch_tracked_acp_prompt_inner(
+                            next_q.full_prompt,
+                            next_q.display_prompt,
+                            next_q.user_bubble_already_rendered,
+                            None,
+                            cx,
+                        );
+                    } else {
+                        if !view.chat_ui.pending_config_updates.is_empty() {
+                            view.apply_pending_config_updates(cx);
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                // Background (detached) session completion path
+                if !view
+                    .chat_ui
+                    .detached_sessions
+                    .contains_key(&turn_session_id)
+                {
+                    return;
+                }
+
                 let outcome_failed = outcome.is_err();
-                view.chat_ui.thinking_stage = ThinkingStage::ApplyingChanges;
-                let pending = view.chat_ui.pending_turn.take();
+                let mut post_revision_id: Option<String> = None;
 
-                match outcome {
-                    Ok(rep) => {
-                        if !rep.session_id.is_empty() {
-                            view.active_acp_session_id = Some(rep.session_id.clone());
-                        }
-                        if let Ok(manifest) = view.workspace.load_manifest() {
-                            view.sequences = manifest.sequences;
-                        }
-                        if let Ok(reloaded) = view.workspace.load_active_timeline() {
-                            view.doc = reloaded;
-                            view.playhead_sec = view.playhead_sec.clamp(0.0, view.doc.duration);
-                            view.refresh_preview();
-                        }
-                        let revs = view.workspace.list_revisions().unwrap_or_default();
-                        view.revision_cursor = revs.len().checked_sub(1);
-                        let post_revision_id = revs.last().map(|r| r.revision_id.clone());
+                if outcome.is_ok() {
+                    if let Ok(manifest) = view.workspace.load_manifest() {
+                        view.sequences = manifest.sequences;
+                    }
+                    if let Ok(reloaded) = view.workspace.load_active_timeline() {
+                        view.doc = reloaded;
+                        view.playhead_sec = view.playhead_sec.clamp(0.0, view.doc.duration);
+                        view.refresh_preview();
+                    }
+                    let revs = view.workspace.list_revisions().unwrap_or_default();
+                    view.revision_cursor = revs.len().checked_sub(1);
+                    post_revision_id = revs.last().map(|r| r.revision_id.clone());
+                    view.last_param_edit = None;
+                    view.media_map = load_media_map(&view.workspace.root);
+                    view.sync_current_revision_media_map_snapshot();
+                    view.refresh_missing_waveforms(cx);
+                }
 
-                        view.last_param_edit = None;
-                        view.media_map = load_media_map(&view.workspace.root);
-                        view.sync_current_revision_media_map_snapshot();
-                        view.refresh_missing_waveforms(cx);
-                        view.chat.finish_assistant_turn(&rep);
+                let next_queued =
+                    if let Some(slot) = view.chat_ui.detached_sessions.get_mut(&turn_session_id) {
+                        slot.acp_busy = false;
+                        slot.active_cancel_handle = None;
+                        slot.active_connect_abort = None;
+                        let was_steer_interrupt = std::mem::take(&mut slot.pending_steer_cancel);
+                        let pending_snap = slot.pending_turn.take();
 
-                        if let Some(snap) = pending {
+                        match outcome {
+                            Ok(rep) => {
+                                if !rep.session_id.is_empty() {
+                                    slot.active_acp_session_id = Some(rep.session_id.clone());
+                                }
+                                slot.chat.finish_assistant_turn(&rep);
+                                if !rep.unconsumed_steers.is_empty() {
+                                    for unconsumed in rep.unconsumed_steers.into_iter().rev() {
+                                        slot.queued_prompts.insert(
+                                            0,
+                                            QueuedChatPrompt {
+                                                id: 0,
+                                                full_prompt: unconsumed.clone(),
+                                                display_prompt: unconsumed,
+                                                steer_now: false,
+                                                user_bubble_already_rendered: true,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                slot.chat.fail_assistant_stream(&e.to_string());
+                                let has_prior_turns = slot.chat.messages.iter().any(|m| {
+                                    matches!(
+                                        m.role,
+                                        crate::chat_composer::ChatMessageRole::User
+                                            | crate::chat_composer::ChatMessageRole::Assistant
+                                    )
+                                });
+                                if slot.active_acp_session_id.is_some() || has_prior_turns {
+                                    slot.needs_remote_resume = true;
+                                }
+                            }
+                        }
+
+                        if !slot.pending_early_steers.is_empty() {
+                            let early = std::mem::take(&mut slot.pending_early_steers);
+                            for (fp, dp) in early {
+                                slot.queued_prompts.push(QueuedChatPrompt {
+                                    id: 0,
+                                    full_prompt: fp,
+                                    display_prompt: dp,
+                                    steer_now: false,
+                                    user_bubble_already_rendered: false,
+                                });
+                            }
+                        }
+                        slot.thinking_stage = ThinkingStage::Thinking;
+                        slot.active_in_flight_turn = None;
+                        slot.last_stream_persist_at = None;
+
+                        if let Some(snap) = pending_snap {
                             let summary = diff_timelines(&snap.before_doc, &view.doc);
                             if summary.has_changes() {
-                                let card_id = view.chat_ui.alloc_card_id();
+                                let next_card_id =
+                                    slot.change_cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
                                 let highlight = summary.to_highlight(post_revision_id.clone());
-                                view.chat_ui.change_cards.push(ChangeCardEntry {
-                                    id: card_id,
-                                    anchor_msg_id: view
+                                slot.change_cards.push(ChangeCardEntry {
+                                    id: next_card_id,
+                                    anchor_msg_id: slot
                                         .chat
                                         .last_turn_assistant_msg_id()
                                         .unwrap_or(snap.anchor_msg_id),
@@ -1059,71 +1492,50 @@ impl VivaWorkbench {
                                     highlight,
                                     restored: false,
                                 });
-                                view.chat_ui.active_highlight_card_id = Some(card_id);
-                                view.chat_ui.invalidate_turn_tick_cache();
+                                slot.active_highlight_card_id = Some(next_card_id);
                             }
                         }
 
-                        view.status_banner = if rep.cancelled {
-                            t!("chat.status.turn_stopped").into_owned()
+                        if slot.queued_prompts.is_empty() {
+                            None
                         } else {
-                            t!("chat.status.turn_completed").into_owned()
-                        };
-
-                        if !rep.unconsumed_steers.is_empty() {
-                            for unconsumed in rep.unconsumed_steers.into_iter().rev() {
-                                view.chat_ui.prepend_unconsumed_steer_prompt(unconsumed);
+                            if (outcome_failed || was_steer_interrupt)
+                                && slot.active_acp_session_id.is_some()
+                            {
+                                slot.needs_remote_resume = true;
                             }
+                            Some(slot.queued_prompts.remove(0))
                         }
-                    }
-                    Err(e) => {
-                        view.chat.fail_assistant_stream(&e.to_string());
-                        view.status_banner =
-                            t!("chat.thread.error_prefix", error = e.to_string()).into_owned();
-                        let has_prior_turns = view.chat.messages.iter().any(|m| {
-                            matches!(
-                                m.role,
-                                crate::chat_composer::ChatMessageRole::User
-                                    | crate::chat_composer::ChatMessageRole::Assistant
-                            )
-                        });
-                        if view.active_acp_session_id.is_some() || has_prior_turns {
-                            view.chat_ui.needs_remote_resume = true;
-                        }
-                    }
-                }
-                if !view.chat_ui.pending_early_steers.is_empty() {
-                    let early = std::mem::take(&mut view.chat_ui.pending_early_steers);
-                    for (fp, dp) in early {
-                        view.chat_ui.enqueue_prompt(fp, dp, false);
-                    }
-                }
+                    } else {
+                        None
+                    };
+
                 view.sync_project_documents_from_disk(cx);
-                view.chat_ui.thinking_stage = ThinkingStage::Thinking;
-                view.chat_ui.active_in_flight_turn = None;
-                view.chat_ui.last_stream_persist_at = None;
-                view.persist_active_chat_session();
-                view.persist_project_workbench_state(cx);
-                view.chat_ui.follow_thread_bottom_if_pinned();
-                if let Some(next_q) = view.chat_ui.pop_next_queued_prompt() {
-                    if (outcome_failed || was_steer_interrupt)
-                        && view.active_acp_session_id.is_some()
-                    {
-                        view.chat_ui.needs_remote_resume = true;
-                    }
-                    view.dispatch_tracked_acp_prompt_inner(
-                        next_q.full_prompt,
-                        next_q.display_prompt,
-                        next_q.user_bubble_already_rendered,
-                        None,
-                        cx,
-                    );
-                } else {
-                    if !view.chat_ui.pending_config_updates.is_empty() {
-                        view.apply_pending_config_updates(cx);
-                    }
+                view.persist_detached_session_slot(&turn_session_id);
+
+                if let Some(next_q) = next_queued
+                    && view.dispatch_detached_queued_prompt(turn_session_id.clone(), next_q, cx)
+                {
                     cx.notify();
+                    return;
                 }
+
+                // Background session is now completely idle and persisted: evict its idle bridge,
+                // mark unread dot on its tab, and notify the user subtly.
+                let completed_title = view.session_tab_title(&turn_session_id);
+                view.chat_ui.detached_sessions.remove(&turn_session_id);
+                view.chat_ui
+                    .unread_completed_sessions
+                    .insert(turn_session_id);
+                view.push_toast(
+                    1,
+                    t!(
+                        "chat.tabs.background_completed",
+                        title = completed_title.as_str()
+                    )
+                    .into_owned(),
+                );
+                cx.notify();
             });
         })
         .detach();
@@ -1327,15 +1739,8 @@ impl VivaWorkbench {
         self.ensure_chat_registry_and_sessions_loaded();
         self.chat_ui.ensure_active_tab_open();
         let theme = cx.viva_theme().clone();
-        let has_conversation = self.chat.messages.iter().any(|m| {
-            matches!(
-                m.role,
-                crate::chat_composer::ChatMessageRole::User
-                    | crate::chat_composer::ChatMessageRole::Assistant
-            )
-        }) || self.acp_busy;
 
-        let header_el = self.render_chat_header(has_conversation, window, cx);
+        let header_el = self.render_chat_header(window, cx);
         let sessions_panel_el = self
             .chat_ui
             .show_session_list
@@ -1422,13 +1827,13 @@ impl VivaWorkbench {
 
     fn render_chat_header(
         &mut self,
-        has_conversation: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.viva_theme().clone();
         let active_id = self.chat_ui.active_session_id.clone();
         let open_tabs = self.chat_ui.open_tab_ids.clone();
+        let open_tabs_len = open_tabs.len();
         let saved_count = self.chat_ui.saved_sessions.len();
         let sessions_open = self.chat_ui.show_session_list;
         let quick_open = self.chat_ui.quick_chat_open;
@@ -1437,6 +1842,7 @@ impl VivaWorkbench {
         } else {
             self.chat_ui.renaming_session_id.clone()
         };
+        let wb_entity = cx.entity();
 
         let mut tab_strip = div()
             .id("chat-session-tabs")
@@ -1444,13 +1850,16 @@ impl VivaWorkbench {
             .flex_1()
             .min_w_0()
             .h_full()
+            .px(theme.spacing.xs)
             .flex()
             .items_center()
-            .gap_0()
+            .gap(theme.spacing.xs * 0.5)
             .overflow_x_scroll();
 
-        for tab_id in open_tabs {
+        for (tab_idx, tab_id) in open_tabs.into_iter().enumerate() {
             let is_active = tab_id == active_id;
+            let is_tab_busy = self.chat_ui.is_session_busy(&tab_id, self.acp_busy);
+            let is_tab_unread = self.chat_ui.is_session_unread(&tab_id);
             let title = self.session_tab_title(&tab_id);
             let is_renaming = is_active && renaming_id.as_deref() == Some(tab_id.as_str());
 
@@ -1465,110 +1874,283 @@ impl VivaWorkbench {
                 continue;
             }
 
+            let tab_group = SharedString::from(format!("chat-tab-group-{tab_id}"));
             let click_tab_id = tab_id.clone();
+            let mid_tab_id = tab_id.clone();
+            let drop_tab_id = tab_id.clone();
             let rename_tab_id = tab_id.clone();
             let rename_title = title.clone();
             let close_tab_id = tab_id.clone();
+            let drag_payload = ChatTabDrag {
+                session_id: tab_id.clone(),
+                title: title.clone(),
+            };
             let tip_label = if is_active {
                 format!("{title} · {}", t!("chat.tabs.double_click_rename"))
             } else {
                 title.clone()
             };
 
-            tab_strip = tab_strip.child(
-                div()
-                    .id(SharedString::from(format!("chat-tab-{tab_id}")))
-                    .flex_shrink_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .bg(if is_active {
-                        theme.colors.bg.panel
+            let status_dot_color = if is_tab_busy {
+                Some(theme.colors.accent)
+            } else if is_tab_unread {
+                Some(theme.colors.success)
+            } else {
+                None
+            };
+
+            let tab_border = if is_active {
+                theme.colors.border.subtle
+            } else {
+                gpui::transparent_black()
+            };
+            let focus_border = theme.colors.border.focus;
+            let ctx_wb = wb_entity.clone();
+            let ctx_theme = theme.clone();
+            let ctx_tab_id = tab_id.clone();
+            let ctx_title = title.clone();
+            let has_tabs_to_right = tab_idx + 1 < open_tabs_len;
+
+            let tab_el = div()
+                .id(SharedString::from(format!("chat-tab-{tab_id}")))
+                .group(tab_group.clone())
+                .flex_shrink_0()
+                .h(theme.icons.lg + theme.spacing.xs)
+                .px(theme.spacing.sm)
+                .rounded(theme.radii.md)
+                .flex()
+                .items_center()
+                .gap(theme.spacing.xs)
+                .bg(if is_active {
+                    theme.colors.bg.elevated
+                } else {
+                    gpui::transparent_black()
+                })
+                .border_1()
+                .border_color(tab_border)
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(if is_active {
+                        theme.colors.bg.elevated
                     } else {
-                        gpui::transparent_black()
+                        theme.colors.bg.hover
                     })
-                    .border_r_1()
-                    .border_color(if is_active {
-                        theme.colors.border.subtle
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(if is_active {
-                            theme.colors.bg.panel
-                        } else {
-                            theme.colors.bg.hover
-                        })
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(tip_label.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        if is_active {
-                            if ev.click_count() >= 2 {
-                                this.begin_inline_rename_session(
-                                    rename_tab_id.clone(),
-                                    rename_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        } else {
-                            this.switch_to_chat_tab(&click_tab_id, cx);
+                })
+                .tooltip(move |window, cx| Tooltip::new(tip_label.clone()).build(window, cx))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.close_chat_session_tab(&mid_tab_id, Some(window), cx);
+                    }),
+                )
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    if is_active {
+                        if ev.click_count() >= 2 {
+                            this.begin_inline_rename_session(
+                                rename_tab_id.clone(),
+                                rename_title.clone(),
+                                window,
+                                cx,
+                            );
                         }
-                    }))
-                    .child(div().w_full().h(theme.spacing.xs).bg(if is_active {
-                        theme.colors.accent
                     } else {
-                        gpui::transparent_black()
-                    }))
-                    .child(
+                        this.switch_to_chat_tab(&click_tab_id, cx);
+                    }
+                }))
+                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .drag_over::<ChatTabDrag>(move |s, _, _, _| s.border_color(focus_border))
+                .on_drop(cx.listener(move |this, drag: &ChatTabDrag, _, cx| {
+                    this.reorder_chat_session_tab(&drag.session_id, &drop_tab_id, cx);
+                }))
+                .when_some(status_dot_color, |row, dot_color| {
+                    row.child(
                         div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.xs)
-                            .pl(theme.spacing.md)
-                            .pr(theme.spacing.xs)
-                            .child(
-                                div()
-                                    .max_w(px(SESSION_TAB_MAX_WIDTH_PX))
-                                    .truncate()
-                                    .text_size(theme.typography.label)
-                                    .font_weight(if is_active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        theme.colors.text.primary
-                                    } else {
-                                        theme.colors.text.secondary
-                                    })
-                                    .child(SharedString::from(title)),
-                            )
-                            .child(
-                                IconButton::new(
-                                    SharedString::from(format!("chat-tab-close-{tab_id}")),
-                                    IconName::X,
-                                )
-                                .sm()
-                                .tooltip(t!("chat.tabs.close_tab").into_owned())
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close_chat_session_tab(
-                                            &close_tab_id,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            ),
+                            .flex_shrink_0()
+                            .w(theme.spacing.xs * 1.5)
+                            .h(theme.spacing.xs * 1.5)
+                            .rounded(theme.radii.full)
+                            .bg(dot_color),
                     )
-                    .child(div().w_full().h(theme.spacing.xs)),
-            );
+                })
+                .child(
+                    div()
+                        .max_w(px(SESSION_TAB_MAX_WIDTH_PX))
+                        .truncate()
+                        .text_size(theme.typography.label)
+                        .font_weight(if is_active {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            theme.colors.text.primary
+                        } else {
+                            theme.colors.text.secondary
+                        })
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("chat-tab-close-{tab_id}")))
+                        .flex_shrink_0()
+                        .w(theme.icons.md)
+                        .h(theme.icons.md)
+                        .rounded(theme.radii.sm)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.colors.bg.hover))
+                        .when(!is_active, |el| {
+                            el.opacity(0.0).group_hover(tab_group, |s| s.opacity(1.0))
+                        })
+                        .tooltip({
+                            let tip = t!("chat.tabs.close_tab").into_owned();
+                            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.close_chat_session_tab(&close_tab_id, Some(window), cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(IconSize::Sm)
+                                .color(theme.colors.text.tertiary),
+                        ),
+                )
+                .context_menu(move |menu, _window, _cx| {
+                    let wb_rename = ctx_wb.clone();
+                    let wb_new = ctx_wb.clone();
+                    let wb_copy = ctx_wb.clone();
+                    let wb_close = ctx_wb.clone();
+                    let wb_others = ctx_wb.clone();
+                    let wb_right = ctx_wb.clone();
+                    let wb_delete = ctx_wb.clone();
+                    let sid_rename = ctx_tab_id.clone();
+                    let title_rename = ctx_title.clone();
+                    let sid_copy = ctx_tab_id.clone();
+                    let sid_close = ctx_tab_id.clone();
+                    let sid_others = ctx_tab_id.clone();
+                    let sid_right = ctx_tab_id.clone();
+                    let sid_delete = ctx_tab_id.clone();
+
+                    menu.item(
+                        PopupMenuItem::new(t!("chat.tabs.menu_rename").into_owned())
+                            .icon(
+                                Icon::new(IconName::Pencil)
+                                    .size(IconSize::Sm)
+                                    .into_gpui_icon(&ctx_theme),
+                            )
+                            .on_click(move |_, window, cx| {
+                                wb_rename.update(cx, |this, cx| {
+                                    if this.chat_ui.active_session_id != sid_rename {
+                                        this.switch_to_chat_tab(&sid_rename, cx);
+                                    }
+                                    this.begin_inline_rename_session(
+                                        sid_rename.clone(),
+                                        title_rename.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("chat.sessions.new_session").into_owned())
+                            .icon(
+                                Icon::new(IconName::Plus)
+                                    .size(IconSize::Sm)
+                                    .into_gpui_icon(&ctx_theme),
+                            )
+                            .on_click(move |_, window, cx| {
+                                wb_new.update(cx, |this, cx| {
+                                    this.start_new_chat_session(Some(window), cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("chat.tabs.menu_copy_transcript").into_owned())
+                            .icon(
+                                Icon::new(IconName::Copy)
+                                    .size(IconSize::Sm)
+                                    .into_gpui_icon(&ctx_theme),
+                            )
+                            .on_click(move |_, _, cx| {
+                                wb_copy.update(cx, |this, cx| {
+                                    this.copy_session_transcript(&sid_copy, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("chat.tabs.close_tab").into_owned()).on_click(
+                            move |_, window, cx| {
+                                wb_close.update(cx, |this, cx| {
+                                    this.close_chat_session_tab(&sid_close, Some(window), cx);
+                                });
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("chat.tabs.menu_close_others").into_owned())
+                            .disabled(open_tabs_len <= 1)
+                            .on_click(move |_, _, cx| {
+                                wb_others.update(cx, |this, cx| {
+                                    this.close_other_chat_tabs(&sid_others, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("chat.tabs.menu_close_right").into_owned())
+                            .disabled(!has_tabs_to_right)
+                            .on_click(move |_, _, cx| {
+                                wb_right.update(cx, |this, cx| {
+                                    this.close_chat_tabs_to_right(&sid_right, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("chat.tabs.menu_delete_session").into_owned())
+                            .icon(
+                                Icon::new(IconName::Trash)
+                                    .size(IconSize::Sm)
+                                    .into_gpui_icon(&ctx_theme),
+                            )
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                wb_delete.update(cx, |this, cx| {
+                                    this.delete_saved_chat_session(&sid_delete, cx);
+                                });
+                            }),
+                    )
+                });
+
+            tab_strip = tab_strip.child(tab_el);
         }
+
+        // `+` button hugs right after the last tab inside the horizontal strip (Arc / Cursor style).
+        tab_strip = tab_strip.child(
+            div().flex_shrink_0().child(
+                IconButton::new("chat-header-new", IconName::Plus)
+                    .sm()
+                    .tooltip(t!("chat.sessions.new_session").into_owned())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.chat_ui.confirming_clear_chat = false;
+                        this.start_new_chat_session(Some(window), cx);
+                    })),
+            ),
+        );
+
+        let history_tooltip = if saved_count > 0 {
+            t!("chat.tabs.history_count_tooltip", count = saved_count).into_owned()
+        } else {
+            t!("chat.tabs.history_tooltip").into_owned()
+        };
 
         div()
             .id("chat-header")
@@ -1579,7 +2161,7 @@ impl VivaWorkbench {
             .items_center()
             .justify_between()
             .gap(theme.spacing.xs)
-            .pr(theme.spacing.sm)
+            .pr(theme.spacing.xs)
             .bg(theme.colors.bg.sidebar)
             .border_b_1()
             .border_color(theme.colors.border.subtle)
@@ -1591,17 +2173,7 @@ impl VivaWorkbench {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(theme.spacing.xs)
-                    .child(tab_strip)
-                    .child(
-                        IconButton::new("chat-header-new", IconName::Plus)
-                            .sm()
-                            .tooltip(t!("chat.sessions.new_session").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.chat_ui.confirming_clear_chat = false;
-                                this.start_new_chat_session(Some(window), cx);
-                            })),
-                    ),
+                    .child(tab_strip),
             )
             .child(
                 div()
@@ -1609,90 +2181,27 @@ impl VivaWorkbench {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(theme.spacing.xs)
+                    .gap(theme.spacing.xs * 0.5)
                     .child(
-                        div()
-                            .id("chat-header-history")
-                            .flex()
-                            .items_center()
-                            .gap(theme.spacing.xs)
-                            .px(theme.spacing.sm)
-                            .py(theme.spacing.xs)
-                            .rounded(theme.radii.md)
-                            .cursor_pointer()
-                            .bg(if sessions_open {
-                                theme.colors.bg.selected
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .border_1()
-                            .border_color(if sessions_open {
-                                theme.colors.border.focus
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| s.bg(theme.colors.bg.hover))
-                            .tooltip({
-                                let tip = t!("chat.tabs.history_tooltip").into_owned();
-                                move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.chat_ui.show_session_list = !this.chat_ui.show_session_list;
-                                this.chat_ui.renaming_session_id = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(IconName::RotateCcwClock)
-                                    .size(IconSize::Sm)
-                                    .color(if sessions_open {
-                                        theme.colors.accent_text
-                                    } else {
-                                        theme.colors.text.secondary
-                                    }),
-                            )
-                            .when(saved_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .font_family("Menlo")
-                                        .text_size(theme.typography.caption)
-                                        .text_color(theme.colors.text.tertiary)
-                                        .child(SharedString::from(saved_count.to_string())),
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("chat-header-quick-chat")
-                            .label(t!("chat.quick.toggle_label").into_owned())
-                            .icon(IconName::Zap)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Sm)
+                        IconButton::new("chat-header-quick-chat", IconName::Zap)
+                            .sm()
                             .selected(quick_open)
                             .tooltip(t!("chat.quick.toggle_tooltip").into_owned())
+                            .accessibility_label(t!("chat.quick.toggle_label").into_owned())
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.toggle_quick_chat(window, cx);
                             })),
                     )
-                    .when(has_conversation, |row| {
-                        row.child(
-                            IconButton::new("chat-header-clear", IconName::Trash)
-                                .sm()
-                                .selected(self.chat_ui.confirming_clear_chat)
-                                .tooltip(t!("chat.header.clear_chat").into_owned())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.chat_ui.confirming_clear_chat =
-                                        !this.chat_ui.confirming_clear_chat;
-                                    cx.notify();
-                                })),
-                        )
-                    })
                     .child(
-                        IconButton::new("chat-header-manage-agents", IconName::Settings)
+                        IconButton::new("chat-header-history", IconName::RotateCcwClock)
                             .sm()
-                            .selected(self.chat_ui.agent_manager_open)
-                            .tooltip(t!("chat.agents.manage_title").into_owned())
-                            .accessibility_label(t!("chat.tabs.agent_settings").into_owned())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_agent_manager_modal(window, cx);
+                            .selected(sessions_open)
+                            .tooltip(history_tooltip)
+                            .accessibility_label(t!("chat.tabs.history").into_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.chat_ui.show_session_list = !this.chat_ui.show_session_list;
+                                this.chat_ui.renaming_session_id = None;
+                                cx.notify();
                             })),
                     ),
             )
@@ -1871,6 +2380,23 @@ mod tests {
             "chat.tabs.close_tab",
             "chat.tabs.double_click_rename",
             "chat.tabs.agent_settings",
+            "chat.tabs.running_badge",
+            "chat.tabs.running_in_background",
+            "chat.tabs.menu_rename",
+            "chat.tabs.menu_copy_transcript",
+            "chat.tabs.menu_close_others",
+            "chat.tabs.menu_close_right",
+            "chat.tabs.menu_delete_session",
+            "chat.tabs.transcript_copied",
+            "chat.quote.copy_selection",
+            "chat.quote.copy_selection_short",
+            "chat.quote.quote_selection",
+            "chat.quote.quote_to_chat_short",
+            "chat.quote.copy_message",
+            "chat.quote.quote_message",
+            "chat.quote.quote_code",
+            "chat.quote.copied_toast",
+            "chat.quote.quoted_toast",
             "chat.quick.toggle_label",
             "chat.quick.toggle_tooltip",
             "chat.quick.title",
