@@ -61,6 +61,22 @@ fn escape_seatbelt_string(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+fn escape_seatbelt_regex(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Ensures `<project_root>/.viva/scratch` exists, best-effort prunes stale top-level scratch
 /// artifacts older than 24 hours, and returns the canonicalized scratch directory path.
 pub fn prepare_project_scratch_dir(project_root: &Path) -> Result<PathBuf> {
@@ -139,6 +155,7 @@ pub fn build_macos_seatbelt_profile(
     rules.push_str("(deny file-write* (subpath \"/\"))\n");
     rules.push_str("(allow file-write*\n");
     rules.push_str("    (subpath \"/dev\")\n");
+    rules.push_str("    (regex #\"^/private/tmp/(fx-mcp-[0-9A-Fa-f]+(/.*)?|\\.fx-command-replay-[0-9A-Fa-f]+\\.tmp)$\")\n");
     rules.push_str(&format!(
         "    (subpath \"{}\")\n",
         escape_seatbelt_string(&canon_scratch)
@@ -152,6 +169,13 @@ pub fn build_macos_seatbelt_profile(
 
     if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
         let canon_home = canonical_or_raw(home);
+        let regex_home = escape_seatbelt_regex(&canon_home);
+        // Allow macOS Security.framework / osascript atomic updates to login & metadata keychains
+        // (and `.fl*` lock files) so CLI agents can persist refreshed OAuth tokens without ever
+        // opening arbitrary files inside `~/Library/Keychains` or user folders.
+        rules.push_str(&format!(
+            "    (regex #\"^{regex_home}/Library/Keychains/((login|metadata)\\.keychain-db(\\..+)?|\\.fl[0-9A-Fa-f]+)$\")\n"
+        ));
         for rel in ALLOWED_HOME_WRITE_SUBPATHS {
             let full = canon_home.join(rel);
             rules.push_str(&format!(
@@ -254,6 +278,8 @@ mod tests {
         assert!(rw_profile.contains("(deny file-write* (subpath \"/\"))"));
         assert!(rw_profile.contains(&format!("(subpath \"{canon_root}\")")));
         assert!(rw_profile.contains(&format!("(subpath \"{canon_scratch}\")")));
+        assert!(rw_profile.contains("Library/Keychains/((login|metadata)\\.keychain-db"));
+        assert!(rw_profile.contains("/private/tmp/(fx-mcp-"));
         assert!(!rw_profile.contains("Desktop"));
         assert!(!rw_profile.contains("Documents"));
         assert!(!rw_profile.contains("Application Support/Viva"));
@@ -351,6 +377,90 @@ mod tests {
         assert!(
             ro_scratch_ok.success(),
             "ReadOnly Seatbelt must allow ephemeral $TMPDIR scratch writes"
+        );
+
+        let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_allows_atomic_login_keychain_refresh_but_blocks_arbitrary_files() {
+        if !is_macos_seatbelt_available() {
+            return;
+        }
+        let outer = unique_dir("keychain");
+        let proj = outer.join("project");
+        let fake_home = outer.join("fake_home");
+        let keychains_dir = fake_home.join("Library").join("Keychains");
+        let desktop_dir = fake_home.join("Desktop");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&keychains_dir).unwrap();
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+
+        let scratch = prepare_project_scratch_dir(&proj).unwrap();
+        let profile = build_macos_seatbelt_profile(
+            &proj,
+            &scratch,
+            PermissionMode::AutoApproveWorkspace,
+            Some(&fake_home),
+        );
+        let canon_kc = canonical_or_raw(&keychains_dir);
+        let canon_desktop = canonical_or_raw(&desktop_dir);
+
+        // 1. Atomic staging file + rename onto login.keychain-db + .fl lock file must succeed
+        let py_script = format!(
+            "import os; \
+             tmp = {tmp:?}; dst = {dst:?}; fl = {fl:?}; \
+             open(tmp, 'w').write('refreshed'); \
+             os.replace(tmp, dst); \
+             open(fl, 'w').write('')",
+            tmp = canon_kc
+                .join("login.keychain-db.sb-f208ba5f-test")
+                .to_string_lossy(),
+            dst = canon_kc.join("login.keychain-db").to_string_lossy(),
+            fl = canon_kc.join(".fl34AC2A0A").to_string_lossy(),
+        );
+        let kc_ok = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/python3", "-c", &py_script])
+            .status()
+            .await
+            .expect("run sandboxed keychain atomic update");
+        assert!(
+            kc_ok.success(),
+            "Seatbelt must allow atomic login.keychain-db refresh + .fl lockfile"
+        );
+        assert!(canon_kc.join("login.keychain-db").is_file());
+        assert!(canon_kc.join(".fl34AC2A0A").is_file());
+
+        // 2. Arbitrary file inside Library/Keychains must still be kernel-denied
+        let evil_kc = canon_kc.join("arbitrary.txt");
+        let kc_blocked = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/touch", &evil_kc.to_string_lossy()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .expect("run touch arbitrary in Keychains");
+        assert!(
+            !kc_blocked.success() && !evil_kc.exists(),
+            "Seatbelt must block arbitrary non-keychain files in Library/Keychains"
+        );
+
+        // 3. Writes to fake_home/Desktop must remain kernel-denied
+        let evil_desktop = canon_desktop.join("escaped.txt");
+        let desktop_blocked = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &profile,
+                "/usr/bin/touch",
+                &evil_desktop.to_string_lossy(),
+            ])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .expect("run touch on Desktop");
+        assert!(
+            !desktop_blocked.success() && !evil_desktop.exists(),
+            "Seatbelt must continue blocking writes to Desktop"
         );
 
         let _ = std::fs::remove_dir_all(&outer);
