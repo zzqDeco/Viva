@@ -15,7 +15,10 @@ pub use tokens::{
     rgb_hex, rgba_hex,
 };
 
-use gpui::{App, Global, Hsla, Rgba, Subscription, Window, WindowAppearance};
+use gpui::{App, Global, Hsla, Pixels, Rgba, Subscription, Window, WindowAppearance, px};
+
+/// 1px hairline stroke token for link underlines, horizontal rules, and subtle dividers.
+pub const HAIRLINE_PX: Pixels = px(1.0);
 
 /// Read the active macOS system accent color via `viva-apple-sys`, falling back
 /// to Viva's neutral blue if unavailable.

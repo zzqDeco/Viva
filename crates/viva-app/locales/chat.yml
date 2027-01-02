@@ -132,6 +132,30 @@ chat:
     selected_clip_status:
       en: "Selected clip: %{label}"
       zh-CN: "已选中片段：%{label}"
+    thought_title:
+      en: "Reasoning"
+      zh-CN: "思考过程"
+    thought_streaming:
+      en: "Reasoning…"
+      zh-CN: "正在思考…"
+    show_thought:
+      en: "Show reasoning"
+      zh-CN: "展开思考"
+    hide_thought:
+      en: "Hide reasoning"
+      zh-CN: "收起思考"
+    copy_code:
+      en: "Copy"
+      zh-CN: "复制"
+    code_copied:
+      en: "Code copied to clipboard"
+      zh-CN: "代码已复制到剪贴板"
+    code_label:
+      en: "Code"
+      zh-CN: "代码"
+    open_link_tooltip:
+      en: "Open %{url}"
+      zh-CN: "打开 %{url}"
   clear:
     confirm_prompt:
       en: "Clear conversation history?"

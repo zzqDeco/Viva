@@ -28,6 +28,55 @@ pub fn compute_visible_window_start(total_messages: usize, visible_limit: usize)
     total_messages.saturating_sub(visible_limit)
 }
 
+/// Computes the starting message index for rendering the newest `visible_logical_limit` logical
+/// thread items, counting each consecutive run of `Tool`, `System`, or `Thought` messages as a
+/// single logical item, and snapping backward to include the owning `ChatMessageRole::User`
+/// message so a turn is never split in half.
+pub fn compute_visible_window_start_turn_aware(
+    messages: &[ChatMessage],
+    visible_logical_limit: usize,
+) -> usize {
+    if messages.is_empty() {
+        return 0;
+    }
+    if visible_logical_limit == 0 {
+        return messages.len();
+    }
+
+    let mut idx = messages.len();
+    let mut logical_count = 0_usize;
+
+    while idx > 0 && logical_count < visible_logical_limit {
+        idx -= 1;
+        let role = messages[idx].role;
+        if matches!(
+            role,
+            ChatMessageRole::Tool | ChatMessageRole::System | ChatMessageRole::Thought
+        ) {
+            while idx > 0 && messages[idx - 1].role == role {
+                idx -= 1;
+            }
+        }
+        logical_count += 1;
+    }
+
+    if idx > 0
+        && messages[idx].role != ChatMessageRole::User
+        && let Some(user_pos) = messages[..idx]
+            .iter()
+            .rposition(|m| m.role == ChatMessageRole::User)
+    {
+        let only_system_between = messages[user_pos + 1..=idx]
+            .iter()
+            .all(|m| m.role == ChatMessageRole::System);
+        if !only_system_between {
+            idx = user_pos;
+        }
+    }
+
+    idx
+}
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Maximum prefix bytes hashed per user prompt body (strictly exceeds the 42-char tick summary).
@@ -269,6 +318,8 @@ pub struct ChatUiState {
     pub thinking_stage: ThinkingStage,
     /// Turn anchor message IDs whose compact tool-step groups are expanded.
     pub expanded_tool_groups: HashSet<usize>,
+    /// Thought-group anchor message IDs whose reasoning cards have their expansion toggled.
+    pub expanded_thought_groups: HashSet<usize>,
     /// System/diagnostic message group IDs that are expanded (collapsed by default).
     pub expanded_system_groups: HashSet<usize>,
     /// Whether the inline agent picker popover/row is expanded.
@@ -390,6 +441,7 @@ impl ChatUiState {
             pending_turn: None,
             thinking_stage: ThinkingStage::default(),
             expanded_tool_groups: HashSet::new(),
+            expanded_thought_groups: HashSet::new(),
             expanded_system_groups: HashSet::new(),
             show_agent_picker: false,
             thread_scroll: ScrollHandle::new(),
@@ -565,7 +617,8 @@ impl ChatUiState {
         anchor_msg_id: usize,
     ) -> bool {
         let total = messages.len();
-        let window_start = compute_visible_window_start(total, self.visible_message_limit);
+        let window_start =
+            compute_visible_window_start_turn_aware(messages, self.visible_message_limit);
         let Some(msg_idx) = messages.iter().position(|m| m.id == anchor_msg_id) else {
             return false;
         };
@@ -642,6 +695,7 @@ impl ChatUiState {
         self.active_highlight_card_id = None;
         self.confirming_clear_chat = false;
         self.expanded_tool_groups.clear();
+        self.expanded_thought_groups.clear();
         self.expanded_system_groups.clear();
         self.pending_turn = None;
         self.thinking_stage = ThinkingStage::Thinking;
@@ -653,6 +707,13 @@ impl ChatUiState {
     pub fn toggle_tool_group(&mut self, group_id: usize) {
         if !self.expanded_tool_groups.remove(&group_id) {
             self.expanded_tool_groups.insert(group_id);
+        }
+    }
+
+    /// Toggles expansion of a collapsible thought/reasoning group keyed by its anchor message ID.
+    pub fn toggle_thought_group(&mut self, group_id: usize) {
+        if !self.expanded_thought_groups.remove(&group_id) {
+            self.expanded_thought_groups.insert(group_id);
         }
     }
 
@@ -980,6 +1041,47 @@ mod tests {
         assert_eq!(st.visible_message_limit, 150);
         assert_eq!(
             compute_visible_window_start(messages.len(), st.visible_message_limit),
+            0
+        );
+    }
+
+    #[test]
+    fn turn_aware_windowing_never_hides_user_prompt_behind_500_tool_rows() {
+        use crate::chat_composer::ChatMessageMeta;
+
+        let mut messages = Vec::new();
+        messages.push(ChatMessage {
+            id: 1,
+            role: ChatMessageRole::User,
+            header: String::new(),
+            body: "Summarize singee".into(),
+            streaming: false,
+            meta: ChatMessageMeta::None,
+        });
+        for i in 0..500 {
+            messages.push(ChatMessage {
+                id: 2 + i,
+                role: ChatMessageRole::Tool,
+                header: String::new(),
+                body: format!("Running step {i}"),
+                streaming: false,
+                meta: ChatMessageMeta::None,
+            });
+        }
+        messages.push(ChatMessage {
+            id: 502,
+            role: ChatMessageRole::Assistant,
+            header: String::new(),
+            body: "Done!".into(),
+            streaming: false,
+            meta: ChatMessageMeta::None,
+        });
+
+        // Even with a tight limit of 2 logical items, all 500 tool rows count as 1 logical item
+        // and the window snaps back to include the owning User prompt at index 0.
+        assert_eq!(compute_visible_window_start_turn_aware(&messages, 2), 0);
+        assert_eq!(
+            compute_visible_window_start_turn_aware(&messages, DEFAULT_VISIBLE_CHAT_MESSAGES),
             0
         );
     }
