@@ -414,8 +414,11 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 // Initial desktop window dimensions for launching the main workbench.
-const DEFAULT_WINDOW_WIDTH_PX: f32 = 1440.0;
-const DEFAULT_WINDOW_HEIGHT_PX: f32 = 900.0;
+pub(crate) const DEFAULT_WINDOW_WIDTH_PX: f32 = 1440.0;
+pub(crate) const DEFAULT_WINDOW_HEIGHT_PX: f32 = 900.0;
+
+struct ActiveMainWorkbench(gpui::WeakEntity<VivaWorkbench>);
+impl gpui::Global for ActiveMainWorkbench {}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -565,6 +568,7 @@ pub fn run_main() -> ExitCode {
                 ui::i18n::set_locale(saved_locale);
             }
             let saved_theme_override = saved_prefs.parsed_theme_override();
+            let saved_window_placement = saved_prefs.window_placement;
             application()
                 .with_assets(gpui_kit_assets::AllAssets)
                 .run(move |cx: &mut App| {
@@ -574,6 +578,25 @@ pub fn run_main() -> ExitCode {
                         ui::theme::VivaTheme::set_mode(mode_override, None, cx);
                     }
                     cx.on_action(|_: &QuitApp, cx| {
+                        if let Some(wb) = cx
+                            .try_global::<ActiveMainWorkbench>()
+                            .and_then(|g| g.0.upgrade())
+                        {
+                            let mut flushed_with_win = false;
+                            if let Some(win_handle) = cx.windows().into_iter().next() {
+                                let _ = win_handle.update(cx, |_, window, cx| {
+                                    wb.update(cx, |this, cx| {
+                                        this.flush_all_persistent_state(Some(window), cx);
+                                    });
+                                    flushed_with_win = true;
+                                });
+                            }
+                            if !flushed_with_win {
+                                wb.update(cx, |this, cx| {
+                                    this.flush_all_persistent_state(None, cx);
+                                });
+                            }
+                        }
                         let _ = viva_apple_sys::audio_player_stop();
                         cx.quit();
                     });
@@ -592,15 +615,27 @@ pub fn run_main() -> ExitCode {
                         .and_then(|t| t.appearance_override);
                     cx.set_menus(build_macos_menus_with_appearance(active_override));
 
-                    let bounds = Bounds::centered(
-                        None,
-                        size(px(DEFAULT_WINDOW_WIDTH_PX), px(DEFAULT_WINDOW_HEIGHT_PX)),
-                        cx,
-                    );
+                    let (display_id, window_bounds) = saved_window_placement
+                        .map(|p| {
+                            p.resolve_for_open(
+                                DEFAULT_WINDOW_WIDTH_PX,
+                                DEFAULT_WINDOW_HEIGHT_PX,
+                                cx,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            let bounds = Bounds::centered(
+                                None,
+                                size(px(DEFAULT_WINDOW_WIDTH_PX), px(DEFAULT_WINDOW_HEIGHT_PX)),
+                                cx,
+                            );
+                            (None, WindowBounds::Windowed(bounds))
+                        });
                     let proj = project_dir.clone();
                     cx.open_window(
                         WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            display_id,
+                            window_bounds: Some(window_bounds),
                             titlebar: Some(ui::theme::titlebar_options()),
                             window_background: ui::theme::window_background_appearance(),
                             focus: true,
@@ -609,8 +644,10 @@ pub fn run_main() -> ExitCode {
                         move |window, cx| {
                             ui::theme::VivaTheme::sync_from_window(window, cx);
                             ui::theme::VivaTheme::observe_window_appearance(window, cx).detach();
-                            let view =
-                                cx.new(|cx| VivaWorkbench::new_with_options(proj, start_empty, cx));
+                            let view = cx.new(|cx| {
+                                VivaWorkbench::new_for_main_window(proj, start_empty, window, cx)
+                            });
+                            cx.set_global(ActiveMainWorkbench(view.downgrade()));
                             let fh = view.read(cx).focus_handle(cx);
                             let root = cx.new(|cx| gpui_component::Root::new(view, window, cx));
                             window.focus(&fh, cx);

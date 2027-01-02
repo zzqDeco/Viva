@@ -1559,6 +1559,7 @@ pub struct VivaWorkbench {
     pub timeline_ui: crate::ui::timeline::TimelineUiState,
     pub inspector_ui: crate::ui::inspector::InspectorUiState,
     pub export_ui: ExportModalState,
+    pub(crate) window_bounds_sub: Option<gpui::Subscription>,
 }
 
 impl Drop for VivaWorkbench {
@@ -1608,9 +1609,268 @@ impl VivaWorkbench {
                 &wb.doc.title,
                 &rust_i18n::locale(),
             );
+            if !start_empty {
+                wb.restore_project_workbench_state(None, cx);
+            }
         }
-        wb.warm_active_agent_config(cx);
+        if !wb.shell.persist_to_disk || !wb.maybe_auto_resume_interrupted_turn(cx) {
+            wb.warm_active_agent_config(cx);
+        }
         wb
+    }
+
+    /// Constructs the main desktop [`VivaWorkbench`] bound to a live GPUI `Window`, observing
+    /// multi-monitor window placement/fullscreen changes, flushing all state on window close,
+    /// restoring per-project internal workbench state, and auto-resuming any interrupted turn.
+    pub fn new_for_main_window(
+        project_root: PathBuf,
+        start_empty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut wb = Self::new_inner(project_root, start_empty, false, cx);
+        if wb.shell.persist_to_disk {
+            let _ = viva_timeline::ensure_design_doc_exists(
+                &wb.workspace.root,
+                &wb.doc.title,
+                &rust_i18n::locale(),
+            );
+        }
+        wb.attach_main_window(window, !start_empty, cx);
+        wb
+    }
+
+    /// Attaches live window bounds/close observers to the main desktop window and optionally
+    /// restores per-project internal state + auto-resumes any interrupted agent turn.
+    pub(crate) fn attach_main_window(
+        &mut self,
+        window: &mut Window,
+        restore_project_state: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds_sub = cx.observe_window_bounds(window, |this, win, cx| {
+            this.sync_window_placement(win, cx);
+        });
+        self.window_bounds_sub = Some(bounds_sub);
+
+        let entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |win, app| {
+            if let Some(wb) = entity.upgrade() {
+                wb.update(app, |this, cx| {
+                    this.flush_all_persistent_state(Some(win), cx);
+                });
+            }
+            true
+        });
+
+        if self.shell.persist_to_disk {
+            if restore_project_state {
+                self.restore_project_workbench_state(Some(window), cx);
+            }
+            if !self.maybe_auto_resume_interrupted_turn(cx) {
+                self.warm_active_agent_config(cx);
+            }
+        }
+    }
+
+    /// Persists the live window display ID, screen-local bounds, and fullscreen/maximized state.
+    pub(crate) fn sync_window_placement(&mut self, window: &Window, cx: &App) {
+        if !self.shell.persist_to_disk {
+            return;
+        }
+        let next = crate::ui::shell::SavedWindowPlacement::from_gpui(
+            window.window_bounds(),
+            window.display(cx).map(|d| d.id()),
+            self.shell.layout.window_placement,
+            crate::DEFAULT_WINDOW_WIDTH_PX,
+            crate::DEFAULT_WINDOW_HEIGHT_PX,
+        );
+        if self.shell.layout.window_placement != Some(next) {
+            self.shell.layout.window_placement = Some(next);
+            self.shell.save_layout();
+        }
+    }
+
+    /// Captures all per-project internal editor state for atomic persistence to
+    /// `<project_root>/.viva/workbench_state.json`.
+    pub(crate) fn capture_project_workbench_state(
+        &self,
+        cx: &App,
+    ) -> crate::ui::shell::PersistedWorkbenchState {
+        let bottom_tab = match self.timeline_ui.active_tab {
+            crate::ui::timeline::BottomPanelTab::Transcript => "transcript".to_string(),
+            crate::ui::timeline::BottomPanelTab::Timeline => "timeline".to_string(),
+        };
+        let composer_draft = self
+            .chat_ui
+            .composer_state
+            .as_ref()
+            .map(|s| s.read(cx).value().to_string())
+            .or_else(|| self.chat_ui.pending_restored_composer_draft.clone())
+            .unwrap_or_default();
+        let active_session_id = (!self.chat_ui.active_session_id.trim().is_empty())
+            .then(|| self.chat_ui.active_session_id.clone());
+
+        crate::ui::shell::PersistedWorkbenchState {
+            version: crate::ui::shell::WORKBENCH_STATE_VERSION,
+            playhead_sec: self.playhead_sec,
+            timeline_px_per_sec: self.timeline_px_per_sec,
+            selected_clip_id: self.selected_clip_id.clone(),
+            show_safe_zones: self.show_safe_zones,
+            inspector_overlay_open: self.shell.inspector_overlay_open,
+            bottom_tab,
+            snap_enabled: self.timeline_ui.snap_enabled,
+            show_change_highlights: self.timeline_ui.show_change_highlights,
+            read_only_permission: matches!(self.acp_permission_mode, PermissionMode::ReadOnly),
+            center_surface: crate::ui::shell::PersistedCenterSurface::from(
+                &self.drawers_ui.active_center_surface,
+            ),
+            open_tab_ids: self.chat_ui.open_tab_ids.clone(),
+            active_session_id,
+            composer_draft,
+        }
+    }
+
+    /// Saves per-project internal workbench state when disk persistence is enabled.
+    pub(crate) fn persist_project_workbench_state(&self, cx: &App) {
+        if !self.shell.persist_to_disk {
+            return;
+        }
+        let snapshot = self.capture_project_workbench_state(cx);
+        let _ = crate::ui::shell::save_project_workbench_state(&self.workspace.root, &snapshot);
+    }
+
+    /// Synchronously flushes window placement, global layout, active chat session (including any
+    /// in-flight turn checkpoint), and per-project internal workbench state before close/quit or
+    /// project switch.
+    pub(crate) fn flush_all_persistent_state(&mut self, window: Option<&Window>, cx: &App) {
+        if !self.shell.persist_to_disk {
+            return;
+        }
+        if let Some(win) = window {
+            self.sync_window_placement(win, cx);
+        } else {
+            self.shell.save_layout();
+        }
+        self.persist_active_chat_session();
+        self.persist_project_workbench_state(cx);
+    }
+
+    /// Restores per-project internal editor state from `<project_root>/.viva/workbench_state.json`
+    /// (falling back to the latest saved chat session for existing projects without a state file).
+    pub(crate) fn restore_project_workbench_state(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        let saved_wb = crate::ui::shell::load_project_workbench_state(&self.workspace.root);
+
+        if let Some(st) = saved_wb {
+            if st.playhead_sec.is_finite() {
+                self.playhead_sec = st.playhead_sec.clamp(0.0, self.doc.duration.max(0.0));
+            }
+            if st.timeline_px_per_sec.is_finite() {
+                self.timeline_px_per_sec = st.timeline_px_per_sec.clamp(
+                    crate::ui::timeline::style::TIMELINE_MIN_PX_PER_SEC,
+                    crate::ui::timeline::style::TIMELINE_MAX_PX_PER_SEC,
+                );
+            }
+            self.selected_clip_id = st.selected_clip_id.filter(|cid| {
+                self.doc
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .any(|c| c.id == *cid)
+            });
+            self.show_safe_zones = st.show_safe_zones;
+            self.shell.inspector_overlay_open =
+                st.inspector_overlay_open && self.selected_clip_id.is_some();
+            self.timeline_ui.active_tab = if st.bottom_tab == "transcript" {
+                crate::ui::timeline::BottomPanelTab::Transcript
+            } else {
+                crate::ui::timeline::BottomPanelTab::Timeline
+            };
+            self.timeline_ui.snap_enabled = st.snap_enabled;
+            self.timeline_ui.show_change_highlights = st.show_change_highlights;
+            self.acp_permission_mode = if st.read_only_permission {
+                PermissionMode::ReadOnly
+            } else {
+                PermissionMode::AutoApproveWorkspace
+            };
+
+            match st.center_surface {
+                crate::ui::shell::PersistedCenterSurface::Composition => {
+                    self.drawers_ui.active_center_surface =
+                        crate::ui::drawers::CenterSurface::Composition;
+                }
+                crate::ui::shell::PersistedCenterSurface::AssetPreview { asset_id } => {
+                    if self.media_map.assets.contains_key(&asset_id) {
+                        self.open_asset_in_source_monitor(&asset_id, cx);
+                    } else {
+                        self.drawers_ui.active_center_surface =
+                            crate::ui::drawers::CenterSurface::Composition;
+                    }
+                }
+                crate::ui::shell::PersistedCenterSurface::DocumentEditor { rel_path } => {
+                    if self.workspace.root.join(&rel_path).is_file() {
+                        if let Some(win) = window.as_deref_mut() {
+                            self.open_project_document(&rel_path, win, cx);
+                        } else {
+                            self.drawers_ui.active_center_surface =
+                                crate::ui::drawers::CenterSurface::DocumentEditor { rel_path };
+                        }
+                    } else {
+                        self.drawers_ui.active_center_surface =
+                            crate::ui::drawers::CenterSurface::Composition;
+                    }
+                }
+            }
+
+            let mut valid_tabs: Vec<String> = Vec::new();
+            for tab_id in st.open_tab_ids {
+                if self.chat_ui.saved_sessions.iter().any(|s| s.id == tab_id)
+                    && !valid_tabs.contains(&tab_id)
+                {
+                    valid_tabs.push(tab_id);
+                }
+            }
+            let target_session_id = st
+                .active_session_id
+                .filter(|id| self.chat_ui.saved_sessions.iter().any(|s| s.id == *id))
+                .or_else(|| valid_tabs.first().cloned())
+                .or_else(|| self.chat_ui.saved_sessions.first().map(|s| s.id.clone()));
+
+            if let Some(target_id) = target_session_id
+                && let Some(target) = self
+                    .chat_ui
+                    .saved_sessions
+                    .iter()
+                    .find(|s| s.id == target_id)
+                    .cloned()
+            {
+                self.apply_saved_session_to_active(&target);
+                self.chat_ui.open_tab_ids = valid_tabs;
+                self.chat_ui.ensure_active_tab_open();
+            }
+
+            if !st.composer_draft.is_empty() {
+                if let (Some(state), Some(win)) = (self.chat_ui.composer_state.clone(), window) {
+                    let draft = st.composer_draft;
+                    state.update(cx, |s, cx| {
+                        s.set_value(draft, win, cx);
+                    });
+                } else {
+                    self.chat_ui.pending_restored_composer_draft = Some(st.composer_draft);
+                }
+            }
+
+            self.refresh_preview();
+        } else if let Some(latest) = self.chat_ui.saved_sessions.first().cloned() {
+            self.apply_saved_session_to_active(&latest);
+            self.chat_ui.open_tab_ids = vec![latest.id.clone()];
+            self.chat_ui.ensure_active_tab_open();
+        }
     }
 
     fn new_inner(
@@ -1786,6 +2046,7 @@ impl VivaWorkbench {
             timeline_ui: crate::ui::timeline::TimelineUiState::default(),
             inspector_ui: crate::ui::inspector::InspectorUiState::default(),
             export_ui: ExportModalState::default(),
+            window_bounds_sub: None,
         };
         wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
         wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
@@ -1910,6 +2171,10 @@ impl VivaWorkbench {
 
     pub fn test_set_acp_busy(&mut self, busy: bool) {
         self.acp_busy = busy;
+    }
+
+    pub fn acp_busy_for_test(&self) -> bool {
+        self.acp_busy
     }
 
     pub fn test_submit_composer_with_mode(
@@ -2059,6 +2324,27 @@ impl VivaWorkbench {
         self.toggle_command_palette(window, cx);
     }
 
+    pub fn test_capture_and_save_workbench_state(&self, cx: &App) {
+        let snapshot = self.capture_project_workbench_state(cx);
+        let _ = crate::ui::shell::save_project_workbench_state(&self.workspace.root, &snapshot);
+    }
+
+    pub fn test_restore_project_workbench_state(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_project_workbench_state(window, cx);
+    }
+
+    pub fn test_maybe_auto_resume_interrupted_turn(&mut self, cx: &mut Context<Self>) -> bool {
+        self.maybe_auto_resume_interrupted_turn(cx)
+    }
+
+    pub fn test_persist_active_chat_session(&mut self) {
+        self.persist_active_chat_session();
+    }
+
     /// Clears clips, transitions, and markers on the active sequence so the empty-project
     /// onboarding canvas (`render_empty_project_canvas`) is immediately reachable.
     pub fn reset_to_empty_project(&mut self, cx: &mut Context<Self>) {
@@ -2170,6 +2456,7 @@ impl VivaWorkbench {
         start_empty: bool,
         cx: &mut Context<Self>,
     ) {
+        self.flush_all_persistent_state(None, cx);
         self.stop_playback();
         let fallback_title = dir
             .file_name()
@@ -2282,8 +2569,18 @@ impl VivaWorkbench {
         if start_empty {
             let commit_msg = t!("shell.status.new_empty_project").into_owned();
             self.commit_doc(&commit_msg);
+            if self.shell.persist_to_disk {
+                self.warm_active_agent_config(cx);
+            }
         } else {
-            self.refresh_preview();
+            if self.shell.persist_to_disk {
+                self.restore_project_workbench_state(None, cx);
+                if !self.maybe_auto_resume_interrupted_turn(cx) {
+                    self.warm_active_agent_config(cx);
+                }
+            } else {
+                self.refresh_preview();
+            }
         }
         self.refresh_missing_waveforms(cx);
         self.refresh_asset_thumbnails(cx);

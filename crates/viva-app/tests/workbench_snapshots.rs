@@ -321,6 +321,7 @@ fn configure_scenario(
                 acp_remote_session_id: None,
                 messages: Vec::new(),
                 change_cards: Vec::new(),
+                in_flight_turn: None,
             }];
             wb.chat_ui.active_session_id = sess1_id.clone();
             wb.chat_ui.active_session_title = "节奏粗剪与字幕".to_string();

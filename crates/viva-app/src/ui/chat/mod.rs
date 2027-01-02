@@ -29,10 +29,11 @@ pub use mentions::{
 pub use quick_chat::{compose_quick_chat_prompt, format_mm_ss_ff, quick_frame_capture_path};
 pub use sessions::{
     HISTORY_PREAMBLE_MAX_CHARS, PersistedChangeCard, PersistedChangeHighlight, PersistedChangeKind,
-    PersistedChangeRegion, PersistedChangeSummary, SAVED_SESSION_VERSION, SavedChatSession,
-    build_history_preamble, delete_project_session, derive_session_title_from_prompt,
-    format_relative_time, load_project_sessions, new_local_session_id, now_epoch_sec,
-    sanitize_session_id, save_project_session, session_file_path, sessions_dir,
+    PersistedChangeRegion, PersistedChangeSummary, PersistedInFlightTurn, PersistedQueuedPrompt,
+    SAVED_SESSION_VERSION, SavedChatSession, build_history_preamble, delete_project_session,
+    derive_session_title_from_prompt, format_relative_time, load_project_sessions,
+    new_local_session_id, now_epoch_sec, sanitize_session_id, save_project_session,
+    session_file_path, sessions_dir,
 };
 pub use state::{
     AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant,
@@ -67,6 +68,30 @@ const SESSION_TAB_MAX_WIDTH_PX: f32 = 124.0;
 const SESSION_TAB_RENAME_MIN_WIDTH_PX: f32 = 144.0;
 /// Maximum number of queued ACP stream events drained into a single UI repaint.
 pub(crate) const STREAM_EVENT_COALESCE_BATCH_MAX: usize = 64;
+/// Minimum interval between periodic streaming session checkpoints written to disk.
+const STREAM_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Maximum automatic continuations attempted for a single interrupted turn before pausing.
+const MAX_AUTO_RESUME_ATTEMPTS: u8 = 1;
+
+/// Builds the automatic continuation instruction dispatched when Viva reopens after closing
+/// mid-turn, summarizing the original request and any mid-turn lossless steers so the assistant
+/// inspects current disk state and finishes remaining work cleanly.
+pub fn build_interrupted_turn_continuation_prompt(interrupted: &PersistedInFlightTurn) -> String {
+    let mut out = String::from(
+        "[Viva Auto-Resume] The previous Viva desktop session closed before this turn finished. \
+         Inspect the current workspace files and timeline state, avoid redoing edits that are \
+         already saved on disk, and continue completing the interrupted request below:\n\n\
+         Original request:\n",
+    );
+    out.push_str(interrupted.full_prompt.trim());
+    if !interrupted.injected_steers.is_empty() {
+        out.push_str("\n\nMid-turn instructions already injected by the user:\n");
+        for (idx, steer) in interrupted.injected_steers.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", idx + 1, steer.trim()));
+        }
+    }
+    out
+}
 
 /// Drains up to `max_batch` immediately queued ACP stream events into `batch` (seeded with
 /// `first_ev` from `recv().await`) so token bursts coalesce into one GPUI repaint.
@@ -496,6 +521,9 @@ impl VivaWorkbench {
                     .unwrap_or_else(|| "agent".to_string());
                 self.chat
                     .push_in_flight_user_steer(&agent_id, &display_prompt);
+                if let Some(ref mut turn) = self.chat_ui.active_in_flight_turn {
+                    turn.injected_steers.push(display_prompt);
+                }
                 self.chat_ui.invalidate_turn_tick_cache();
                 self.persist_active_chat_session();
                 self.chat_ui.pin_thread_to_bottom();
@@ -507,9 +535,13 @@ impl VivaWorkbench {
         }
 
         if self.acp_busy && self.chat_ui.active_steer_protocol.is_supported() {
+            if let Some(ref mut turn) = self.chat_ui.active_in_flight_turn {
+                turn.injected_steers.push(display_prompt.clone());
+            }
             self.chat_ui
                 .pending_early_steers
                 .push((full_prompt, display_prompt));
+            self.persist_active_chat_session();
             self.status_banner = t!("chat.queue.steered_lossless_status").into_owned();
             cx.notify();
             return Ok(());
@@ -575,6 +607,7 @@ impl VivaWorkbench {
                 next_q.full_prompt,
                 next_q.display_prompt,
                 next_q.user_bubble_already_rendered,
+                None,
                 cx,
             );
         }
@@ -587,6 +620,9 @@ impl VivaWorkbench {
         }
         if !self.chat_ui.has_pending_steer_prompt() {
             self.chat_ui.pending_steer_cancel = false;
+        }
+        if self.acp_busy {
+            self.persist_active_chat_session();
         }
         cx.notify();
     }
@@ -624,6 +660,7 @@ impl VivaWorkbench {
                     Err((fp, dp)) => {
                         // Pure ACP v1 agent (or turn-end race): queue losslessly without cancelling.
                         self.chat_ui.enqueue_prompt(fp, dp, false);
+                        self.persist_active_chat_session();
                         self.status_banner = t!(
                             "chat.queue.queued_status",
                             count = self.chat_ui.queued_prompts.len()
@@ -636,6 +673,7 @@ impl VivaWorkbench {
             }
             self.chat_ui
                 .enqueue_prompt(full_prompt, display_prompt, false);
+            self.persist_active_chat_session();
             self.status_banner = t!(
                 "chat.queue.queued_status",
                 count = self.chat_ui.queued_prompts.len()
@@ -658,6 +696,55 @@ impl VivaWorkbench {
         self.enqueue_or_dispatch_prompt(trimmed.clone(), trimmed, true, cx);
     }
 
+    /// Checks whether the active restored session contains an interrupted `in_flight_turn`
+    /// checkpoint from before Viva closed, and automatically dispatches a continuation turn
+    /// (guarded to at most [`MAX_AUTO_RESUME_ATTEMPTS`] automatic restart per turn).
+    pub(crate) fn maybe_auto_resume_interrupted_turn(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(interrupted) = self.chat_ui.active_in_flight_turn.take() else {
+            return false;
+        };
+        if self.acp_busy {
+            self.chat_ui.active_in_flight_turn = Some(interrupted);
+            return false;
+        }
+        if interrupted.auto_resume_count >= MAX_AUTO_RESUME_ATTEMPTS {
+            let notice = t!("chat.status.auto_resume_skipped_limit").into_owned();
+            self.chat.push_system(notice.clone());
+            self.status_banner = notice;
+            self.persist_active_chat_session();
+            self.chat_ui.pin_thread_to_bottom();
+            cx.notify();
+            return false;
+        }
+        if self.acp_agents.is_empty() {
+            let notice = t!("chat.status.no_agent_notice").into_owned();
+            self.chat.push_system(notice.clone());
+            self.status_banner = notice;
+            self.persist_active_chat_session();
+            self.chat_ui.pin_thread_to_bottom();
+            cx.notify();
+            return false;
+        }
+
+        for q in &interrupted.queued_followups {
+            self.chat_ui
+                .enqueue_prompt(q.full_prompt.clone(), q.display_prompt.clone(), false);
+        }
+        self.chat_ui.needs_remote_resume = true;
+        let resuming_notice = t!("chat.status.auto_resuming_interrupted").into_owned();
+        self.chat.push_system(resuming_notice);
+        let continuation = build_interrupted_turn_continuation_prompt(&interrupted);
+        let next_count = interrupted.auto_resume_count.saturating_add(1);
+        self.dispatch_tracked_acp_prompt_inner(
+            continuation,
+            interrupted.display_prompt,
+            true,
+            Some((next_count, interrupted.pre_revision_id)),
+            cx,
+        );
+        self.acp_busy
+    }
+
     /// Dispatches an ACP turn while recording the pre-turn timeline & revision snapshot so
     /// completion produces a revision-bound `ChangeCard` and timeline highlight regions.
     pub(crate) fn dispatch_tracked_acp_prompt(
@@ -666,7 +753,7 @@ impl VivaWorkbench {
         display_prompt: String,
         cx: &mut Context<Self>,
     ) {
-        self.dispatch_tracked_acp_prompt_inner(prompt, display_prompt, false, cx);
+        self.dispatch_tracked_acp_prompt_inner(prompt, display_prompt, false, None, cx);
     }
 
     fn dispatch_tracked_acp_prompt_inner(
@@ -674,6 +761,7 @@ impl VivaWorkbench {
         prompt: String,
         display_prompt: String,
         skip_push_user: bool,
+        resume_meta: Option<(u8, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
         self.ensure_chat_registry_and_sessions_loaded();
@@ -689,7 +777,7 @@ impl VivaWorkbench {
             .or_else(resolve_viva_cli_binary);
         self.resolved_viva_cli = viva_cli.clone();
 
-        let pre_revision_id = self.workspace.list_revisions().ok().and_then(|revs| {
+        let current_pre_revision_id = self.workspace.list_revisions().ok().and_then(|revs| {
             if revs.is_empty() {
                 None
             } else {
@@ -700,7 +788,12 @@ impl VivaWorkbench {
                 Some(revs[idx].revision_id.clone())
             }
         });
+        let (auto_resume_count, pre_revision_id) = match resume_meta {
+            Some((count, prior_rev)) => (count, prior_rev.or(current_pre_revision_id)),
+            None => (0, current_pre_revision_id),
+        };
         let before_doc = self.doc.clone();
+        let prompt_for_checkpoint = prompt.clone();
 
         let local_session_id = self.chat_ui.active_session_id.clone();
         let (resume_remote_session_id, history_preamble) = if self.chat_ui.needs_remote_resume {
@@ -766,6 +859,24 @@ impl VivaWorkbench {
         }
         self.chat.begin_assistant_stream(&agent.display_name);
         let anchor_msg_id = self.chat.active_stream_msg_id.unwrap_or(0);
+        self.chat_ui.active_in_flight_turn = Some(PersistedInFlightTurn {
+            full_prompt: prompt_for_checkpoint,
+            display_prompt: display_prompt.clone(),
+            injected_steers: Vec::new(),
+            queued_followups: self
+                .chat_ui
+                .queued_prompts
+                .iter()
+                .map(|q| PersistedQueuedPrompt {
+                    full_prompt: q.full_prompt.clone(),
+                    display_prompt: q.display_prompt.clone(),
+                })
+                .collect(),
+            pre_revision_id: pre_revision_id.clone(),
+            started_at_epoch_sec: now_epoch_sec(),
+            auto_resume_count,
+        });
+        self.chat_ui.last_stream_persist_at = Some(std::time::Instant::now());
         self.chat_ui.pending_turn = Some(PendingTurnSnapshot {
             anchor_msg_id,
             pre_revision_id,
@@ -773,6 +884,7 @@ impl VivaWorkbench {
             prompt_summary: display_prompt,
         });
         self.persist_active_chat_session();
+        self.persist_project_workbench_state(cx);
         self.chat_ui.pin_thread_to_bottom();
         self.status_banner = t!(
             "chat.status.turn_streaming",
@@ -825,6 +937,7 @@ impl VivaWorkbench {
                 );
                 let keep_going = this
                     .update(cx, |view, cx| {
+                        let mut saw_completed_tool = false;
                         for ev in batch.drain(..) {
                             match &ev {
                                 AcpStreamEvent::AgentConnected { .. } => {
@@ -849,6 +962,7 @@ impl VivaWorkbench {
                                         t!("chat.thread.tool_stage", name = act.as_str())
                                             .into_owned();
                                     view.sync_project_documents_from_disk(cx);
+                                    saw_completed_tool = true;
                                 }
                                 AcpStreamEvent::ToolCallUpdated { title, status, .. } => {
                                     if !title.trim().is_empty() {
@@ -860,10 +974,21 @@ impl VivaWorkbench {
                                     }
                                     if status.eq_ignore_ascii_case("completed") {
                                         view.sync_project_documents_from_disk(cx);
+                                        saw_completed_tool = true;
                                     }
                                 }
                             }
                             view.chat.apply_stream_event(ev);
+                        }
+                        if view.acp_busy
+                            && (saw_completed_tool
+                                || view
+                                    .chat_ui
+                                    .last_stream_persist_at
+                                    .is_none_or(|t| t.elapsed() >= STREAM_PERSIST_INTERVAL))
+                        {
+                            view.persist_active_chat_session();
+                            view.chat_ui.last_stream_persist_at = Some(std::time::Instant::now());
                         }
                         view.chat_ui.follow_thread_bottom_if_pinned();
                         cx.notify();
@@ -975,7 +1100,10 @@ impl VivaWorkbench {
                 }
                 view.sync_project_documents_from_disk(cx);
                 view.chat_ui.thinking_stage = ThinkingStage::Thinking;
+                view.chat_ui.active_in_flight_turn = None;
+                view.chat_ui.last_stream_persist_at = None;
                 view.persist_active_chat_session();
+                view.persist_project_workbench_state(cx);
                 view.chat_ui.follow_thread_bottom_if_pinned();
                 if let Some(next_q) = view.chat_ui.pop_next_queued_prompt() {
                     if (outcome_failed || was_steer_interrupt)
@@ -987,6 +1115,7 @@ impl VivaWorkbench {
                         next_q.full_prompt,
                         next_q.display_prompt,
                         next_q.user_bubble_already_rendered,
+                        None,
                         cx,
                     );
                 } else {
@@ -1771,6 +1900,8 @@ mod tests {
             "chat.queue.insert_now",
             "chat.queue.interrupt_now",
             "chat.queue.steered_lossless_status",
+            "chat.status.auto_resuming_interrupted",
+            "chat.status.auto_resume_skipped_limit",
         ];
 
         for key in keys {
@@ -1923,5 +2054,35 @@ mod tests {
         drain_stream_event_burst(&mut rx, next, &mut batch, STREAM_EVENT_COALESCE_BATCH_MAX);
         assert_eq!(batch.len(), 100 - STREAM_EVENT_COALESCE_BATCH_MAX);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn interrupted_turn_continuation_prompt_includes_original_and_steers() {
+        use super::{
+            PersistedInFlightTurn, PersistedQueuedPrompt,
+            build_interrupted_turn_continuation_prompt,
+        };
+
+        let turn = PersistedInFlightTurn {
+            full_prompt: "Trim long pauses and add warm film grain.".into(),
+            display_prompt: "Trim long pauses and add warm film grain.".into(),
+            injected_steers: vec![
+                "Keep intro under 3 seconds".into(),
+                "Avoid cutting laughter".into(),
+            ],
+            queued_followups: vec![PersistedQueuedPrompt {
+                full_prompt: "Then add captions".into(),
+                display_prompt: "Then add captions".into(),
+            }],
+            pre_revision_id: Some("rev-4".into()),
+            started_at_epoch_sec: 1_700_000_000,
+            auto_resume_count: 0,
+        };
+
+        let prompt = build_interrupted_turn_continuation_prompt(&turn);
+        assert!(prompt.contains("[Viva Auto-Resume]"));
+        assert!(prompt.contains("Trim long pauses and add warm film grain."));
+        assert!(prompt.contains("1. Keep intro under 3 seconds"));
+        assert!(prompt.contains("2. Avoid cutting laughter"));
     }
 }

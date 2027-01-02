@@ -956,6 +956,7 @@ impl VivaWorkbench {
         self.drawers_ui.source_monitor_time_sec = init_t.clamp(0.0, max_dur);
         self.drawers_ui.source_monitor_scrubbing = false;
         self.request_source_monitor_frame(asset_id, self.drawers_ui.source_monitor_time_sec, cx);
+        self.persist_project_workbench_state(cx);
         cx.notify();
     }
 

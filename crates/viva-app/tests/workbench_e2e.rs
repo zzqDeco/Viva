@@ -37,13 +37,15 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use viva_acp::{
-    AcpConfigChoice, AcpConfigOption, AcpSteerProtocol, AcpStreamEvent, AcpTurnResult,
-    save_media_map,
+    AcpAgentDescriptor, AcpConfigChoice, AcpConfigOption, AcpSteerProtocol, AcpStreamEvent,
+    AcpTurnResult, PermissionMode, save_media_map,
 };
 use viva_app::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use viva_app::timeline_view::is_clip_muted;
 use viva_app::ui::chat::{
-    ContextChipKind, compute_visible_window_start_turn_aware, scroll_distance_from_bottom_px,
+    ContextChipKind, PersistedInFlightTurn, PersistedQueuedPrompt, SavedChatSession,
+    compute_visible_window_start_turn_aware, load_project_sessions, save_project_session,
+    scroll_distance_from_bottom_px,
 };
 use viva_app::ui::drawers::{
     AssetUiMeta, CenterSurface, create_project_document, generate_asset_thumbnail_frame,
@@ -54,11 +56,12 @@ use viva_app::ui::palette::{
     AppActionId, CatalogLocale, CatalogPayload, PaletteFilter, ProjectContext, StaticCatalog,
 };
 use viva_app::ui::shell::{
-    CanvasToolMode, DrawerKind, HudPopover, clip_canvas_rect_norm, compute_fitted_video_rect,
+    CanvasToolMode, DrawerKind, HudPopover, SavedWindowMode, SavedWindowPlacement,
+    clip_canvas_rect_norm, compute_fitted_video_rect,
 };
 use viva_app::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme, fallback_accent};
 use viva_app::ui::timeline::style::{LANE_HEIGHT_PX, LANE_ROW_HEIGHT_PX, RULER_HEIGHT_PX};
-use viva_app::ui::timeline::{TimelineToolMode, total_clip_count};
+use viva_app::ui::timeline::{BottomPanelTab, TimelineToolMode, total_clip_count};
 use viva_app::workbench::{VivaWorkbench, preview_dimensions_for_doc, rgba_frame_to_gpui_image};
 use viva_app::{
     ExportMp4, FocusInspectorTab, OpenSettings, SetLocaleEn, SetLocaleZhCn, SetThemeDark,
@@ -2623,6 +2626,376 @@ fn e2e_14_design_blueprint_bidirectional_live_sync(
     Ok(())
 }
 
+/// Scenario 15: Multi-monitor window placement capture/resolve, full per-project internal
+/// workbench state restore (`.viva/workbench_state.json`), and automatic continuation of an
+/// interrupted ACP agent turn (with loop guard and queued follow-up draining).
+fn e2e_15_window_placement_workbench_restore_and_interrupted_turn_resume(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    // 1. Multi-monitor window placement capture + fullscreen & unplugged display fallback.
+    let (live_placement, resolved_fullscreen, unplugged_resolved) =
+        cx.update_window(h.handle, |_, window, cx| {
+            let live = SavedWindowPlacement::from_gpui(
+                window.window_bounds(),
+                window.display(cx).map(|d| d.id()),
+                None,
+                WORKBENCH_WIDTH,
+                WORKBENCH_HEIGHT,
+            );
+            let mut fs = live;
+            fs.mode = SavedWindowMode::Fullscreen;
+            let resolved_fs = fs.resolve_for_open(WORKBENCH_WIDTH, WORKBENCH_HEIGHT, cx);
+
+            let unplugged = SavedWindowPlacement {
+                display_id: Some(0xDEAD_BEEF_CAFE_0001),
+                mode: SavedWindowMode::Fullscreen,
+                x: 4000.0,
+                y: 2500.0,
+                width: 1280.0,
+                height: 800.0,
+            };
+            let resolved_unplugged =
+                unplugged.resolve_for_open(WORKBENCH_WIDTH, WORKBENCH_HEIGHT, cx);
+            (live, resolved_fs, resolved_unplugged)
+        })?;
+    ensure!(
+        live_placement.width >= 320.0 && live_placement.height >= 240.0,
+        "expected valid captured window placement, got {live_placement:?}"
+    );
+    ensure!(
+        matches!(resolved_fullscreen.1, gpui::WindowBounds::Fullscreen(_)),
+        "expected fullscreen mode to be preserved on resolve, got {:?}",
+        resolved_fullscreen.1
+    );
+    ensure!(
+        unplugged_resolved.0.is_none()
+            && matches!(unplugged_resolved.1, gpui::WindowBounds::Fullscreen(_)),
+        "expected unplugged monitor fallback to primary display keeping fullscreen, got {:?}",
+        unplugged_resolved
+    );
+
+    // 2. Seed custom internal workbench state + two saved sessions (one interrupted mid-turn).
+    let sess_a = SavedChatSession {
+        version: 1,
+        id: "sess-restore-a".into(),
+        title: "Color pass".into(),
+        title_is_custom: true,
+        created_at_epoch_sec: 1_700_000_000,
+        updated_at_epoch_sec: 1_700_000_100,
+        agent_id: "mock-resume".into(),
+        agent_display_name: "Mock Resume Agent".into(),
+        acp_remote_session_id: Some("remote-a".into()),
+        messages: vec![ChatMessage {
+            id: 1,
+            role: ChatMessageRole::User,
+            header: String::new(),
+            body: "Warm up highlights".into(),
+            streaming: false,
+            meta: ChatMessageMeta::User {
+                agent_id: "mock-resume".into(),
+            },
+        }],
+        change_cards: Vec::new(),
+        in_flight_turn: None,
+    };
+    let interrupted_turn = PersistedInFlightTurn {
+        full_prompt: "Tighten opening pacing and verify rhythm".into(),
+        display_prompt: "Tighten opening pacing and verify rhythm".into(),
+        injected_steers: vec!["Keep total intro under 3s".into()],
+        queued_followups: vec![PersistedQueuedPrompt {
+            full_prompt: "Then double-check loudness target".into(),
+            display_prompt: "Then double-check loudness target".into(),
+        }],
+        pre_revision_id: None,
+        started_at_epoch_sec: 1_700_000_200,
+        auto_resume_count: 0,
+    };
+    let sess_b = SavedChatSession {
+        version: 1,
+        id: "sess-restore-b".into(),
+        title: "Pacing polish".into(),
+        title_is_custom: true,
+        created_at_epoch_sec: 1_700_000_150,
+        updated_at_epoch_sec: 1_700_000_250,
+        agent_id: "mock-resume".into(),
+        agent_display_name: "Mock Resume Agent".into(),
+        acp_remote_session_id: Some("remote-b".into()),
+        messages: vec![
+            ChatMessage {
+                id: 1,
+                role: ChatMessageRole::User,
+                header: String::new(),
+                body: "Tighten opening pacing and verify rhythm".into(),
+                streaming: false,
+                meta: ChatMessageMeta::User {
+                    agent_id: "mock-resume".into(),
+                },
+            },
+            ChatMessage {
+                id: 2,
+                role: ChatMessageRole::Tool,
+                header: String::new(),
+                body: "Inspecting timeline".into(),
+                streaming: false,
+                meta: ChatMessageMeta::Tool {
+                    tool_call_id: "tc-1".into(),
+                    kind: Some("read".into()),
+                    status: "completed".into(),
+                    locations: vec![],
+                    repeat_count: 1,
+                },
+            },
+        ],
+        change_cards: Vec::new(),
+        in_flight_turn: Some(interrupted_turn.clone()),
+    };
+    save_project_session(&h.project_root, &sess_a)?;
+    save_project_session(&h.project_root, &sess_b)?;
+
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.test_open_or_create_design_blueprint(window, cx);
+            wb.playhead_sec = 3.25;
+            wb.timeline_px_per_sec = 98.0;
+            wb.selected_clip_id = Some("shot-a".into());
+            wb.show_safe_zones = true;
+            wb.shell.inspector_overlay_open = true;
+            wb.timeline_ui.active_tab = BottomPanelTab::Transcript;
+            wb.timeline_ui.snap_enabled = false;
+            wb.timeline_ui.show_change_highlights = false;
+            wb.acp_permission_mode = PermissionMode::ReadOnly;
+            wb.chat_ui.open_tab_ids = vec!["sess-restore-a".into(), "sess-restore-b".into()];
+            wb.chat_ui.active_session_id = "sess-restore-b".into();
+            if let Some(ref composer) = wb.chat_ui.composer_state {
+                composer.update(cx, |s, cx| {
+                    s.set_value("下一次把尾声淡出延长到 1.5s", window, cx);
+                });
+            }
+            wb.test_capture_and_save_workbench_state(cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    // Reset all live state to simulate a cold app relaunch, then restore from disk.
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.playhead_sec = 0.0;
+            wb.timeline_px_per_sec = 56.0;
+            wb.selected_clip_id = None;
+            wb.show_safe_zones = false;
+            wb.shell.inspector_overlay_open = false;
+            wb.timeline_ui.active_tab = BottomPanelTab::Timeline;
+            wb.timeline_ui.snap_enabled = true;
+            wb.timeline_ui.show_change_highlights = true;
+            wb.acp_permission_mode = PermissionMode::AutoApproveWorkspace;
+            wb.drawers_ui.active_center_surface = CenterSurface::Composition;
+            wb.chat.replace_messages(Vec::new());
+            wb.chat_ui.clear_thread_ui();
+            wb.chat_ui.loaded_project_root = None;
+            wb.chat_ui.open_tab_ids.clear();
+            if let Some(ref composer) = wb.chat_ui.composer_state {
+                composer.update(cx, |s, cx| {
+                    s.set_value(String::new(), window, cx);
+                });
+            }
+            wb.test_restore_project_workbench_state(Some(window), cx);
+            cx.notify();
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let restored_ok = cx.read_entity(&h.view, |wb, cx| {
+        let draft = wb
+            .chat_ui
+            .composer_state
+            .as_ref()
+            .map(|s| s.read(cx).value().to_string())
+            .unwrap_or_default();
+        (wb.playhead_sec - 3.25).abs() < 0.01
+            && (wb.timeline_px_per_sec - 98.0).abs() < 0.1
+            && wb.selected_clip_id.as_deref() == Some("shot-a")
+            && wb.show_safe_zones
+            && wb.shell.inspector_overlay_open
+            && wb.timeline_ui.active_tab == BottomPanelTab::Transcript
+            && !wb.timeline_ui.snap_enabled
+            && !wb.timeline_ui.show_change_highlights
+            && wb.acp_permission_mode == PermissionMode::ReadOnly
+            && wb.drawers_ui.active_center_surface
+                == CenterSurface::DocumentEditor {
+                    rel_path: "DESIGN.md".into(),
+                }
+            && wb.chat_ui.open_tab_ids
+                == vec!["sess-restore-a".to_string(), "sess-restore-b".to_string()]
+            && wb.chat_ui.active_session_id == "sess-restore-b"
+            && draft == "下一次把尾声淡出延长到 1.5s"
+            && wb.chat_ui.active_in_flight_turn == Some(interrupted_turn.clone())
+    });
+    ensure!(
+        restored_ok,
+        "expected restore_project_workbench_state to recover all playhead/zoom/surface/tabs/draft/interrupted-turn fields"
+    );
+
+    // 3. Verify infinite-loop guard when auto_resume_count >= 1.
+    let guard_started = cx.update_entity(&h.view, |wb, cx| {
+        if let Some(ref mut turn) = wb.chat_ui.active_in_flight_turn {
+            turn.auto_resume_count = 1;
+        }
+        wb.test_maybe_auto_resume_interrupted_turn(cx)
+    });
+    pump_frame(cx, h.handle)?;
+    let (guard_busy, guard_cleared) = cx.read_entity(&h.view, |wb, _| {
+        (
+            wb.acp_busy_for_test(),
+            wb.chat_ui.active_in_flight_turn.is_none(),
+        )
+    });
+    ensure!(
+        !guard_started && !guard_busy && guard_cleared,
+        "expected auto_resume_count >= 1 to stop automatic restart (started={guard_started}, busy={guard_busy}, cleared={guard_cleared})"
+    );
+
+    // 4. Verify real end-to-end automatic continuation + queued follow-up draining using a fast
+    //    local mock ACP agent running under Viva's real macOS Seatbelt sandbox.
+    let mock_script_path = h.project_root.join(".viva").join("mock_resume_agent.py");
+    std::fs::create_dir_all(mock_script_path.parent().unwrap())?;
+    std::fs::write(
+        &mock_script_path,
+        r#"import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "MockResume", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": True},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method in ("session/load", "session/new"):
+        sid = msg.get("params", {}).get("sessionId") or "remote-b"
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        prompt_items = msg.get("params", {}).get("prompt") or []
+        text = " ".join(p.get("text", "") for p in prompt_items if isinstance(p, dict))
+        reply = (
+            "Auto-resumed and completed."
+            if "[Viva Auto-Resume]" in text
+            else "Follow-up completed."
+        )
+        note = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": msg.get("params", {}).get("sessionId", "remote-b"),
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply},
+                },
+            },
+        }
+        sys.stdout.write(json.dumps(note) + "\n")
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#,
+    )?;
+
+    let auto_resumed = cx.update_entity(&h.view, |wb, cx| {
+        wb.acp_permission_mode = PermissionMode::AutoApproveWorkspace;
+        wb.acp_agents = vec![AcpAgentDescriptor {
+            id: "mock-resume".into(),
+            display_name: "Mock Resume Agent".into(),
+            binary_path: PathBuf::from("/usr/bin/python3"),
+            acp_args: vec!["-u".into(), mock_script_path.display().to_string()],
+            env: Default::default(),
+            is_custom: true,
+        }];
+        wb.selected_acp_idx = 0;
+        wb.chat_ui.active_in_flight_turn = Some(interrupted_turn);
+        wb.test_maybe_auto_resume_interrupted_turn(cx)
+    });
+    ensure!(
+        auto_resumed,
+        "expected maybe_auto_resume_interrupted_turn to dispatch continuation turn"
+    );
+
+    // Wait up to 8 seconds for the resumed turn + queued follow-up to complete cleanly.
+    let wait_start = Instant::now();
+    while wait_start.elapsed().as_secs() < 8 {
+        pump_frame(cx, h.handle)?;
+        let (busy, q_len) = cx.read_entity(&h.view, |wb, _| {
+            (wb.acp_busy_for_test(), wb.chat_ui.queued_prompts.len())
+        });
+        if !busy && q_len == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    let (still_busy, user_msgs, assistant_bodies) = cx.read_entity(&h.view, |wb, _| {
+        let users: Vec<String> = wb
+            .chat
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatMessageRole::User)
+            .map(|m| m.body.clone())
+            .collect();
+        let assistants: Vec<String> = wb
+            .chat
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatMessageRole::Assistant)
+            .map(|m| m.body.clone())
+            .collect();
+        (wb.acp_busy_for_test(), users, assistants)
+    });
+    ensure!(
+        !still_busy,
+        "expected auto-resumed mock ACP turn + follow-up to finish within timeout"
+    );
+    ensure!(
+        user_msgs.len() == 2
+            && user_msgs[0].contains("Tighten opening pacing")
+            && user_msgs[1].contains("double-check loudness target"),
+        "expected original user prompt not duplicated plus queued follow-up dispatched, got {user_msgs:?}"
+    );
+    ensure!(
+        assistant_bodies
+            .iter()
+            .any(|b| b.contains("Auto-resumed and completed."))
+            && assistant_bodies
+                .iter()
+                .any(|b| b.contains("Follow-up completed.")),
+        "expected both auto-resumed reply and queued follow-up reply, got {assistant_bodies:?}"
+    );
+
+    let reloaded_sessions = load_project_sessions(&h.project_root);
+    let saved_b = reloaded_sessions
+        .iter()
+        .find(|s| s.id == "sess-restore-b")
+        .context("missing persisted sess-restore-b")?;
+    ensure!(
+        saved_b.in_flight_turn.is_none(),
+        "expected completed auto-resumed session to clear in_flight_turn on disk, got {:?}",
+        saved_b.in_flight_turn
+    );
+
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -2681,6 +3054,10 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_14_design_blueprint_bidirectional_live_sync",
         e2e_14_design_blueprint_bidirectional_live_sync,
+    ),
+    (
+        "e2e_15_window_placement_workbench_restore_and_interrupted_turn_resume",
+        e2e_15_window_placement_workbench_restore_and_interrupted_turn_resume,
     ),
 ];
 

@@ -280,6 +280,32 @@ impl From<PersistedChangeCard> for ChangeCardEntry {
     }
 }
 
+/// Serializable queued follow-up prompt preserved alongside an interrupted turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQueuedPrompt {
+    pub full_prompt: String,
+    pub display_prompt: String,
+}
+
+/// Checkpoint of an in-flight ACP turn persisted inside `.viva/sessions/<id>.json` so that if
+/// Viva closes or crashes mid-turn, reopening the app detects the interrupted turn and resumes it
+/// automatically without losing queued follow-ups or lossless steers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedInFlightTurn {
+    pub full_prompt: String,
+    pub display_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injected_steers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_followups: Vec<PersistedQueuedPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_revision_id: Option<String>,
+    #[serde(default)]
+    pub started_at_epoch_sec: u64,
+    #[serde(default)]
+    pub auto_resume_count: u8,
+}
+
 /// Persisted chat session stored at `<project_root>/.viva/sessions/<session_id>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedChatSession {
@@ -303,6 +329,8 @@ pub struct SavedChatSession {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub change_cards: Vec<PersistedChangeCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_turn: Option<PersistedInFlightTurn>,
 }
 
 impl SavedChatSession {
@@ -675,6 +703,23 @@ impl VivaWorkbench {
             .map(PersistedChangeCard::from)
             .collect();
 
+        let in_flight_turn = if self.acp_busy {
+            if let Some(ref mut turn) = self.chat_ui.active_in_flight_turn {
+                turn.queued_followups = self
+                    .chat_ui
+                    .queued_prompts
+                    .iter()
+                    .map(|q| PersistedQueuedPrompt {
+                        full_prompt: q.full_prompt.clone(),
+                        display_prompt: q.display_prompt.clone(),
+                    })
+                    .collect();
+            }
+            self.chat_ui.active_in_flight_turn.clone()
+        } else {
+            None
+        };
+
         let saved = SavedChatSession {
             version: SAVED_SESSION_VERSION,
             id: self.chat_ui.active_session_id.clone(),
@@ -687,6 +732,7 @@ impl VivaWorkbench {
             acp_remote_session_id: self.active_acp_session_id.clone(),
             messages,
             change_cards,
+            in_flight_turn,
         };
 
         let _ = save_project_session(&self.workspace.root, &saved);
@@ -757,6 +803,7 @@ impl VivaWorkbench {
         }
 
         self.status_banner = t!("chat.status.session_reset").into_owned();
+        self.persist_project_workbench_state(cx);
         self.warm_active_agent_config(cx);
         cx.notify();
     }
@@ -800,6 +847,7 @@ impl VivaWorkbench {
         self.chat_ui.show_session_list = false;
         self.chat_ui.renaming_session_id = None;
         self.chat_ui.open_session_tab(session_id.to_string());
+        self.persist_project_workbench_state(cx);
         cx.notify();
     }
 
@@ -834,39 +882,14 @@ impl VivaWorkbench {
                 self.start_new_chat_session(window, cx);
             }
         } else {
+            self.persist_project_workbench_state(cx);
             cx.notify();
         }
     }
 
-    /// Switches the chat panel to a previously saved session without ever auto-rewinding `self.doc`.
-    pub(crate) fn switch_to_saved_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.ensure_chat_registry_and_sessions_loaded();
-        if self.acp_busy {
-            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
-            cx.notify();
-            return;
-        }
-        if self.chat_ui.active_session_id == session_id {
-            self.chat_ui.show_session_list = false;
-            self.chat_ui.renaming_session_id = None;
-            self.chat_ui.ensure_active_tab_open();
-            cx.notify();
-            return;
-        }
-
-        self.persist_active_chat_session();
-
-        let Some(target) = self
-            .chat_ui
-            .saved_sessions
-            .iter()
-            .find(|s| s.id == session_id)
-            .cloned()
-        else {
-            return;
-        };
-
-        drop(self.acp_bridge.reset_session());
+    /// Applies a persisted [`SavedChatSession`] onto the active chat thread, ChangeCards,
+    /// selected agent, and interrupted-turn checkpoint without touching `self.doc`.
+    pub(crate) fn apply_saved_session_to_active(&mut self, target: &SavedChatSession) {
         self.chat_ui.clear_thread_ui();
         self.chat.replace_messages(target.messages.clone());
 
@@ -908,10 +931,46 @@ impl VivaWorkbench {
             self.selected_acp_idx = idx;
         }
 
+        self.chat_ui.active_in_flight_turn = target.in_flight_turn.clone();
         self.chat_ui.pin_thread_to_bottom();
+    }
+
+    /// Switches the chat panel to a previously saved session without ever auto-rewinding `self.doc`.
+    pub(crate) fn switch_to_saved_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        if self.acp_busy {
+            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
+            cx.notify();
+            return;
+        }
+        if self.chat_ui.active_session_id == session_id {
+            self.chat_ui.show_session_list = false;
+            self.chat_ui.renaming_session_id = None;
+            self.chat_ui.ensure_active_tab_open();
+            cx.notify();
+            return;
+        }
+
+        self.persist_active_chat_session();
+
+        let Some(target) = self
+            .chat_ui
+            .saved_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        drop(self.acp_bridge.reset_session());
+        self.apply_saved_session_to_active(&target);
         self.status_banner =
             t!("chat.sessions.switched", title = target.title.as_str()).into_owned();
-        self.warm_active_agent_config(cx);
+        self.persist_project_workbench_state(cx);
+        if !self.maybe_auto_resume_interrupted_turn(cx) {
+            self.warm_active_agent_config(cx);
+        }
         cx.notify();
     }
 
@@ -985,6 +1044,7 @@ impl VivaWorkbench {
         }
 
         self.status_banner = t!("chat.sessions.deleted").into_owned();
+        self.persist_project_workbench_state(cx);
         cx.notify();
     }
 
@@ -1504,6 +1564,7 @@ mod tests {
                 make_msg(2, ChatMessageRole::Assistant, "Trimmed 3 pauses."),
             ],
             change_cards: vec![PersistedChangeCard::from(&card)],
+            in_flight_turn: None,
         }
     }
 

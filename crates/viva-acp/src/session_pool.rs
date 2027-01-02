@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, Notify};
 
 /// Maximum allowed byte length of a single JSON-RPC stdout line read from an ACP subprocess
@@ -99,6 +99,10 @@ pub struct AcpSessionConfig {
     /// Optional serialized `<conversation_history>` preamble injected on turn 0 when falling back
     /// to `session/new` (not used when `session/load` succeeds).
     pub history_preamble: Option<String>,
+    /// Enforces OS-level kernel write sandboxing (macOS Seatbelt `/usr/bin/sandbox-exec`) on the
+    /// spawned ACP child process so writes stay confined to `project_root` (or `.viva/scratch` in
+    /// `ReadOnly` mode). Defaults to `true`.
+    pub enforce_os_sandbox: bool,
 }
 
 impl AcpSessionConfig {
@@ -113,6 +117,7 @@ impl AcpSessionConfig {
             handshake_timeout: Duration::from_secs(20),
             resume_session_id: None,
             history_preamble: None,
+            enforce_os_sandbox: true,
         }
     }
 
@@ -148,6 +153,11 @@ impl AcpSessionConfig {
 
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
+        self
+    }
+
+    pub fn with_os_sandbox(mut self, enforce: bool) -> Self {
+        self.enforce_os_sandbox = enforce;
         self
     }
 }
@@ -313,22 +323,26 @@ impl AcpPersistentSession {
         let child_env = crate::registry::build_child_env(&config.agent);
         let spawn_bin =
             crate::registry::resolve_spawn_binary(&config.agent.binary_path, &child_env);
-        let mut child = Command::new(&spawn_bin)
-            .args(&config.agent.acp_args)
-            .envs(&child_env)
-            .current_dir(&config.project_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "Failed to spawn persistent ACP agent {} ({})",
-                    config.agent.display_name,
-                    config.agent.binary_path.display()
-                )
-            })?;
+        let mut child = crate::os_sandbox::build_sandboxed_acp_command(
+            &spawn_bin,
+            &config.agent.acp_args,
+            &child_env,
+            &config.project_root,
+            config.permission_mode,
+            config.enforce_os_sandbox,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "Failed to spawn persistent ACP agent {} ({})",
+                config.agent.display_name,
+                config.agent.binary_path.display()
+            )
+        })?;
 
         if let Some(stderr) = child.stderr.take() {
             crate::telemetry::spawn_acp_stderr_drain(config.agent.id.clone(), stderr);

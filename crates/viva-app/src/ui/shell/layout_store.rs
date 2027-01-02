@@ -92,6 +92,139 @@ fn default_true() -> bool {
     true
 }
 
+/// Persisted window presentation mode (`windowed`, `maximized`, or `fullscreen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedWindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// Persisted screen-local window geometry, target hardware display ID, and fullscreen state.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u64>,
+    #[serde(default)]
+    pub mode: SavedWindowMode,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl SavedWindowPlacement {
+    /// Captures GPUI's live `WindowBounds` and hardware `DisplayId` into a persistable snapshot,
+    /// preserving `previous` restore dimensions if macOS reports degenerate bounds during fullscreen.
+    pub fn from_gpui(
+        wb: gpui::WindowBounds,
+        display_id: Option<gpui::DisplayId>,
+        previous: Option<Self>,
+        fallback_w: f32,
+        fallback_h: f32,
+    ) -> Self {
+        let (mode, raw) = match wb {
+            gpui::WindowBounds::Windowed(b) => (SavedWindowMode::Windowed, b),
+            gpui::WindowBounds::Maximized(b) => (SavedWindowMode::Maximized, b),
+            gpui::WindowBounds::Fullscreen(b) => (SavedWindowMode::Fullscreen, b),
+        };
+        let raw_x = f32::from(raw.origin.x);
+        let raw_y = f32::from(raw.origin.y);
+        let raw_w = f32::from(raw.size.width);
+        let raw_h = f32::from(raw.size.height);
+
+        let valid_rect = raw_x.is_finite()
+            && raw_y.is_finite()
+            && raw_w.is_finite()
+            && raw_h.is_finite()
+            && raw_w >= 320.0
+            && raw_h >= 240.0;
+
+        let (x, y, width, height) = if valid_rect {
+            (raw_x, raw_y, raw_w, raw_h)
+        } else if let Some(prev) = previous {
+            (prev.x, prev.y, prev.width, prev.height)
+        } else {
+            (80.0, 60.0, fallback_w, fallback_h)
+        };
+
+        Self {
+            display_id: display_id
+                .map(u64::from)
+                .or_else(|| previous.and_then(|p| p.display_id)),
+            mode,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Resolves this saved placement against currently connected displays into GPUI `WindowOptions`
+    /// (`(display_id, window_bounds)`), clamping cleanly onto the primary screen if an external
+    /// display was unplugged.
+    pub fn resolve_for_open(
+        &self,
+        default_w: f32,
+        default_h: f32,
+        cx: &gpui::App,
+    ) -> (Option<gpui::DisplayId>, gpui::WindowBounds) {
+        let wrap = |bounds: gpui::Bounds<gpui::Pixels>| match self.mode {
+            SavedWindowMode::Windowed => gpui::WindowBounds::Windowed(bounds),
+            SavedWindowMode::Maximized => gpui::WindowBounds::Maximized(bounds),
+            SavedWindowMode::Fullscreen => gpui::WindowBounds::Fullscreen(bounds),
+        };
+
+        if let Some(target_raw_id) = self.display_id
+            && let Some(matched) = cx
+                .displays()
+                .into_iter()
+                .find(|d| u64::from(d.id()) == target_raw_id)
+        {
+            let db = matched.bounds();
+            let dw = f32::from(db.size.width).max(640.0);
+            let dh = f32::from(db.size.height).max(480.0);
+            let w = sanitize_dim(self.width, default_w.min(dw), 640.0, dw);
+            let h = sanitize_dim(self.height, default_h.min(dh), 480.0, dh);
+            let min_x = (-w + 120.0).min(0.0);
+            let max_x = (dw - 120.0).max(0.0);
+            let max_y = (dh - 80.0).max(0.0);
+            let x = if self.x.is_finite() {
+                self.x.clamp(min_x, max_x)
+            } else {
+                ((dw - w) * 0.5).max(0.0)
+            };
+            let y = if self.y.is_finite() {
+                self.y.clamp(0.0, max_y)
+            } else {
+                ((dh - h) * 0.5).max(0.0)
+            };
+            let bounds = gpui::Bounds::new(
+                gpui::point(gpui::px(x), gpui::px(y)),
+                gpui::size(gpui::px(w), gpui::px(h)),
+            );
+            return (Some(matched.id()), wrap(bounds));
+        }
+
+        let (prim_w, prim_h) = cx
+            .primary_display()
+            .map(|d| {
+                let b = d.visible_bounds();
+                (
+                    f32::from(b.size.width).max(640.0),
+                    f32::from(b.size.height).max(480.0),
+                )
+            })
+            .unwrap_or((default_w, default_h));
+        let w = sanitize_dim(self.width, default_w.min(prim_w), 640.0, prim_w);
+        let h = sanitize_dim(self.height, default_h.min(prim_h), 480.0, prim_h);
+        let centered = gpui::Bounds::centered(None, gpui::size(gpui::px(w), gpui::px(h)), cx);
+        (None, wrap(centered))
+    }
+}
+
 /// Serializable layout state persisted under the user's Application Support directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,6 +259,9 @@ pub struct ShellLayoutState {
     /// e.g. preferred model, provider, or reasoning effort.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub preferred_agent_configs: BTreeMap<String, BTreeMap<String, String>>,
+    /// Persisted window monitor ID, position, size, and fullscreen/maximized presentation mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_placement: Option<SavedWindowPlacement>,
 }
 
 impl Default for ShellLayoutState {
@@ -148,6 +284,7 @@ impl Default for ShellLayoutState {
             preferred_locale: None,
             auto_ingest_enabled: true,
             preferred_agent_configs: BTreeMap::new(),
+            window_placement: None,
         }
     }
 }
@@ -410,5 +547,45 @@ mod tests {
             custom.parsed_theme_override(),
             Some(Some(crate::ui::theme::ThemeMode::Dark))
         );
+    }
+
+    #[test]
+    fn saved_window_placement_roundtrips_and_preserves_restore_bounds_in_fullscreen() {
+        let windowed = SavedWindowPlacement::from_gpui(
+            gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(gpui::px(120.0), gpui::px(80.0)),
+                gpui::size(gpui::px(1520.0), gpui::px(940.0)),
+            )),
+            Some(gpui::DisplayId::new(2)),
+            None,
+            1440.0,
+            900.0,
+        );
+        assert_eq!(windowed.display_id, Some(2));
+        assert_eq!(windowed.mode, SavedWindowMode::Windowed);
+        assert_eq!(windowed.width, 1520.0);
+
+        // If macOS reports empty 0x0 restore bounds while already in Fullscreen, preserve previous rect.
+        let fs_empty_restore = SavedWindowPlacement::from_gpui(
+            gpui::WindowBounds::Fullscreen(gpui::Bounds::default()),
+            Some(gpui::DisplayId::new(2)),
+            Some(windowed),
+            1440.0,
+            900.0,
+        );
+        assert_eq!(fs_empty_restore.mode, SavedWindowMode::Fullscreen);
+        assert_eq!(fs_empty_restore.display_id, Some(2));
+        assert_eq!(fs_empty_restore.x, 120.0);
+        assert_eq!(fs_empty_restore.y, 80.0);
+        assert_eq!(fs_empty_restore.width, 1520.0);
+        assert_eq!(fs_empty_restore.height, 940.0);
+
+        let layout = ShellLayoutState {
+            window_placement: Some(fs_empty_restore),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&layout).expect("serialize placement");
+        let parsed: ShellLayoutState = serde_json::from_str(&json).expect("deserialize placement");
+        assert_eq!(parsed.window_placement, Some(fs_empty_restore));
     }
 }

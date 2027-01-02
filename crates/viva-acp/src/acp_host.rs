@@ -562,16 +562,20 @@ impl AcpStudioClient {
     {
         let child_env = crate::registry::build_child_env(&self.agent);
         let spawn_bin = crate::registry::resolve_spawn_binary(&self.agent.binary_path, &child_env);
-        let mut child = Command::new(&spawn_bin)
-            .args(&self.agent.acp_args)
-            .envs(&child_env)
-            .current_dir(project_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("Failed to spawn ACP agent {}", self.agent.display_name))?;
+        let mut child = crate::os_sandbox::build_sandboxed_acp_command(
+            &spawn_bin,
+            &self.agent.acp_args,
+            &child_env,
+            project_root,
+            crate::session_pool::PermissionMode::AutoApproveWorkspace,
+            true,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("Failed to spawn ACP agent {}", self.agent.display_name))?;
 
         if let Some(stderr) = child.stderr.take() {
             crate::telemetry::spawn_acp_stderr_drain(self.agent.id.clone(), stderr);
@@ -737,7 +741,7 @@ pub(crate) fn format_viva_context_preamble_with_mode(
     );
 
     let mut out = format!(
-        "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {} ({})\nEditing Blueprint File: {} ({})\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.",
+        "[Viva macOS Video Workbench Context]\nProject Root: {}\nActive HTML Timeline: {} ({})\nEditing Blueprint File: {} ({})\nRules: Edit timeline HTML with full closing tags (</video>, </audio>, </div>), keep clip IDs stable, and use Viva MCP tools (or file tools) when needed.\nWorkspace Hygiene: Process writes are OS-sandboxed strictly to Project Root. Keep timelines in source/timelines/*.html (registered in source/flova.html), components in source/components/<id>/, rendered deliverables in outputs/, docs in DESIGN.md or docs/*.md, and put any temporary/intermediate scratch files strictly in .viva/scratch/ (never litter loose temp files in the project root).",
         project_root.display(),
         abs_active.display(),
         rel_active,

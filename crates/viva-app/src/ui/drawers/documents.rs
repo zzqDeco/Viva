@@ -484,6 +484,7 @@ impl VivaWorkbench {
             rel_path: rel_path.to_string(),
         };
         self.load_doc_into_editor(rel_path, window, cx);
+        self.persist_project_workbench_state(cx);
         cx.notify();
     }
 
@@ -1131,6 +1132,7 @@ impl VivaWorkbench {
                             .size(ButtonSize::Sm)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.drawers_ui.active_center_surface = CenterSurface::Composition;
+                                this.persist_project_workbench_state(cx);
                                 cx.notify();
                             })),
                     )

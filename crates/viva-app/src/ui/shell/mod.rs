@@ -12,6 +12,7 @@ pub mod icon_rail;
 pub mod layout_store;
 pub mod preview_stage;
 pub mod project_lifecycle;
+pub mod project_state;
 pub mod quick_hud;
 pub mod settings_modal;
 
@@ -27,11 +28,15 @@ pub use layout_store::{
     MAX_CHAT_WIDTH_PX, MAX_DRAWER_WIDTH_PX, MAX_INSPECTOR_WIDTH_PX, MAX_RIGHT_DOCK_WIDTH_PX,
     MIN_BOTTOM_HEIGHT_PX, MIN_CANVAS_WIDTH_PX, MIN_CHAT_WIDTH_PX, MIN_DRAWER_WIDTH_PX,
     MIN_INSPECTOR_WIDTH_PX, MIN_PREVIEW_HEIGHT_PX, MIN_RIGHT_DOCK_WIDTH_PX, RightDockTab,
-    ShellLayoutState, default_layout_path,
+    SavedWindowMode, SavedWindowPlacement, ShellLayoutState, default_layout_path,
 };
 pub use project_lifecycle::{
     ProjectLifecycleState, clone_workspace_to_project_folder, format_shuttle_rate_badge,
     next_jkl_shuttle_rate, normalize_project_title, resolve_save_as_target_dir,
+};
+pub use project_state::{
+    PersistedCenterSurface, PersistedWorkbenchState, WORKBENCH_STATE_VERSION,
+    load_project_workbench_state, save_project_workbench_state, workbench_state_path,
 };
 
 use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, px};
