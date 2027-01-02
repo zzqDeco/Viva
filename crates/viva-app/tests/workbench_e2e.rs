@@ -36,10 +36,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use viva_acp::save_media_map;
+use viva_acp::{AcpStreamEvent, AcpTurnResult, save_media_map};
 use viva_app::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use viva_app::timeline_view::is_clip_muted;
-use viva_app::ui::chat::ContextChipKind;
+use viva_app::ui::chat::{ContextChipKind, compute_visible_window_start_turn_aware};
 use viva_app::ui::drawers::{
     AssetUiMeta, CenterSurface, create_project_document, generate_asset_thumbnail_frame,
     save_assets_meta,
@@ -51,7 +51,7 @@ use viva_app::ui::shell::{
 use viva_app::ui::theme::{ThemeMode, VivaTheme, fallback_accent};
 use viva_app::ui::timeline::style::{LANE_HEIGHT_PX, LANE_ROW_HEIGHT_PX, RULER_HEIGHT_PX};
 use viva_app::ui::timeline::{TimelineToolMode, total_clip_count};
-use viva_app::workbench::{VivaWorkbench, rgba_frame_to_gpui_image};
+use viva_app::workbench::{VivaWorkbench, preview_dimensions_for_doc, rgba_frame_to_gpui_image};
 use viva_app::{
     ExportMp4, FocusInspectorTab, ToggleCompositionsDrawer, ToggleDocumentsDrawer, UndoEdit,
     build_macos_keybindings,
@@ -1781,6 +1781,127 @@ fn e2e_09_v050_export_modal_inline_project_rename_and_jkl_shuttle(
     Ok(())
 }
 
+/// Scenario 10:
+/// Viva v0.5.1 verification of:
+/// - Full Retina `1920×1080` resting preview frame dimensions (`preview_dimensions_for_doc`)
+/// - Multi-step ACP turn interleaving (`Assistant -> Tool -> Assistant`), in-place `tool_call_id`
+///   deduplication (40 duplicate events collapsed cleanly), GFM tables, horizontal rules, nested
+///   bold-code/links, italics, and interactive timecode `StyledText`/`InteractiveText` layout & paint
+/// - Turn-aware visible windowing keeping User + Assistant turns visible despite heavy tool bursts
+/// - Structured diagnostics summary clipboard export (`copy_diagnostics_summary`)
+fn e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    // 1. Resting preview matches native 1920×1080 Retina resolution.
+    let (doc_preview_dims, img_size) = cx.read_entity(&h.view, |wb, _| {
+        (
+            preview_dimensions_for_doc(&wb.doc),
+            wb.preview_image.size(0),
+        )
+    });
+    ensure!(
+        doc_preview_dims == (1920, 1080),
+        "expected 1920x1080 preview dimensions, got {doc_preview_dims:?}"
+    );
+    ensure!(
+        img_size.width.0 == 1920 && img_size.height.0 == 1080,
+        "expected resting preview RenderImage to be 1920x1080, got {}x{}",
+        img_size.width.0,
+        img_size.height.0
+    );
+
+    // 2. Multi-step ACP turn with 40 duplicate tool events + rich GFM Markdown + timecode pill.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.chat.replace_messages(Vec::new());
+        wb.chat.push_user("fx", "请生成 Singee 六幕 1080p 动画短片");
+        wb.chat.begin_assistant_stream("fx");
+        wb.chat.apply_stream_event(AcpStreamEvent::AgentConnected {
+            name: "fx".into(),
+            version: "0.0.21".into(),
+        });
+        wb.chat
+            .apply_stream_event(AcpStreamEvent::ThoughtDelta("分析 Singee 项目结构与配色。".into()));
+        wb.chat
+            .apply_stream_event(AcpStreamEvent::TextDelta("我先查看当前时间线与项目资产。".into()));
+        for i in 0..40 {
+            wb.chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+                tool_call_id: "tc-render-1".into(),
+                title: if i == 39 {
+                    "Rendered 6 scenes".into()
+                } else {
+                    "Running".into()
+                },
+                kind: Some("execute".into()),
+                status: if i == 39 {
+                    "completed".into()
+                } else {
+                    "in_progress".into()
+                },
+                locations: vec!["source/timelines/landscape-main.html".into()],
+            });
+        }
+        wb.chat.apply_stream_event(AcpStreamEvent::TextDelta(
+            "### 交付总结\n\n| 幕次 | 时长 | 说明 |\n| :--- | :--- | :--- |\n| **01 · 品牌亮相** | `05.5s` | *录歌，本该如此纯粹* |\n\n---\n\n- **主时间线**：`landscape-main.html`\n  - 详见 **[Singee (`v0.8.0`)](https://github.com/zzqDeco/singee)** 并在 [00:02] 复核。\n"
+                .into(),
+        ));
+        wb.chat.finish_assistant_turn(&AcpTurnResult {
+            agent_name: "fx".into(),
+            agent_version: "0.0.21".into(),
+            session_id: "sess-v051".into(),
+            turn_index: 0,
+            reply_text: String::new(),
+            stop_reason: "end_turn".into(),
+            tool_calls: Vec::new(),
+            permission_decisions: Vec::new(),
+            cancelled: false,
+        });
+        cx.notify();
+    });
+
+    // Pump real Metal frame to verify StyledText + InteractiveText + GFM Table layout & paint.
+    pump_frame(cx, h.handle)?;
+
+    let (tool_count, assistant_count, window_start, roles) = cx.read_entity(&h.view, |wb, _| {
+        let tools = wb
+            .chat
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatMessageRole::Tool)
+            .count();
+        let assistants = wb
+            .chat
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatMessageRole::Assistant)
+            .count();
+        let ws = compute_visible_window_start_turn_aware(&wb.chat.messages, 80);
+        let roles: Vec<ChatMessageRole> = wb.chat.messages.iter().map(|m| m.role).collect();
+        (tools, assistants, ws, roles)
+    });
+    ensure!(
+        tool_count == 1,
+        "expected 40 updates for same tool_call_id to deduplicate to 1 Tool row, got {tool_count}"
+    );
+    ensure!(
+        assistant_count == 2,
+        "expected chronological interleaving to create 2 Assistant segments, got {assistant_count} ({roles:?})"
+    );
+    ensure!(
+        window_start == 0,
+        "expected turn-aware visible windowing to preserve full turn from index 0, got {window_start}"
+    );
+
+    // 3. Copy diagnostics summary reports version 0.5.1 and logs directory.
+    let summary = cx.update_entity(&h.view, |wb, cx| wb.copy_diagnostics_summary(cx));
+    pump_frame(cx, h.handle)?;
+    ensure!(
+        summary.contains("Viva v0.5.1") && summary.contains("Logs:"),
+        "expected diagnostics summary to contain version and Logs path, got:\n{summary}"
+    );
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -1819,6 +1940,10 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_09_v050_export_modal_inline_project_rename_and_jkl_shuttle",
         e2e_09_v050_export_modal_inline_project_rename_and_jkl_shuttle,
+    ),
+    (
+        "e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics",
+        e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics,
     ),
 ];
 

@@ -6751,12 +6751,15 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viva-acp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
+ "log",
+ "parking_lot",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "viva-apple-sys",
  "viva-coreai",
  "viva-effects",
@@ -6766,7 +6769,7 @@ dependencies = [
 
 [[package]]
 name = "viva-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -6781,6 +6784,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tokio",
+ "tracing",
  "viva-acp",
  "viva-apple-sys",
  "viva-coreai",
@@ -6791,7 +6795,7 @@ dependencies = [
 
 [[package]]
 name = "viva-apple-sys"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -6800,13 +6804,14 @@ dependencies = [
 
 [[package]]
 name = "viva-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "viva-acp",
  "viva-apple-sys",
  "viva-coreai",
@@ -6817,7 +6822,7 @@ dependencies = [
 
 [[package]]
 name = "viva-coreai"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -6825,12 +6830,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tracing",
  "viva-apple-sys",
 ]
 
 [[package]]
 name = "viva-effects"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "rayon",
@@ -6842,7 +6848,7 @@ dependencies = [
 
 [[package]]
 name = "viva-render"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -6851,6 +6857,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tracing",
  "viva-apple-sys",
  "viva-effects",
  "viva-timeline",
@@ -6858,7 +6865,7 @@ dependencies = [
 
 [[package]]
 name = "viva-timeline"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -6866,6 +6873,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]

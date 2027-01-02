@@ -21,6 +21,7 @@ pub mod editorial_tools;
 pub mod mcp_server;
 pub mod registry;
 pub mod session_pool;
+pub mod telemetry;
 pub mod workflow_tools;
 
 pub use acp_host::{
@@ -42,6 +43,11 @@ pub use registry::{
 pub use session_pool::{
     AcpCancelHandle, AcpPersistentSession, AcpSessionConfig, AcpSessionPool, AcpTurnResult,
     PermissionDecision, PermissionMode, ToolCallTrace,
+};
+pub use telemetry::{
+    DiagnosticEvent, VivaLogMode, acp_wire_log_path, crash_log_path, init_viva_telemetry,
+    install_panic_crash_hook, primary_log_file_path, recent_diagnostic_events,
+    record_acp_wire_event, record_diagnostic_event, viva_logs_dir,
 };
 pub use workflow_tools::{
     ProjectInfoEntry, ProjectInfoStore, RemovedWordPreview, SpeechCutPlan, load_project_info,

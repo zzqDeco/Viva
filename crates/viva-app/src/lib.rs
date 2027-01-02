@@ -79,6 +79,7 @@ actions!(
         ToggleFullScreen,
         MinimizeWindow,
         ZoomWindow,
+        OpenLogsFolder,
     ]
 );
 
@@ -304,6 +305,11 @@ pub fn build_macos_menus() -> Vec<Menu> {
                     t!("theme.menu.toggle_full_screen").into_owned(),
                     ToggleFullScreen,
                 ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t!("theme.menu.open_logs_folder").into_owned(),
+                    OpenLogsFolder,
+                ),
             ],
             disabled: false,
         },
@@ -316,6 +322,11 @@ pub fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::action(
                     t!("theme.menu.toggle_full_screen").into_owned(),
                     ToggleFullScreen,
+                ),
+                MenuItem::separator(),
+                MenuItem::action(
+                    t!("theme.menu.open_logs_folder").into_owned(),
+                    OpenLogsFolder,
                 ),
             ],
             disabled: false,
@@ -505,27 +516,37 @@ pub fn run_main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
-        CliAction::Gallery => ui::gallery::run(),
-        CliAction::SmokeTest => match run_smoke_test() {
-            Ok(report) => {
-                match serde_json::to_string_pretty(&report) {
-                    Ok(json) => println!("{json}"),
-                    Err(e) => {
-                        eprintln!("Failed to serialize smoke-test JSON: {e}");
-                        return ExitCode::FAILURE;
+        CliAction::Gallery => {
+            viva_acp::init_viva_telemetry(viva_acp::VivaLogMode::GuiApp);
+            viva_acp::install_panic_crash_hook("viva-app");
+            ui::gallery::run()
+        }
+        CliAction::SmokeTest => {
+            viva_acp::init_viva_telemetry(viva_acp::VivaLogMode::GuiApp);
+            viva_acp::install_panic_crash_hook("viva-app");
+            match run_smoke_test() {
+                Ok(report) => {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(json) => println!("{json}"),
+                        Err(e) => {
+                            eprintln!("Failed to serialize smoke-test JSON: {e}");
+                            return ExitCode::FAILURE;
+                        }
                     }
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Err(err) => {
+                    eprintln!("viva-app smoke-test failed: {err:#}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("viva-app smoke-test failed: {err:#}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         CliAction::LaunchGui {
             project_dir,
             start_empty,
         } => {
+            viva_acp::init_viva_telemetry(viva_acp::VivaLogMode::GuiApp);
+            viva_acp::install_panic_crash_hook("viva-app");
             application()
                 .with_assets(gpui_kit_assets::AllAssets)
                 .run(move |cx: &mut App| {

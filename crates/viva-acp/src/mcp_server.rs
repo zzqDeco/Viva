@@ -638,23 +638,39 @@ pub fn handle_mcp_jsonrpc_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let started = std::time::Instant::now();
             match dispatcher.call_tool(name, &arguments) {
-                Ok(val) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
-                        "isError": false
-                    }
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{ "type": "text", "text": format!("ERROR: {e:#}") }],
-                        "isError": true
-                    }
-                }),
+                Ok(val) => {
+                    tracing::info!(
+                        tool = name,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "MCP tool call succeeded"
+                    );
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
+                            "isError": false
+                        }
+                    })
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tool = name,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %e,
+                        "MCP tool call failed"
+                    );
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("ERROR: {e:#}") }],
+                            "isError": true
+                        }
+                    })
+                }
             }
         }
         _ => json!({

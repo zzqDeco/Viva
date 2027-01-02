@@ -431,6 +431,27 @@ shell:
     diagnostics_paths:
       en: "Environment"
       zh-CN: "运行环境"
+    diagnostics_logs:
+      en: "Logs"
+      zh-CN: "日志目录"
+    diagnostics_recent_errors:
+      en: "Recent warnings & errors"
+      zh-CN: "近期警告与错误"
+    diagnostics_no_errors:
+      en: "No runtime warnings or errors recorded"
+      zh-CN: "暂无运行时警告或错误"
+    open_logs:
+      en: "Open Logs"
+      zh-CN: "打开日志"
+    copy_diagnostics:
+      en: "Copy Diagnostics"
+      zh-CN: "复制诊断信息"
+    diagnostics_copied:
+      en: "Copied workspace diagnostics to clipboard"
+      zh-CN: "已复制工作区诊断摘要到剪贴板"
+    open_logs_failed:
+      en: "Failed to open logs folder: %{error}"
+      zh-CN: "打开日志目录失败：%{error}"
     ready_hint:
       en: "Space Play · A/B Tools · ⌥ Drag Region · ⌘K Commands"
       zh-CN: "Space 播放 · A/B 工具 · ⌥ 拖拽圈选 · ⌘K 命令面板"

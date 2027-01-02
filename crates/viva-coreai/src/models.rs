@@ -1129,8 +1129,15 @@ impl CoreAiRuntime {
     ) -> Result<CoreAiExecutionOutput> {
         let catalog = global_model_catalog();
         let Some(spec) = catalog.get(&req.model_id) else {
+            tracing::warn!(model_id = %req.model_id, "Rejected unknown CoreAI model ID");
             bail!("Unknown CoreAI model ID '{}'", req.model_id);
         };
+        tracing::info!(
+            model_id = %spec.id,
+            capability = ?spec.capability,
+            has_input = req.input_path.is_some(),
+            "Executing Apple native CoreAI capability"
+        );
 
         // Deprecated non-model runtime tool IDs (`node`, `ffmpeg`, `chrome-headless-shell`, etc.)
         // must NEVER treat `input_path` or `custom_coreai_bundle` as a `.mlmodelc` bundle.

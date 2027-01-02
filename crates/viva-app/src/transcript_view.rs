@@ -995,6 +995,12 @@ impl VivaWorkbench {
         let job_root_bg = job_root.clone();
         let active_id = asset_id.clone();
         let asset_name = asset_snapshot.display_name.clone();
+        let ingest_started = std::time::Instant::now();
+        tracing::info!(
+            asset_id = %active_id,
+            asset_name = %asset_name,
+            "Starting background auto-ingest speech & silence analysis"
+        );
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1029,6 +1035,13 @@ impl VivaWorkbench {
                             .iter()
                             .filter(|o| o.analysis_key == "speech.transcript")
                             .count();
+                        tracing::info!(
+                            asset_id = %active_id,
+                            words = word_count,
+                            segments = seg_count,
+                            elapsed_ms = ingest_started.elapsed().as_millis() as u64,
+                            "Completed background auto-ingest speech & silence analysis"
+                        );
                         if merge_auto_ingest_result(&mut view.media_map, res) {
                             let _ = save_media_map(&view.workspace.root, &view.media_map);
                             view.sync_current_revision_media_map_snapshot();
@@ -1043,6 +1056,12 @@ impl VivaWorkbench {
                     }
                     Err(err) => {
                         let err_msg = err.to_string();
+                        tracing::warn!(
+                            asset_id = %active_id,
+                            elapsed_ms = ingest_started.elapsed().as_millis() as u64,
+                            error = %err_msg,
+                            "Background auto-ingest speech & silence analysis failed"
+                        );
                         view.status_banner = t!(
                             "timeline.transcript.auto_ingest_failed",
                             name = asset_name.as_str(),

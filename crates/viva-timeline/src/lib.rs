@@ -2233,6 +2233,12 @@ impl ProjectWorkspace {
     pub fn save_revision(&self, doc: &TimelineDocument, message: &str) -> Result<RevisionRecord> {
         let html = doc.to_html();
         let bundle_hash = doc.seal_bundle_hash();
+        tracing::debug!(
+            project_root = %self.root.display(),
+            bundle_hash = %bundle_hash,
+            message = %message,
+            "Persisting timeline revision snapshot"
+        );
         let rev_dir = self.root.join(".viva/revisions");
         fs::create_dir_all(&rev_dir)?;
 
