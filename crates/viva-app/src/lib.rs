@@ -37,8 +37,10 @@ actions!(
         SetLocaleEn,
         NewProjectInFolder,
         NewEmptyProject,
+        ClearCurrentSequence,
         OpenProjectFolder,
         SaveProjectAsFolder,
+        RevealProjectInFinder,
         ClearRecentProjects,
         OpenRecentProject0,
         OpenRecentProject1,
@@ -81,6 +83,9 @@ actions!(
         MinimizeWindow,
         ZoomWindow,
         OpenLogsFolder,
+        QuoteSelectionToChat,
+        NextChatTab,
+        PrevChatTab,
     ]
 );
 
@@ -152,11 +157,7 @@ pub fn build_macos_menus_with_appearance(
                     .collect();
                 let mut recent_items: Vec<MenuItem> = Vec::new();
                 for (idx, path) in recent_paths.iter().enumerate() {
-                    let label = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| path.display().to_string());
+                    let label = ui::shell::layout_store::project_display_label_for_dir(path);
                     match idx {
                         0 => recent_items.push(MenuItem::action(label, OpenRecentProject0)),
                         1 => recent_items.push(MenuItem::action(label, OpenRecentProject1)),
@@ -181,13 +182,10 @@ pub fn build_macos_menus_with_appearance(
                 }
 
                 vec![
+                    MenuItem::action(t!("theme.menu.new_project").into_owned(), NewEmptyProject),
                     MenuItem::action(
                         t!("theme.menu.new_project_folder").into_owned(),
                         NewProjectInFolder,
-                    ),
-                    MenuItem::action(
-                        t!("theme.menu.clear_sequence").into_owned(),
-                        NewEmptyProject,
                     ),
                     MenuItem::action(
                         t!("theme.menu.open_project_folder").into_owned(),
@@ -201,6 +199,10 @@ pub fn build_macos_menus_with_appearance(
                     MenuItem::action(
                         t!("theme.menu.save_project_as").into_owned(),
                         SaveProjectAsFolder,
+                    ),
+                    MenuItem::action(
+                        t!("theme.menu.reveal_project_finder").into_owned(),
+                        RevealProjectInFinder,
                     ),
                     MenuItem::separator(),
                     MenuItem::action(t!("theme.menu.import_media").into_owned(), ImportMedia),
@@ -222,16 +224,24 @@ pub fn build_macos_menus_with_appearance(
                 MenuItem::os_action(t!("theme.menu.undo").into_owned(), UndoEdit, OsAction::Undo),
                 MenuItem::os_action(t!("theme.menu.redo").into_owned(), RedoEdit, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action(t!("theme.menu.cut").into_owned(), CutText, OsAction::Cut),
-                MenuItem::os_action(t!("theme.menu.copy").into_owned(), CopyText, OsAction::Copy),
+                MenuItem::os_action(
+                    t!("theme.menu.cut").into_owned(),
+                    gpui_component::input::Cut,
+                    OsAction::Cut,
+                ),
+                MenuItem::os_action(
+                    t!("theme.menu.copy").into_owned(),
+                    gpui_component::input::Copy,
+                    OsAction::Copy,
+                ),
                 MenuItem::os_action(
                     t!("theme.menu.paste").into_owned(),
-                    PasteText,
+                    gpui_component::input::Paste,
                     OsAction::Paste,
                 ),
                 MenuItem::os_action(
                     t!("theme.menu.select_all").into_owned(),
-                    SelectAllText,
+                    gpui_component::input::SelectAll,
                     OsAction::SelectAll,
                 ),
                 MenuItem::separator(),
@@ -255,6 +265,10 @@ pub fn build_macos_menus_with_appearance(
                 MenuItem::action(t!("theme.menu.auto_close_gaps").into_owned(), AutoCloseGaps),
                 MenuItem::action(t!("theme.menu.review_video").into_owned(), ReviewTimelineQa),
                 MenuItem::action(t!("theme.menu.add_marker").into_owned(), AddMarker),
+                MenuItem::action(
+                    t!("theme.menu.clear_sequence").into_owned(),
+                    ClearCurrentSequence,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(
                     t!("theme.menu.new_portrait_sequence").into_owned(),
@@ -409,6 +423,11 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
             ToggleTimelinePanel,
             Some("!ChatComposer && !EffectSearch"),
         ),
+        KeyBinding::new("cmd-shift-'", QuoteSelectionToChat, None),
+        KeyBinding::new("ctrl-tab", NextChatTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevChatTab, None),
+        KeyBinding::new("cmd-shift-]", NextChatTab, None),
+        KeyBinding::new("cmd-shift-[", PrevChatTab, None),
     ]
 }
 
@@ -427,55 +446,90 @@ enum CliAction {
     Help,
     Gallery,
     LaunchGui {
-        project_dir: PathBuf,
+        project_dir: Option<PathBuf>,
         start_empty: bool,
     },
 }
 
-fn is_inside_macos_app_bundle(exe: &Path) -> bool {
-    let comps: Vec<String> = exe
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    comps.windows(3).any(|w| {
-        w[0].ends_with(".app")
-            && w[1].eq_ignore_ascii_case("Contents")
-            && w[2].eq_ignore_ascii_case("MacOS")
-    })
-}
-
-fn resolve_default_project_dir_with(
-    cwd: Option<&Path>,
-    current_exe: Option<&Path>,
-    home: Option<&Path>,
-) -> PathBuf {
-    let bundled = current_exe.is_some_and(is_inside_macos_app_bundle);
-    let at_root = cwd.is_none_or(|p| p == Path::new("/"));
-    if bundled || at_root {
-        if let Some(h) = home {
-            return h
-                .join("Library")
-                .join("Application Support")
-                .join("Viva")
-                .join("workspace");
-        }
-        return std::env::temp_dir().join("viva-workspace");
-    }
-    cwd.unwrap_or_else(|| Path::new(".")).join("viva-workspace")
-}
-
-fn default_project_dir() -> PathBuf {
-    let layout = ui::shell::ShellLayoutState::load_default();
-    if let Some(last) = layout.last_project_dir
-        && last.is_dir()
-        && !ui::shell::layout_store::is_scratch_or_demo_project_dir(&last)
+/// Resolves the isolated project workspace directory opened at desktop launch.
+///
+/// Viva has no shared "default workspace" concept:
+/// 1. Migrates any legacy `Application Support/Viva/workspace` into its own isolated directory
+///    under `projects_base_dir` automatically.
+/// 2. Explicit CLI `PROJECT_DIR` opens that exact directory.
+/// 3. `--empty` without an explicit directory always allocates a brand-new isolated workspace
+///    directory so an existing project is never clobbered.
+/// 4. Otherwise reopens `last_project_dir` (or the newest existing entry in `recent_projects`).
+/// 5. On first launch (or if prior project folders were removed), allocates a brand-new isolated
+///    workspace directory (`project-<8hex>`) under `projects_base_dir`.
+pub(crate) fn resolve_launch_workspace_dir_with(
+    cli_project_dir: Option<PathBuf>,
+    start_empty: bool,
+    projects_base_dir: &Path,
+    legacy_workspace_dir: Option<&Path>,
+    layout: &mut ui::shell::ShellLayoutState,
+) -> (PathBuf, bool) {
+    let mut mutated = false;
+    if let Some(legacy) = legacy_workspace_dir
+        && ui::shell::layout_store::migrate_legacy_default_workspace(
+            legacy,
+            projects_base_dir,
+            layout,
+        )
+        .is_some()
     {
-        return last;
+        mutated = true;
     }
-    let cwd = std::env::current_dir().ok();
-    let exe = std::env::current_exe().ok();
+
+    if let Some(explicit) = cli_project_dir {
+        return (explicit, mutated);
+    }
+
+    if start_empty {
+        return (
+            ui::shell::layout_store::allocate_isolated_project_dir(projects_base_dir),
+            mutated,
+        );
+    }
+
+    if let Some(ref last) = layout.last_project_dir
+        && last.is_dir()
+        && !ui::shell::layout_store::is_scratch_or_demo_project_dir(last)
+    {
+        return (last.clone(), mutated);
+    }
+
+    if let Some(recent) = layout
+        .recent_projects
+        .iter()
+        .find(|p| p.is_dir() && !ui::shell::layout_store::is_scratch_or_demo_project_dir(p))
+        .cloned()
+    {
+        layout.last_project_dir = Some(recent.clone());
+        return (recent, true);
+    }
+
+    (
+        ui::shell::layout_store::allocate_isolated_project_dir(projects_base_dir),
+        mutated,
+    )
+}
+
+fn resolve_launch_workspace_dir(
+    cli_project_dir: Option<PathBuf>,
+    start_empty: bool,
+    layout: &mut ui::shell::ShellLayoutState,
+) -> (PathBuf, bool) {
+    let projects_base = ui::shell::layout_store::default_projects_base_dir();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve_default_project_dir_with(cwd.as_deref(), exe.as_deref(), home.as_deref())
+    let legacy = ui::shell::layout_store::legacy_default_workspace_dir(home.as_deref());
+    resolve_launch_workspace_dir_with(
+        cli_project_dir,
+        start_empty,
+        &projects_base,
+        legacy.as_deref(),
+        layout,
+    )
 }
 
 fn parse_cli_args<I>(args: I) -> CliAction
@@ -497,9 +551,8 @@ where
             _ => {}
         }
     }
-    let resolved = project_dir.unwrap_or_else(default_project_dir);
     CliAction::LaunchGui {
-        project_dir: resolved,
+        project_dir,
         start_empty,
     }
 }
@@ -556,12 +609,17 @@ pub fn run_main() -> ExitCode {
             }
         }
         CliAction::LaunchGui {
-            project_dir,
+            project_dir: cli_project_dir,
             start_empty,
         } => {
             viva_acp::init_viva_telemetry(viva_acp::VivaLogMode::GuiApp);
             viva_acp::install_panic_crash_hook("viva-app");
-            let saved_prefs = ui::shell::ShellLayoutState::load_default();
+            let mut saved_prefs = ui::shell::ShellLayoutState::load_default();
+            let (project_dir, layout_mutated) =
+                resolve_launch_workspace_dir(cli_project_dir, start_empty, &mut saved_prefs);
+            if layout_mutated {
+                saved_prefs.save_default();
+            }
             if std::env::var_os("VIVA_LOCALE").is_none()
                 && let Some(saved_locale) = saved_prefs.parsed_locale()
             {
@@ -687,72 +745,103 @@ mod tests {
         assert_eq!(
             parse_cli_args(["viva-app".into(), "/tmp/my-proj".into()]),
             CliAction::LaunchGui {
-                project_dir: PathBuf::from("/tmp/my-proj"),
+                project_dir: Some(PathBuf::from("/tmp/my-proj")),
                 start_empty: false,
             }
         );
         assert_eq!(
             parse_cli_args(["viva-app".into(), "--empty".into(), "/tmp/my-proj".into()]),
             CliAction::LaunchGui {
-                project_dir: PathBuf::from("/tmp/my-proj"),
+                project_dir: Some(PathBuf::from("/tmp/my-proj")),
                 start_empty: true,
             }
         );
         assert_eq!(
             parse_cli_args(["viva-app".into(), "/tmp/my-proj".into(), "--empty".into()]),
             CliAction::LaunchGui {
-                project_dir: PathBuf::from("/tmp/my-proj"),
+                project_dir: Some(PathBuf::from("/tmp/my-proj")),
                 start_empty: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["viva-app".into()]),
+            CliAction::LaunchGui {
+                project_dir: None,
+                start_empty: false,
             }
         );
     }
 
     #[test]
-    fn default_project_dir_uses_application_support_for_app_bundle_and_root_cwd() {
-        let home = Path::new("/Users/tester");
-        let expected_app_support =
-            PathBuf::from("/Users/tester/Library/Application Support/Viva/workspace");
+    fn launch_workspace_resolution_eliminates_shared_default_workspace_and_migrates_legacy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("viva-launch-ws-{}-{nanos}", std::process::id()));
+        let projects_base = root.join("VivaProjects");
+        let legacy_ws = root.join("Application Support/Viva/workspace");
 
-        // LaunchServices .app bundle launch (cwd=/, exe inside Viva.app/Contents/MacOS)
-        assert_eq!(
-            resolve_default_project_dir_with(
-                Some(Path::new("/")),
-                Some(Path::new("/Applications/Viva.app/Contents/MacOS/viva-app")),
-                Some(home),
-            ),
-            expected_app_support
+        // 1. Fresh install with no prior project allocates an isolated `project-*` workspace.
+        let mut layout = ui::shell::ShellLayoutState::default();
+        let (first_dir, _) = resolve_launch_workspace_dir_with(
+            None,
+            false,
+            &projects_base,
+            Some(&legacy_ws),
+            &mut layout,
         );
+        assert!(first_dir.starts_with(&projects_base));
+        assert!(ui::shell::layout_store::is_auto_allocated_project_dir(
+            &first_dir
+        ));
+        assert!(first_dir.is_dir());
 
-        // Bundled .app launched from any directory still avoids polluting repo/cwd
-        assert_eq!(
-            resolve_default_project_dir_with(
-                Some(Path::new("/Users/tester/viva")),
-                Some(Path::new(
-                    "/Users/tester/viva/target/release/Viva.app/Contents/MacOS/viva-app"
-                )),
-                Some(home),
-            ),
-            expected_app_support
+        // 2. Recording it causes the next launch to reopen that exact isolated workspace.
+        layout.record_opened_project(&first_dir);
+        let (reopened, _) = resolve_launch_workspace_dir_with(
+            None,
+            false,
+            &projects_base,
+            Some(&legacy_ws),
+            &mut layout,
         );
+        assert_eq!(reopened, first_dir);
 
-        // Raw CLI launch at read-only root falls back safely to Application Support
-        assert_eq!(
-            resolve_default_project_dir_with(
-                Some(Path::new("/")),
-                Some(Path::new("/usr/local/bin/viva-app")),
-                Some(home),
-            ),
-            expected_app_support
+        // 3. `--empty` without an explicit directory allocates a brand-new isolated directory
+        //    rather than clobbering `last_project_dir`.
+        let (empty_dir, _) = resolve_launch_workspace_dir_with(
+            None,
+            true,
+            &projects_base,
+            Some(&legacy_ws),
+            &mut layout,
         );
+        assert_ne!(empty_dir, first_dir);
+        assert!(empty_dir.starts_with(&projects_base));
+        assert!(empty_dir.is_dir());
 
-        // Regular CLI launch inside a writable workspace keeps cwd/viva-workspace
-        assert_eq!(
-            resolve_default_project_dir_with(
-                Some(Path::new("/Users/tester/work")),
-                Some(Path::new("/Users/tester/viva/target/release/viva-app")),
-                Some(home),
-            ),
-            PathBuf::from("/Users/tester/work/viva-workspace")
+        // 4. Legacy `Application Support/Viva/workspace` migrates automatically into `projects_base`.
+        std::fs::create_dir_all(legacy_ws.join("source")).unwrap();
+        std::fs::write(
+            legacy_ws.join("source/flova.html"),
+            "<html><head><title>Singee Showcase</title></head></html>",
+        )
+        .unwrap();
+        let mut fresh_layout = ui::shell::ShellLayoutState::default();
+        let (migrated, mutated) = resolve_launch_workspace_dir_with(
+            None,
+            false,
+            &projects_base,
+            Some(&legacy_ws),
+            &mut fresh_layout,
         );
+        assert!(mutated);
+        assert_eq!(migrated, projects_base.join("singee-showcase"));
+        assert!(!legacy_ws.exists());
+        assert_eq!(fresh_layout.last_project_dir.as_ref(), Some(&migrated));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -643,6 +643,11 @@ impl VivaWorkbench {
         if self.chat_ui.active_session_id == session_id {
             return self.active_session_display_title();
         }
+        if let Some(slot) = self.chat_ui.detached_sessions.get(session_id)
+            && !slot.title.trim().is_empty()
+        {
+            return slot.title.clone();
+        }
         self.chat_ui
             .saved_sessions
             .iter()
@@ -650,6 +655,206 @@ impl VivaWorkbench {
             .map(|s| s.title.clone())
             .filter(|t_str| !t_str.trim().is_empty())
             .unwrap_or_else(|| t!("chat.sessions.untitled").into_owned())
+    }
+
+    /// Persists a parked background [`super::state::DetachedSessionSlot`] to disk and refreshes
+    /// `self.chat_ui.saved_sessions`.
+    pub(crate) fn persist_detached_session_slot(&mut self, session_id: &str) {
+        let Some(slot) = self.chat_ui.detached_sessions.get_mut(session_id) else {
+            return;
+        };
+        let has_conversation = slot
+            .chat
+            .messages
+            .iter()
+            .any(|m| matches!(m.role, ChatMessageRole::User | ChatMessageRole::Assistant));
+        if !has_conversation {
+            return;
+        }
+        if !slot.title_is_custom
+            && slot.title.trim().is_empty()
+            && let Some(first_user) = slot
+                .chat
+                .messages
+                .iter()
+                .find(|m| m.role == ChatMessageRole::User)
+        {
+            let derived = derive_session_title_from_prompt(&first_user.body);
+            if !derived.is_empty() {
+                slot.title = derived;
+            }
+        }
+        let title = if slot.title.trim().is_empty() {
+            t!("chat.sessions.untitled").into_owned()
+        } else {
+            slot.title.clone()
+        };
+        let (agent_id, agent_display_name) = self
+            .acp_agents
+            .get(slot.selected_acp_idx)
+            .map(|a| (a.id.clone(), a.display_name.clone()))
+            .unwrap_or_default();
+        let messages: Vec<ChatMessage> = slot
+            .chat
+            .messages
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.streaming = false;
+                m
+            })
+            .collect();
+        let change_cards: Vec<PersistedChangeCard> = slot
+            .change_cards
+            .iter()
+            .map(PersistedChangeCard::from)
+            .collect();
+        let in_flight_turn = if slot.acp_busy {
+            if let Some(ref mut turn) = slot.active_in_flight_turn {
+                turn.queued_followups = slot
+                    .queued_prompts
+                    .iter()
+                    .map(|q| PersistedQueuedPrompt {
+                        full_prompt: q.full_prompt.clone(),
+                        display_prompt: q.display_prompt.clone(),
+                    })
+                    .collect();
+            }
+            slot.active_in_flight_turn.clone()
+        } else {
+            None
+        };
+
+        let saved = SavedChatSession {
+            version: SAVED_SESSION_VERSION,
+            id: slot.session_id.clone(),
+            title,
+            title_is_custom: slot.title_is_custom,
+            created_at_epoch_sec: slot.created_at,
+            updated_at_epoch_sec: now_epoch_sec(),
+            agent_id,
+            agent_display_name,
+            acp_remote_session_id: slot.active_acp_session_id.clone(),
+            messages,
+            change_cards,
+            in_flight_turn,
+        };
+        let _ = save_project_session(&self.workspace.root, &saved);
+
+        if let Some(existing) = self
+            .chat_ui
+            .saved_sessions
+            .iter_mut()
+            .find(|s| s.id == saved.id)
+        {
+            *existing = saved;
+        } else {
+            self.chat_ui.saved_sessions.push(saved);
+        }
+        sort_sessions_desc(&mut self.chat_ui.saved_sessions);
+    }
+
+    /// Parks the currently active session into `chat_ui.detached_sessions` if it is running an
+    /// ACP turn (`self.acp_busy`), moving its live `PersistentAcpBridge` and stream state into
+    /// the background slot and giving the foreground tab a clean idle bridge.
+    pub(crate) fn park_active_session_if_busy(&mut self) -> bool {
+        if !self.acp_busy {
+            return false;
+        }
+        self.persist_active_chat_session();
+        let session_id = self.chat_ui.active_session_id.clone();
+        let slot = super::state::DetachedSessionSlot {
+            session_id: session_id.clone(),
+            title: self.chat_ui.active_session_title.clone(),
+            title_is_custom: self.chat_ui.active_session_title_is_custom,
+            created_at: self.chat_ui.active_session_created_at,
+            selected_acp_idx: self.selected_acp_idx,
+            chat: std::mem::replace(
+                &mut self.chat,
+                crate::chat_composer::ChatComposerState::new(Vec::new()),
+            ),
+            change_cards: std::mem::take(&mut self.chat_ui.change_cards),
+            active_highlight_card_id: self.chat_ui.active_highlight_card_id.take(),
+            acp_bridge: std::mem::take(&mut self.acp_bridge),
+            acp_busy: self.acp_busy,
+            active_acp_session_id: self.active_acp_session_id.take(),
+            active_cancel_handle: self.active_cancel_handle.take(),
+            active_connect_abort: self.chat_ui.active_connect_abort.take(),
+            acp_config_options: self.chat_ui.acp_config_options.clone(),
+            active_steer_protocol: self.chat_ui.active_steer_protocol,
+            pending_early_steers: std::mem::take(&mut self.chat_ui.pending_early_steers),
+            queued_prompts: std::mem::take(&mut self.chat_ui.queued_prompts),
+            pending_steer_cancel: std::mem::take(&mut self.chat_ui.pending_steer_cancel),
+            pending_config_updates: std::mem::take(&mut self.chat_ui.pending_config_updates),
+            pending_turn: self.chat_ui.pending_turn.take(),
+            thinking_stage: std::mem::take(&mut self.chat_ui.thinking_stage),
+            active_in_flight_turn: self.chat_ui.active_in_flight_turn.take(),
+            last_stream_persist_at: self.chat_ui.last_stream_persist_at.take(),
+            needs_remote_resume: self.chat_ui.needs_remote_resume,
+        };
+        self.acp_busy = false;
+        self.chat_ui.clear_thread_ui();
+        self.chat_ui.detached_sessions.insert(session_id, slot);
+        true
+    }
+
+    /// Restores a parked background session slot into the foreground tab if present.
+    pub(crate) fn unpark_detached_session(&mut self, session_id: &str) -> bool {
+        let Some(slot) = self.chat_ui.detached_sessions.remove(session_id) else {
+            return false;
+        };
+        self.chat_ui.unread_completed_sessions.remove(session_id);
+        self.chat_ui.clear_thread_ui();
+        self.chat = slot.chat;
+        self.acp_bridge = slot.acp_bridge;
+        self.acp_busy = slot.acp_busy;
+        self.active_acp_session_id = slot.active_acp_session_id;
+        self.active_cancel_handle = slot.active_cancel_handle;
+        if slot.selected_acp_idx < self.acp_agents.len() {
+            self.selected_acp_idx = slot.selected_acp_idx;
+        }
+        self.chat_ui.active_session_id = slot.session_id.clone();
+        self.chat_ui.active_session_title = slot.title;
+        self.chat_ui.active_session_title_is_custom = slot.title_is_custom;
+        self.chat_ui.active_session_created_at = slot.created_at;
+        self.chat_ui.set_change_cards(slot.change_cards);
+        self.chat_ui.active_highlight_card_id = slot.active_highlight_card_id;
+        self.chat_ui.active_connect_abort = slot.active_connect_abort;
+        self.chat_ui.acp_config_options = slot.acp_config_options;
+        self.chat_ui.active_steer_protocol = slot.active_steer_protocol;
+        self.chat_ui.pending_early_steers = slot.pending_early_steers;
+        self.chat_ui.queued_prompts = slot.queued_prompts;
+        self.chat_ui.pending_steer_cancel = slot.pending_steer_cancel;
+        self.chat_ui.pending_config_updates = slot.pending_config_updates;
+        self.chat_ui.pending_turn = slot.pending_turn;
+        self.chat_ui.thinking_stage = slot.thinking_stage;
+        self.chat_ui.active_in_flight_turn = slot.active_in_flight_turn;
+        self.chat_ui.last_stream_persist_at = slot.last_stream_persist_at;
+        self.chat_ui.needs_remote_resume = slot.needs_remote_resume;
+        self.chat_ui.show_session_list = false;
+        self.chat_ui.renaming_session_id = None;
+        self.chat_ui.open_session_tab(slot.session_id);
+        self.chat_ui.pin_thread_to_bottom();
+        true
+    }
+
+    /// Persists, cancels, and tears down all parked background sessions (called before switching
+    /// to a different project workspace).
+    pub(crate) fn shutdown_all_detached_sessions(&mut self) {
+        let ids: Vec<String> = self.chat_ui.detached_sessions.keys().cloned().collect();
+        for id in ids {
+            self.persist_detached_session_slot(&id);
+            if let Some(mut slot) = self.chat_ui.detached_sessions.remove(&id) {
+                if let Some(abort) = slot.active_connect_abort.take() {
+                    abort.abort();
+                }
+                if let Some(handle) = slot.active_cancel_handle.take() {
+                    slot.acp_bridge.cancel_with_handle(handle);
+                }
+                drop(slot.acp_bridge.reset_session());
+            }
+        }
+        self.chat_ui.unread_completed_sessions.clear();
     }
 
     /// Persists the active session to `<project_root>/.viva/sessions/<id>.json` when it contains
@@ -750,14 +955,10 @@ impl VivaWorkbench {
         sort_sessions_desc(&mut self.chat_ui.saved_sessions);
     }
 
-    /// Starts a fresh chat session (saving the current non-empty thread first), resets the
-    /// persistent ACP bridge, clears the thread & ChangeCards, opens the new session tab,
-    /// and optionally focuses the composer.
-    pub(crate) fn start_new_chat_session(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Starts a fresh chat session in a new tab. If the current tab has an active turn running,
+    /// parks it in `chat_ui.detached_sessions` so it continues executing in the background instead
+    /// of cancelling it!
+    pub fn start_new_chat_session(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.ensure_chat_registry_and_sessions_loaded();
         let prev_id = self.chat_ui.active_session_id.clone();
         let prev_has_conv = self
@@ -766,24 +967,28 @@ impl VivaWorkbench {
             .iter()
             .any(|m| matches!(m.role, ChatMessageRole::User | ChatMessageRole::Assistant));
         let prev_is_custom = self.chat_ui.active_session_title_is_custom;
-        self.persist_active_chat_session();
+        let prev_was_busy = self.acp_busy;
 
-        if !prev_has_conv && !prev_is_custom {
-            self.chat_ui.open_tab_ids.retain(|id| id != &prev_id);
+        if self.acp_busy {
+            self.park_active_session_if_busy();
+        } else {
+            self.persist_active_chat_session();
+            if !prev_has_conv && !prev_is_custom {
+                self.chat_ui.open_tab_ids.retain(|id| id != &prev_id);
+            }
+            if let Some(abort) = self.chat_ui.active_connect_abort.take() {
+                abort.abort();
+            }
+            if let Some(handle) = self.active_cancel_handle.take() {
+                self.acp_bridge.cancel_with_handle(handle);
+            }
+            drop(self.acp_bridge.reset_session());
+            self.active_acp_session_id = None;
+            self.acp_busy = false;
+            self.chat.replace_messages(Vec::new());
+            self.chat_ui.clear_thread_ui();
         }
 
-        if let Some(abort) = self.chat_ui.active_connect_abort.take() {
-            abort.abort();
-        }
-        if let Some(handle) = self.active_cancel_handle.take() {
-            self.acp_bridge.cancel_with_handle(handle);
-        }
-        drop(self.acp_bridge.reset_session());
-        self.active_acp_session_id = None;
-        self.acp_busy = false;
-
-        self.chat.replace_messages(Vec::new());
-        self.chat_ui.clear_thread_ui();
         let next_id = new_local_session_id();
         self.chat_ui.active_session_id = next_id.clone();
         self.chat_ui.active_session_title.clear();
@@ -802,16 +1007,21 @@ impl VivaWorkbench {
             }
         }
 
-        self.status_banner = t!("chat.status.session_reset").into_owned();
+        self.status_banner = if prev_was_busy {
+            t!("chat.tabs.running_in_background").into_owned()
+        } else {
+            t!("chat.status.session_reset").into_owned()
+        };
         self.persist_project_workbench_state(cx);
         self.warm_active_agent_config(cx);
         cx.notify();
     }
 
-    /// Switches to an open tab by session ID, loading from disk if saved or activating a clean
-    /// empty draft tab if not yet persisted.
-    pub(crate) fn switch_to_chat_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    /// Switches to an open tab by session ID, parking any running foreground turn in the
+    /// background and restoring either a live parked slot, a saved session, or a clean draft tab.
+    pub fn switch_to_chat_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.ensure_chat_registry_and_sessions_loaded();
+        self.chat_ui.unread_completed_sessions.remove(session_id);
         if self.chat_ui.active_session_id == session_id {
             self.chat_ui.show_session_list = false;
             self.chat_ui.renaming_session_id = None;
@@ -819,10 +1029,21 @@ impl VivaWorkbench {
             cx.notify();
             return;
         }
-        if self.acp_busy {
-            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
-            cx.notify();
-            return;
+        if self.chat_ui.detached_sessions.contains_key(session_id) {
+            if self.acp_busy {
+                self.park_active_session_if_busy();
+            } else {
+                self.persist_active_chat_session();
+                drop(self.acp_bridge.reset_session());
+            }
+            if self.unpark_detached_session(session_id) {
+                let title = self.active_session_display_title();
+                self.status_banner =
+                    t!("chat.sessions.switched", title = title.as_str()).into_owned();
+                self.persist_project_workbench_state(cx);
+                cx.notify();
+                return;
+            }
         }
         if self
             .chat_ui
@@ -834,10 +1055,14 @@ impl VivaWorkbench {
             return;
         }
 
-        self.persist_active_chat_session();
-        drop(self.acp_bridge.reset_session());
-        self.chat.replace_messages(Vec::new());
-        self.chat_ui.clear_thread_ui();
+        if self.acp_busy {
+            self.park_active_session_if_busy();
+        } else {
+            self.persist_active_chat_session();
+            drop(self.acp_bridge.reset_session());
+            self.chat.replace_messages(Vec::new());
+            self.chat_ui.clear_thread_ui();
+        }
         self.chat_ui.active_session_id = session_id.to_string();
         self.chat_ui.active_session_title.clear();
         self.chat_ui.active_session_title_is_custom = false;
@@ -852,9 +1077,9 @@ impl VivaWorkbench {
     }
 
     /// Closes a tab in the horizontal multi-session tab strip without deleting the persisted
-    /// session from History. If the active tab was closed, switches to the neighbor tab or creates
-    /// a fresh session when no tabs remain.
-    pub(crate) fn close_chat_session_tab(
+    /// session from History. If the closed tab is currently executing a turn, parks it so the
+    /// turn finishes safely in the background and remains accessible from History.
+    pub fn close_chat_session_tab(
         &mut self,
         session_id: &str,
         window: Option<&mut Window>,
@@ -862,13 +1087,13 @@ impl VivaWorkbench {
     ) {
         self.ensure_chat_registry_and_sessions_loaded();
         let was_active = self.chat_ui.active_session_id == session_id;
-        if was_active && self.acp_busy {
-            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
-            cx.notify();
-            return;
-        }
+        self.chat_ui.unread_completed_sessions.remove(session_id);
         if was_active {
-            self.persist_active_chat_session();
+            if self.acp_busy {
+                self.park_active_session_if_busy();
+            } else {
+                self.persist_active_chat_session();
+            }
         }
         if self.chat_ui.renaming_session_id.as_deref() == Some(session_id) {
             self.chat_ui.renaming_session_id = None;
@@ -885,6 +1110,100 @@ impl VivaWorkbench {
             self.persist_project_workbench_state(cx);
             cx.notify();
         }
+    }
+
+    /// Closes every open session tab except `keep_session_id` (activating `keep_session_id` if needed).
+    pub fn close_other_chat_tabs(&mut self, keep_session_id: &str, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        let active_closed = self.chat_ui.active_session_id != keep_session_id;
+        let closed = self.chat_ui.close_other_tabs(keep_session_id);
+        for id in &closed {
+            self.chat_ui.unread_completed_sessions.remove(id);
+        }
+        if active_closed {
+            self.switch_to_chat_tab(keep_session_id, cx);
+        } else {
+            self.persist_project_workbench_state(cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes all open tabs strictly to the right of `anchor_session_id`.
+    pub fn close_chat_tabs_to_right(&mut self, anchor_session_id: &str, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        let closed = self.chat_ui.close_tabs_to_right(anchor_session_id);
+        let active_was_closed = closed
+            .iter()
+            .any(|id| id == &self.chat_ui.active_session_id);
+        for id in &closed {
+            self.chat_ui.unread_completed_sessions.remove(id);
+        }
+        if active_was_closed {
+            self.switch_to_chat_tab(anchor_session_id, cx);
+        } else {
+            self.persist_project_workbench_state(cx);
+            cx.notify();
+        }
+    }
+
+    /// Reorders `dragged_id` onto `target_id`'s slot in the horizontal tab strip.
+    pub fn reorder_chat_session_tab(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_ui.reorder_open_tab(dragged_id, target_id) {
+            self.persist_project_workbench_state(cx);
+            cx.notify();
+        }
+    }
+
+    /// Cycles the active open chat tab forward (`delta > 0`) or backward (`delta < 0`).
+    pub fn cycle_open_chat_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        if let Some(target_id) = self.chat_ui.cycle_tab_target(delta) {
+            self.switch_to_chat_tab(&target_id, cx);
+        }
+    }
+
+    /// Copies a session's conversation transcript (User + Assistant turns) as clean Markdown.
+    pub fn copy_session_transcript(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let messages: Vec<ChatMessage> = if self.chat_ui.active_session_id == session_id {
+            self.chat.messages.clone()
+        } else if let Some(slot) = self.chat_ui.detached_sessions.get(session_id) {
+            slot.chat.messages.clone()
+        } else if let Some(saved) = self
+            .chat_ui
+            .saved_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+        {
+            saved.messages.clone()
+        } else {
+            Vec::new()
+        };
+
+        let sections: Vec<String> = messages
+            .iter()
+            .filter_map(|m| match m.role {
+                ChatMessageRole::User if !m.body.trim().is_empty() => {
+                    Some(format!("## {}\n\n{}", m.localized_header(), m.body.trim()))
+                }
+                ChatMessageRole::Assistant if !m.body.trim().is_empty() => {
+                    Some(format!("## {}\n\n{}", m.localized_header(), m.body.trim()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if sections.is_empty() {
+            return;
+        }
+        let transcript = sections.join("\n\n---\n\n");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(transcript));
+        self.push_toast(1, t!("chat.tabs.transcript_copied").into_owned());
+        cx.notify();
     }
 
     /// Applies a persisted [`SavedChatSession`] onto the active chat thread, ChangeCards,
@@ -936,13 +1255,11 @@ impl VivaWorkbench {
     }
 
     /// Switches the chat panel to a previously saved session without ever auto-rewinding `self.doc`.
+    /// If the foreground tab is currently running an ACP turn, parks it in `detached_sessions` so
+    /// switching never blocks.
     pub(crate) fn switch_to_saved_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.ensure_chat_registry_and_sessions_loaded();
-        if self.acp_busy {
-            self.status_banner = t!("chat.sessions.switch_busy").into_owned();
-            cx.notify();
-            return;
-        }
+        self.chat_ui.unread_completed_sessions.remove(session_id);
         if self.chat_ui.active_session_id == session_id {
             self.chat_ui.show_session_list = false;
             self.chat_ui.renaming_session_id = None;
@@ -951,7 +1268,20 @@ impl VivaWorkbench {
             return;
         }
 
-        self.persist_active_chat_session();
+        if self.acp_busy {
+            self.park_active_session_if_busy();
+        } else {
+            self.persist_active_chat_session();
+            drop(self.acp_bridge.reset_session());
+        }
+
+        if self.unpark_detached_session(session_id) {
+            let title = self.active_session_display_title();
+            self.status_banner = t!("chat.sessions.switched", title = title.as_str()).into_owned();
+            self.persist_project_workbench_state(cx);
+            cx.notify();
+            return;
+        }
 
         let Some(target) = self
             .chat_ui
@@ -963,7 +1293,6 @@ impl VivaWorkbench {
             return;
         };
 
-        drop(self.acp_bridge.reset_session());
         self.apply_saved_session_to_active(&target);
         self.status_banner =
             t!("chat.sessions.switched", title = target.title.as_str()).into_owned();
@@ -992,6 +1321,10 @@ impl VivaWorkbench {
             self.chat_ui.active_session_title = trimmed.clone();
             self.chat_ui.active_session_title_is_custom = true;
             self.persist_active_chat_session();
+        } else if let Some(slot) = self.chat_ui.detached_sessions.get_mut(session_id) {
+            slot.title = trimmed.clone();
+            slot.title_is_custom = true;
+            self.persist_detached_session_slot(session_id);
         } else if let Some(entry) = self
             .chat_ui
             .saved_sessions
@@ -1014,6 +1347,16 @@ impl VivaWorkbench {
     pub(crate) fn delete_saved_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let _ = delete_project_session(&self.workspace.root, session_id);
         self.chat_ui.saved_sessions.retain(|s| s.id != session_id);
+        self.chat_ui.unread_completed_sessions.remove(session_id);
+        if let Some(mut slot) = self.chat_ui.detached_sessions.remove(session_id) {
+            if let Some(abort) = slot.active_connect_abort.take() {
+                abort.abort();
+            }
+            if let Some(handle) = slot.active_cancel_handle.take() {
+                slot.acp_bridge.cancel_with_handle(handle);
+            }
+            drop(slot.acp_bridge.reset_session());
+        }
         if self.chat_ui.renaming_session_id.as_deref() == Some(session_id) {
             self.chat_ui.renaming_session_id = None;
         }
@@ -1365,6 +1708,7 @@ impl VivaWorkbench {
         } else {
             t!("chat.sessions.edit_count_other", count = edit_count).into_owned()
         };
+        let is_running = self.chat_ui.is_session_busy(&sess.id, self.acp_busy);
         let rel_time = format_relative_time(sess.updated_at_epoch_sec, now_sec);
 
         div()
@@ -1419,6 +1763,12 @@ impl VivaWorkbench {
                                     .text_color(theme.colors.text.primary)
                                     .child(SharedString::from(sess.title.clone())),
                             )
+                            .when(is_running, |row| {
+                                row.child(
+                                    Badge::new(t!("chat.tabs.running_badge").into_owned())
+                                        .variant(BadgeVariant::Accent),
+                                )
+                            })
                             .when(edit_count > 0, |row| {
                                 row.child(
                                     Badge::new(SharedString::from(edit_label.clone()))

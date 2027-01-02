@@ -540,7 +540,11 @@ impl VivaWorkbench {
                 )
                 .into_any_element()
         } else {
-            let title_tip = t!("shell.project.rename_tooltip").into_owned();
+            let title_tip = format!(
+                "{}\n{}",
+                self.workspace.root.display(),
+                t!("shell.project.rename_tooltip")
+            );
             div()
                 .id("shell-project-title")
                 .min_w_0()

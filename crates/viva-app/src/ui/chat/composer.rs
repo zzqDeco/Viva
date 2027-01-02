@@ -644,6 +644,7 @@ impl VivaWorkbench {
                     ContextChipKind::Time => (IconName::Clock, BadgeVariant::Accent),
                     ContextChipKind::FrameRegion => (IconName::Crosshair, BadgeVariant::Accent),
                     ContextChipKind::Document => (IconName::FileText, BadgeVariant::Info),
+                    ContextChipKind::Quote => (IconName::MessageSquareQuote, BadgeVariant::Neutral),
                 };
                 chip_row = chip_row.child(render_context_chip(
                     chip_id,

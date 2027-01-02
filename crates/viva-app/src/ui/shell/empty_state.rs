@@ -136,11 +136,13 @@ impl VivaWorkbench {
         let recent_section = (!recent_projects.is_empty()).then(|| {
             let mut rows = div().flex().flex_col().gap(theme.spacing.xs);
             for (idx, path) in recent_projects.into_iter().enumerate() {
-                let name = path
+                let folder_name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| path.display().to_string());
+                let name = crate::ui::shell::layout_store::read_project_title_from_dir(&path)
+                    .unwrap_or(folder_name);
                 let path_display = path.display().to_string();
                 let open_path = path.clone();
                 rows = rows.child(

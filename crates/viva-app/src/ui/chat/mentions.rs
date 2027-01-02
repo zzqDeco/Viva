@@ -138,6 +138,8 @@ pub enum ContextChipKind {
     FrameRegion,
     /// Project Markdown document referenced via `@doc:<rel_path>`.
     Document,
+    /// Quoted snippet from an earlier chat message or text selection.
+    Quote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,13 +273,110 @@ fn collect_markdown_files_bounded(
     }
 }
 
-/// Formats the outgoing prompt with attached context chips prepended as a structured header.
+/// Maximum Unicode characters retained inside a single `<quoted_context>` prompt block.
+const MAX_QUOTE_CONTEXT_CHARS: usize = 2400;
+/// Maximum Unicode characters displayed inside the compact composer Quote chip label.
+const MAX_QUOTE_CHIP_LABEL_CHARS: usize = 26;
+
+fn fnv1a_quote_hash(source_label: Option<&str>, body: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01b3;
+    if let Some(src) = source_label {
+        for b in src.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(prime);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(prime);
+    }
+    for b in body.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(prime);
+    }
+    hash
+}
+
+/// Constructs a [`ContextChipKind::Quote`] chip from a selected or message-level snippet so the
+/// user can reference earlier conversation text cleanly without manually copy-pasting quotes.
+pub fn build_quote_context_chip(
+    snippet: &str,
+    source_label: Option<&str>,
+) -> Option<ContextChipItem> {
+    let trimmed = snippet.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let capped = if trimmed.chars().count() <= MAX_QUOTE_CONTEXT_CHARS {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed
+            .chars()
+            .take(MAX_QUOTE_CONTEXT_CHARS.saturating_sub(1))
+            .collect();
+        format!("{}…", prefix.trim_end())
+    };
+
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = if collapsed.chars().count() <= MAX_QUOTE_CHIP_LABEL_CHARS {
+        collapsed
+    } else {
+        let prefix: String = collapsed
+            .chars()
+            .take(MAX_QUOTE_CHIP_LABEL_CHARS.saturating_sub(1))
+            .collect();
+        format!("{}…", prefix.trim_end())
+    };
+    let label = format!("“{preview}”");
+
+    let clean_source = source_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('"', "'"));
+    let hash = fnv1a_quote_hash(clean_source.as_deref(), trimmed);
+    let safe_body = capped.replace("</quoted_context>", "<\\/quoted_context>");
+    let reference = match clean_source {
+        Some(src) => format!("<quoted_context source=\"{src}\">\n{safe_body}\n</quoted_context>"),
+        None => format!("<quoted_context>\n{safe_body}\n</quoted_context>"),
+    };
+
+    Some(ContextChipItem {
+        id: format!("quote:{hash:016x}"),
+        kind: ContextChipKind::Quote,
+        label,
+        reference,
+        auto_attached: false,
+    })
+}
+
+/// Formats the outgoing prompt with attached context chips prepended as structured headers.
+///
+/// Inline entity references (`@clip:`, `@doc:`, `frame_region(...)`, etc.) emit `[Context: ...]`
+/// while [`ContextChipKind::Quote`] chips emit dedicated `<quoted_context>` blocks immediately
+/// preceding the user's instruction.
 pub fn compose_prompt_with_context(prompt: &str, chips: &[ContextChipItem]) -> String {
     if chips.is_empty() {
         return prompt.to_string();
     }
-    let refs: Vec<String> = chips.iter().map(|c| c.reference.clone()).collect();
-    format!("[Context: {}]\n{}", refs.join(", "), prompt)
+    let mut inline_refs = Vec::new();
+    let mut quote_blocks = Vec::new();
+    for chip in chips {
+        if chip.kind == ContextChipKind::Quote {
+            quote_blocks.push(chip.reference.as_str());
+        } else {
+            inline_refs.push(chip.reference.as_str());
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if !inline_refs.is_empty() {
+        sections.push(format!("[Context: {}]", inline_refs.join(", ")));
+    }
+    for block in quote_blocks {
+        sections.push(block.to_string());
+    }
+    sections.push(prompt.to_string());
+    sections.join("\n")
 }
 
 #[cfg(test)]
@@ -386,6 +485,36 @@ mod tests {
         assert_eq!(
             prompt,
             format!("[Context: {with_clip}, @doc:AGENTS.md]\nFix logo contrast")
+        );
+    }
+
+    #[test]
+    fn quote_context_chips_deduplicate_truncate_and_compose_cleanly() {
+        assert!(build_quote_context_chip("   \n\t  ", None).is_none());
+
+        let q1 = build_quote_context_chip("Trim the intro to 3.5s", Some("Assistant"))
+            .expect("non-empty quote chip");
+        let q1_dup = build_quote_context_chip("Trim the intro to 3.5s", Some("Assistant"))
+            .expect("duplicate quote chip");
+        assert_eq!(q1.kind, ContextChipKind::Quote);
+        assert_eq!(q1.id, q1_dup.id);
+        assert_eq!(q1.label, "“Trim the intro to 3.5s”");
+        assert_eq!(
+            q1.reference,
+            "<quoted_context source=\"Assistant\">\nTrim the intro to 3.5s\n</quoted_context>"
+        );
+
+        let clip_chip = ContextChipItem {
+            id: "clip:shot-a".into(),
+            kind: ContextChipKind::Clip,
+            label: "shot-a".into(),
+            reference: "@clip:shot-a".into(),
+            auto_attached: true,
+        };
+        let composed = compose_prompt_with_context("Keep the piano solo intact", &[clip_chip, q1]);
+        assert_eq!(
+            composed,
+            "[Context: @clip:shot-a]\n<quoted_context source=\"Assistant\">\nTrim the intro to 3.5s\n</quoted_context>\nKeep the piano solo intact"
         );
     }
 

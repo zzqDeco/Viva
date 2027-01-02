@@ -9,7 +9,8 @@ use viva_acp::{AcpCancelHandle, AcpConfigOption, AcpSteerProtocol};
 use viva_timeline::TimelineDocument;
 
 use crate::chat_composer::{
-    AcpConnectAbortHandle, ChatMessage, ChatMessageRole, PersistentAcpBridge, QuickChatMessage,
+    AcpConnectAbortHandle, ChatComposerState, ChatMessage, ChatMessageRole, PersistentAcpBridge,
+    QuickChatMessage,
 };
 
 use super::changes::{ChangeCardEntry, TimelineChangeHighlight};
@@ -349,6 +350,35 @@ pub struct QueuedChatPrompt {
     pub user_bubble_already_rendered: bool,
 }
 
+/// Background runtime state for an in-flight ACP session parked when the user switches tabs
+/// or opens a new session tab (`+`) so multiple conversations execute in parallel without blocking.
+pub struct DetachedSessionSlot {
+    pub session_id: String,
+    pub title: String,
+    pub title_is_custom: bool,
+    pub created_at: u64,
+    pub selected_acp_idx: usize,
+    pub chat: ChatComposerState,
+    pub change_cards: Vec<ChangeCardEntry>,
+    pub active_highlight_card_id: Option<usize>,
+    pub acp_bridge: PersistentAcpBridge,
+    pub acp_busy: bool,
+    pub active_acp_session_id: Option<String>,
+    pub active_cancel_handle: Option<AcpCancelHandle>,
+    pub active_connect_abort: Option<AcpConnectAbortHandle>,
+    pub acp_config_options: Vec<AcpConfigOption>,
+    pub active_steer_protocol: AcpSteerProtocol,
+    pub pending_early_steers: Vec<(String, String)>,
+    pub queued_prompts: Vec<QueuedChatPrompt>,
+    pub pending_steer_cancel: bool,
+    pub pending_config_updates: Vec<(String, String)>,
+    pub pending_turn: Option<PendingTurnSnapshot>,
+    pub thinking_stage: ThinkingStage,
+    pub active_in_flight_turn: Option<PersistedInFlightTurn>,
+    pub last_stream_persist_at: Option<std::time::Instant>,
+    pub needs_remote_resume: bool,
+}
+
 /// Persistent UI state for Viva's chat column and centered composer (`VivaWorkbench::chat_ui`).
 pub struct ChatUiState {
     /// Multiline `gpui-component` input state shared by compact and centered composers.
@@ -499,6 +529,10 @@ pub struct ChatUiState {
     pub last_stream_persist_at: Option<std::time::Instant>,
     /// Restored unsent composer draft text waiting to be injected when `composer_state` mounts.
     pub pending_restored_composer_draft: Option<String>,
+    /// Live background sessions parked while another tab is displayed in the foreground.
+    pub detached_sessions: HashMap<String, DetachedSessionSlot>,
+    /// Background session IDs that finished streaming while inactive (cleared on switch-back).
+    pub unread_completed_sessions: HashSet<String>,
     next_queued_prompt_id: usize,
     next_quick_msg_id: usize,
     next_card_id: usize,
@@ -585,6 +619,8 @@ impl ChatUiState {
             active_in_flight_turn: None,
             last_stream_persist_at: None,
             pending_restored_composer_draft: None,
+            detached_sessions: HashMap::new(),
+            unread_completed_sessions: HashSet::new(),
             next_queued_prompt_id: 1,
             next_quick_msg_id: 1,
             next_card_id: 1,
@@ -621,7 +657,12 @@ impl ChatUiState {
         }
 
         while self.open_tab_ids.len() > MAX_OPEN_SESSION_TABS {
-            if let Some(evict_pos) = self
+            if let Some(evict_pos) = self.open_tab_ids.iter().position(|id| {
+                id != &self.active_session_id
+                    && !self.detached_sessions.get(id).is_some_and(|s| s.acp_busy)
+            }) {
+                self.open_tab_ids.remove(evict_pos);
+            } else if let Some(evict_pos) = self
                 .open_tab_ids
                 .iter()
                 .position(|id| id != &self.active_session_id)
@@ -635,7 +676,7 @@ impl ChatUiState {
 
     /// Adds `session_id` to `open_tab_ids` if not already open, preserving tab order and capping
     /// the total open tabs at [`MAX_OPEN_SESSION_TABS`] without evicting `active_session_id` or
-    /// the newly opened tab.
+    /// the newly opened tab (and preferring to keep background running tabs open).
     pub fn open_session_tab(&mut self, session_id: String) {
         if session_id.trim().is_empty() {
             return;
@@ -644,7 +685,13 @@ impl ChatUiState {
             self.open_tab_ids.push(session_id.clone());
         }
         while self.open_tab_ids.len() > MAX_OPEN_SESSION_TABS {
-            if let Some(evict_pos) = self
+            if let Some(evict_pos) = self.open_tab_ids.iter().position(|id| {
+                id != &self.active_session_id
+                    && id != &session_id
+                    && !self.detached_sessions.get(id).is_some_and(|s| s.acp_busy)
+            }) {
+                self.open_tab_ids.remove(evict_pos);
+            } else if let Some(evict_pos) = self
                 .open_tab_ids
                 .iter()
                 .position(|id| id != &self.active_session_id && id != &session_id)
@@ -658,6 +705,85 @@ impl ChatUiState {
                 break;
             }
         }
+    }
+
+    /// Returns `true` when `session_id` is currently executing an ACP turn (either in the
+    /// foreground or parked inside `detached_sessions`).
+    pub fn is_session_busy(&self, session_id: &str, foreground_busy: bool) -> bool {
+        if self.active_session_id == session_id {
+            foreground_busy
+        } else {
+            self.detached_sessions
+                .get(session_id)
+                .is_some_and(|slot| slot.acp_busy)
+        }
+    }
+
+    /// Returns `true` when `session_id` completed a background turn while inactive and has not
+    /// been viewed yet.
+    pub fn is_session_unread(&self, session_id: &str) -> bool {
+        self.active_session_id != session_id && self.unread_completed_sessions.contains(session_id)
+    }
+
+    /// Reorders `dragged_id` onto the position of `target_id` inside `open_tab_ids`.
+    /// Returns `true` if the tab order changed.
+    pub fn reorder_open_tab(&mut self, dragged_id: &str, target_id: &str) -> bool {
+        if dragged_id == target_id {
+            return false;
+        }
+        let Some(from_idx) = self.open_tab_ids.iter().position(|id| id == dragged_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.open_tab_ids.iter().position(|id| id == target_id) else {
+            return false;
+        };
+        let item = self.open_tab_ids.remove(from_idx);
+        self.open_tab_ids.insert(to_idx, item);
+        true
+    }
+
+    /// Closes every open tab except `keep_id`, returning the closed session IDs in order.
+    pub fn close_other_tabs(&mut self, keep_id: &str) -> Vec<String> {
+        if !self.open_tab_ids.iter().any(|id| id == keep_id) {
+            return Vec::new();
+        }
+        let mut closed = Vec::new();
+        self.open_tab_ids.retain(|id| {
+            if id == keep_id {
+                true
+            } else {
+                closed.push(id.clone());
+                false
+            }
+        });
+        closed
+    }
+
+    /// Closes all open tabs strictly to the right of `anchor_id`, returning their session IDs.
+    pub fn close_tabs_to_right(&mut self, anchor_id: &str) -> Vec<String> {
+        let Some(pos) = self.open_tab_ids.iter().position(|id| id == anchor_id) else {
+            return Vec::new();
+        };
+        if pos + 1 >= self.open_tab_ids.len() {
+            return Vec::new();
+        }
+        self.open_tab_ids.split_off(pos + 1)
+    }
+
+    /// Computes the target session ID when cycling open tabs by `delta` (`+1` next, `-1` prev).
+    pub fn cycle_tab_target(&self, delta: isize) -> Option<String> {
+        let len = self.open_tab_ids.len();
+        if len <= 1 {
+            return None;
+        }
+        let cur = self
+            .open_tab_ids
+            .iter()
+            .position(|id| id == &self.active_session_id)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        let target = &self.open_tab_ids[next];
+        (target != &self.active_session_id).then(|| target.clone())
     }
 
     /// Closes the tab matching `session_id`.
@@ -1395,5 +1521,40 @@ mod tests {
                 ("effort".into(), "high".into()),
             ]
         );
+    }
+
+    #[test]
+    fn tab_reorder_bulk_close_cycling_and_unread_status_work_cleanly() {
+        let mut st = ChatUiState::new();
+        st.active_session_id = "s1".into();
+        st.open_tab_ids = vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()];
+
+        // Cycling wraps in both directions
+        assert_eq!(st.cycle_tab_target(1).as_deref(), Some("s2"));
+        assert_eq!(st.cycle_tab_target(-1).as_deref(), Some("s4"));
+
+        // Reorder s4 onto s2 -> [s1, s4, s2, s3]
+        assert!(st.reorder_open_tab("s4", "s2"));
+        assert_eq!(st.open_tab_ids, vec!["s1", "s4", "s2", "s3"]);
+        assert!(!st.reorder_open_tab("s2", "s2"));
+
+        // Unread status ignores active session even if present in set
+        st.unread_completed_sessions.insert("s1".into());
+        st.unread_completed_sessions.insert("s4".into());
+        assert!(!st.is_session_unread("s1"));
+        assert!(st.is_session_unread("s4"));
+        assert!(st.is_session_busy("s1", true));
+        assert!(!st.is_session_busy("s4", true));
+
+        // Close tabs to the right of s4 -> removes s2, s3
+        let closed_right = st.close_tabs_to_right("s4");
+        assert_eq!(closed_right, vec!["s2", "s3"]);
+        assert_eq!(st.open_tab_ids, vec!["s1", "s4"]);
+
+        // Close other tabs keeping s4 -> removes s1
+        let closed_others = st.close_other_tabs("s4");
+        assert_eq!(closed_others, vec!["s1"]);
+        assert_eq!(st.open_tab_ids, vec!["s4"]);
+        assert_eq!(st.cycle_tab_target(1), None);
     }
 }

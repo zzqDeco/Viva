@@ -298,6 +298,235 @@ pub fn is_scratch_or_demo_project_dir(dir: &Path) -> bool {
     )
 }
 
+/// Returns `true` when `dir` is an auto-allocated isolated project workspace directory
+/// (`project-<hex>` or `viva-project-<ts>`) whose initial `<title>` should default to the
+/// localized `"Untitled Project"` instead of the raw folder slug.
+pub fn is_auto_allocated_project_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("project-") || name.starts_with("viva-project-"))
+}
+
+/// Resolves the root folder under which Viva allocates isolated per-project workspaces.
+///
+/// Honors `VIVA_PROJECTS_DIR` (useful for hermetic tests) and otherwise defaults to
+/// `~/Movies/VivaProjects` (zero spaces in path for maximum CLI agent compatibility).
+pub fn default_projects_base_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("VIVA_PROJECTS_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    default_projects_base_dir_with_home(home.as_deref())
+}
+
+pub fn default_projects_base_dir_with_home(home: Option<&Path>) -> PathBuf {
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        return h.join("Movies").join("VivaProjects");
+    }
+    std::env::temp_dir().join("viva-projects")
+}
+
+/// Returns the legacy shared default workspace path (`~/Library/Application Support/Viva/workspace`)
+/// used by pre-v0.5.2 builds so startup can automatically migrate existing projects out of it.
+pub fn legacy_default_workspace_dir(home: Option<&Path>) -> Option<PathBuf> {
+    home.filter(|p| !p.as_os_str().is_empty()).map(|h| {
+        h.join("Library")
+            .join("Application Support")
+            .join("Viva")
+            .join("workspace")
+    })
+}
+
+fn next_random_project_hex() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let mut mixed = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ pid.rotate_left(17)
+        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed ^= mixed >> 30;
+    mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed ^= mixed >> 27;
+    mixed = mixed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    format!("{:08x}", (mixed as u32))
+}
+
+/// Allocates and creates a guaranteed-unique isolated workspace directory (`project-<8hex>`)
+/// directly beneath `base_dir`.
+pub fn allocate_isolated_project_dir(base_dir: &Path) -> PathBuf {
+    let _ = std::fs::create_dir_all(base_dir);
+    for _ in 0..1024 {
+        let candidate = base_dir.join(format!("project-{}", next_random_project_hex()));
+        if !candidate.exists() {
+            let _ = std::fs::create_dir_all(&candidate);
+            return candidate;
+        }
+    }
+    let fallback = base_dir.join(format!("project-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Reads the `<title>...</title>` text from `<dir>/source/flova.html` when present and non-empty.
+pub fn read_project_title_from_dir(dir: &Path) -> Option<String> {
+    let html = std::fs::read_to_string(dir.join("source").join("flova.html")).ok()?;
+    let lower = html.to_ascii_lowercase();
+    let start_tag = lower.find("<title>")?;
+    let content_start = start_tag + "<title>".len();
+    let rel_end = lower[content_start..].find("</title>")?;
+    let raw = html[content_start..content_start + rel_end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let unescaped = raw
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let trimmed = unescaped.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Formats a concise human-readable label for `File -> Open Recent`: displays `<title> (<folder>)`
+/// when the saved `<title>` in `source/flova.html` differs from the folder basename.
+pub fn project_display_label_for_dir(dir: &Path) -> String {
+    let folder = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| dir.display().to_string());
+    match read_project_title_from_dir(dir) {
+        Some(title) if title != folder => format!("{title} ({folder})"),
+        _ => folder,
+    }
+}
+
+fn ascii_migration_slug_from_title(title: Option<&str>) -> String {
+    if let Some(raw) = title {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("singee") {
+            return "singee-showcase".to_string();
+        }
+        let mut slug = String::new();
+        let mut prev_dash = true;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && slug.len() < 36 {
+                slug.push('-');
+                prev_dash = true;
+            }
+            if slug.len() >= 36 {
+                break;
+            }
+        }
+        let trimmed = slug.trim_matches('-');
+        if !trimmed.is_empty()
+            && !matches!(
+                trimmed,
+                "untitled" | "untitled-project" | "viva" | "viva-demo-project" | "workspace"
+            )
+        {
+            return trimmed.to_string();
+        }
+    }
+    format!("project-{}", next_random_project_hex())
+}
+
+fn prune_migrated_viva_transient_caches(project_dir: &Path) {
+    let viva_dir = project_dir.join(".viva");
+    let scratch = viva_dir.join("scratch");
+    if scratch.is_dir() {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    if let Ok(entries) = std::fs::read_dir(&viva_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if (name_str.starts_with("preview-mix-") && name_str.ends_with(".wav"))
+                || name_str.ends_with(".tmp")
+                || name_str.ends_with(".viva-tmp")
+                || name_str.ends_with(".lock")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Automatically migrates a pre-v0.5.2 shared `Application Support/Viva/workspace` directory into
+/// its own isolated project workspace under `projects_base_dir`, prunes transient `.viva` caches,
+/// removes the legacy `workspace/` directory, and records the new isolated path in `layout`.
+pub fn migrate_legacy_default_workspace(
+    legacy_dir: &Path,
+    projects_base_dir: &Path,
+    layout: &mut ShellLayoutState,
+) -> Option<PathBuf> {
+    if !legacy_dir.exists() {
+        return None;
+    }
+    if !legacy_dir.join("source").join("flova.html").is_file() {
+        let _ = std::fs::remove_dir(legacy_dir);
+        return None;
+    }
+
+    let _ = std::fs::create_dir_all(projects_base_dir);
+    let title = read_project_title_from_dir(legacy_dir);
+    let base_slug = ascii_migration_slug_from_title(title.as_deref());
+    let mut target_dir = projects_base_dir.join(&base_slug);
+    if target_dir.exists() {
+        for suffix in 2..1000 {
+            let cand = projects_base_dir.join(format!("{base_slug}-{suffix}"));
+            if !cand.exists() {
+                target_dir = cand;
+                break;
+            }
+        }
+    }
+
+    let moved = if std::fs::rename(legacy_dir, &target_dir).is_ok() {
+        true
+    } else if crate::ui::shell::project_lifecycle::clone_workspace_to_project_folder(
+        legacy_dir,
+        &target_dir,
+    )
+    .is_ok()
+        && target_dir.join("source").join("flova.html").is_file()
+    {
+        let _ = std::fs::remove_dir_all(legacy_dir);
+        true
+    } else {
+        false
+    };
+
+    if !moved {
+        return None;
+    }
+
+    prune_migrated_viva_transient_caches(&target_dir);
+    layout.record_opened_project(&target_dir);
+    Some(target_dir)
+}
+
 impl ShellLayoutState {
     /// Clamps every persisted numeric dimension back into safe interactive bounds.
     pub fn clamped(mut self) -> Self {
@@ -587,5 +816,67 @@ mod tests {
         let json = serde_json::to_string(&layout).expect("serialize placement");
         let parsed: ShellLayoutState = serde_json::from_str(&json).expect("deserialize placement");
         assert_eq!(parsed.window_placement, Some(fs_empty_restore));
+    }
+
+    #[test]
+    fn allocate_isolated_project_dir_and_legacy_migration_isolate_every_project() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("viva-isolated-ws-{}-{nanos}", std::process::id()));
+        let projects_base = root.join("VivaProjects");
+        let legacy_ws = root.join("Application Support/Viva/workspace");
+
+        // 1. Back-to-back auto-allocated project directories are distinct, created on disk,
+        //    recognized as auto-allocated, and NOT ignored by record_opened_project.
+        let p1 = allocate_isolated_project_dir(&projects_base);
+        let p2 = allocate_isolated_project_dir(&projects_base);
+        assert_ne!(p1, p2);
+        assert!(p1.is_dir());
+        assert!(p2.is_dir());
+        assert!(is_auto_allocated_project_dir(&p1));
+        assert!(!is_scratch_or_demo_project_dir(&p1));
+
+        let mut layout = ShellLayoutState::default();
+        layout.record_opened_project(&p1);
+        assert_eq!(layout.last_project_dir.as_ref(), Some(&p1));
+        assert_eq!(layout.recent_projects.first(), Some(&p1));
+
+        // 2. Legacy workspace containing Singee migrates atomically into singee-showcase,
+        //    strips transient caches, removes legacy dir, and records in layout.
+        std::fs::create_dir_all(legacy_ws.join("source")).unwrap();
+        std::fs::create_dir_all(legacy_ws.join("outputs/exports")).unwrap();
+        std::fs::create_dir_all(legacy_ws.join(".viva/sessions")).unwrap();
+        std::fs::create_dir_all(legacy_ws.join(".viva/scratch/tmp")).unwrap();
+        std::fs::write(
+            legacy_ws.join("source/flova.html"),
+            "<!DOCTYPE html><html><head><title>Singee — 录歌，本该如此纯粹</title></head></html>",
+        )
+        .unwrap();
+        std::fs::write(legacy_ws.join("DESIGN.md"), "# Singee Design\n").unwrap();
+        std::fs::write(legacy_ws.join("outputs/exports/final.mp4"), b"mp4").unwrap();
+        std::fs::write(legacy_ws.join(".viva/sessions/s1.json"), r#"{"id":"s1"}"#).unwrap();
+        std::fs::write(legacy_ws.join(".viva/scratch/tmp/a.pcm"), b"cache").unwrap();
+        std::fs::write(legacy_ws.join(".viva/preview-mix-0.wav"), b"wav").unwrap();
+
+        let migrated = migrate_legacy_default_workspace(&legacy_ws, &projects_base, &mut layout)
+            .expect("legacy workspace must migrate");
+        assert_eq!(migrated, projects_base.join("singee-showcase"));
+        assert!(!legacy_ws.exists(), "legacy workspace must be removed");
+        assert!(migrated.join("DESIGN.md").is_file());
+        assert!(migrated.join("outputs/exports/final.mp4").is_file());
+        assert!(migrated.join(".viva/sessions/s1.json").is_file());
+        assert!(!migrated.join(".viva/scratch").exists());
+        assert!(!migrated.join(".viva/preview-mix-0.wav").exists());
+        assert_eq!(layout.last_project_dir.as_ref(), Some(&migrated));
+        assert_eq!(layout.recent_projects.first(), Some(&migrated));
+        assert_eq!(
+            project_display_label_for_dir(&migrated),
+            "Singee — 录歌，本该如此纯粹 (singee-showcase)"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

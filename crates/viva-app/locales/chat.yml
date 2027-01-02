@@ -445,6 +445,9 @@ chat:
     history_tooltip:
       en: "Browse all saved sessions"
       zh-CN: "浏览全部已保存会话"
+    history_count_tooltip:
+      en: "Session history (%{count})"
+      zh-CN: "会话历史（%{count}）"
     close_tab:
       en: "Close tab"
       zh-CN: "关闭标签页"
@@ -454,6 +457,61 @@ chat:
     agent_settings:
       en: "AI Assistant Settings"
       zh-CN: "AI 助手设置"
+    running_badge:
+      en: "Running"
+      zh-CN: "运行中"
+    running_in_background:
+      en: "Previous session continues running in the background"
+      zh-CN: "原会话已在后台继续运行"
+    background_completed:
+      en: "Background session finished: %{title}"
+      zh-CN: "后台会话已完成：%{title}"
+    menu_rename:
+      en: "Rename Session…"
+      zh-CN: "重命名会话…"
+    menu_copy_transcript:
+      en: "Copy Conversation Transcript"
+      zh-CN: "复制完整对话记录"
+    menu_close_others:
+      en: "Close Other Tabs"
+      zh-CN: "关闭其他标签页"
+    menu_close_right:
+      en: "Close Tabs to the Right"
+      zh-CN: "关闭右侧标签页"
+    menu_delete_session:
+      en: "Delete Session"
+      zh-CN: "删除此会话"
+    transcript_copied:
+      en: "Conversation transcript copied"
+      zh-CN: "已复制完整对话记录"
+  quote:
+    copy_selection:
+      en: "Copy Selection"
+      zh-CN: "复制选中内容"
+    copy_selection_short:
+      en: "Copy"
+      zh-CN: "复制"
+    quote_selection:
+      en: "Quote Selection into Chat"
+      zh-CN: "引用选中内容到对话"
+    quote_to_chat_short:
+      en: "Quote to Chat"
+      zh-CN: "引用到对话"
+    copy_message:
+      en: "Copy Full Message"
+      zh-CN: "复制整条消息"
+    quote_message:
+      en: "Quote Message into Chat"
+      zh-CN: "引用此条消息到对话"
+    quote_code:
+      en: "Quote"
+      zh-CN: "引用"
+    copied_toast:
+      en: "Copied to clipboard"
+      zh-CN: "已复制到剪贴板"
+    quoted_toast:
+      en: "Quoted into composer"
+      zh-CN: "已引用到输入框"
   quick:
     toggle_label:
       en: "Quick Chat"

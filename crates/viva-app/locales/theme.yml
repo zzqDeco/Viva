@@ -50,6 +50,9 @@ theme:
     file:
       en: "File"
       zh-CN: "文件"
+    new_project:
+      en: "New Project"
+      zh-CN: "新建项目"
     new_project_folder:
       en: "New Project in Folder…"
       zh-CN: "在文件夹新建项目…"
@@ -71,6 +74,9 @@ theme:
     save_project_as:
       en: "Save Project As Folder…"
       zh-CN: "将项目另存为文件夹…"
+    reveal_project_finder:
+      en: "Reveal Project Workspace in Finder"
+      zh-CN: "在访达中显示项目工作区"
     import_media:
       en: "Import Media…"
       zh-CN: "导入素材…"
