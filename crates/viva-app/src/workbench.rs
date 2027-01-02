@@ -442,19 +442,33 @@ pub fn frame_aligned_tick_interval(fps: u32) -> Duration {
     Duration::from_secs_f64(1.0 / (clamped * 2.0))
 }
 
-/// Computes preview canvas dimensions preserving the active sequence aspect ratio up to a
-/// `960px` max edge (e.g. `1920×1080 -> 960×540`, `1080×1920 -> 540×960`).
+/// Computes full-resolution Retina preview canvas dimensions preserving the active sequence
+/// aspect ratio up to a `1920px` max edge capped at the sequence's native resolution
+/// (e.g. `1920×1080 -> 1920×1080`, `1080×1920 -> 1080×1920`, `3840×2160 -> 1920×1080`).
 pub fn preview_dimensions_for_doc(doc: &TimelineDocument) -> (u32, u32) {
+    preview_dimensions_with_max_edge(doc, 1920)
+}
+
+/// Computes interactive scrubbing/dragging preview dimensions capped at `1280px` max edge
+/// (e.g. `1920×1080 -> 1280×720`) for ultra-responsive live drag feedback before settling to
+/// full native [`preview_dimensions_for_doc`] on release.
+pub fn preview_dimensions_interactive_for_doc(doc: &TimelineDocument) -> (u32, u32) {
+    preview_dimensions_with_max_edge(doc, 1280)
+}
+
+fn preview_dimensions_with_max_edge(doc: &TimelineDocument, max_edge_cap: u32) -> (u32, u32) {
     let w = doc.width.max(1) as f64;
     let h = doc.height.max(1) as f64;
+    let native_edge = doc.width.max(doc.height).clamp(256, max_edge_cap);
+    let edge = native_edge as f64;
     let aspect = w / h;
     let (pw, ph) = if aspect >= 1.0 {
-        (960.0, (960.0 / aspect).round())
+        (edge, (edge / aspect).round())
     } else {
-        ((960.0 * aspect).round(), 960.0)
+        ((edge * aspect).round(), edge)
     };
-    let even_w = ((pw as u32).clamp(256, 960) / 2) * 2;
-    let even_h = ((ph as u32).clamp(256, 960) / 2) * 2;
+    let even_w = ((pw as u32).clamp(256, max_edge_cap) / 2) * 2;
+    let even_h = ((ph as u32).clamp(256, max_edge_cap) / 2) * 2;
     (even_w.max(256), even_h.max(256))
 }
 
@@ -1429,7 +1443,6 @@ struct PreviewJob {
     playhead_sec: f64,
     width: u32,
     height: u32,
-    show_safe_zones: bool,
     project_root: PathBuf,
     compositor: Arc<RouteCCompositor>,
 }
@@ -1647,7 +1660,7 @@ impl VivaWorkbench {
             &CompositorOptions {
                 width: pw,
                 height: ph,
-                show_safe_zones: true,
+                show_safe_zones: false,
                 project_root: Some(workspace.root.clone()),
             },
         );
@@ -1721,7 +1734,7 @@ impl VivaWorkbench {
             playhead_sec: initial_playhead,
             is_playing: false,
             playback_generation: 0,
-            show_safe_zones: true,
+            show_safe_zones: seed_demo_if_new,
             timeline_px_per_sec: 56.0,
             selected_clip_id: initial_clip,
             revision_cursor,
@@ -2419,6 +2432,19 @@ impl VivaWorkbench {
         }
     }
 
+    pub(crate) fn active_preview_dimensions(&self) -> (u32, u32) {
+        let interactive_gesture = self.is_scrubbing
+            || self.timeline_drag.is_some()
+            || self.active_slider_drag.is_some()
+            || self.shell.canvas.drag.is_some()
+            || (self.is_playing && (self.shell.project.shuttle_rate - 1.0).abs() >= 0.5);
+        if interactive_gesture {
+            preview_dimensions_interactive_for_doc(&self.doc)
+        } else {
+            preview_dimensions_for_doc(&self.doc)
+        }
+    }
+
     pub fn refresh_preview(&mut self) {
         let seq = self.preview_async.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
         *self.preview_async.pending_job.lock() = None;
@@ -2433,7 +2459,7 @@ impl VivaWorkbench {
             &CompositorOptions {
                 width: pw,
                 height: ph,
-                show_safe_zones: self.show_safe_zones,
+                show_safe_zones: false,
                 project_root: Some(self.workspace.root.clone()),
             },
         );
@@ -2445,7 +2471,7 @@ impl VivaWorkbench {
     /// Schedules a non-blocking Latest-Wins background preview render so high-frequency scrubbing,
     /// dragging, slider edits, and playback keep the 120Hz UI thread completely unblocked.
     pub fn request_preview_async(&mut self, cx: &mut Context<Self>) {
-        let (pw, ph) = preview_dimensions_for_doc(&self.doc);
+        let (pw, ph) = self.active_preview_dimensions();
         let shared = Arc::clone(&self.preview_async);
         let seq = shared.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let job = PreviewJob {
@@ -2454,7 +2480,6 @@ impl VivaWorkbench {
             playhead_sec: self.playhead_sec,
             width: pw,
             height: ph,
-            show_safe_zones: self.show_safe_zones,
             project_root: self.workspace.root.clone(),
             compositor: Arc::clone(&self.compositor),
         };
@@ -2481,6 +2506,20 @@ impl VivaWorkbench {
                     continue;
                 }
 
+                // Prewarm active Track-2 WKWebView HTML components on the main thread before
+                // handing heavy video decode + GPU effects to the background executor.
+                let prewarm_opts = CompositorOptions {
+                    width: job.width,
+                    height: job.height,
+                    show_safe_zones: false,
+                    project_root: Some(job.project_root.clone()),
+                };
+                job.compositor.prewarm_web_components_for_frame(
+                    &job.doc,
+                    job.playhead_sec,
+                    &prewarm_opts,
+                );
+
                 let job_seq = job.seq;
                 let new_img = cx
                     .background_executor()
@@ -2491,7 +2530,7 @@ impl VivaWorkbench {
                             &CompositorOptions {
                                 width: job.width,
                                 height: job.height,
-                                show_safe_zones: job.show_safe_zones,
+                                show_safe_zones: false,
                                 project_root: Some(job.project_root),
                             },
                         );
@@ -2706,9 +2745,14 @@ impl VivaWorkbench {
     }
 
     pub(crate) fn apply_jkl_shuttle(&mut self, key: char, cx: &mut Context<Self>) {
+        let was_fast_shuttle =
+            self.is_playing && (self.shell.project.shuttle_rate - 1.0).abs() >= 0.5;
         let next = next_jkl_shuttle_rate(self.shell.project.shuttle_rate, self.is_playing, key);
         if next.abs() < 0.05 {
             self.stop_playback();
+            if was_fast_shuttle {
+                self.request_preview_async(cx);
+            }
             cx.notify();
             return;
         }
@@ -2876,7 +2920,11 @@ impl VivaWorkbench {
 
     pub fn toggle_playback(&mut self, cx: &mut Context<Self>) {
         if self.is_playing {
+            let was_fast_shuttle = (self.shell.project.shuttle_rate - 1.0).abs() >= 0.5;
             self.stop_playback();
+            if was_fast_shuttle {
+                self.request_preview_async(cx);
+            }
             cx.notify();
             return;
         }
@@ -4421,7 +4469,6 @@ impl Render for VivaWorkbench {
             }))
             .on_action(cx.listener(|this, _: &ToggleSafeZones, _, cx| {
                 this.show_safe_zones = !this.show_safe_zones;
-                this.refresh_preview();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExportMp4, _, cx| {
@@ -7372,15 +7419,25 @@ while True:
         let mut doc = TimelineDocument::default_demo("Aspect Check");
         doc.width = 1920;
         doc.height = 1080;
-        assert_eq!(preview_dimensions_for_doc(&doc), (960, 540));
+        assert_eq!(preview_dimensions_for_doc(&doc), (1920, 1080));
+        assert_eq!(preview_dimensions_interactive_for_doc(&doc), (1280, 720));
+
+        doc.width = 3840;
+        doc.height = 2160;
+        assert_eq!(preview_dimensions_for_doc(&doc), (1920, 1080));
 
         doc.width = 1080;
         doc.height = 1920;
-        assert_eq!(preview_dimensions_for_doc(&doc), (540, 960));
+        assert_eq!(preview_dimensions_for_doc(&doc), (1080, 1920));
+        assert_eq!(preview_dimensions_interactive_for_doc(&doc), (720, 1280));
 
         doc.width = 1080;
         doc.height = 1080;
-        assert_eq!(preview_dimensions_for_doc(&doc), (960, 960));
+        assert_eq!(preview_dimensions_for_doc(&doc), (1080, 1080));
+
+        doc.width = 2000;
+        doc.height = 2000;
+        assert_eq!(preview_dimensions_for_doc(&doc), (1920, 1920));
 
         // Empty folder is initialized directly; non-empty folder gets a clean viva-project-<ts> subfolder
         let nanos = SystemTime::now()

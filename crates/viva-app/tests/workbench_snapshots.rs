@@ -44,8 +44,8 @@ const LOGICAL_HEIGHT: u32 = WORKBENCH_HEIGHT as u32;
 
 const ASSET_THUMB_W: u32 = 320;
 const ASSET_THUMB_H: u32 = 180;
-const SOURCE_MONITOR_W: u32 = 960;
-const SOURCE_MONITOR_H: u32 = 540;
+const SOURCE_MONITOR_W: u32 = 1920;
+const SOURCE_MONITOR_H: u32 = 1080;
 
 const SCENARIOS: &[&str] = &[
     "koda_3col_default",
@@ -256,7 +256,7 @@ fn configure_scenario(
                     SOURCE_MONITOR_W,
                     SOURCE_MONITOR_H,
                 );
-                let bucket = (target_time * 10.0).round() as i64;
+                let bucket = (target_time * 30.0).round() as i64;
                 wb.drawers_ui.source_monitor_frame = Some((
                     asset_id.to_string(),
                     bucket,

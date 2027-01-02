@@ -199,6 +199,194 @@ impl RouteCCompositor {
         self.video_decoder.clear_cache();
     }
 
+    /// Prewarms the Track-2 `WKWebView` offscreen frame cache on the main thread for any active
+    /// `Web` / `Hyperframes` / `Remotion` components at `time_sec` (including both `from` and `to`
+    /// clips of an active transition and recursive `ComponentBackend::Timeline` subtimelines).
+    ///
+    /// Returns in `< 1 µs` with zero allocations or locks when no active clip uses a WebKit or
+    /// subtimeline backend, and allows subsequent background-thread `render_frame` calls to hit
+    /// `self.webkit_cache` directly instead of failing `webkit_offscreen_requires_active_main_runloop`.
+    pub fn prewarm_web_components_for_frame(
+        &self,
+        doc: &TimelineDocument,
+        time_sec: f64,
+        opts: &CompositorOptions,
+    ) {
+        if !time_sec.is_finite() {
+            return;
+        }
+        let Some(root) = opts.project_root.as_deref() else {
+            return;
+        };
+        let w = opts.width.max(64);
+        let h = opts.height.max(36);
+        let visited = HashSet::new();
+        self.prewarm_web_components_inner(doc, time_sec, w, h, root, 0, &visited);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prewarm_web_components_inner(
+        &self,
+        doc: &TimelineDocument,
+        time_sec: f64,
+        w: u32,
+        h: u32,
+        project_root: &Path,
+        subcomp_depth: usize,
+        visited_subcomps: &HashSet<PathBuf>,
+    ) {
+        for track in doc.tracks.iter().rev() {
+            if track.hidden {
+                continue;
+            }
+
+            let active_tr = doc.transitions.iter().find(|tr| {
+                time_sec >= tr.start
+                    && time_sec <= tr.start + tr.duration
+                    && track.clips.iter().any(|c| c.id == tr.from)
+                    && track.clips.iter().any(|c| c.id == tr.to)
+            });
+
+            if let Some(tr) = active_tr
+                && let (Some(from_clip), Some(to_clip)) = (
+                    track.clips.iter().find(|c| c.id == tr.from),
+                    track.clips.iter().find(|c| c.id == tr.to),
+                )
+            {
+                self.prewarm_clip_web_components(
+                    from_clip,
+                    time_sec,
+                    w,
+                    h,
+                    project_root,
+                    subcomp_depth,
+                    visited_subcomps,
+                );
+                self.prewarm_clip_web_components(
+                    to_clip,
+                    time_sec,
+                    w,
+                    h,
+                    project_root,
+                    subcomp_depth,
+                    visited_subcomps,
+                );
+                continue;
+            }
+
+            for clip in &track.clips {
+                if clip.disabled || time_sec < clip.start || time_sec >= clip.end() {
+                    continue;
+                }
+                self.prewarm_clip_web_components(
+                    clip,
+                    time_sec,
+                    w,
+                    h,
+                    project_root,
+                    subcomp_depth,
+                    visited_subcomps,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prewarm_clip_web_components(
+        &self,
+        clip: &Clip,
+        timeline_t: f64,
+        w: u32,
+        h: u32,
+        project_root: &Path,
+        subcomp_depth: usize,
+        visited_subcomps: &HashSet<PathBuf>,
+    ) {
+        let ClipKind::Component {
+            composition_src,
+            backend,
+            playback_start,
+            variables,
+        } = &clip.kind
+        else {
+            return;
+        };
+
+        let local_t = (timeline_t - clip.start).max(0.0);
+        match backend {
+            ComponentBackend::Web | ComponentBackend::Hyperframes | ComponentBackend::Remotion => {
+                let comp_path = resolve_web_component_path(project_root, composition_src);
+                if !comp_path.is_file() {
+                    return;
+                }
+                let Ok(html) = std::fs::read_to_string(&comp_path) else {
+                    return;
+                };
+                let comp_t = playback_start + local_t;
+                let props = serde_json::to_string(variables).unwrap_or_else(|_| "{}".into());
+                let cache_key = make_webkit_cache_key(&html, &props, w, h, comp_t);
+                if self.webkit_cache.lock().get(&cache_key).is_some() {
+                    return;
+                }
+                if let Ok(rgba) = webkit_render_html_component_rgba_with_base_dir(
+                    &html,
+                    &props,
+                    comp_t,
+                    w,
+                    h,
+                    comp_path.parent(),
+                ) {
+                    let frame = RgbaFrame {
+                        width: w,
+                        height: h,
+                        data: rgba,
+                    };
+                    self.webkit_cache.lock().insert(cache_key, frame);
+                }
+            }
+            ComponentBackend::Timeline => {
+                if subcomp_depth >= MAX_SUBTIMELINE_DEPTH {
+                    return;
+                }
+                let Some(sub_path) = resolve_subtimeline_path(project_root, composition_src) else {
+                    return;
+                };
+                let canonical = std::fs::canonicalize(&sub_path).unwrap_or(sub_path);
+                if visited_subcomps.contains(&canonical) {
+                    return;
+                }
+                let Some(sub_doc) = self.load_subtimeline_doc(&canonical) else {
+                    return;
+                };
+                let templated_sub = if variables.is_empty() {
+                    None
+                } else {
+                    Some(apply_parent_variables_to_subtimeline(&sub_doc, variables))
+                };
+                let effective_sub_doc = templated_sub.as_ref().unwrap_or(sub_doc.as_ref());
+                let source_t = compute_video_source_time(clip, *playback_start, local_t);
+                let max_t = if effective_sub_doc.duration.is_finite() {
+                    effective_sub_doc.duration.max(0.0)
+                } else {
+                    0.0
+                };
+                let sub_time = source_t.clamp(0.0, max_t);
+                let mut next_visited = visited_subcomps.clone();
+                next_visited.insert(canonical);
+                self.prewarm_web_components_inner(
+                    effective_sub_doc,
+                    sub_time,
+                    w,
+                    h,
+                    project_root,
+                    subcomp_depth + 1,
+                    &next_visited,
+                );
+            }
+            ComponentBackend::Native => {}
+        }
+    }
+
     /// Renders one complete composited RGBA8 frame of `doc` at `time_sec`.
     pub fn render_frame(
         &self,
@@ -521,24 +709,13 @@ impl RouteCCompositor {
                     | ComponentBackend::Hyperframes
                     | ComponentBackend::Remotion => {
                         if let Some(ref root) = opts.project_root {
-                            let primary = root.join("source").join(composition_src);
-                            let comp_path = if primary.exists() {
-                                primary
-                            } else {
-                                root.join(composition_src)
-                            };
+                            let comp_path = resolve_web_component_path(root, composition_src);
                             if comp_path.exists()
                                 && let Ok(html) = std::fs::read_to_string(&comp_path)
                             {
                                 let props = serde_json::to_string(variables)
                                     .unwrap_or_else(|_| "{}".into());
-                                let cache_key = WebKitCacheKey {
-                                    html_sha256: Sha256::digest(html.as_bytes()).into(),
-                                    props_sha256: Sha256::digest(props.as_bytes()).into(),
-                                    width: w,
-                                    height: h,
-                                    time_ms: (comp_t * 1000.0).round() as i64,
-                                };
+                                let cache_key = make_webkit_cache_key(&html, &props, w, h, comp_t);
                                 if let Some(hit) = self.webkit_cache.lock().get(&cache_key) {
                                     return hit;
                                 }
@@ -1402,6 +1579,31 @@ fn is_audio_reactive_effect(effect_type: &str) -> bool {
         .and_then(|s| s.strip_suffix("@1"))
         .unwrap_or(effect_type);
     matches!(slug, "audio-spectrum" | "audio-waveform")
+}
+
+fn resolve_web_component_path(root: &Path, composition_src: &str) -> PathBuf {
+    let primary = root.join("source").join(composition_src);
+    if primary.exists() {
+        primary
+    } else {
+        root.join(composition_src)
+    }
+}
+
+fn make_webkit_cache_key(
+    html: &str,
+    props: &str,
+    width: u32,
+    height: u32,
+    comp_t: f64,
+) -> WebKitCacheKey {
+    WebKitCacheKey {
+        html_sha256: Sha256::digest(html.as_bytes()).into(),
+        props_sha256: Sha256::digest(props.as_bytes()).into(),
+        width,
+        height,
+        time_ms: (comp_t * 1000.0).round() as i64,
+    }
 }
 
 fn file_len_and_mtime_nanos(path: &Path) -> Option<(u64, u128)> {
@@ -2830,6 +3032,291 @@ mod tests {
         assert_ne!(
             frame_a.data, frame_b.data,
             "parent variables templated into ComponentBackend::Timeline must change rendered visual output"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_prewarm_web_components_for_frame() {
+        let root = unique_compositor_test_dir("prewarm-web");
+        let w = 160u32;
+        let h = 90u32;
+        let comp = RouteCCompositor::new();
+        let opts = CompositorOptions {
+            width: w,
+            height: h,
+            show_safe_zones: false,
+            project_root: Some(root.clone()),
+        };
+
+        // 1. Video + Native caption timeline: fast no-op leaving webkit_cache untouched.
+        let mut hidden_web_track = make_track(
+            "hidden-web",
+            vec![make_clip(
+                "hidden-web-clip",
+                0.0,
+                2.0,
+                ClipKind::Component {
+                    composition_src: "components/hero/index.html".into(),
+                    backend: ComponentBackend::Web,
+                    playback_start: 0.0,
+                    variables: BTreeMap::new(),
+                },
+            )],
+        );
+        hidden_web_track.hidden = true;
+
+        let native_doc = make_doc(
+            "native-fast-noop",
+            w,
+            h,
+            4.0,
+            vec![
+                hidden_web_track,
+                make_track(
+                    "captions",
+                    vec![make_clip(
+                        "cap-native",
+                        0.0,
+                        4.0,
+                        ClipKind::Component {
+                            composition_src: "components/viva-caption/index.html".into(),
+                            backend: ComponentBackend::Native,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([(
+                                "text".into(),
+                                serde_json::json!("Native caption"),
+                            )]),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v1",
+                    vec![make_clip(
+                        "vid-1",
+                        0.0,
+                        4.0,
+                        ClipKind::Video {
+                            src: "@project/media/missing.mp4".into(),
+                            media_start: 0.0,
+                            muted: false,
+                        },
+                    )],
+                ),
+            ],
+        );
+
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            comp.prewarm_web_components_for_frame(&native_doc, 1.0, &opts);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "100 no-op prewarm scans on a video/native timeline should be fast (took {elapsed:?})"
+        );
+        assert!(
+            comp.webkit_cache.lock().entries.is_empty(),
+            "video/native timeline prewarm must not populate webkit_cache"
+        );
+
+        // 2. Missing HTML file & None project_root must degrade cleanly without panicking.
+        let missing_web_doc = make_doc(
+            "missing-web",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "web-missing",
+                    0.0,
+                    2.0,
+                    ClipKind::Component {
+                        composition_src: "components/does-not-exist/index.html".into(),
+                        backend: ComponentBackend::Web,
+                        playback_start: 0.0,
+                        variables: BTreeMap::new(),
+                    },
+                )],
+            )],
+        );
+        comp.prewarm_web_components_for_frame(
+            &missing_web_doc,
+            0.5,
+            &CompositorOptions {
+                width: w,
+                height: h,
+                show_safe_zones: false,
+                project_root: None,
+            },
+        );
+        comp.prewarm_web_components_for_frame(&missing_web_doc, 0.5, &opts);
+        assert!(comp.webkit_cache.lock().entries.is_empty());
+
+        // 3. Existing HTML files across transitions, Hyperframes/Remotion backends, recursive
+        //    subtimelines, and cyclic subtimelines execute cleanly without panicking in headless
+        //    mode, and cache keys match `render_frame` exactly.
+        let web_dir = root.join("source/components/card");
+        let sub_dir = root.join("source/compositions");
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::create_dir_all(&sub_dir).unwrap();
+        let html = "<!doctype html><html><body><div>Hello</div></body></html>";
+        fs::write(web_dir.join("index.html"), html).unwrap();
+
+        let sub_doc = make_doc(
+            "sub-with-web",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![
+                    make_clip(
+                        "sub-web-1",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "components/card/index.html".into(),
+                            backend: ComponentBackend::Hyperframes,
+                            playback_start: 0.25,
+                            variables: BTreeMap::from([(
+                                "title".into(),
+                                serde_json::json!("{{headline}}"),
+                            )]),
+                        },
+                    ),
+                    // Self-referential subtimeline clip to exercise visited_subcomps cycle guard.
+                    make_clip(
+                        "sub-cycle",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/sub_with_web.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::new(),
+                        },
+                    ),
+                ],
+            )],
+        );
+        fs::write(sub_dir.join("sub_with_web.html"), sub_doc.to_html()).unwrap();
+
+        let mut web_doc = make_doc(
+            "web-and-transition",
+            w,
+            h,
+            4.0,
+            vec![
+                make_track(
+                    "v2",
+                    vec![make_clip(
+                        "sub-call",
+                        0.0,
+                        2.0,
+                        ClipKind::Component {
+                            composition_src: "compositions/sub_with_web.html".into(),
+                            backend: ComponentBackend::Timeline,
+                            playback_start: 0.0,
+                            variables: BTreeMap::from([(
+                                "headline".into(),
+                                serde_json::json!("Prewarmed"),
+                            )]),
+                        },
+                    )],
+                ),
+                make_track(
+                    "v1",
+                    vec![
+                        make_clip(
+                            "web-from",
+                            0.0,
+                            2.0,
+                            ClipKind::Component {
+                                composition_src: "components/card/index.html".into(),
+                                backend: ComponentBackend::Web,
+                                playback_start: 0.0,
+                                variables: BTreeMap::from([(
+                                    "label".into(),
+                                    serde_json::json!("A"),
+                                )]),
+                            },
+                        ),
+                        make_clip(
+                            "web-to",
+                            1.5,
+                            2.5,
+                            ClipKind::Component {
+                                composition_src: "components/card/index.html".into(),
+                                backend: ComponentBackend::Remotion,
+                                playback_start: 0.0,
+                                variables: BTreeMap::from([(
+                                    "label".into(),
+                                    serde_json::json!("B"),
+                                )]),
+                            },
+                        ),
+                    ],
+                ),
+            ],
+        );
+        web_doc.transitions.push(viva_timeline::TransitionItem {
+            id: "tr-web".into(),
+            transition_type: "builtin.cross-dissolve@1".into(),
+            from: "web-from".into(),
+            to: "web-to".into(),
+            start: 1.5,
+            duration: 0.5,
+            audio: "none".into(),
+            params: BTreeMap::new(),
+        });
+
+        // Pre-seed a sentinel frame for `web-from` at t = 0.5s and verify prewarm hits the cache
+        // and `render_frame` consumes the exact same cached pixels.
+        let vars_a = BTreeMap::from([("label".into(), serde_json::json!("A"))]);
+        let props_a = serde_json::to_string(&vars_a).unwrap();
+        let sentinel_key = make_webkit_cache_key(html, &props_a, w, h, 0.5);
+        let sentinel_frame = RgbaFrame::new_solid(w, h, [12, 180, 96, 255]);
+        comp.webkit_cache
+            .lock()
+            .insert(sentinel_key.clone(), sentinel_frame);
+
+        comp.prewarm_web_components_for_frame(&web_doc, 0.5, &opts);
+        comp.prewarm_web_components_for_frame(&web_doc, 1.75, &opts);
+        comp.prewarm_web_components_for_frame(&web_doc, f64::NAN, &opts);
+
+        assert!(
+            comp.webkit_cache.lock().get(&sentinel_key).is_some(),
+            "existing cached WebKit frame must remain intact after prewarm"
+        );
+
+        let single_web_doc = make_doc(
+            "single-web",
+            w,
+            h,
+            2.0,
+            vec![make_track(
+                "v1",
+                vec![make_clip(
+                    "web-from",
+                    0.0,
+                    2.0,
+                    ClipKind::Component {
+                        composition_src: "components/card/index.html".into(),
+                        backend: ComponentBackend::Web,
+                        playback_start: 0.0,
+                        variables: vars_a,
+                    },
+                )],
+            )],
+        );
+        let rendered = comp.render_frame(&single_web_doc, 0.5, &opts);
+        assert_eq!(
+            rendered.get_pixel(w / 2, h / 2),
+            [12, 180, 96, 255],
+            "render_frame must hit the exact WebKitCacheKey computed by prewarm"
         );
 
         let _ = fs::remove_dir_all(&root);

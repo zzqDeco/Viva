@@ -1607,6 +1607,7 @@ impl VivaWorkbench {
                 self.scrub_to_window_x(f32::from(event.position.x), cx);
             } else {
                 self.is_scrubbing = false;
+                self.request_preview_async(cx);
             }
             return;
         }
@@ -1614,6 +1615,7 @@ impl VivaWorkbench {
         if let Some(drag) = self.active_slider_drag.clone() {
             if !event.dragging() {
                 self.active_slider_drag = None;
+                self.request_preview_async(cx);
                 return;
             }
             let val = slider_x_to_param_value(
@@ -1898,6 +1900,7 @@ impl VivaWorkbench {
 
         if self.is_scrubbing {
             self.is_scrubbing = false;
+            self.request_preview_async(cx);
             cx.notify();
         }
 
@@ -1905,6 +1908,7 @@ impl VivaWorkbench {
             if is_audio_playback_param(&slider_drag.param_name) && self.is_playing {
                 self.hot_restart_playback_audio(cx);
             }
+            self.request_preview_async(cx);
             cx.notify();
         }
 
@@ -2709,8 +2713,11 @@ impl VivaWorkbench {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.is_scrubbing = false;
-                    cx.notify();
+                    if this.is_scrubbing {
+                        this.is_scrubbing = false;
+                        this.request_preview_async(cx);
+                        cx.notify();
+                    }
                 }),
             );
 

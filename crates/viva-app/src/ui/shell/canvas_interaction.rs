@@ -1121,7 +1121,7 @@ impl VivaWorkbench {
             &CompositorOptions {
                 width: pw,
                 height: ph,
-                show_safe_zones: self.show_safe_zones,
+                show_safe_zones: false,
                 project_root: Some(self.workspace.root.clone()),
             },
         );

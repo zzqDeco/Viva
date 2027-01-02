@@ -68,7 +68,7 @@ impl VivaWorkbench {
         let bounds_opt = *self.shell.canvas.stage_bounds.lock();
         let bounds_slot = Arc::clone(&self.shell.canvas.stage_bounds);
 
-        // Compute stage-local fitted video rect for selection overlay, marquee, and Point-to-Fix card
+        // Compute stage-local fitted video rect for safe zones, selection overlay, marquee, and Point-to-Fix card
         let fitted_opt = bounds_opt.map(|b| {
             let sw = f32::from(b.size.width);
             let sh = f32::from(b.size.height);
@@ -78,6 +78,45 @@ impl VivaWorkbench {
                 compute_fitted_video_rect(sw, sh, self.doc.width, self.doc.height),
             )
         });
+
+        // 0. Crisp Retina 1px vector Action-Safe (90%) & Title-Safe (80%) guides (non-interactive)
+        let safe_zones_overlay = if self.show_safe_zones
+            && !compare_active
+            && let Some((_, _, fitted)) = fitted_opt
+            && fitted.width > 20.0
+            && fitted.height > 20.0
+        {
+            let ax = fitted.left + fitted.width * 0.05;
+            let ay = fitted.top + fitted.height * 0.05;
+            let aw = fitted.width * 0.90;
+            let ah = fitted.height * 0.90;
+
+            let tx = fitted.left + fitted.width * 0.10;
+            let ty = fitted.top + fitted.height * 0.10;
+            let tw = fitted.width * 0.80;
+            let th = fitted.height * 0.80;
+
+            Some((
+                div()
+                    .absolute()
+                    .left(px(ax))
+                    .top(px(ay))
+                    .w(px(aw))
+                    .h(px(ah))
+                    .border_1()
+                    .border_color(theme.colors.text.primary.opacity(0.22)),
+                div()
+                    .absolute()
+                    .left(px(tx))
+                    .top(px(ty))
+                    .w(px(tw))
+                    .h(px(th))
+                    .border_1()
+                    .border_color(theme.colors.accent.opacity(0.28)),
+            ))
+        } else {
+            None
+        };
 
         // 1. Selected visual clip bounding box + 4 corner scale handles (Pointer mode)
         let selection_overlay = if !compare_active
@@ -520,7 +559,6 @@ impl VivaWorkbench {
                     .accessibility_label(t!("shell.transport.safe_zones").into_owned())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.show_safe_zones = !this.show_safe_zones;
-                        this.refresh_preview();
                         cx.notify();
                     })),
             );
@@ -631,6 +669,9 @@ impl VivaWorkbench {
                                             .size_full()
                                             .object_fit(ObjectFit::Contain),
                                     )
+                                    .when_some(safe_zones_overlay, |el, (action_box, title_box)| {
+                                        el.child(action_box).child(title_box)
+                                    })
                                     .when_some(selection_overlay, |el, ov| el.child(ov))
                                     .when_some(marquee_overlay, |el, ov| el.child(ov))
                                     .when_some(ptf_card_overlay, |el, card| el.child(card)),

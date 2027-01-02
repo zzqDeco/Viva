@@ -3,7 +3,7 @@
 //! - Per-project `.viva/assets_meta.json` persistence (favorites + In/Out marks)
 //! - Asynchronous 16:9 poster thumbnail generation (`AVAssetImageGenerator` / `image` / studio fallback)
 //! - Grid/List view toggle, favorites filter & top-pinning, drag-to-timeline (`DraggedAsset`)
-//! - Interactive center Source Monitor (`960×540` lazy decode, click/drag scrubbing, In/Out range, Insert at Playhead)
+//! - Interactive center Source Monitor (`1920×1080` lazy decode, click/drag scrubbing, In/Out range, Insert at Playhead)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,8 +45,8 @@ const ASSET_THUMB_WIDTH: u32 = 320;
 const ASSET_THUMB_HEIGHT: u32 = 180;
 
 /// High-resolution Source Monitor preview decode dimensions.
-const SOURCE_MONITOR_WIDTH: u32 = 960;
-const SOURCE_MONITOR_HEIGHT: u32 = 540;
+const SOURCE_MONITOR_WIDTH: u32 = 1920;
+const SOURCE_MONITOR_HEIGHT: u32 = 1080;
 
 /// Layout constants (deliberately disjoint from theme token values 2/4/8/12/14/16/20/24).
 const GRID_THUMB_HEIGHT_PX: f32 = 96.0;
@@ -965,7 +965,7 @@ impl VivaWorkbench {
         time_sec: f64,
         cx: &mut Context<Self>,
     ) {
-        let bucket = (time_sec.max(0.0) * 10.0).round() as i64;
+        let bucket = (time_sec.max(0.0) * 30.0).round() as i64;
         if let Some((ref cur_id, cur_bucket, _)) = self.drawers_ui.source_monitor_frame
             && cur_id == asset_id
             && cur_bucket == bucket
@@ -986,7 +986,7 @@ impl VivaWorkbench {
         let aid = asset.asset_id.clone();
         let media_path = asset.media_path.clone();
         let display_name = asset.display_name.clone();
-        let target_t = (bucket as f64) / 10.0;
+        let target_t = (bucket as f64) / 30.0;
 
         self.drawers_ui.source_monitor_inflight = Some((aid.clone(), bucket));
 
