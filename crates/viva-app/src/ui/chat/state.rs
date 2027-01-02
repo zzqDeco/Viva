@@ -5,10 +5,12 @@ use gpui_component::input::{InputState, TextareaState};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use viva_acp::AcpCancelHandle;
+use viva_acp::{AcpCancelHandle, AcpConfigOption};
 use viva_timeline::TimelineDocument;
 
-use crate::chat_composer::{ChatMessage, ChatMessageRole, PersistentAcpBridge, QuickChatMessage};
+use crate::chat_composer::{
+    AcpConnectAbortHandle, ChatMessage, ChatMessageRole, PersistentAcpBridge, QuickChatMessage,
+};
 
 use super::changes::{ChangeCardEntry, TimelineChangeHighlight};
 use super::mentions::{ActiveTrigger, ContextChipItem};
@@ -21,6 +23,52 @@ pub const MAX_OPEN_SESSION_TABS: usize = 8;
 /// Default maximum number of newest chat messages rendered in the thread viewport before
 /// collapsing earlier messages behind a `"Show N earlier messages"` button.
 pub const DEFAULT_VISIBLE_CHAT_MESSAGES: usize = 80;
+
+/// Pixel distance threshold from the bottom of a scrollable chat viewport within which the
+/// thread is considered pinned to the bottom (auto-follows live streaming output).
+pub const STICKY_BOTTOM_THRESHOLD_PX: f32 = 32.0;
+
+/// Computes vertical pixel distance from the bottom of a GPUI `ScrollHandle`
+/// (`offset_y <= 0.0`, `max_offset_y >= 0.0`; bottom is `offset_y == -max_offset_y`).
+#[inline]
+pub fn scroll_distance_from_bottom_px(offset_y: f32, max_offset_y: f32) -> f32 {
+    if !offset_y.is_finite() || !max_offset_y.is_finite() || max_offset_y <= 0.5 {
+        return 0.0;
+    }
+    (max_offset_y + offset_y).max(0.0)
+}
+
+/// Returns `true` when the chat scroll viewport is within [`STICKY_BOTTOM_THRESHOLD_PX`] of the bottom.
+#[inline]
+pub fn is_scroll_near_bottom(offset_y: f32, max_offset_y: f32) -> bool {
+    scroll_distance_from_bottom_px(offset_y, max_offset_y) <= STICKY_BOTTOM_THRESHOLD_PX
+}
+
+/// Computes the next sticky-to-bottom state after a GPUI `ScrollEvent` vertical wheel delta (`delta_y`):
+/// - `delta_y > 0.5` scrolls UP toward earlier messages (disengages stickiness once beyond threshold).
+/// - `delta_y < -0.5` scrolls DOWN toward latest messages (re-engages stickiness near bottom).
+///
+/// Evaluates both `offset_y` and `projected_y` so behavior is identical regardless of listener order.
+pub fn next_sticky_bottom_after_wheel(
+    was_pinned: bool,
+    offset_y: f32,
+    max_offset_y: f32,
+    delta_y: f32,
+) -> bool {
+    if !max_offset_y.is_finite() || max_offset_y <= 1.0 {
+        return true;
+    }
+    let projected_y = (offset_y + delta_y).clamp(-max_offset_y, 0.0);
+    if delta_y > 0.5 {
+        is_scroll_near_bottom(offset_y, max_offset_y)
+            && is_scroll_near_bottom(projected_y, max_offset_y)
+    } else if delta_y < -0.5 {
+        is_scroll_near_bottom(offset_y, max_offset_y)
+            || is_scroll_near_bottom(projected_y, max_offset_y)
+    } else {
+        was_pinned
+    }
+}
 
 /// Computes the starting message index for rendering the newest `visible_limit` messages.
 #[inline]
@@ -286,6 +334,16 @@ pub struct ComposerPopupState {
     pub selected_idx: usize,
 }
 
+/// A prompt submitted while an ACP turn is actively executing, queued either for immediate
+/// mid-turn steering (`steer_now = true`) or non-interrupting follow-up (`steer_now = false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedChatPrompt {
+    pub id: usize,
+    pub full_prompt: String,
+    pub display_prompt: String,
+    pub steer_now: bool,
+}
+
 /// Persistent UI state for Viva's chat column and centered composer (`VivaWorkbench::chat_ui`).
 pub struct ChatUiState {
     /// Multiline `gpui-component` input state shared by compact and centered composers.
@@ -316,16 +374,16 @@ pub struct ChatUiState {
     pub pending_turn: Option<PendingTurnSnapshot>,
     /// Live stage label for the active thinking indicator.
     pub thinking_stage: ThinkingStage,
-    /// Turn anchor message IDs whose compact tool-step groups are expanded.
+    /// Anchor message IDs whose unified reasoning/tool activity groups are expanded by the user.
     pub expanded_tool_groups: HashSet<usize>,
-    /// Thought-group anchor message IDs whose reasoning cards have their expansion toggled.
-    pub expanded_thought_groups: HashSet<usize>,
     /// System/diagnostic message group IDs that are expanded (collapsed by default).
     pub expanded_system_groups: HashSet<usize>,
     /// Whether the inline agent picker popover/row is expanded.
     pub show_agent_picker: bool,
     /// Scroll handle for auto-scrolling the chat thread.
     pub thread_scroll: ScrollHandle,
+    /// Whether the main chat thread is currently pinned to the bottom and auto-follows new output.
+    pub thread_stick_to_bottom: bool,
     /// Maximum number of newest messages rendered in the chat thread before collapsing earlier
     /// history behind a `"Show N earlier messages"` button.
     pub visible_message_limit: usize,
@@ -407,12 +465,25 @@ pub struct ChatUiState {
     pub quick_chat_input_sub: Option<Subscription>,
     /// Scroll handle for the Quick Chat message list.
     pub quick_chat_scroll: ScrollHandle,
+    /// Whether Quick Chat is currently pinned to the bottom and auto-follows streaming output.
+    pub quick_chat_stick_to_bottom: bool,
     /// Isolated ACP worker bridge dedicated solely to Quick Chat (`PermissionMode::ReadOnly`).
     pub quick_chat_bridge: Option<PersistentAcpBridge>,
     /// Live cancellation handle for an in-flight Quick Chat turn.
     pub quick_chat_cancel: Option<AcpCancelHandle>,
     /// Optional playhead frame capture `(png_path, frame_sec)` attached to the next Quick Chat question.
     pub quick_chat_attached_frame: Option<(PathBuf, f64)>,
+    /// Pre-session abort handle allowing instant `[Stop]` / steer cancellation while connecting.
+    pub active_connect_abort: Option<AcpConnectAbortHandle>,
+    /// Live ACP session configuration options advertised by the active agent (models, providers, effort).
+    pub acp_config_options: Vec<AcpConfigOption>,
+    /// Prompts submitted while `acp_busy == true` (steering items ordered ahead of queued items).
+    pub queued_prompts: Vec<QueuedChatPrompt>,
+    /// `true` once a mid-turn steer prompt has requested cancellation of the active ACP turn.
+    pub pending_steer_cancel: bool,
+    /// Model/config selections made while `acp_busy == true`, applied as soon as the turn finishes.
+    pub pending_config_updates: Vec<(String, String)>,
+    next_queued_prompt_id: usize,
     next_quick_msg_id: usize,
     next_card_id: usize,
 }
@@ -441,10 +512,10 @@ impl ChatUiState {
             pending_turn: None,
             thinking_stage: ThinkingStage::default(),
             expanded_tool_groups: HashSet::new(),
-            expanded_thought_groups: HashSet::new(),
             expanded_system_groups: HashSet::new(),
             show_agent_picker: false,
             thread_scroll: ScrollHandle::new(),
+            thread_stick_to_bottom: true,
             visible_message_limit: DEFAULT_VISIBLE_CHAT_MESSAGES,
             turn_tick_cache: TurnTickCache::new(),
             agents_registry_initialized: false,
@@ -484,9 +555,16 @@ impl ChatUiState {
             quick_chat_input: None,
             quick_chat_input_sub: None,
             quick_chat_scroll: ScrollHandle::new(),
+            quick_chat_stick_to_bottom: true,
             quick_chat_bridge: None,
             quick_chat_cancel: None,
             quick_chat_attached_frame: None,
+            active_connect_abort: None,
+            acp_config_options: Vec::new(),
+            queued_prompts: Vec::new(),
+            pending_steer_cancel: false,
+            pending_config_updates: Vec::new(),
+            next_queued_prompt_id: 1,
             next_quick_msg_id: 1,
             next_card_id: 1,
         }
@@ -695,25 +773,127 @@ impl ChatUiState {
         self.active_highlight_card_id = None;
         self.confirming_clear_chat = false;
         self.expanded_tool_groups.clear();
-        self.expanded_thought_groups.clear();
         self.expanded_system_groups.clear();
         self.pending_turn = None;
         self.thinking_stage = ThinkingStage::Thinking;
+        self.queued_prompts.clear();
+        self.pending_steer_cancel = false;
+        self.active_connect_abort = None;
         self.visible_message_limit = DEFAULT_VISIBLE_CHAT_MESSAGES;
         self.turn_tick_cache.invalidate();
+        self.pin_thread_to_bottom();
     }
 
-    /// Toggles expansion of a compact tool-call group keyed by its anchor message ID.
-    pub fn toggle_tool_group(&mut self, group_id: usize) {
-        if !self.expanded_tool_groups.remove(&group_id) {
-            self.expanded_tool_groups.insert(group_id);
+    /// Appends a prompt submitted mid-turn into `queued_prompts`.
+    /// Steering prompts (`steer_now = true`) are ordered ahead of non-interrupting queued prompts
+    /// while preserving FIFO ordering within each priority tier.
+    pub fn enqueue_prompt(
+        &mut self,
+        full_prompt: String,
+        display_prompt: String,
+        steer_now: bool,
+    ) -> usize {
+        let id = self.next_queued_prompt_id;
+        self.next_queued_prompt_id += 1;
+        let item = QueuedChatPrompt {
+            id,
+            full_prompt,
+            display_prompt,
+            steer_now,
+        };
+        if steer_now {
+            let insert_idx = self
+                .queued_prompts
+                .iter()
+                .position(|q| !q.steer_now)
+                .unwrap_or(self.queued_prompts.len());
+            self.queued_prompts.insert(insert_idx, item);
+        } else {
+            self.queued_prompts.push(item);
+        }
+        id
+    }
+
+    /// Pops the next queued prompt in priority order (steering prompts first, then queued prompts).
+    pub fn pop_next_queued_prompt(&mut self) -> Option<QueuedChatPrompt> {
+        if self.queued_prompts.is_empty() {
+            None
+        } else {
+            Some(self.queued_prompts.remove(0))
         }
     }
 
-    /// Toggles expansion of a collapsible thought/reasoning group keyed by its anchor message ID.
-    pub fn toggle_thought_group(&mut self, group_id: usize) {
-        if !self.expanded_thought_groups.remove(&group_id) {
-            self.expanded_thought_groups.insert(group_id);
+    /// Promotes an existing queued prompt to immediate steering priority (`steer_now = true`).
+    pub fn promote_queued_prompt_to_steer(&mut self, id: usize) -> bool {
+        let Some(pos) = self.queued_prompts.iter().position(|q| q.id == id) else {
+            return false;
+        };
+        let mut item = self.queued_prompts.remove(pos);
+        item.steer_now = true;
+        let insert_idx = self
+            .queued_prompts
+            .iter()
+            .position(|q| !q.steer_now)
+            .unwrap_or(self.queued_prompts.len());
+        self.queued_prompts.insert(insert_idx, item);
+        true
+    }
+
+    /// Removes a pending queued or steering prompt by its unique ID.
+    pub fn remove_queued_prompt(&mut self, id: usize) -> bool {
+        let before = self.queued_prompts.len();
+        self.queued_prompts.retain(|q| q.id != id);
+        self.queued_prompts.len() != before
+    }
+
+    /// Returns `true` when at least one pending prompt is marked for immediate mid-turn steering.
+    pub fn has_pending_steer_prompt(&self) -> bool {
+        self.queued_prompts.iter().any(|q| q.steer_now)
+    }
+
+    /// Records or replaces a pending ACP session config update (e.g. model switch requested mid-turn).
+    pub fn queue_pending_config_update(&mut self, config_id: String, value: String) {
+        if let Some((_, existing_val)) = self
+            .pending_config_updates
+            .iter_mut()
+            .find(|(id, _)| *id == config_id)
+        {
+            *existing_val = value;
+        } else {
+            self.pending_config_updates.push((config_id, value));
+        }
+    }
+
+    /// Explicitly pins the main chat thread to the bottom and requests a frame-sync scroll.
+    pub fn pin_thread_to_bottom(&mut self) {
+        self.thread_stick_to_bottom = true;
+        self.thread_scroll.scroll_to_bottom();
+    }
+
+    /// Follows the bottom of the main chat thread only when the user has not scrolled up.
+    pub fn follow_thread_bottom_if_pinned(&self) {
+        if self.thread_stick_to_bottom {
+            self.thread_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Explicitly pins Quick Chat to the bottom and requests a frame-sync scroll.
+    pub fn pin_quick_chat_to_bottom(&mut self) {
+        self.quick_chat_stick_to_bottom = true;
+        self.quick_chat_scroll.scroll_to_bottom();
+    }
+
+    /// Follows the bottom of Quick Chat only when the user has not scrolled up.
+    pub fn follow_quick_chat_bottom_if_pinned(&self) {
+        if self.quick_chat_stick_to_bottom {
+            self.quick_chat_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Toggles expansion of a compact unified reasoning/tool activity group keyed by its anchor message ID.
+    pub fn toggle_tool_group(&mut self, group_id: usize) {
+        if !self.expanded_tool_groups.remove(&group_id) {
+            self.expanded_tool_groups.insert(group_id);
         }
     }
 
@@ -1083,6 +1263,90 @@ mod tests {
         assert_eq!(
             compute_visible_window_start_turn_aware(&messages, DEFAULT_VISIBLE_CHAT_MESSAGES),
             0
+        );
+    }
+
+    #[test]
+    fn sticky_bottom_scroll_math_handles_upward_unpin_and_downward_repin() {
+        // Non-scrollable content stays pinned.
+        assert_eq!(scroll_distance_from_bottom_px(0.0, 0.0), 0.0);
+        assert!(is_scroll_near_bottom(0.0, 0.0));
+        assert!(next_sticky_bottom_after_wheel(true, 0.0, 0.0, 80.0));
+
+        // Scrollable content (max_offset = 600px) pinned at bottom (offset = -600px).
+        assert_eq!(scroll_distance_from_bottom_px(-600.0, 600.0), 0.0);
+        assert!(is_scroll_near_bottom(-600.0, 600.0));
+
+        // Tiny jitter within threshold keeps sticky bottom engaged.
+        assert!(next_sticky_bottom_after_wheel(true, -600.0, 600.0, 12.0));
+
+        // Scrolling UP past 32px threshold disengages sticky bottom (whether before or after offset mutation).
+        assert!(!next_sticky_bottom_after_wheel(true, -600.0, 600.0, 64.0));
+        assert!(!next_sticky_bottom_after_wheel(true, -536.0, 600.0, 64.0));
+
+        // Scrolling DOWN while still far from bottom stays unpinned.
+        assert!(!next_sticky_bottom_after_wheel(false, -300.0, 600.0, -50.0));
+
+        // Scrolling DOWN into the bottom 32px band re-engages sticky bottom.
+        assert!(next_sticky_bottom_after_wheel(false, -550.0, 600.0, -40.0));
+        assert!(next_sticky_bottom_after_wheel(false, -590.0, 600.0, -40.0));
+    }
+
+    #[test]
+    fn queued_prompts_prioritize_steer_promote_remove_and_clear_cleanly() {
+        let mut st = ChatUiState::new();
+        let q1 = st.enqueue_prompt("full-q1".into(), "Queue 1".into(), false);
+        let q2 = st.enqueue_prompt("full-q2".into(), "Queue 2".into(), false);
+        let s1 = st.enqueue_prompt("full-s1".into(), "Steer 1".into(), true);
+        let s2 = st.enqueue_prompt("full-s2".into(), "Steer 2".into(), true);
+
+        // Steer prompts run ahead of non-interrupting queued prompts while keeping FIFO order.
+        let order: Vec<(usize, bool)> = st
+            .queued_prompts
+            .iter()
+            .map(|q| (q.id, q.steer_now))
+            .collect();
+        assert_eq!(
+            order,
+            vec![(s1, true), (s2, true), (q1, false), (q2, false)]
+        );
+        assert!(st.has_pending_steer_prompt());
+
+        // Promote q2 to steer -> moves right after existing steer items, ahead of q1.
+        assert!(st.promote_queued_prompt_to_steer(q2));
+        let order_after_promote: Vec<(usize, bool)> = st
+            .queued_prompts
+            .iter()
+            .map(|q| (q.id, q.steer_now))
+            .collect();
+        assert_eq!(
+            order_after_promote,
+            vec![(s1, true), (s2, true), (q2, true), (q1, false)]
+        );
+
+        // Remove s2 and pop head -> s1 then q2.
+        assert!(st.remove_queued_prompt(s2));
+        assert!(!st.remove_queued_prompt(999));
+        assert_eq!(st.pop_next_queued_prompt().map(|q| q.id), Some(s1));
+        assert_eq!(st.pop_next_queued_prompt().map(|q| q.id), Some(q2));
+        assert!(!st.has_pending_steer_prompt());
+
+        // clear_thread_ui drains remaining queued prompts and pending_steer_cancel.
+        st.pending_steer_cancel = true;
+        st.clear_thread_ui();
+        assert!(st.queued_prompts.is_empty());
+        assert!(!st.pending_steer_cancel);
+
+        // queue_pending_config_update deduplicates by config_id while preserving latest value.
+        st.queue_pending_config_update("model".into(), "m1".into());
+        st.queue_pending_config_update("effort".into(), "high".into());
+        st.queue_pending_config_update("model".into(), "m2".into());
+        assert_eq!(
+            st.pending_config_updates,
+            vec![
+                ("model".into(), "m2".into()),
+                ("effort".into(), "high".into()),
+            ]
         );
     }
 }

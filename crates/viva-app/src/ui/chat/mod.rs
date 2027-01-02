@@ -36,9 +36,10 @@ pub use sessions::{
 };
 pub use state::{
     AgentProbeStatus, ChatUiState, ComposerPopupState, ComposerVariant,
-    DEFAULT_VISIBLE_CHAT_MESSAGES, MAX_OPEN_SESSION_TABS, PendingTurnSnapshot, ThinkingStage,
-    TurnTickCache, TurnTickCacheKey, compute_visible_window_start,
-    compute_visible_window_start_turn_aware,
+    DEFAULT_VISIBLE_CHAT_MESSAGES, MAX_OPEN_SESSION_TABS, PendingTurnSnapshot, QueuedChatPrompt,
+    STICKY_BOTTOM_THRESHOLD_PX, ThinkingStage, TurnTickCache, TurnTickCacheKey,
+    compute_visible_window_start, compute_visible_window_start_turn_aware, is_scroll_near_bottom,
+    next_sticky_bottom_after_wheel, scroll_distance_from_bottom_px,
 };
 pub use thread::{TurnTickItem, extract_turn_ticks};
 
@@ -139,26 +140,430 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Dispatches a prompt directly to the active ACP assistant (or queues an error notice if busy/unavailable).
-    pub(crate) fn send_prompt_to_chat(&mut self, prompt: &str, cx: &mut Context<Self>) {
-        self.ensure_chat_registry_and_sessions_loaded();
-        if self.acp_busy {
+    /// Returns persisted ACP session config overrides for `agent_id`, ordered so provider changes
+    /// apply before model selections and reasoning-effort adjustments.
+    pub(crate) fn saved_overrides_for_agent(&self, agent_id: &str) -> Vec<(String, String)> {
+        let Some(map) = self.shell.layout.preferred_agent_configs.get(agent_id) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(String, String)> =
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entries.sort_by_key(|(k, _)| match k.as_str() {
+            "provider" => 0_u8,
+            "model" | viva_acp::LEGACY_ACP_MODEL_CONFIG_ID => 1_u8,
+            _ => 2_u8,
+        });
+        entries
+    }
+
+    /// Pre-warms the active ACP agent session in the background to populate available models,
+    /// providers, and reasoning effort options before the user sends their first turn.
+    ///
+    /// Strictly gated on `self.shell.persist_to_disk` so isolated tests and visual snapshots
+    /// never spawn external agent CLIs.
+    pub(crate) fn warm_active_agent_config(&mut self, cx: &mut Context<Self>) {
+        if !self.shell.persist_to_disk || self.acp_busy || self.acp_agents.is_empty() {
             return;
         }
+        let agent = self.acp_agents[self.selected_acp_idx].clone();
+        let expected_agent_id = agent.id.clone();
+        let expected_session_id = self.chat_ui.active_session_id.clone();
+        let project_root = self.workspace.root.clone();
+        let viva_cli = self
+            .resolved_viva_cli
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(resolve_viva_cli_binary);
+        self.resolved_viva_cli = viva_cli.clone();
+
+        let (resume_remote_session_id, history_preamble) = if self.chat_ui.needs_remote_resume {
+            (
+                self.active_acp_session_id.clone(),
+                build_history_preamble(&self.chat.messages, HISTORY_PREAMBLE_MAX_CHARS),
+            )
+        } else {
+            (None, None)
+        };
+        let saved_overrides = self.saved_overrides_for_agent(&agent.id);
+
+        let Ok(result_rx) = self.acp_bridge.warm_session_config(
+            agent,
+            project_root,
+            viva_cli,
+            self.acp_permission_mode,
+            expected_session_id.clone(),
+            resume_remote_session_id,
+            history_preamble,
+            saved_overrides,
+        ) else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = result_rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let still_same_agent = view
+                    .acp_agents
+                    .get(view.selected_acp_idx)
+                    .is_some_and(|a| a.id == expected_agent_id);
+                if !still_same_agent || view.chat_ui.active_session_id != expected_session_id {
+                    return;
+                }
+                match res {
+                    Ok((remote_sid, opts)) => {
+                        if !remote_sid.is_empty() && view.active_acp_session_id.is_none() {
+                            view.active_acp_session_id = Some(remote_sid);
+                        }
+                        if !opts.is_empty() {
+                            view.chat_ui.acp_config_options = opts;
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            agent_id = %expected_agent_id,
+                            error = %err,
+                            "Background ACP config warmup skipped"
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Applies an ACP session configuration change (model, provider, or reasoning effort),
+    /// persists the user's preference per agent, and queues the RPC automatically if a turn is active.
+    pub(crate) fn select_acp_config_option(
+        &mut self,
+        config_id: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.acp_agents.get(self.selected_acp_idx).cloned() else {
+            return;
+        };
+        let display_label = self
+            .chat_ui
+            .acp_config_options
+            .iter()
+            .find(|o| o.id == config_id)
+            .and_then(|o| o.options.iter().find(|c| c.value == value))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| value.clone());
+        let is_provider_change = self
+            .chat_ui
+            .acp_config_options
+            .iter()
+            .find(|o| o.id == config_id)
+            .is_some_and(viva_acp::AcpConfigOption::is_model_provider_selector);
+
+        self.shell
+            .layout
+            .preferred_agent_configs
+            .entry(agent.id.clone())
+            .or_default()
+            .insert(config_id.clone(), value.clone());
+        self.shell.save_layout();
+
+        // When a turn is actively running, defer the RPC until turn completion so we never
+        // overlap `session/set_config_option` with an in-flight `session/prompt`.
+        if self.acp_busy {
+            self.chat_ui
+                .queue_pending_config_update(config_id.clone(), value.clone());
+            if !is_provider_change
+                && let Some(opt) = self
+                    .chat_ui
+                    .acp_config_options
+                    .iter_mut()
+                    .find(|o| o.id == config_id)
+                && opt.options.iter().any(|c| c.value == value)
+            {
+                opt.current_value = value;
+            }
+            self.status_banner =
+                t!("chat.model.queued_switch", name = display_label.as_str()).into_owned();
+            cx.notify();
+            return;
+        }
+
+        // In isolated test/snapshot mode (`persist_to_disk == false`), update in-memory state directly
+        // without spawning external agent binaries.
+        if !self.shell.persist_to_disk {
+            if let Some(opt) = self
+                .chat_ui
+                .acp_config_options
+                .iter_mut()
+                .find(|o| o.id == config_id)
+                && opt.options.iter().any(|c| c.value == value)
+            {
+                opt.current_value = value;
+            }
+            self.status_banner =
+                t!("chat.model.switched", name = display_label.as_str()).into_owned();
+            cx.notify();
+            return;
+        }
+
+        self.dispatch_set_acp_config_option(
+            agent,
+            config_id,
+            value,
+            display_label,
+            is_provider_change,
+            cx,
+        );
+    }
+
+    fn dispatch_set_acp_config_option(
+        &mut self,
+        agent: viva_acp::AcpAgentDescriptor,
+        config_id: String,
+        value: String,
+        display_label: String,
+        is_provider_change: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let expected_agent_id = agent.id.clone();
+        let expected_session_id = self.chat_ui.active_session_id.clone();
+        let project_root = self.workspace.root.clone();
+        let viva_cli = self
+            .resolved_viva_cli
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(resolve_viva_cli_binary);
+        self.resolved_viva_cli = viva_cli.clone();
+
+        let (resume_remote_session_id, history_preamble) = if self.chat_ui.needs_remote_resume {
+            (
+                self.active_acp_session_id.clone(),
+                build_history_preamble(&self.chat.messages, HISTORY_PREAMBLE_MAX_CHARS),
+            )
+        } else {
+            (None, None)
+        };
+        let saved_overrides = self.saved_overrides_for_agent(&agent.id);
+
+        let result_rx = match self.acp_bridge.set_session_config_option(
+            agent,
+            project_root,
+            viva_cli,
+            self.acp_permission_mode,
+            expected_session_id.clone(),
+            resume_remote_session_id,
+            history_preamble,
+            saved_overrides,
+            config_id.clone(),
+            value,
+        ) {
+            Ok(rx) => rx,
+            Err(err) => {
+                let msg = t!("chat.model.switch_failed", error = err.to_string()).into_owned();
+                self.status_banner = msg.clone();
+                self.push_toast(2, msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.status_banner = t!("chat.model.switching", name = display_label.as_str()).into_owned();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = match result_rx.await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow!("{}", t!("chat.status.session_channel_closed"))),
+            };
+            let _ = this.update(cx, |view, cx| {
+                let still_same_agent = view
+                    .acp_agents
+                    .get(view.selected_acp_idx)
+                    .is_some_and(|a| a.id == expected_agent_id);
+                if !still_same_agent || view.chat_ui.active_session_id != expected_session_id {
+                    return;
+                }
+                match outcome {
+                    Ok((remote_sid, opts)) => {
+                        if !remote_sid.is_empty() && view.active_acp_session_id.is_none() {
+                            view.active_acp_session_id = Some(remote_sid);
+                        }
+                        let mut resolved_name = display_label;
+                        if !opts.is_empty() {
+                            if let Some(updated) = opts.iter().find(|o| o.id == config_id) {
+                                resolved_name = updated.current_display_name().to_string();
+                            }
+                            if is_provider_change
+                                && let Some(model_opt) = opts.iter().find(|o| o.is_model_selector())
+                                && let Some(saved_map) = view
+                                    .shell
+                                    .layout
+                                    .preferred_agent_configs
+                                    .get_mut(&expected_agent_id)
+                                && let Some(saved_model) = saved_map.get(&model_opt.id)
+                                && !model_opt.options.iter().any(|c| c.value == *saved_model)
+                            {
+                                saved_map.remove(&model_opt.id);
+                                view.shell.save_layout();
+                            }
+                            view.chat_ui.acp_config_options = opts;
+                        }
+                        view.status_banner =
+                            t!("chat.model.switched", name = resolved_name.as_str()).into_owned();
+                    }
+                    Err(err) => {
+                        if let Some(saved_map) = view
+                            .shell
+                            .layout
+                            .preferred_agent_configs
+                            .get_mut(&expected_agent_id)
+                        {
+                            saved_map.remove(&config_id);
+                            view.shell.save_layout();
+                        }
+                        let msg =
+                            t!("chat.model.switch_failed", error = err.to_string()).into_owned();
+                        view.status_banner = msg.clone();
+                        view.push_toast(2, msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_pending_config_updates(&mut self, cx: &mut Context<Self>) {
+        if self.acp_busy || self.chat_ui.pending_config_updates.is_empty() {
+            return;
+        }
+        let updates = std::mem::take(&mut self.chat_ui.pending_config_updates);
+        let Some(agent) = self.acp_agents.get(self.selected_acp_idx).cloned() else {
+            return;
+        };
+        if !self.shell.persist_to_disk {
+            return;
+        }
+        for (config_id, value) in updates {
+            let display_label = self
+                .chat_ui
+                .acp_config_options
+                .iter()
+                .find(|o| o.id == config_id)
+                .and_then(|o| o.options.iter().find(|c| c.value == value))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| value.clone());
+            let is_provider_change = self
+                .chat_ui
+                .acp_config_options
+                .iter()
+                .find(|o| o.id == config_id)
+                .is_some_and(viva_acp::AcpConfigOption::is_model_provider_selector);
+            self.dispatch_set_acp_config_option(
+                agent.clone(),
+                config_id,
+                value,
+                display_label,
+                is_provider_change,
+                cx,
+            );
+        }
+    }
+
+    /// Requests graceful ACP cancellation (`session/cancel`) so a steering prompt can run
+    /// immediately on the exact same persistent `sessionId`.
+    pub(crate) fn request_steer_interrupt_active_turn(&mut self, cx: &mut Context<Self>) {
+        if !self.acp_busy {
+            return;
+        }
+        self.chat_ui.pending_steer_cancel = true;
+        if let Some(abort) = self.chat_ui.active_connect_abort.take() {
+            abort.abort();
+        }
+        if let Some(handle) = self.active_cancel_handle.clone() {
+            self.acp_bridge
+                .cancel_with_reason(handle, "Interrupted by user steering input in Viva");
+        }
+        self.status_banner = t!("chat.queue.steering_status").into_owned();
+        cx.notify();
+    }
+
+    /// Promotes a queued prompt to immediate steering and cancels the active ACP turn if running.
+    pub(crate) fn promote_queued_prompt_and_steer(&mut self, id: usize, cx: &mut Context<Self>) {
+        if !self.chat_ui.promote_queued_prompt_to_steer(id) {
+            return;
+        }
+        if self.acp_busy {
+            self.request_steer_interrupt_active_turn(cx);
+        } else if let Some(next_q) = self.chat_ui.pop_next_queued_prompt() {
+            self.dispatch_tracked_acp_prompt(next_q.full_prompt, next_q.display_prompt, cx);
+        }
+    }
+
+    /// Removes a pending queued or steering prompt from the composer queue strip.
+    pub(crate) fn remove_queued_prompt_item(&mut self, id: usize, cx: &mut Context<Self>) {
+        if !self.chat_ui.remove_queued_prompt(id) {
+            return;
+        }
+        if !self.chat_ui.has_pending_steer_prompt() {
+            self.chat_ui.pending_steer_cancel = false;
+        }
+        cx.notify();
+    }
+
+    /// Dispatches a prompt immediately when idle, or enqueues / steers mid-turn when `acp_busy`.
+    pub(crate) fn enqueue_or_dispatch_prompt(
+        &mut self,
+        full_prompt: String,
+        display_prompt: String,
+        steer_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_chat_registry_and_sessions_loaded();
+        if display_prompt.trim().is_empty() {
+            return;
+        }
+        if self.acp_agents.is_empty() {
+            if !self.acp_busy {
+                self.chat.push_user("local", &display_prompt);
+                self.chat
+                    .push_system(t!("chat.status.no_agent_notice").into_owned());
+                self.status_banner = t!("chat.header.no_agent_detected").into_owned();
+                self.persist_active_chat_session();
+                self.chat_ui.pin_thread_to_bottom();
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.acp_busy {
+            self.chat_ui
+                .enqueue_prompt(full_prompt, display_prompt, steer_now);
+            if steer_now {
+                self.request_steer_interrupt_active_turn(cx);
+            } else {
+                self.status_banner = t!(
+                    "chat.queue.queued_status",
+                    count = self.chat_ui.queued_prompts.len()
+                )
+                .into_owned();
+                cx.notify();
+            }
+            return;
+        }
+
+        self.dispatch_tracked_acp_prompt(full_prompt, display_prompt, cx);
+    }
+
+    /// Dispatches a prompt directly to the active ACP assistant (or steers mid-turn when busy).
+    pub(crate) fn send_prompt_to_chat(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        self.ensure_chat_registry_and_sessions_loaded();
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
-        if self.acp_agents.is_empty() {
-            self.chat.push_user("local", &trimmed);
-            self.chat
-                .push_system(t!("chat.status.no_agent_notice").into_owned());
-            self.status_banner = t!("chat.header.no_agent_detected").into_owned();
-            self.persist_active_chat_session();
-            cx.notify();
-            return;
-        }
-        self.dispatch_tracked_acp_prompt(trimmed.clone(), trimmed, cx);
+        self.enqueue_or_dispatch_prompt(trimmed.clone(), trimmed, true, cx);
     }
 
     /// Dispatches an ACP turn while recording the pre-turn timeline & revision snapshot so
@@ -205,6 +610,9 @@ impl VivaWorkbench {
             (None, None)
         };
 
+        let saved_overrides = self.saved_overrides_for_agent(&agent.id);
+        let pending_config_updates = std::mem::take(&mut self.chat_ui.pending_config_updates);
+
         let dispatched = match self.acp_bridge.send_prompt_for_session(
             agent.clone(),
             project_root,
@@ -214,6 +622,8 @@ impl VivaWorkbench {
             local_session_id,
             resume_remote_session_id,
             history_preamble,
+            saved_overrides,
+            pending_config_updates,
         ) {
             Ok(channels) => channels,
             Err(err) => {
@@ -222,6 +632,7 @@ impl VivaWorkbench {
                 );
                 self.status_banner =
                     t!("chat.status.dispatch_failed", error = err.to_string()).into_owned();
+                self.chat_ui.pin_thread_to_bottom();
                 cx.notify();
                 return;
             }
@@ -231,10 +642,12 @@ impl VivaWorkbench {
             mut event_rx,
             cancel_handle_rx,
             result_rx,
+            connect_abort,
         } = dispatched;
 
         self.acp_busy = true;
         self.active_cancel_handle = None;
+        self.chat_ui.active_connect_abort = Some(connect_abort);
         self.chat_ui.needs_remote_resume = false;
         self.chat_ui.confirming_clear_chat = false;
         self.chat_ui.thinking_stage = ThinkingStage::Connecting;
@@ -256,6 +669,7 @@ impl VivaWorkbench {
             prompt_summary: display_prompt,
         });
         self.persist_active_chat_session();
+        self.chat_ui.pin_thread_to_bottom();
         self.status_banner = t!(
             "chat.status.turn_streaming",
             name = agent.display_name.as_str()
@@ -269,8 +683,14 @@ impl VivaWorkbench {
                 let sid = handle.session_id().to_string();
                 let _ = this.update(cx, |view, cx| {
                     if view.acp_busy {
-                        view.active_cancel_handle = Some(handle);
+                        view.active_cancel_handle = Some(handle.clone());
                         view.active_acp_session_id = Some(sid);
+                        if view.chat_ui.pending_steer_cancel {
+                            view.acp_bridge.cancel_with_reason(
+                                handle,
+                                "Interrupted by user steering input in Viva",
+                            );
+                        }
                         cx.notify();
                     }
                 });
@@ -299,6 +719,11 @@ impl VivaWorkbench {
                                     view.active_acp_session_id = Some(session_id.clone());
                                     view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                                 }
+                                AcpStreamEvent::ConfigOptionsUpdated(opts) => {
+                                    if !opts.is_empty() {
+                                        view.chat_ui.acp_config_options = opts.clone();
+                                    }
+                                }
                                 AcpStreamEvent::TextDelta(_) | AcpStreamEvent::ThoughtDelta(_) => {
                                     view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                                 }
@@ -321,6 +746,7 @@ impl VivaWorkbench {
                             }
                             view.chat.apply_stream_event(ev);
                         }
+                        view.chat_ui.follow_thread_bottom_if_pinned();
                         cx.notify();
                         true
                     })
@@ -342,12 +768,17 @@ impl VivaWorkbench {
             let _ = this.update(cx, |view, cx| {
                 view.acp_busy = false;
                 view.active_cancel_handle = None;
+                view.chat_ui.active_connect_abort = None;
+                let was_steer_interrupt = std::mem::take(&mut view.chat_ui.pending_steer_cancel);
+                let outcome_failed = outcome.is_err();
                 view.chat_ui.thinking_stage = ThinkingStage::ApplyingChanges;
                 let pending = view.chat_ui.pending_turn.take();
 
                 match outcome {
                     Ok(rep) => {
-                        view.active_acp_session_id = Some(rep.session_id.clone());
+                        if !rep.session_id.is_empty() {
+                            view.active_acp_session_id = Some(rep.session_id.clone());
+                        }
                         if let Ok(manifest) = view.workspace.load_manifest() {
                             view.sequences = manifest.sequences;
                         }
@@ -399,11 +830,34 @@ impl VivaWorkbench {
                         view.chat.fail_assistant_stream(&e.to_string());
                         view.status_banner =
                             t!("chat.thread.error_prefix", error = e.to_string()).into_owned();
+                        let has_prior_turns = view.chat.messages.iter().any(|m| {
+                            matches!(
+                                m.role,
+                                crate::chat_composer::ChatMessageRole::User
+                                    | crate::chat_composer::ChatMessageRole::Assistant
+                            )
+                        });
+                        if view.active_acp_session_id.is_some() || has_prior_turns {
+                            view.chat_ui.needs_remote_resume = true;
+                        }
                     }
                 }
                 view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                 view.persist_active_chat_session();
-                cx.notify();
+                view.chat_ui.follow_thread_bottom_if_pinned();
+                if let Some(next_q) = view.chat_ui.pop_next_queued_prompt() {
+                    if (outcome_failed || was_steer_interrupt)
+                        && view.active_acp_session_id.is_some()
+                    {
+                        view.chat_ui.needs_remote_resume = true;
+                    }
+                    view.dispatch_tracked_acp_prompt(next_q.full_prompt, next_q.display_prompt, cx);
+                } else {
+                    if !view.chat_ui.pending_config_updates.is_empty() {
+                        view.apply_pending_config_updates(cx);
+                    }
+                    cx.notify();
+                }
             });
         })
         .detach();

@@ -278,6 +278,8 @@ impl VivaWorkbench {
         if changed {
             drop(self.acp_bridge.reset_session());
             self.active_acp_session_id = None;
+            self.chat_ui.acp_config_options.clear();
+            self.chat_ui.pending_config_updates.clear();
             let has_conv = self.chat.messages.iter().any(|m| {
                 matches!(
                     m.role,
@@ -295,6 +297,7 @@ impl VivaWorkbench {
             name = agent.display_name.as_str()
         )
         .into_owned();
+        self.warm_active_agent_config(cx);
         cx.notify();
     }
 

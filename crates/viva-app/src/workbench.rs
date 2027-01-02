@@ -1601,7 +1601,9 @@ impl VivaWorkbench {
         start_empty: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(project_root, start_empty, false, cx)
+        let mut wb = Self::new_inner(project_root, start_empty, false, cx);
+        wb.warm_active_agent_config(cx);
+        wb
     }
 
     fn new_inner(
@@ -1838,6 +1840,10 @@ impl VivaWorkbench {
         self.resolved_viva_cli = Some(PathBuf::from("/usr/local/bin/viva"));
         self.chat_ui.agents_registry_initialized = true;
         self.chat_ui.loaded_project_root = Some(self.workspace.root.clone());
+        self.chat_ui.acp_config_options.clear();
+        self.chat_ui.queued_prompts.clear();
+        self.chat_ui.pending_steer_cancel = false;
+        self.chat_ui.pending_config_updates.clear();
         self.shell.layout = crate::ui::shell::ShellLayoutState::default();
         self.shell.diagnostics.clear();
         self.left_tab = LeftTab::from(self.shell.layout.active_drawer);
@@ -1891,6 +1897,36 @@ impl VivaWorkbench {
 
     pub fn test_release_compare_before(&mut self, cx: &mut Context<Self>) {
         self.release_compare_before(cx);
+    }
+
+    pub fn test_set_acp_busy(&mut self, busy: bool) {
+        self.acp_busy = busy;
+    }
+
+    pub fn test_submit_composer_with_mode(
+        &mut self,
+        steer_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_composer_with_mode(steer_now, window, cx);
+    }
+
+    pub fn test_select_acp_config_option(
+        &mut self,
+        config_id: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_acp_config_option(config_id, value, cx);
+    }
+
+    pub fn test_promote_queued_prompt_and_steer(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.promote_queued_prompt_and_steer(id, cx);
+    }
+
+    pub fn test_remove_queued_prompt_item(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.remove_queued_prompt_item(id, cx);
     }
 
     pub fn test_set_timeline_tool_mode(

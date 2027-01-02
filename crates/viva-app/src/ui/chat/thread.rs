@@ -4,9 +4,9 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, UnderlineStyle, Window, div, point,
-    prelude::FluentBuilder as _, px,
+    InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, UnderlineStyle, Window, div,
+    point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::tooltip::Tooltip;
 use rust_i18n::t;
@@ -131,17 +131,15 @@ pub fn extract_turn_ticks(
     ticks
 }
 
-/// A logical display item in the chat thread after collapsing consecutive tool-activity,
-/// agent-thought, and system/diagnostic entries.
+/// A logical display item in the chat thread after collapsing consecutive reasoning (`Thought`)
+/// + tool-call (`Tool`) activity runs and system/diagnostic entries.
 enum ThreadItem<'a> {
     Message(&'a ChatMessage),
-    ToolGroup {
+    /// Unified collapsible group of contiguous `Thought` and `Tool` steps (collapsed by default
+    /// both during live Agent execution and after completion).
+    ActivityGroup {
         group_id: usize,
-        tools: Vec<&'a ChatMessage>,
-    },
-    ThoughtGroup {
-        group_id: usize,
-        thoughts: Vec<&'a ChatMessage>,
+        entries: Vec<&'a ChatMessage>,
     },
     SystemGroup {
         group_id: usize,
@@ -154,22 +152,19 @@ fn group_thread_messages<'a>(messages: &'a [ChatMessage]) -> Vec<ThreadItem<'a>>
     let mut idx = 0_usize;
     while idx < messages.len() {
         let msg = &messages[idx];
-        if msg.role == ChatMessageRole::Tool {
+        if matches!(msg.role, ChatMessageRole::Tool | ChatMessageRole::Thought) {
             let group_id = msg.id;
-            let mut tools = Vec::new();
-            while idx < messages.len() && messages[idx].role == ChatMessageRole::Tool {
-                tools.push(&messages[idx]);
+            let mut entries = Vec::new();
+            while idx < messages.len()
+                && matches!(
+                    messages[idx].role,
+                    ChatMessageRole::Tool | ChatMessageRole::Thought
+                )
+            {
+                entries.push(&messages[idx]);
                 idx += 1;
             }
-            items.push(ThreadItem::ToolGroup { group_id, tools });
-        } else if msg.role == ChatMessageRole::Thought {
-            let group_id = msg.id;
-            let mut thoughts = Vec::new();
-            while idx < messages.len() && messages[idx].role == ChatMessageRole::Thought {
-                thoughts.push(&messages[idx]);
-                idx += 1;
-            }
-            items.push(ThreadItem::ThoughtGroup { group_id, thoughts });
+            items.push(ThreadItem::ActivityGroup { group_id, entries });
         } else if msg.role == ChatMessageRole::System {
             let group_id = msg.id;
             let mut notes = Vec::new();
@@ -184,6 +179,31 @@ fn group_thread_messages<'a>(messages: &'a [ChatMessage]) -> Vec<ThreadItem<'a>>
         }
     }
     items
+}
+
+fn latest_activity_preview(entries: &[&ChatMessage], max_chars: usize) -> Option<String> {
+    for entry in entries.iter().rev() {
+        match entry.role {
+            ChatMessageRole::Tool => {
+                if !entry.body.trim().is_empty() {
+                    return Some(summarize_compact_text(&entry.body, max_chars));
+                }
+            }
+            ChatMessageRole::Thought => {
+                if let Some(last_line) = entry
+                    .body
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                {
+                    return Some(summarize_compact_text(last_line, max_chars));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn summarize_compact_text(body: &str, max_chars: usize) -> String {
@@ -231,12 +251,14 @@ impl VivaWorkbench {
         }
 
         if expanded || total_turns <= 1 || turn_index == 0 {
+            self.chat_ui.thread_stick_to_bottom = false;
             self.chat_ui
                 .thread_scroll
                 .set_offset(point(Pixels::ZERO, Pixels::ZERO));
         } else if turn_index + 1 >= total_turns {
-            self.chat_ui.thread_scroll.scroll_to_bottom();
+            self.chat_ui.pin_thread_to_bottom();
         } else {
+            self.chat_ui.thread_stick_to_bottom = false;
             let window_start = compute_visible_window_start_turn_aware(
                 &self.chat.messages,
                 self.chat_ui.visible_message_limit,
@@ -301,6 +323,7 @@ impl VivaWorkbench {
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Sm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.chat_ui.thread_stick_to_bottom = false;
                             this.chat_ui.visible_message_limit = this
                                 .chat_ui
                                 .visible_message_limit
@@ -311,16 +334,21 @@ impl VivaWorkbench {
             );
         }
 
+        let total_items = items.len();
         let mut seen_assistant_in_turn = false;
-        for item in &items {
+        for (item_idx, item) in items.iter().enumerate() {
+            let is_trailing = item_idx + 1 == total_items;
             match item {
-                ThreadItem::ToolGroup { group_id, tools } => {
+                ThreadItem::ActivityGroup { group_id, entries } => {
                     let expanded = self.chat_ui.expanded_tool_groups.contains(group_id);
-                    list = list
-                        .child(self.render_tool_step_group(*group_id, tools, expanded, &theme, cx));
-                }
-                ThreadItem::ThoughtGroup { group_id, thoughts } => {
-                    list = list.child(self.render_thought_group(*group_id, thoughts, &theme, cx));
+                    list = list.child(self.render_activity_group(
+                        *group_id,
+                        entries,
+                        expanded,
+                        is_trailing,
+                        &theme,
+                        cx,
+                    ));
                 }
                 ThreadItem::SystemGroup { group_id, notes } => {
                     let expanded = self.chat_ui.expanded_system_groups.contains(group_id);
@@ -335,6 +363,9 @@ impl VivaWorkbench {
                             list = list.child(render_user_message(msg, &theme));
                         }
                         ChatMessageRole::Assistant => {
+                            if msg.body.is_empty() && msg.streaming && self.acp_busy {
+                                continue;
+                            }
                             let is_continuation = seen_assistant_in_turn;
                             seen_assistant_in_turn = true;
                             list = list.child(self.render_assistant_message(
@@ -369,11 +400,74 @@ impl VivaWorkbench {
         let scroll_el = div()
             .id("chat-thread-scroll")
             .track_scroll(&self.chat_ui.thread_scroll)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                let offset_y = f32::from(this.chat_ui.thread_scroll.offset().y);
+                let max_y = f32::from(this.chat_ui.thread_scroll.max_offset().y);
+                let next = super::state::next_sticky_bottom_after_wheel(
+                    this.chat_ui.thread_stick_to_bottom,
+                    offset_y,
+                    max_y,
+                    delta_y,
+                );
+                if next != this.chat_ui.thread_stick_to_bottom {
+                    this.chat_ui.thread_stick_to_bottom = next;
+                    if next {
+                        this.chat_ui.thread_scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                }
+            }))
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .child(list);
+
+        let show_jump_pill = !self.chat_ui.thread_stick_to_bottom && has_conversation;
+        let jump_label = if self.acp_busy {
+            t!("chat.thread.jump_to_live").into_owned()
+        } else {
+            t!("chat.thread.jump_to_bottom").into_owned()
+        };
+
+        let scroll_viewport = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(scroll_el)
+            .when(show_jump_pill, |wrap| {
+                wrap.child(
+                    div()
+                        .absolute()
+                        .bottom(theme.spacing.sm)
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .rounded(theme.radii.full)
+                                .bg(theme.colors.bg.elevated)
+                                .border_1()
+                                .border_color(theme.colors.border.strong)
+                                .child(
+                                    Button::new("chat-jump-to-bottom")
+                                        .label(jump_label)
+                                        .icon(IconName::ChevronDown)
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Sm)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.chat_ui.pin_thread_to_bottom();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            });
 
         if turn_ticks.is_empty() {
             return div()
@@ -382,7 +476,7 @@ impl VivaWorkbench {
                 .min_h_0()
                 .flex()
                 .flex_row()
-                .child(scroll_el);
+                .child(scroll_viewport);
         }
 
         let rail = self.render_turn_tick_rail(&turn_ticks, &theme, cx);
@@ -392,7 +486,7 @@ impl VivaWorkbench {
             .min_h_0()
             .flex()
             .flex_row()
-            .child(scroll_el)
+            .child(scroll_viewport)
             .child(rail)
     }
 
@@ -802,98 +896,76 @@ impl VivaWorkbench {
             )
     }
 
-    fn render_thought_group(
+    fn render_activity_group(
         &self,
         group_id: usize,
-        thoughts: &[&ChatMessage],
+        entries: &[&ChatMessage],
+        expanded: bool,
+        is_trailing: bool,
         theme: &VivaTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_streaming = thoughts.iter().any(|m| m.streaming);
-        let user_toggled = self.chat_ui.expanded_thought_groups.contains(&group_id);
-        let expanded = if is_streaming {
-            !user_toggled
+        let is_live = entries.iter().any(|m| m.streaming) || (self.acp_busy && is_trailing);
+        let tool_count = entries
+            .iter()
+            .filter(|m| m.role == ChatMessageRole::Tool)
+            .count();
+        let has_thought = entries
+            .iter()
+            .any(|m| m.role == ChatMessageRole::Thought && !m.body.trim().is_empty());
+
+        let leading_icon = if tool_count > 0 {
+            IconName::Wrench
         } else {
-            user_toggled
+            IconName::Brain
         };
 
-        let title = if is_streaming {
-            t!("chat.thread.thought_streaming").into_owned()
+        let title = if is_live {
+            if tool_count > 0 {
+                let key = if tool_count == 1 {
+                    "chat.thread.activity_running_one"
+                } else {
+                    "chat.thread.activity_running_other"
+                };
+                t!(key, count = tool_count).into_owned()
+            } else {
+                t!("chat.thread.thought_streaming").into_owned()
+            }
+        } else if tool_count > 0 && has_thought {
+            let key = if tool_count == 1 {
+                "chat.thread.activity_done_thought_one"
+            } else {
+                "chat.thread.activity_done_thought_other"
+            };
+            t!(key, count = tool_count).into_owned()
+        } else if tool_count > 0 {
+            let key = if tool_count == 1 {
+                "chat.thread.steps_one"
+            } else {
+                "chat.thread.steps_other"
+            };
+            t!(key, count = tool_count).into_owned()
         } else {
             t!("chat.thread.thought_title").into_owned()
         };
-        let meta = if expanded {
-            t!("chat.thread.hide_thought").into_owned()
-        } else {
-            t!("chat.thread.show_thought").into_owned()
-        };
-        let joined: String = thoughts
-            .iter()
-            .map(|m| m.body.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let entity = cx.entity();
 
-        div()
-            .rounded(theme.radii.md)
-            .bg(theme.colors.bg.panel)
-            .border_1()
-            .border_color(theme.colors.border.subtle)
-            .overflow_hidden()
-            .child(
-                Section::new(
-                    SharedString::from(format!("chat-thought-group-{group_id}")),
-                    title,
-                )
-                .icon(IconName::Brain)
-                .meta(meta)
-                .open(expanded)
-                .on_toggle(move |_next, _window, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.chat_ui.toggle_thought_group(group_id);
-                        cx.notify();
-                    });
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .pl(theme.spacing.sm)
-                        .border_l_2()
-                        .border_color(theme.colors.border.strong)
-                        .text_size(theme.typography.caption)
-                        .text_color(theme.colors.text.secondary)
-                        .line_height(gpui::relative(1.5))
-                        .child(SharedString::from(joined)),
-                ),
-            )
-    }
-
-    fn render_tool_step_group(
-        &self,
-        group_id: usize,
-        tools: &[&ChatMessage],
-        expanded: bool,
-        theme: &VivaTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let count = tools.len();
-        let steps_key = if count == 1 {
-            "chat.thread.steps_one"
-        } else {
-            "chat.thread.steps_other"
-        };
-        let count_label = t!(steps_key, count = count).into_owned();
         let meta_label = if expanded {
-            t!("chat.thread.hide_steps").into_owned()
-        } else if let Some(last) = tools.last().filter(|m| !m.body.trim().is_empty()) {
-            summarize_compact_text(&last.body, 36)
+            if tool_count > 0 {
+                t!("chat.thread.hide_steps").into_owned()
+            } else {
+                t!("chat.thread.hide_thought").into_owned()
+            }
         } else {
-            t!("chat.thread.show_steps").into_owned()
+            latest_activity_preview(entries, 34).unwrap_or_else(|| {
+                if tool_count > 0 {
+                    t!("chat.thread.show_steps").into_owned()
+                } else {
+                    t!("chat.thread.show_thought").into_owned()
+                }
+            })
         };
-        let entity = cx.entity();
 
+        let entity = cx.entity();
         let mut body = div()
             .w_full()
             .min_w_0()
@@ -901,85 +973,118 @@ impl VivaWorkbench {
             .flex_col()
             .gap(theme.spacing.xs);
 
-        for tool in tools {
-            let (status, locations, repeat_count) = match &tool.meta {
-                ChatMessageMeta::Tool {
-                    status,
-                    locations,
-                    repeat_count,
-                    ..
-                } => (
-                    status.as_str(),
-                    locations.as_slice(),
-                    (*repeat_count).max(1),
-                ),
-                _ => ("completed", &[][..], 1),
-            };
-
-            let status_lower = status.to_ascii_lowercase();
-            let (status_icon, status_color) = if matches!(
-                status_lower.as_str(),
-                "completed" | "complete" | "done" | "ok" | "succeeded" | "success"
-            ) {
-                (IconName::CircleCheck, theme.colors.success)
-            } else if matches!(
-                status_lower.as_str(),
-                "error" | "failed" | "fail" | "cancelled" | "rejected"
-            ) {
-                (IconName::CircleAlert, theme.colors.danger)
-            } else {
-                (IconName::Wrench, theme.colors.accent_text)
-            };
-
-            let loc_badge = locations.iter().find_map(|loc| location_basename(loc));
-
-            body = body.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(theme.spacing.xs)
-                    .child(
-                        Icon::new(status_icon)
-                            .size(IconSize::Sm)
-                            .color(status_color),
-                    )
-                    .child(
+        let mut idx = 0_usize;
+        while idx < entries.len() {
+            let entry = entries[idx];
+            if entry.role == ChatMessageRole::Thought {
+                let mut chunks = Vec::new();
+                while idx < entries.len() && entries[idx].role == ChatMessageRole::Thought {
+                    let text = entries[idx].body.trim();
+                    if !text.is_empty() {
+                        chunks.push(text);
+                    }
+                    idx += 1;
+                }
+                if !chunks.is_empty() {
+                    body = body.child(
                         div()
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
+                            .pl(theme.spacing.sm)
+                            .border_l_2()
+                            .border_color(theme.colors.border.strong)
                             .text_size(theme.typography.caption)
                             .text_color(theme.colors.text.secondary)
-                            .line_height(gpui::relative(1.45))
-                            .child(SharedString::from(tool.body.clone())),
-                    )
-                    .when_some(loc_badge, |row, basename| {
-                        row.child(
-                            Badge::new(SharedString::from(basename)).variant(BadgeVariant::Neutral),
+                            .line_height(gpui::relative(1.48))
+                            .child(SharedString::from(chunks.join("\n\n"))),
+                    );
+                }
+            } else {
+                let (status, locations, repeat_count) = match &entry.meta {
+                    ChatMessageMeta::Tool {
+                        status,
+                        locations,
+                        repeat_count,
+                        ..
+                    } => (
+                        status.as_str(),
+                        locations.as_slice(),
+                        (*repeat_count).max(1),
+                    ),
+                    _ => ("completed", &[][..], 1),
+                };
+
+                let status_lower = status.to_ascii_lowercase();
+                let (status_icon, status_color) = if matches!(
+                    status_lower.as_str(),
+                    "completed" | "complete" | "done" | "ok" | "succeeded" | "success"
+                ) {
+                    (IconName::CircleCheck, theme.colors.success)
+                } else if matches!(
+                    status_lower.as_str(),
+                    "error" | "failed" | "fail" | "cancelled" | "rejected"
+                ) {
+                    (IconName::CircleAlert, theme.colors.danger)
+                } else {
+                    (IconName::Wrench, theme.colors.accent_text)
+                };
+
+                let loc_badge = locations.iter().find_map(|loc| location_basename(loc));
+
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.xs)
+                        .child(
+                            Icon::new(status_icon)
+                                .size(IconSize::Sm)
+                                .color(status_color),
                         )
-                    })
-                    .when(repeat_count > 1, |row| {
-                        row.child(
-                            Badge::new(SharedString::from(format!("×{repeat_count}")))
-                                .variant(BadgeVariant::Outline),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme.typography.caption)
+                                .text_color(theme.colors.text.secondary)
+                                .line_height(gpui::relative(1.45))
+                                .child(SharedString::from(entry.body.clone())),
                         )
-                    }),
-            );
+                        .when_some(loc_badge, |row, basename| {
+                            row.child(
+                                Badge::new(SharedString::from(basename))
+                                    .variant(BadgeVariant::Neutral),
+                            )
+                        })
+                        .when(repeat_count > 1, |row| {
+                            row.child(
+                                Badge::new(SharedString::from(format!("×{repeat_count}")))
+                                    .variant(BadgeVariant::Outline),
+                            )
+                        }),
+                );
+                idx += 1;
+            }
         }
 
         div()
             .rounded(theme.radii.md)
-            .bg(theme.colors.bg.elevated)
+            .bg(if tool_count > 0 {
+                theme.colors.bg.elevated
+            } else {
+                theme.colors.bg.panel
+            })
             .border_1()
             .border_color(theme.colors.border.subtle)
             .overflow_hidden()
             .child(
                 Section::new(
-                    SharedString::from(format!("chat-tool-group-{group_id}")),
-                    count_label,
+                    SharedString::from(format!("chat-activity-group-{group_id}")),
+                    title,
                 )
-                .icon(IconName::Wrench)
+                .icon(leading_icon)
                 .meta(meta_label)
                 .open(expanded)
                 .on_toggle(move |_next, _window, cx| {
@@ -2006,7 +2111,7 @@ mod tests {
         ));
         assert!(matches!(
             &grouped[2],
-            ThreadItem::ToolGroup { group_id: 4, tools } if tools.len() == 2
+            ThreadItem::ActivityGroup { group_id: 4, entries } if entries.len() == 2
         ));
         assert!(matches!(
             &grouped[3],
@@ -2092,19 +2197,45 @@ mod tests {
     }
 
     #[test]
-    fn groups_consecutive_thought_messages() {
+    fn interleaved_thoughts_and_tools_collapse_into_single_activity_group() {
         let messages = vec![
-            msg(1, ChatMessageRole::User, "hello"),
-            msg(2, ChatMessageRole::Thought, "step a"),
-            msg(3, ChatMessageRole::Thought, "step b"),
-            msg(4, ChatMessageRole::Tool, "read_file"),
-            msg(5, ChatMessageRole::Assistant, "done"),
+            msg(1, ChatMessageRole::User, "Trim pauses"),
+            msg(
+                2,
+                ChatMessageRole::Thought,
+                "Inspecting tracks\nChecking aroll-01",
+            ),
+            msg(3, ChatMessageRole::Tool, "get_project_info"),
+            msg(4, ChatMessageRole::Thought, "Found 3 long pauses"),
+            msg(5, ChatMessageRole::Tool, "cut_ranges"),
+            msg(6, ChatMessageRole::Thought, "Validating timeline"),
+            msg(7, ChatMessageRole::Tool, "lint_and_validate"),
+            msg(8, ChatMessageRole::Assistant, "Trimmed 3 long pauses."),
         ];
         let grouped = group_thread_messages(&messages);
-        assert_eq!(grouped.len(), 4);
+        assert_eq!(grouped.len(), 3);
         assert!(matches!(
-            &grouped[1],
-            ThreadItem::ThoughtGroup { group_id: 2, thoughts } if thoughts.len() == 2
+            &grouped[0],
+            ThreadItem::Message(m) if m.role == ChatMessageRole::User
+        ));
+        match &grouped[1] {
+            ThreadItem::ActivityGroup { group_id, entries } => {
+                assert_eq!(*group_id, 2);
+                assert_eq!(entries.len(), 6);
+                assert_eq!(
+                    latest_activity_preview(entries, 34).as_deref(),
+                    Some("lint_and_validate")
+                );
+                assert_eq!(
+                    latest_activity_preview(&entries[..1], 34).as_deref(),
+                    Some("Checking aroll-01")
+                );
+            }
+            _ => panic!("expected unified ActivityGroup"),
+        }
+        assert!(matches!(
+            &grouped[2],
+            ThreadItem::Message(m) if m.role == ChatMessageRole::Assistant
         ));
     }
 

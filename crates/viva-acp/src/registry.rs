@@ -308,6 +308,11 @@ pub(crate) fn build_child_env_with_host_env(
     if let Ok(joined) = std::env::join_paths(&search_paths) {
         env_map.insert("PATH".to_string(), joined);
     }
+    // Keep headless stdio ACP agents (e.g. `gemini --experimental-acp`) from hanging on
+    // interactive browser OAuth popups or double-process relaunch wrappers before JSON-RPC starts.
+    // Users can still override these explicitly via `agent.env`.
+    env_map.insert("NO_BROWSER".to_string(), OsString::from("true"));
+    env_map.insert("GEMINI_CLI_NO_RELAUNCH".to_string(), OsString::from("true"));
     for (k, v) in &agent.env {
         env_map.insert(k.clone(), OsString::from(v));
     }
@@ -642,16 +647,29 @@ mod tests {
             env_map.get("VIVA_CUSTOM_TOKEN").map(OsString::as_os_str),
             Some(OsStr::new("tok-999"))
         );
+        assert_eq!(
+            env_map.get("NO_BROWSER").map(OsString::as_os_str),
+            Some(OsStr::new("true"))
+        );
+        assert_eq!(
+            env_map
+                .get("GEMINI_CLI_NO_RELAUNCH")
+                .map(OsString::as_os_str),
+            Some(OsStr::new("true"))
+        );
         let path_entries: Vec<PathBuf> =
             std::env::split_paths(env_map.get("PATH").unwrap()).collect();
         assert!(path_entries.contains(&PathBuf::from("/opt/homebrew/bin")));
         assert!(path_entries.contains(&home.join(".cargo/bin")));
 
-        // Explicit PATH in agent.env overrides generated PATH
+        // Explicit PATH and headless defaults in agent.env override generated defaults
         let mut agent_override = agent;
         agent_override
             .env
             .insert("PATH".to_string(), "/custom/only/bin".to_string());
+        agent_override
+            .env
+            .insert("NO_BROWSER".to_string(), "false".to_string());
         let env_override = build_child_env_with_host_env(
             &agent_override,
             Some(OsStr::new("/usr/bin:/bin")),
@@ -660,6 +678,10 @@ mod tests {
         assert_eq!(
             env_override.get("PATH").map(OsString::as_os_str),
             Some(OsStr::new("/custom/only/bin"))
+        );
+        assert_eq!(
+            env_override.get("NO_BROWSER").map(OsString::as_os_str),
+            Some(OsStr::new("false"))
         );
     }
 

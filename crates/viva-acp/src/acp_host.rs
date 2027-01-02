@@ -35,6 +35,245 @@ pub struct AcpHandshakeReport {
     pub latency_ms: u64,
 }
 
+/// A single selectable choice inside an [`AcpConfigOption`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional group label when an ACP agent returns grouped options (e.g. `dsh --profile acp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Standard ACP v1 session configuration option (`configOptions` entry from `session/new`,
+/// `session/load`, `session/set_config_option`, or `config_option_update`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpConfigOption {
+    /// Option identifier passed as `configId` in `session/set_config_option`
+    /// (or `"__legacy_model__"` for legacy `result.models` -> `session/set_model` agents).
+    pub id: String,
+    pub name: String,
+    /// Semantic category (`"model"`, `"model_config"`, `"thought_level"`, `"mode"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub current_value: String,
+    pub options: Vec<AcpConfigChoice>,
+}
+
+/// Synthetic `config_id` used internally when adapting legacy `result.models` to `session/set_model`.
+pub const LEGACY_ACP_MODEL_CONFIG_ID: &str = "__legacy_model__";
+
+impl AcpConfigOption {
+    pub fn is_model_selector(&self) -> bool {
+        self.category.as_deref() == Some("model")
+            || matches!(self.id.as_str(), "model" | LEGACY_ACP_MODEL_CONFIG_ID)
+    }
+
+    pub fn is_model_provider_selector(&self) -> bool {
+        self.category.as_deref() == Some("model_config") || self.id == "provider"
+    }
+
+    pub fn is_thought_level_selector(&self) -> bool {
+        self.category.as_deref() == Some("thought_level")
+            || matches!(self.id.as_str(), "effort" | "reasoning_effort" | "thinking")
+    }
+
+    pub fn current_display_name(&self) -> &str {
+        self.options
+            .iter()
+            .find(|o| o.value == self.current_value)
+            .map(|o| o.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.current_value.as_str())
+    }
+}
+
+/// Extracts a clean, human-readable error message from a JSON-RPC 2.0 `error` object,
+/// unwrapping nested `data.details` (e.g. Gemini CLI auth diagnostics) instead of dumping raw JSON.
+pub fn format_acp_rpc_error(err: &Value) -> String {
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let details = err
+        .pointer("/data/details")
+        .and_then(Value::as_str)
+        .or_else(|| err.get("data").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (msg, details) {
+        (Some(m), Some(d)) if m.eq_ignore_ascii_case("Internal error") || d.contains(m) => {
+            d.to_string()
+        }
+        (Some(m), Some(d)) if !m.contains(d) => format!("{m}: {d}"),
+        (Some(m), _) => m.to_string(),
+        (None, Some(d)) => d.to_string(),
+        (None, None) => format!("ACP JSON-RPC error: {err}"),
+    }
+}
+
+/// Parses ACP session `configOptions` (supporting both flat options and grouped options such as
+/// `dsh`) plus legacy `models.availableModels` fallback into normalized [`AcpConfigOption`] entries.
+pub fn parse_acp_config_options(payload: &Value) -> Vec<AcpConfigOption> {
+    let mut out = Vec::new();
+
+    if let Some(arr) = payload.get("configOptions").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(parsed) = parse_single_config_option(item) {
+                out.push(parsed);
+            }
+        }
+    } else if let Some(single) = parse_single_config_option(payload) {
+        out.push(single);
+    }
+
+    // Fallback for legacy ACP agents returning `models: { currentModelId, availableModels }`.
+    if !out.iter().any(AcpConfigOption::is_model_selector)
+        && let Some(models_obj) = payload.get("models").and_then(Value::as_object)
+        && let Some(avail) = models_obj.get("availableModels").and_then(Value::as_array)
+    {
+        let mut choices = Vec::new();
+        for m in avail {
+            let Some(val) = m
+                .get("modelId")
+                .or_else(|| m.get("id"))
+                .or_else(|| m.get("value"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(val)
+                .to_string();
+            let description = m
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            choices.push(AcpConfigChoice {
+                value: val.to_string(),
+                name,
+                description,
+                group: None,
+            });
+        }
+        if !choices.is_empty() {
+            let current_value = models_obj
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| choices[0].value.clone());
+            out.push(AcpConfigOption {
+                id: LEGACY_ACP_MODEL_CONFIG_ID.to_string(),
+                name: "Model".to_string(),
+                category: Some("model".to_string()),
+                description: None,
+                current_value,
+                options: choices,
+            });
+        }
+    }
+
+    out
+}
+
+fn parse_single_config_option(item: &Value) -> Option<AcpConfigOption> {
+    let obj = item.as_object()?;
+    let id = obj
+        .get("id")
+        .or_else(|| obj.get("configId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let opts_arr = obj.get("options").and_then(Value::as_array)?;
+    let mut choices = Vec::new();
+    for entry in opts_arr {
+        if let Some(sub_opts) = entry.get("options").and_then(Value::as_array) {
+            let group_name = entry
+                .get("name")
+                .or_else(|| entry.get("group"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            for sub in sub_opts {
+                if let Some(choice) = parse_config_choice(sub, group_name.clone()) {
+                    choices.push(choice);
+                }
+            }
+        } else if let Some(choice) = parse_config_choice(entry, None) {
+            choices.push(choice);
+        }
+    }
+    if choices.is_empty() {
+        return None;
+    }
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let category = obj
+        .get("category")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    let current_value = obj
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| choices[0].value.clone());
+    Some(AcpConfigOption {
+        id,
+        name,
+        category,
+        description,
+        current_value,
+        options: choices,
+    })
+}
+
+fn parse_config_choice(entry: &Value, group: Option<String>) -> Option<AcpConfigChoice> {
+    let value = entry
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&value)
+        .to_string();
+    let description = entry
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    Some(AcpConfigChoice {
+        value,
+        name,
+        description,
+        group,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AcpStreamEvent {
     AgentConnected {
@@ -44,6 +283,7 @@ pub enum AcpStreamEvent {
     SessionStarted {
         session_id: String,
     },
+    ConfigOptionsUpdated(Vec<AcpConfigOption>),
     TextDelta(String),
     ThoughtDelta(String),
     ToolActivity(String),
@@ -187,50 +427,58 @@ impl AcpStudioClient {
             .await?;
         stdin.flush().await?;
 
-        while let Some(line) = lines.next_line().await? {
-            if let Ok(val) = serde_json::from_str::<Value>(&line)
-                && val.get("id") == Some(&json!(1))
-                && val.get("method").is_none()
-            {
-                if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-                    let _ = child.kill().await;
-                    bail!("ACP initialize error: {err}");
+        let read_res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(line) = lines.next_line().await? {
+                if let Ok(val) = serde_json::from_str::<Value>(&line)
+                    && val.get("id") == Some(&json!(1))
+                    && val.get("method").is_none()
+                {
+                    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                        bail!("{}", format_acp_rpc_error(err));
+                    }
+                    let init_res = val.get("result").cloned().unwrap_or_else(|| json!({}));
+                    let info = init_res.get("agentInfo");
+                    let agent_name = info
+                        .and_then(|i| i.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&self.agent.display_name)
+                        .to_string();
+                    let agent_version = info
+                        .and_then(|i| i.get("version"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let supports_load_session = init_res
+                        .pointer("/agentCapabilities/loadSession")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let latency_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracing::info!(
+                        agent = %self.agent.id,
+                        name = %agent_name,
+                        version = %agent_version,
+                        supports_load_session,
+                        latency_ms,
+                        "ACP handshake probe succeeded"
+                    );
+                    return Ok(AcpHandshakeReport {
+                        agent_name,
+                        agent_version,
+                        supports_load_session,
+                        latency_ms,
+                    });
                 }
-                let init_res = val.get("result").cloned().unwrap_or_else(|| json!({}));
-                let info = init_res.get("agentInfo");
-                let agent_name = info
-                    .and_then(|i| i.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&self.agent.display_name)
-                    .to_string();
-                let agent_version = info
-                    .and_then(|i| i.get("version"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let supports_load_session = init_res
-                    .pointer("/agentCapabilities/loadSession")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                tracing::info!(
-                    agent = %self.agent.id,
-                    name = %agent_name,
-                    version = %agent_version,
-                    supports_load_session,
-                    latency_ms,
-                    "ACP handshake probe succeeded"
-                );
-                let _ = child.kill().await;
-                return Ok(AcpHandshakeReport {
-                    agent_name,
-                    agent_version,
-                    supports_load_session,
-                    latency_ms,
-                });
             }
+            bail!("ACP agent closed stdout before replying to initialize")
+        })
+        .await;
+
+        let _ = child.kill().await;
+        match read_res {
+            Ok(res) => res,
+            Err(_) => bail!("ACP initialize handshake timed out after 15s"),
         }
-        bail!("ACP agent closed stdout before replying to initialize")
     }
 
     /// Performs an ACP v1 `initialize` handshake probe to verify agent liveness & capabilities.
@@ -443,7 +691,7 @@ where
         // Match response to our request
         if msg.get("id") == Some(&json!(target_id)) && msg.get("method").is_none() {
             if let Some(err) = msg.get("error") {
-                bail!("ACP JSON-RPC error: {err}");
+                bail!("{}", format_acp_rpc_error(err));
             }
             return Ok(msg.get("result").cloned().unwrap_or_else(|| json!({})));
         }

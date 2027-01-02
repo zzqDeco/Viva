@@ -1,6 +1,7 @@
 //! Per-user persistence for `AppShell` pane sizes and collapsed states.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Default left slide-out drawer width (logical pixels).
@@ -121,6 +122,10 @@ pub struct ShellLayoutState {
     /// Whether newly imported audio/video clips run background speech transcription & silence detection.
     #[serde(default = "default_true")]
     pub auto_ingest_enabled: bool,
+    /// Per-agent saved ACP session configuration overrides (`agent_id -> (config_id -> value)`),
+    /// e.g. preferred model, provider, or reasoning effort.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preferred_agent_configs: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for ShellLayoutState {
@@ -142,6 +147,7 @@ impl Default for ShellLayoutState {
             preferred_theme: None,
             preferred_locale: None,
             auto_ingest_enabled: true,
+            preferred_agent_configs: BTreeMap::new(),
         }
     }
 }

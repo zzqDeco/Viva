@@ -726,6 +726,9 @@ impl VivaWorkbench {
             self.chat_ui.open_tab_ids.retain(|id| id != &prev_id);
         }
 
+        if let Some(abort) = self.chat_ui.active_connect_abort.take() {
+            abort.abort();
+        }
         if let Some(handle) = self.active_cancel_handle.take() {
             self.acp_bridge.cancel_with_handle(handle);
         }
@@ -754,6 +757,7 @@ impl VivaWorkbench {
         }
 
         self.status_banner = t!("chat.status.session_reset").into_owned();
+        self.warm_active_agent_config(cx);
         cx.notify();
     }
 
@@ -896,11 +900,17 @@ impl VivaWorkbench {
         if !target.agent_id.is_empty()
             && let Some(idx) = self.acp_agents.iter().position(|a| a.id == target.agent_id)
         {
+            if self.selected_acp_idx != idx {
+                self.chat_ui.acp_config_options.clear();
+                self.chat_ui.pending_config_updates.clear();
+            }
             self.selected_acp_idx = idx;
         }
 
+        self.chat_ui.pin_thread_to_bottom();
         self.status_banner =
             t!("chat.sessions.switched", title = target.title.as_str()).into_owned();
+        self.warm_active_agent_config(cx);
         cx.notify();
     }
 

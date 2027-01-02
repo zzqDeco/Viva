@@ -10,7 +10,10 @@
 //! - Sandboxed `fs/read_text_file` & `fs/write_text_file` enforcement,
 //! - Structured `ToolCallTrace` capture for every `tool_call` / `tool_call_update`.
 
-use crate::acp_host::{AcpAgentDescriptor, AcpStreamEvent};
+use crate::acp_host::{
+    AcpAgentDescriptor, AcpConfigOption, AcpStreamEvent, LEGACY_ACP_MODEL_CONFIG_ID,
+    format_acp_rpc_error, parse_acp_config_options,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -87,6 +90,9 @@ pub struct AcpSessionConfig {
     pub include_viva_context_preamble: bool,
     /// Maximum wait for an agent's final response after a cancel notification is sent.
     pub cancel_grace_timeout: Duration,
+    /// Maximum time allowed for the initial ACP handshake (`initialize`, optional `authenticate`,
+    /// and `session/load` or `session/new`) before aborting and killing a stalled child process.
+    pub handshake_timeout: Duration,
     /// Optional persisted ACP `sessionId` to resume via `session/load` when supported by the agent.
     pub resume_session_id: Option<String>,
     /// Optional serialized `<conversation_history>` preamble injected on turn 0 when falling back
@@ -103,6 +109,7 @@ impl AcpSessionConfig {
             permission_mode: PermissionMode::AutoApproveWorkspace,
             include_viva_context_preamble: true,
             cancel_grace_timeout: Duration::from_secs(3),
+            handshake_timeout: Duration::from_secs(20),
             resume_session_id: None,
             history_preamble: None,
         }
@@ -135,6 +142,11 @@ impl AcpSessionConfig {
 
     pub fn with_cancel_grace_timeout(mut self, timeout: Duration) -> Self {
         self.cancel_grace_timeout = timeout;
+        self
+    }
+
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
         self
     }
 }
@@ -233,6 +245,7 @@ pub struct AcpPersistentSession {
     agent_name: String,
     agent_version: String,
     session_id: String,
+    config_options: Vec<AcpConfigOption>,
     supports_load_session: bool,
     resumed_via_load: bool,
     pending_history_preamble: Option<String>,
@@ -299,160 +312,36 @@ impl AcpPersistentSession {
         let stdout = child.stdout.take().context("missing ACP child stdout")?;
         let mut stdout_reader = BufReader::new(stdout);
 
-        // 1. ACP v1 `initialize`
-        let write_cap = config.permission_mode == PermissionMode::AutoApproveWorkspace;
-        send_json_locked(
-            &stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {
-                            "readTextFile": true,
-                            "writeTextFile": write_cap
-                        }
-                    },
-                    "clientInfo": { "name": "Viva", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
-        )
-        .await?;
-
-        let mut init_traces = Vec::new();
-        let mut init_decisions = Vec::new();
-        let init_res = wait_for_rpc_response(
-            &mut stdout_reader,
-            &stdin,
-            1,
-            &config.project_root,
-            config.permission_mode,
-            None,
-            &mut init_traces,
-            &mut init_decisions,
-            &mut on_event,
-        )
-        .await?;
-
-        let agent_name = init_res
-            .pointer("/agentInfo/name")
-            .and_then(Value::as_str)
-            .unwrap_or(&config.agent.id)
-            .to_string();
-        let agent_version = init_res
-            .pointer("/agentInfo/version")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        let supports_load_session = init_res
-            .pointer("/agentCapabilities/loadSession")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        on_event(AcpStreamEvent::AgentConnected {
-            name: agent_name.clone(),
-            version: agent_version.clone(),
-        });
-        tracing::info!(
-            agent_id = %config.agent.id,
-            agent_name = %agent_name,
-            agent_version = %agent_version,
-            supports_load_session,
-            "Persistent ACP session connected"
-        );
-
-        // 2. ACP v1 `session/load` (if requested & supported) with seamless fallback to `session/new`
-        let mcp_servers = if let Some(ref cli) = config.viva_cli_binary
-            && cli.exists()
-        {
-            json!([{
-                "name": "viva",
-                "command": cli.to_string_lossy(),
-                "args": ["mcp", "--project", config.project_root.to_string_lossy()],
-                "env": []
-            }])
-        } else {
-            json!([])
-        };
-        let cwd_str = config.project_root.to_string_lossy().to_string();
-        let mut next_request_id: i64 = 2;
-
-        let mut loaded_session_id: Option<String> = None;
-        if let Some(ref target_sid) = config.resume_session_id
-            && !target_sid.trim().is_empty()
-            && supports_load_session
-        {
-            let load_req_id = next_request_id;
-            next_request_id += 1;
+        let handshake_timeout = config.handshake_timeout;
+        let handshake_res = tokio::time::timeout(handshake_timeout, async {
+            // 1. ACP v1 `initialize`
+            let write_cap = config.permission_mode == PermissionMode::AutoApproveWorkspace;
             send_json_locked(
                 &stdin,
                 &json!({
                     "jsonrpc": "2.0",
-                    "id": load_req_id,
-                    "method": "session/load",
+                    "id": 1,
+                    "method": "initialize",
                     "params": {
-                        "sessionId": target_sid,
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_servers
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {
+                                "readTextFile": true,
+                                "writeTextFile": write_cap
+                            }
+                        },
+                        "clientInfo": { "name": "Viva", "version": env!("CARGO_PKG_VERSION") }
                     }
                 }),
             )
             .await?;
 
-            // Drain replay `session/update` notifications silently so persisted UI chat bubbles
-            // are not duplicated, while still answering permission/fs requests if needed.
-            let mut discarded_replay_traces = Vec::new();
-            let load_outcome = wait_for_rpc_response_raw(
+            let mut init_traces = Vec::new();
+            let mut init_decisions = Vec::new();
+            let init_res = wait_for_rpc_response(
                 &mut stdout_reader,
                 &stdin,
-                load_req_id,
-                &config.project_root,
-                config.permission_mode,
-                None,
-                true,
-                &mut discarded_replay_traces,
-                &mut init_decisions,
-                &mut on_event,
-            )
-            .await;
-
-            if let Ok(RpcResponseOutcome::Result(load_res)) = load_outcome {
-                let resolved_sid = load_res
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(target_sid)
-                    .to_string();
-                loaded_session_id = Some(resolved_sid);
-            }
-        }
-
-        let (session_id, resumed_via_load, pending_history_preamble) = if let Some(sid) =
-            loaded_session_id
-        {
-            (sid, true, None)
-        } else {
-            let new_req_id = next_request_id;
-            next_request_id += 1;
-            send_json_locked(
-                &stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": new_req_id,
-                    "method": "session/new",
-                    "params": {
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_servers
-                    }
-                }),
-            )
-            .await?;
-
-            let sess_res = wait_for_rpc_response(
-                &mut stdout_reader,
-                &stdin,
-                new_req_id,
+                1,
                 &config.project_root,
                 config.permission_mode,
                 None,
@@ -462,18 +351,291 @@ impl AcpPersistentSession {
             )
             .await?;
 
-            let sid = sess_res
-                .get("sessionId")
+            let agent_name = init_res
+                .pointer("/agentInfo/name")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("ACP session/new missing sessionId: {sess_res}"))?
+                .unwrap_or(&config.agent.id)
                 .to_string();
-            let preamble = config.history_preamble.filter(|s| !s.trim().is_empty());
-            (sid, false, preamble)
+            let agent_version = init_res
+                .pointer("/agentInfo/version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let supports_load_session = init_res
+                .pointer("/agentCapabilities/loadSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            on_event(AcpStreamEvent::AgentConnected {
+                name: agent_name.clone(),
+                version: agent_version.clone(),
+            });
+            tracing::info!(
+                agent_id = %config.agent.id,
+                agent_name = %agent_name,
+                agent_version = %agent_version,
+                supports_load_session,
+                "Persistent ACP session connected"
+            );
+
+            // 2. ACP v1 `session/load` (if requested & supported) with seamless fallback to `session/new`
+            let mcp_servers = if let Some(ref cli) = config.viva_cli_binary
+                && cli.exists()
+            {
+                json!([{
+                    "name": "viva",
+                    "command": cli.to_string_lossy(),
+                    "args": ["mcp", "--project", config.project_root.to_string_lossy()],
+                    "env": []
+                }])
+            } else {
+                json!([])
+            };
+            let cwd_str = config.project_root.to_string_lossy().to_string();
+            let mut next_request_id: i64 = 2;
+
+            let mut loaded_session_id: Option<String> = None;
+            let mut loaded_config_options: Vec<AcpConfigOption> = Vec::new();
+            if let Some(ref target_sid) = config.resume_session_id
+                && !target_sid.trim().is_empty()
+                && supports_load_session
+            {
+                let load_req_id = next_request_id;
+                next_request_id += 1;
+                send_json_locked(
+                    &stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req_id,
+                        "method": "session/load",
+                        "params": {
+                            "sessionId": target_sid,
+                            "cwd": cwd_str,
+                            "mcpServers": mcp_servers
+                        }
+                    }),
+                )
+                .await?;
+
+                // Drain replay `session/update` notifications silently so persisted UI chat bubbles
+                // are not duplicated, while still answering permission/fs requests if needed.
+                let mut discarded_replay_traces = Vec::new();
+                let load_outcome = wait_for_rpc_response_raw(
+                    &mut stdout_reader,
+                    &stdin,
+                    load_req_id,
+                    &config.project_root,
+                    config.permission_mode,
+                    None,
+                    true,
+                    &mut discarded_replay_traces,
+                    &mut init_decisions,
+                    &mut on_event,
+                )
+                .await;
+
+                if let Ok(RpcResponseOutcome::Result(load_res)) = load_outcome {
+                    let resolved_sid = load_res
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(target_sid)
+                        .to_string();
+                    loaded_config_options = parse_acp_config_options(&load_res);
+                    loaded_session_id = Some(resolved_sid);
+                }
+            }
+
+            let (session_id, resumed_via_load, pending_history_preamble, config_options) =
+                if let Some(sid) = loaded_session_id {
+                    (sid, true, None, loaded_config_options)
+                } else {
+                    let new_req_id = next_request_id;
+                    next_request_id += 1;
+                    send_json_locked(
+                        &stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": new_req_id,
+                            "method": "session/new",
+                            "params": {
+                                "cwd": cwd_str,
+                                "mcpServers": mcp_servers
+                            }
+                        }),
+                    )
+                    .await?;
+
+                    let new_outcome = wait_for_rpc_response_raw(
+                        &mut stdout_reader,
+                        &stdin,
+                        new_req_id,
+                        &config.project_root,
+                        config.permission_mode,
+                        None,
+                        false,
+                        &mut init_traces,
+                        &mut init_decisions,
+                        &mut on_event,
+                    )
+                    .await?;
+
+                    let sess_res = match new_outcome {
+                        RpcResponseOutcome::Result(val) => val,
+                        RpcResponseOutcome::RpcError(err) => {
+                            let is_auth_err =
+                                err.get("code").and_then(Value::as_i64) == Some(-32000);
+                            if is_auth_err
+                                && let Some(method_id) =
+                                    select_preferred_auth_method(&init_res, &child_env)
+                            {
+                                let auth_req_id = next_request_id;
+                                next_request_id += 1;
+                                send_json_locked(
+                                    &stdin,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": auth_req_id,
+                                        "method": "authenticate",
+                                        "params": {
+                                            "methodId": method_id
+                                        }
+                                    }),
+                                )
+                                .await?;
+
+                                match wait_for_rpc_response_raw(
+                                    &mut stdout_reader,
+                                    &stdin,
+                                    auth_req_id,
+                                    &config.project_root,
+                                    config.permission_mode,
+                                    None,
+                                    false,
+                                    &mut init_traces,
+                                    &mut init_decisions,
+                                    &mut on_event,
+                                )
+                                .await?
+                                {
+                                    RpcResponseOutcome::Result(_) => {
+                                        let retry_req_id = next_request_id;
+                                        next_request_id += 1;
+                                        send_json_locked(
+                                            &stdin,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "id": retry_req_id,
+                                                "method": "session/new",
+                                                "params": {
+                                                    "cwd": cwd_str,
+                                                    "mcpServers": mcp_servers
+                                                }
+                                            }),
+                                        )
+                                        .await?;
+                                        wait_for_rpc_response(
+                                            &mut stdout_reader,
+                                            &stdin,
+                                            retry_req_id,
+                                            &config.project_root,
+                                            config.permission_mode,
+                                            None,
+                                            &mut init_traces,
+                                            &mut init_decisions,
+                                            &mut on_event,
+                                        )
+                                        .await?
+                                    }
+                                    RpcResponseOutcome::RpcError(auth_err) => {
+                                        bail!("{}", format_acp_rpc_error(&auth_err));
+                                    }
+                                    RpcResponseOutcome::CancelGraceTimedOut => {
+                                        bail!("Timed out authenticating ACP session");
+                                    }
+                                }
+                            } else {
+                                bail!("{}", format_acp_rpc_error(&err));
+                            }
+                        }
+                        RpcResponseOutcome::CancelGraceTimedOut => {
+                            bail!("Timed out creating ACP session");
+                        }
+                    };
+
+                    let sid = sess_res
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("ACP session/new missing sessionId: {sess_res}")
+                        })?
+                        .to_string();
+                    let opts = parse_acp_config_options(&sess_res);
+                    let preamble = config.history_preamble.filter(|s| !s.trim().is_empty());
+                    (sid, false, preamble, opts)
+                };
+
+            Ok::<_, anyhow::Error>((
+                agent_name,
+                agent_version,
+                supports_load_session,
+                session_id,
+                resumed_via_load,
+                pending_history_preamble,
+                config_options,
+                next_request_id,
+                init_traces,
+            ))
+        })
+        .await;
+
+        let (
+            agent_name,
+            agent_version,
+            supports_load_session,
+            session_id,
+            resumed_via_load,
+            pending_history_preamble,
+            config_options,
+            next_request_id,
+            init_traces,
+        ) = match handshake_res {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let msg = err.to_string();
+                tracing::warn!(
+                    agent_id = %config.agent.id,
+                    error = %msg,
+                    "ACP session handshake failed"
+                );
+                crate::telemetry::record_acp_wire_event(&config.agent.id, "connect_error", &msg);
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let secs = handshake_timeout.as_secs().max(1);
+                let msg = format!(
+                    "ACP handshake with '{}' timed out after {secs}s",
+                    config.agent.display_name
+                );
+                tracing::warn!(
+                    agent_id = %config.agent.id,
+                    timeout_secs = secs,
+                    "ACP session handshake timed out"
+                );
+                crate::telemetry::record_acp_wire_event(&config.agent.id, "connect_error", &msg);
+                bail!("{msg}");
+            }
         };
 
         on_event(AcpStreamEvent::SessionStarted {
             session_id: session_id.clone(),
         });
+        if !config_options.is_empty() {
+            on_event(AcpStreamEvent::ConfigOptionsUpdated(config_options.clone()));
+        }
 
         Ok(Self {
             child,
@@ -485,6 +647,7 @@ impl AcpPersistentSession {
             agent_name,
             agent_version,
             session_id,
+            config_options,
             supports_load_session,
             resumed_via_load,
             pending_history_preamble,
@@ -555,6 +718,7 @@ impl AcpPersistentSession {
         let mut collected_text = String::new();
         let mut turn_traces = Vec::new();
         let mut permission_decisions = Vec::new();
+        let mut updated_config_options: Option<Vec<AcpConfigOption>> = None;
 
         let cancel_ctx = CancelWaitContext {
             cancel_requested: &self.cancel_requested,
@@ -575,11 +739,16 @@ impl AcpPersistentSession {
             &mut |ev| {
                 if let AcpStreamEvent::TextDelta(ref chunk) = ev {
                     collected_text.push_str(chunk);
+                } else if let AcpStreamEvent::ConfigOptionsUpdated(ref opts) = ev {
+                    updated_config_options = Some(opts.clone());
                 }
                 on_event(ev);
             },
         )
         .await;
+        if let Some(opts) = updated_config_options {
+            self.config_options = opts;
+        }
 
         self.active_request_id.store(0, Ordering::SeqCst);
         let was_cancelled = self.cancel_requested.swap(false, Ordering::SeqCst);
@@ -605,12 +774,45 @@ impl AcpPersistentSession {
             }
             Ok(RpcResponseOutcome::Result(val)) => val,
             Ok(RpcResponseOutcome::RpcError(err)) => {
-                self.poisoned = true;
-                let _ = self.child.start_kill();
-                let _ = self.child.try_wait();
-                bail!("ACP JSON-RPC error: {err}");
+                let clean_msg = format_acp_rpc_error(&err);
+                let code = err.get("code").and_then(Value::as_i64);
+                tracing::warn!(
+                    agent = %self.agent_name,
+                    session_id = %self.session_id,
+                    ?code,
+                    error = %clean_msg,
+                    "ACP turn failed with JSON-RPC error"
+                );
+                crate::telemetry::record_acp_wire_event(
+                    &self.agent_name,
+                    "turn_error",
+                    &format!(
+                        "session={} code={:?} error={clean_msg}",
+                        self.session_id, code
+                    ),
+                );
+                // Keep the live session alive on recoverable `-32000` errors (e.g. expired OAuth
+                // or unlogged-in model/provider) while the subprocess is still running.
+                let recoverable = code == Some(-32000) && matches!(self.child.try_wait(), Ok(None));
+                if !recoverable {
+                    self.poisoned = true;
+                    let _ = self.child.start_kill();
+                    let _ = self.child.try_wait();
+                }
+                bail!("{clean_msg}");
             }
             Err(err) => {
+                tracing::warn!(
+                    agent = %self.agent_name,
+                    session_id = %self.session_id,
+                    error = %err,
+                    "ACP turn failed with transport error"
+                );
+                crate::telemetry::record_acp_wire_event(
+                    &self.agent_name,
+                    "turn_error",
+                    &format!("session={} io_error={err}", self.session_id),
+                );
                 self.poisoned = true;
                 let _ = self.child.start_kill();
                 let _ = self.child.try_wait();
@@ -701,6 +903,140 @@ impl AcpPersistentSession {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Returns the latest ACP session configuration options advertised by this agent.
+    pub fn config_options(&self) -> &[AcpConfigOption] {
+        &self.config_options
+    }
+
+    /// Updates a session configuration option (model, provider, reasoning effort, etc.) via ACP
+    /// `session/set_config_option` (or legacy `session/set_model` for [`LEGACY_ACP_MODEL_CONFIG_ID`]).
+    ///
+    /// A JSON-RPC error returned by the agent (e.g. unauthenticated provider) returns `Err(...)`
+    /// WITHOUT poisoning or terminating the live session.
+    pub async fn set_config_option(
+        &mut self,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Vec<AcpConfigOption>> {
+        if !self.is_healthy() {
+            self.poisoned = true;
+            bail!(
+                "ACP session '{}' (agent '{}') is not healthy",
+                self.session_id,
+                self.agent_id
+            );
+        }
+        if self.active_request_id.load(Ordering::SeqCst) > 0 {
+            bail!("Cannot change ACP model/config while a prompt turn is active");
+        }
+
+        let req_id = self.next_request_id;
+        self.next_request_id += 1;
+
+        let req_msg = if config_id == LEGACY_ACP_MODEL_CONFIG_ID {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": self.session_id,
+                    "modelId": value
+                }
+            })
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": self.session_id,
+                    "configId": config_id,
+                    "value": value
+                }
+            })
+        };
+
+        if let Err(err) = send_json_locked(&self.stdin, &req_msg).await {
+            self.poisoned = true;
+            let _ = self.child.start_kill();
+            let _ = self.child.try_wait();
+            return Err(err);
+        }
+
+        let mut traces = Vec::new();
+        let mut decisions = Vec::new();
+        let mut streamed_opts: Option<Vec<AcpConfigOption>> = None;
+        let outcome = wait_for_rpc_response_raw(
+            &mut self.stdout_reader,
+            &self.stdin,
+            req_id,
+            &self.project_root,
+            self.permission_mode,
+            None,
+            false,
+            &mut traces,
+            &mut decisions,
+            &mut |ev| {
+                if let AcpStreamEvent::ConfigOptionsUpdated(opts) = ev {
+                    streamed_opts = Some(opts);
+                }
+            },
+        )
+        .await;
+
+        match outcome {
+            Ok(RpcResponseOutcome::Result(res)) => {
+                let parsed = parse_acp_config_options(&res);
+                if !parsed.is_empty() {
+                    self.config_options = parsed;
+                } else if let Some(opts) = streamed_opts {
+                    self.config_options = opts;
+                } else if let Some(opt) = self.config_options.iter_mut().find(|o| o.id == config_id)
+                {
+                    opt.current_value = value.to_string();
+                }
+                tracing::info!(
+                    agent = %self.agent_name,
+                    session_id = %self.session_id,
+                    config_id,
+                    value,
+                    "Updated ACP session config option"
+                );
+                Ok(self.config_options.clone())
+            }
+            Ok(RpcResponseOutcome::RpcError(err)) => {
+                // Keep session alive & healthy on recoverable option errors (e.g. missing login).
+                let msg = format_acp_rpc_error(&err);
+                tracing::warn!(
+                    agent = %self.agent_name,
+                    session_id = %self.session_id,
+                    config_id,
+                    value,
+                    error = %msg,
+                    "ACP session config update returned JSON-RPC error"
+                );
+                crate::telemetry::record_acp_wire_event(
+                    &self.agent_name,
+                    "config_error",
+                    &format!(
+                        "session={} config_id={} value={} error={msg}",
+                        self.session_id, config_id, value
+                    ),
+                );
+                bail!("{msg}")
+            }
+            Ok(RpcResponseOutcome::CancelGraceTimedOut) => {
+                bail!("Timed out waiting for session/set_config_option reply")
+            }
+            Err(err) => {
+                self.poisoned = true;
+                let _ = self.child.start_kill();
+                let _ = self.child.try_wait();
+                Err(err)
+            }
+        }
     }
 
     pub fn supports_load_session(&self) -> bool {
@@ -989,9 +1325,40 @@ where
     .await?
     {
         RpcResponseOutcome::Result(val) => Ok(val),
-        RpcResponseOutcome::RpcError(err) => bail!("ACP JSON-RPC error: {err}"),
+        RpcResponseOutcome::RpcError(err) => bail!("{}", format_acp_rpc_error(&err)),
         RpcResponseOutcome::CancelGraceTimedOut => Ok(json!({ "stopReason": "cancelled" })),
     }
+}
+
+fn select_preferred_auth_method(
+    init_res: &Value,
+    child_env: &std::collections::BTreeMap<String, OsString>,
+) -> Option<String> {
+    let methods: Vec<&str> = init_res
+        .get("authMethods")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    if methods.is_empty() {
+        return None;
+    }
+
+    let has_non_empty_env = |key: &str| {
+        child_env.get(key).is_some_and(|v| !v.is_empty())
+            || std::env::var_os(key).is_some_and(|v| !v.is_empty())
+    };
+    if has_non_empty_env("GEMINI_API_KEY") && methods.contains(&"gemini-api-key") {
+        return Some("gemini-api-key".to_string());
+    }
+    if has_non_empty_env("GOOGLE_GENAI_USE_VERTEXAI") && methods.contains(&"vertex-ai") {
+        return Some("vertex-ai".to_string());
+    }
+    Some(methods[0].to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1173,6 +1540,12 @@ where
                 status: trace.status.clone(),
                 locations: trace.locations.clone(),
             });
+        }
+        "config_option_update" | "config_options_update" => {
+            let opts = parse_acp_config_options(upd);
+            if !opts.is_empty() {
+                on_event(AcpStreamEvent::ConfigOptionsUpdated(opts));
+            }
         }
         _ => {}
     }
@@ -4446,5 +4819,334 @@ while True:
                     "source/flova.html"
                 ]
         ));
+    }
+
+    #[tokio::test]
+    async fn test_acp_config_options_grouped_parsing_set_config_and_non_poisoning_rpc_error() {
+        // 1. Pure parser verifies flat (fx/kimi), grouped (dsh), and legacy models payloads.
+        let dsh_payload = json!({
+            "sessionId": "sess-dsh",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "ds-flash",
+                    "options": [{
+                        "group": "deepseek-official",
+                        "name": "DeepSeek API",
+                        "options": [
+                            { "value": "ds-flash", "name": "deepseek-v4-flash" },
+                            { "value": "ds-reasoner", "name": "deepseek-r2" }
+                        ]
+                    }]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        });
+        let parsed = parse_acp_config_options(&dsh_payload);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].is_model_selector());
+        assert_eq!(parsed[0].options.len(), 2);
+        assert_eq!(parsed[0].options[0].group.as_deref(), Some("DeepSeek API"));
+        assert_eq!(parsed[0].current_display_name(), "deepseek-v4-flash");
+        assert!(parsed[1].is_thought_level_selector());
+
+        let legacy_payload = json!({
+            "sessionId": "sess-legacy",
+            "models": {
+                "currentModelId": "claude-sonnet-4",
+                "availableModels": [
+                    { "modelId": "claude-sonnet-4", "name": "Claude Sonnet 4" },
+                    { "modelId": "claude-opus-4", "name": "Claude Opus 4" }
+                ]
+            }
+        });
+        let legacy = parse_acp_config_options(&legacy_payload);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].id, LEGACY_ACP_MODEL_CONFIG_ID);
+        assert_eq!(legacy[0].current_display_name(), "Claude Sonnet 4");
+
+        // 2. Live mock ACP process tests session/set_config_option + recoverable -32000 error + turn.
+        let root = unique_temp_dir("config-opt-root");
+        let script_dir = unique_temp_dir("config-opt-script");
+        let script_path = script_dir.join("mock_config_agent.py");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+provider = "google"
+model = "gemini-4-carbon"
+
+def current_opts():
+    return [
+        {
+            "id": "provider",
+            "name": "Provider",
+            "category": "model_config",
+            "type": "select",
+            "currentValue": provider,
+            "options": [
+                {"value": "google", "name": "Google"},
+                {"value": "codex", "name": "Codex"}
+            ]
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": model,
+            "options": [
+                {"value": "gemini-4-carbon", "name": "gemini-4-carbon"},
+                {"value": "gemini-4-neon", "name": "gemini-4-neon"}
+            ]
+        }
+    ]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "mock-fx", "version": "1.0"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "sess-cfg-01", "configOptions": current_opts()}})
+    elif method == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        if cid == "provider" and val == "codex":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "Codex login required"}})
+        else:
+            if cid == "model":
+                model = val
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": current_opts()}})
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-cfg-01",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"[{model}] {text}"}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let cfg = AcpSessionConfig::new(mock_agent_descriptor(&script_path), &root)
+            .with_context_preamble(false);
+        let mut init_events = Vec::new();
+        let mut session = AcpPersistentSession::connect_with_events(cfg, |ev| init_events.push(ev))
+            .await
+            .expect("connect mock config agent");
+        assert_eq!(session.config_options().len(), 2);
+        assert!(init_events.iter().any(|ev| matches!(
+            ev,
+            AcpStreamEvent::ConfigOptionsUpdated(opts) if opts.len() == 2
+        )));
+
+        // Switch model succeeds and updates configOptions.
+        let updated = session
+            .set_config_option("model", "gemini-4-neon")
+            .await
+            .expect("set model option");
+        assert_eq!(updated[1].current_value, "gemini-4-neon");
+
+        // Recoverable -32000 error does NOT poison or kill the live session.
+        let err = session
+            .set_config_option("provider", "codex")
+            .await
+            .expect_err("expected codex auth error");
+        assert!(err.to_string().contains("Codex login required"));
+        assert!(
+            session.is_healthy(),
+            "session must remain healthy after recoverable config RPC error"
+        );
+
+        // Subsequent turn still succeeds on the exact same sessionId & switched model!
+        let rep = session
+            .prompt_turn("hello steer", |_| {})
+            .await
+            .expect("prompt after config switch");
+        assert_eq!(rep.session_id, "sess-cfg-01");
+        assert!(rep.reply_text.contains("[gemini-4-neon] hello steer"));
+
+        session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&script_dir);
+    }
+
+    #[tokio::test]
+    async fn test_handshake_timeout_authenticate_fallback_and_recoverable_prompt_rpc_error() {
+        let root = unique_temp_dir("handshake-recovery-root");
+        let script_dir = unique_temp_dir("handshake-recovery-script");
+
+        // 1. Hung `initialize` times out cleanly within `handshake_timeout` and kills the child.
+        let hang_script = script_dir.join("mock_hang_init.py");
+        std::fs::write(
+            &hang_script,
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+        )
+        .unwrap();
+        let hang_cfg = AcpSessionConfig::new(mock_agent_descriptor(&hang_script), &root)
+            .with_context_preamble(false)
+            .with_handshake_timeout(Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let hang_err = AcpPersistentSession::connect(hang_cfg)
+            .await
+            .err()
+            .expect("hung init must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "handshake timeout must fire promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            hang_err.to_string().contains("timed out"),
+            "unexpected timeout error: {hang_err}"
+        );
+
+        // 2. Gemini-like agent advertising `authMethods` + `-32000` on `session/new` triggers
+        //    `authenticate` and surfaces nested `data.details` on auth failure.
+        let auth_fail_script = script_dir.join("mock_auth_fail.py");
+        std::fs::write(
+            &auth_fail_script,
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}]
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+    elif m == "authenticate":
+        send({"jsonrpc": "2.0", "id": rid, "error": {
+            "code": -32603,
+            "message": "Internal error",
+            "data": {"details": "This account requires setting the GOOGLE_CLOUD_PROJECT env var."}
+        }})
+"#,
+        )
+        .unwrap();
+        let auth_fail_cfg = AcpSessionConfig::new(mock_agent_descriptor(&auth_fail_script), &root)
+            .with_context_preamble(false);
+        let auth_err = AcpPersistentSession::connect(auth_fail_cfg)
+            .await
+            .err()
+            .expect("auth failure must return actionable diagnostic");
+        let auth_err_str = auth_err.to_string();
+        assert!(
+            auth_err_str.contains("GOOGLE_CLOUD_PROJECT") && !auth_err_str.contains("\"code\""),
+            "expected clean unwrapped details without raw JSON, got: {auth_err_str}"
+        );
+
+        // 3. Successful `authenticate` retries `session/new`, and recoverable `-32000` on
+        //    `prompt_turn` keeps the live session healthy & preserves sessionId + PID.
+        let auth_ok_script = script_dir.join("mock_auth_ok_and_prompt_err.py");
+        std::fs::write(
+            &auth_ok_script,
+            r#"#!/usr/bin/env python3
+import json, sys
+authed = False
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "mock-gemini", "version": "1.0"},
+            "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}]
+        }})
+    elif m == "session/new":
+        if not authed:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required"}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-authed-1"}})
+    elif m == "authenticate":
+        authed = True
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "EXPIRED" in text:
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32000,
+                "message": "fx needs a Google login for this model."
+            }})
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-authed-1",
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"OK:{text}"}}
+                }
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+        let auth_ok_cfg = AcpSessionConfig::new(mock_agent_descriptor(&auth_ok_script), &root)
+            .with_context_preamble(false);
+        let mut session = AcpPersistentSession::connect(auth_ok_cfg)
+            .await
+            .expect("authenticate fallback should retry session/new and connect");
+        assert_eq!(session.session_id(), "sess-authed-1");
+        let pid_before = session.child_pid();
+
+        let prompt_err = session
+            .prompt_turn("EXPIRED", |_| {})
+            .await
+            .expect_err("recoverable -32000 prompt error");
+        assert_eq!(
+            prompt_err.to_string(),
+            "fx needs a Google login for this model."
+        );
+        assert!(
+            session.is_healthy(),
+            "recoverable -32000 prompt_turn error must NOT poison or kill live session"
+        );
+        assert_eq!(session.child_pid(), pid_before);
+
+        let recovered = session
+            .prompt_turn("continue", |_| {})
+            .await
+            .expect("subsequent turn on same live session must succeed");
+        assert_eq!(recovered.session_id, "sess-authed-1");
+        assert_eq!(recovered.reply_text, "OK:continue");
+
+        session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&script_dir);
     }
 }
