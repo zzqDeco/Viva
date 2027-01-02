@@ -214,18 +214,18 @@ palette:
         zh-CN: "在所选文件夹中初始化一个全新空白项目"
     auto_close_gaps:
       title:
-        en: "Auto-close main gaps"
-        zh-CN: "主轨磁吸对齐"
+        en: "Close track gaps"
+        zh-CN: "消除主轨空隙"
       subtitle:
-        en: "Close all empty gaps on the main video track"
-        zh-CN: "自动吸附并消除主轨道上的空白间隙"
+        en: "Pack clips together and remove empty gaps on the main track"
+        zh-CN: "自动拼接主轨道片段，消除中间空白间隙"
     review_timeline_qa:
       title:
-        en: "Review video"
-        zh-CN: "检查成片"
+        en: "Check video & audio issues"
+        zh-CN: "检测画面与音量问题"
       subtitle:
-        en: "Check for black frames, freezes, flicker, and loudness"
-        zh-CN: "检查黑帧、冻结帧、频闪与响度状态"
+        en: "Scan for black frames, frozen frames, flicker, and volume clipping"
+        zh-CN: "自动排查黑帧、卡顿冻结帧、频闪与爆音问题"
     toggle_right_dock:
       title:
         en: "Toggle Agent column"
@@ -247,41 +247,13 @@ palette:
       subtitle:
         en: "Open the dedicated right AI Agent column and focus the composer"
         zh-CN: "打开右侧专属 AI 助手栏并聚焦输入框"
-    set_theme_dark:
+    open_settings:
       title:
-        en: "Appearance: Dark"
-        zh-CN: "外观：深色"
+        en: "Settings…"
+        zh-CN: "设置…"
       subtitle:
-        en: "Switch the interface to Pro Dark studio mode"
-        zh-CN: "将界面切换为专业深色剪辑模式"
-    set_theme_light:
-      title:
-        en: "Appearance: Light"
-        zh-CN: "外观：浅色"
-      subtitle:
-        en: "Switch the interface to Light mode"
-        zh-CN: "将界面切换为浅色模式"
-    set_theme_system:
-      title:
-        en: "Appearance: Follow system"
-        zh-CN: "外观：跟随系统"
-      subtitle:
-        en: "Match macOS system appearance automatically"
-        zh-CN: "自动跟随 macOS 系统外观设置"
-    set_locale_zh_cn:
-      title:
-        en: "Language: Simplified Chinese"
-        zh-CN: "语言：简体中文"
-      subtitle:
-        en: "Switch interface language to Simplified Chinese"
-        zh-CN: "将界面语言切换为简体中文"
-    set_locale_en:
-      title:
-        en: "Language: English"
-        zh-CN: "语言：English"
-      subtitle:
-        en: "Switch interface language to English"
-        zh-CN: "将界面语言切换为英文"
+        en: "Change appearance, interface language, media import, and AI assistants"
+        zh-CN: "调整外观主题、界面语言、素材导入与 AI 助手设置"
     open_agent_manager:
       title:
         en: "Manage AI assistants…"
@@ -474,11 +446,11 @@ palette:
         zh-CN: "为当前时间线文稿生成草稿配音并放到音频轨。"
     summarize:
       title:
-        en: "Review video"
-        zh-CN: "检查成片"
+        en: "Suggest edit improvements"
+        zh-CN: "获取剪辑优化建议"
       subtitle:
-        en: "Review pacing, duration, tracks, and suggested next edits"
-        zh-CN: "分析当前节奏、时长、轨道并给出下一步建议"
+        en: "Analyze pacing, duration, and suggest the highest-impact next edits"
+        zh-CN: "分析当前节奏与结构，给出下一步剪辑优化建议"
       prompt:
         en: "Summarize the current timeline structure, pacing, and suggest the highest-impact next edits."
         zh-CN: "总结当前时间线的结构与节奏，并给出下一步优化建议。"

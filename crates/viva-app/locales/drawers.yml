@@ -9,8 +9,8 @@ drawers:
       en: "Documents"
       zh-CN: "文档"
     compositions:
-      en: "Compositions"
-      zh-CN: "合成"
+      en: "Sequences"
+      zh-CN: "序列"
     effects:
       en: "Effects"
       zh-CN: "特效"
@@ -144,8 +144,8 @@ drawers:
       en: "Remove from favorites"
       zh-CN: "取消收藏"
     open_preview_tooltip:
-      en: "Open in source monitor"
-      zh-CN: "在源监视器中预览"
+      en: "Preview clip and mark In/Out"
+      zh-CN: "预览素材并标记入出点"
     io_badge:
       en: "In/Out"
       zh-CN: "入/出点"
@@ -167,11 +167,11 @@ drawers:
 
   source_monitor:
     title:
-      en: "Source Monitor"
-      zh-CN: "源监视器"
+      en: "Clip Preview"
+      zh-CN: "素材预览"
     back_to_composition:
-      en: "Back to Composition"
-      zh-CN: "返回主合成"
+      en: "Back to Timeline"
+      zh-CN: "返回时间线"
     insert_at_playhead:
       en: "Insert at Playhead"
       zh-CN: "插入到时间线播放头"
@@ -272,8 +272,8 @@ drawers:
       en: "Attached @doc:%{path} to chat context"
       zh-CN: "已将 @doc:%{path} 添加到对话上下文"
     back_to_composition:
-      en: "Back to Composition"
-      zh-CN: "返回主合成"
+      en: "Back to Timeline"
+      zh-CN: "返回时间线"
     save:
       en: "Save"
       zh-CN: "保存"
@@ -307,15 +307,15 @@ drawers:
 
   compositions:
     title:
-      en: "Compositions"
-      zh-CN: "合成列表"
+      en: "Sequences"
+      zh-CN: "序列列表"
     count:
       one:
-        en: "%{count} composition"
-        zh-CN: "%{count} 个合成"
+        en: "%{count} sequence"
+        zh-CN: "%{count} 个序列"
       other:
-        en: "%{count} compositions"
-        zh-CN: "%{count} 个合成"
+        en: "%{count} sequences"
+        zh-CN: "%{count} 个序列"
     new_landscape:
       en: "16:9 Landscape"
       zh-CN: "横屏 16:9"
@@ -336,11 +336,11 @@ drawers:
         en: "%{count} clips"
         zh-CN: "%{count} 个片段"
     empty_title:
-      en: "No compositions yet"
-      zh-CN: "暂无合成"
+      en: "No sequences yet"
+      zh-CN: "暂无序列"
     empty_description:
-      en: "Create a 16:9 landscape or 9:16 portrait composition to start editing."
-      zh-CN: "新建横屏 16:9 或竖屏 9:16 合成开始剪辑。"
+      en: "Create a 16:9 landscape or 9:16 portrait sequence to start editing."
+      zh-CN: "新建横屏 16:9 或竖屏 9:16 序列开始剪辑。"
 
   effects:
     title:

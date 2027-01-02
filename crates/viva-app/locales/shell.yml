@@ -55,11 +55,11 @@ shell:
       zh-CN: "Viva 原生本地语音合成试听预览。"
   header:
     auto_close_gaps:
-      en: "Magnetic"
-      zh-CN: "主轨磁吸"
+      en: "Close gaps"
+      zh-CN: "消除空隙"
     review_video:
-      en: "Review"
-      zh-CN: "检查成片"
+      en: "Check issues"
+      zh-CN: "检测问题"
     undo:
       en: "Undo"
       zh-CN: "撤销"
@@ -146,11 +146,11 @@ shell:
       en: "Documents & Rules (⌘2)"
       zh-CN: "项目文档与规范 (⌘2)"
     compositions:
-      en: "Compositions"
-      zh-CN: "合成"
+      en: "Sequences"
+      zh-CN: "序列"
     compositions_tooltip:
-      en: "Compositions & Sequences (⌘3)"
-      zh-CN: "合成与序列 (⌘3)"
+      en: "Sequences (⌘3)"
+      zh-CN: "项目序列 (⌘3)"
     effects:
       en: "Effects"
       zh-CN: "特效"
@@ -183,24 +183,24 @@ shell:
       en: "Pointer tool — click, drag, and scale layers on canvas"
       zh-CN: "指针工具 — 点选、拖拽移动与四角缩放画面图层"
     mode_point_to_fix:
-      en: "Point-to-Fix"
+      en: "Select area"
       zh-CN: "圈选"
     mode_point_to_fix_tooltip:
-      en: "Point-to-Fix — drag any area to prompt AI (or ⌥ + Drag)"
+      en: "Select area — drag a box on the video to tell AI what to change (or ⌥ + Drag)"
       zh-CN: "圈选修改 — 框选画面任意区域让 AI 精准修改（也可按住 ⌥ + 拖拽）"
     transform_committed:
       en: "Updated canvas transform for '%{clip}'"
       zh-CN: "已更新片段「%{clip}」的画布变换"
   ptf:
     card_title:
-      en: "Point-to-Fix"
+      en: "Edit selected area"
       zh-CN: "圈选修改"
     input_placeholder:
       en: "Describe what AI should change here…"
       zh-CN: "描述你希望 AI 修改这里什么…"
     send_to_agent:
-      en: "Send to Agent"
-      zh-CN: "发给 Agent"
+      en: "Send to AI"
+      zh-CN: "发送给 AI"
     attach_to_chat:
       en: "Attach to chat"
       zh-CN: "附加到对话框"
@@ -248,14 +248,14 @@ shell:
       en: "Search and apply 328 built-in effects & Camera Log LUTs"
       zh-CN: "搜索并应用 328 个内置特效与相机 LUT"
     smart_actions:
-      en: "Smart Actions"
-      zh-CN: "智能动作"
+      en: "Quick AI"
+      zh-CN: "快捷 AI"
     smart_actions_tooltip:
-      en: "Run 1-click native macOS CoreAI tools on this clip"
-      zh-CN: "一键运行本机原生 CoreAI 智能处理动作"
+      en: "One-click captions, pause removal, voice cleanup, and cutout"
+      zh-CN: "一键运行转写字幕、去停顿、人声降噪与智能抠像"
     smart_actions_title:
-      en: "CoreAI Smart Actions"
-      zh-CN: "CoreAI 智能动作"
+      en: "Quick AI Tools"
+      zh-CN: "快捷 AI 处理"
     smart_transcribe:
       en: "Transcribe captions"
       zh-CN: "转写字幕"
@@ -304,8 +304,8 @@ shell:
       en: "Right panel view"
       zh-CN: "右侧面板切换"
     qa_indicator_tooltip:
-      en: "Video review report ready"
-      zh-CN: "有新的成片检查报告"
+      en: "Issue check report ready"
+      zh-CN: "有新的画面与音量检测报告"
     clip_indicator_tooltip:
       en: "Clip selected — open Inspector to edit"
       zh-CN: "已选中片段 — 打开检查器调整参数"
@@ -412,22 +412,50 @@ shell:
     prompt_hint:
       en: "Use the Assistant panel on the right to describe your edit, or import clips to open the canvas."
       zh-CN: "在右侧 AI 助手中输入剪辑需求，或导入素材开始编辑。"
+  settings:
+    title:
+      en: "Settings"
+      zh-CN: "设置"
+    description:
+      en: "Customize appearance, interface language, media import, and AI assistants."
+      zh-CN: "调整外观主题、界面语言、素材导入行为与 AI 助手。"
+    appearance_label:
+      en: "Appearance"
+      zh-CN: "外观主题"
+    appearance_hint:
+      en: "Choose dark studio mode, light mode, or follow macOS."
+      zh-CN: "选择深色剪辑模式、浅色模式或自动跟随系统。"
+    language_label:
+      en: "Interface Language"
+      zh-CN: "界面语言"
+    language_hint:
+      en: "Switch menus, panels, and editing tools immediately."
+      zh-CN: "立即切换菜单、面板与剪辑工具的显示语言。"
+    import_label:
+      en: "Auto-transcribe on Import"
+      zh-CN: "导入时自动转写字幕"
+    auto_transcribe_hint:
+      en: "Recognize speech and pauses in the background when importing video or audio."
+      zh-CN: "导入音视频后自动在后台识别语音字幕并标记停顿。"
+    tools_label:
+      en: "AI Assistants & Diagnostics"
+      zh-CN: "AI 助手与诊断"
   footer:
     bundle_label:
-      en: "Bundle %{hash}"
-      zh-CN: "版本哈希 %{hash}"
+      en: "Snapshot %{hash}"
+      zh-CN: "项目校验码 %{hash}"
     diagnostics_title:
       en: "Workspace details"
       zh-CN: "工作区详情"
     diagnostics_tooltip:
-      en: "View hardware, bundle ID, and system details"
-      zh-CN: "查看硬件、版本哈希与系统信息"
+      en: "View hardware, project snapshot, and logs"
+      zh-CN: "查看硬件加速、项目校验码与日志信息"
     diagnostics_hardware:
       en: "Hardware"
       zh-CN: "硬件加速"
     diagnostics_bundle:
-      en: "Bundle ID"
-      zh-CN: "版本哈希"
+      en: "Project snapshot"
+      zh-CN: "项目校验码"
     diagnostics_paths:
       en: "Environment"
       zh-CN: "运行环境"
@@ -484,8 +512,8 @@ shell:
       en: "Deleted clip '%{clip}'"
       zh-CN: "已波纹删除片段「%{clip}」"
     magnet_done:
-      en: "Auto-closed gaps on main track"
-      zh-CN: "已完成主轨磁吸对齐"
+      en: "Closed empty gaps on main track"
+      zh-CN: "已消除主轨道空白间隙"
     undone:
       en: "Undone to revision %{idx}/%{total} · %{rev}"
       zh-CN: "已撤销至版本 %{idx}/%{total} · %{rev}"
@@ -526,11 +554,11 @@ shell:
       en: "Export failed: %{error}"
       zh-CN: "导出失败：%{error}"
     reviewing:
-      en: "Reviewing video…"
-      zh-CN: "正在检查成片…"
+      en: "Checking video & audio issues…"
+      zh-CN: "正在检测画面与音量问题…"
     review_done:
-      en: "Review %{result} · %{frames} frames · %{issues} issues"
-      zh-CN: "成片检查%{result} · 抽样 %{frames} 帧 · %{issues} 项提示"
+      en: "Issue check %{result} · %{frames} frames · %{issues} issues"
+      zh-CN: "问题检测%{result} · 抽样 %{frames} 帧 · %{issues} 项提示"
     review_passed:
       en: "passed"
       zh-CN: "通过"

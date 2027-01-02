@@ -24,8 +24,8 @@ chat:
       en: "Allow editing"
       zh-CN: "允许编辑"
     read_only_review:
-      en: "Read-only review"
-      zh-CN: "只读审阅"
+      en: "Ask only (no edits)"
+      zh-CN: "仅提问（不改片）"
     agent_picker:
       en: "Assistant"
       zh-CN: "助手"
@@ -192,8 +192,8 @@ chat:
       en: "Add subtle film grain to the opening clip and verify there are no timeline errors."
       zh-CN: "请为开场片段添加柔和的胶片颗粒特效并确认时间线无错误。"
     example_4_title:
-      en: "Review pacing & suggest edits"
-      zh-CN: "检查节奏并给建议"
+      en: "Get pacing suggestions"
+      zh-CN: "获取节奏优化建议"
     example_4_prompt:
       en: "Review the active timeline and suggest 2 pacing or visual improvements without editing files yet."
       zh-CN: "请阅读当前项目的活动时间线，给出 2 条节奏或视觉优化建议（先不改动文件）。"
@@ -311,8 +311,8 @@ chat:
       en: "No matches"
       zh-CN: "没有匹配项"
     quick_review_label:
-      en: "Review timeline"
-      zh-CN: "审查时间线"
+      en: "Edit suggestions"
+      zh-CN: "剪辑建议"
     quick_review_prompt:
       en: "Review the active timeline and suggest 2 pacing or visual improvements without editing files yet."
       zh-CN: "请阅读当前项目的活动时间线，总结轨道结构并给出 2 条节奏或视觉优化建议（先不改动文件）。"
@@ -364,8 +364,8 @@ chat:
       en: "Export the active sequence to MP4"
       zh-CN: "将当前序列导出为 MP4"
     cmd_review:
-      en: "Review video"
-      zh-CN: "检查成片"
+      en: "Check issues & pacing"
+      zh-CN: "问题与节奏诊断"
     cmd_review_desc:
       en: "Check pacing, loudness, and frame issues"
       zh-CN: "检查节奏、响度和画面问题"
@@ -410,8 +410,8 @@ chat:
       en: "Double-click to rename"
       zh-CN: "双击重命名"
     agent_settings:
-      en: "Agent Settings"
-      zh-CN: "Agent 设置"
+      en: "AI Assistant Settings"
+      zh-CN: "AI 助手设置"
   quick:
     toggle_label:
       en: "Quick Chat"
@@ -614,20 +614,20 @@ chat:
       zh-CN: "%{count} 天前"
   agents:
     manage_title:
-      en: "Manage ACP Agents"
-      zh-CN: "管理 ACP Agents"
+      en: "Manage AI Assistants"
+      zh-CN: "管理 AI 助手"
     manage_description:
-      en: "Configure local or custom ACP agents, environment variables, and default selection."
-      zh-CN: "配置本地或自定义 ACP Agent、环境变量以及默认使用的助手。"
+      en: "Choose your default AI assistant or add Claude Code, Codex, Gemini, and custom tools."
+      zh-CN: "选择默认 AI 助手，或添加 Claude Code、Codex、Gemini 等本地工具。"
     manage_menu_item:
-      en: "Manage ACP Agents…"
-      zh-CN: "管理 ACP Agents…"
+      en: "Manage AI Assistants…"
+      zh-CN: "管理 AI 助手…"
     add_agent_button:
-      en: "Add ACP Agent…"
-      zh-CN: "添加 ACP Agent…"
+      en: "Add AI Assistant…"
+      zh-CN: "添加 AI 助手…"
     add_custom_menu_item:
-      en: "Add custom Agent…"
-      zh-CN: "添加自定义 Agent…"
+      en: "Add custom assistant…"
+      zh-CN: "添加自定义助手…"
     rescan_menu_item:
       en: "Rescan installed agents"
       zh-CN: "重新扫描"
@@ -677,23 +677,23 @@ chat:
       en: "Delete"
       zh-CN: "删除"
     section_configured:
-      en: "Available Agents (%{count})"
-      zh-CN: "可用 Agents (%{count})"
+      en: "Available Assistants (%{count})"
+      zh-CN: "可用 AI 助手 (%{count})"
     no_agents_card_title:
-      en: "Connect an ACP Agent"
-      zh-CN: "连接你的 ACP Agent"
+      en: "Connect an AI Assistant"
+      zh-CN: "连接 AI 助手"
     no_agents_card_body:
-      en: "No ACP agent was found on PATH yet. Add Claude Code, Codex, Gemini, OpenCode, or any custom command to start editing."
-      zh-CN: "尚未在 PATH 检测到 ACP Agent。添加 Claude Code、Codex、Gemini、OpenCode 或任意自定义命令即可开始对话剪辑。"
+      en: "No AI assistant was detected yet. Add Claude Code, Codex, Gemini, OpenCode, or a custom command to edit by chat."
+      zh-CN: "尚未检测到可用的 AI 助手。添加 Claude Code、Codex、Gemini、OpenCode 或自定义命令即可对话剪辑。"
     no_agents_in_modal:
-      en: "No agents configured or discovered yet. Pick a preset below or enter a command to add one."
-      zh-CN: "尚未配置或发现任何 Agent。可直接点选下方预设模板，或手动填写命令添加。"
+      en: "No AI assistants configured or detected yet. Pick a preset below or enter a command to add one."
+      zh-CN: "尚未配置或检测到任何 AI 助手。可直接点选下方预设模板，或手动填写命令添加。"
     form_title_add:
-      en: "Add Custom Agent"
-      zh-CN: "添加自定义 Agent"
+      en: "Add Custom Assistant"
+      zh-CN: "添加自定义助手"
     form_title_edit:
-      en: "Edit Agent · %{name}"
-      zh-CN: "编辑 Agent · %{name}"
+      en: "Edit Assistant · %{name}"
+      zh-CN: "编辑助手 · %{name}"
     form_cancel_edit:
       en: "New instead"
       zh-CN: "改为新建"
@@ -740,8 +740,8 @@ chat:
       en: "ANTHROPIC_API_KEY=sk-..."
       zh-CN: "ANTHROPIC_API_KEY=sk-..."
     save_agent:
-      en: "Save Agent"
-      zh-CN: "保存 Agent"
+      en: "Save Assistant"
+      zh-CN: "保存助手"
     validation_name_required:
       en: "Please enter a display name."
       zh-CN: "请填写显示名称。"
@@ -749,17 +749,17 @@ chat:
       en: "Please enter a command or binary path."
       zh-CN: "请填写命令或可执行文件路径。"
     saved_banner:
-      en: "Saved agent: %{name}"
-      zh-CN: "已保存 Agent：%{name}"
+      en: "Saved assistant: %{name}"
+      zh-CN: "已保存助手：%{name}"
     deleted_banner:
-      en: "Removed custom agent: %{name}"
-      zh-CN: "已移除自定义 Agent：%{name}"
+      en: "Removed custom assistant: %{name}"
+      zh-CN: "已移除自定义助手：%{name}"
     default_updated:
-      en: "Default agent set to %{name}"
-      zh-CN: "默认 Agent 已切换为 %{name}"
+      en: "Default assistant set to %{name}"
+      zh-CN: "默认助手已切换为 %{name}"
     rescanned_banner:
-      en: "Reloaded agents: %{count} available"
-      zh-CN: "已重新扫描 Agent：共 %{count} 个可用"
+      en: "Reloaded assistants: %{count} available"
+      zh-CN: "已重新扫描 AI 助手：共 %{count} 个可用"
     opened_config_banner:
       en: "Opened agents.json: %{path}"
       zh-CN: "已打开 agents.json：%{path}"

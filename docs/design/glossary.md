@@ -15,7 +15,10 @@
 | Clip | 片段 | Consistent across timeline, inspector, and chat |
 | Track | 轨道 | Video track = 视频轨, Audio track = 音频轨, Text track = 字幕轨 |
 | Main track | 主轨道 | Avoid `主画面轨 V1` unless showing the track badge `V1` |
-| Magnetic timeline / Auto-close gaps | 主轨磁吸 | Explain briefly in tooltip: automatically closes gaps on delete |
+| Close track gaps | 消除主轨空隙 | Avoid bare `Magnetic` / `主轨磁吸`; say what the action does |
+| Snap | 吸附对齐 | Drag alignment toggle; avoid repeating `Magnetic` / `磁吸` |
+| Clip preview | 素材预览 | Replaces broadcast jargon `Source Monitor` / `源监视器` |
+| Settings… | 设置… | Native `⌘,` preferences modal + `Viva` menu; keep appearance & language out of `⌘K` |
 | Timeline | 时间线 | Bottom canvas mode 1 |
 | Transcript | 文字稿 | Bottom canvas mode 2 (replaces `口播粗剪` tab label) |
 | Playhead | 播放头 | |
@@ -47,7 +50,9 @@
 | Reset to default | 重置为默认 | Inspector scrub slider reset |
 | Remove phrase | 剔除此句 | Transcript sentence cut |
 | Remove word | 删除此词 | Transcript word cut |
-| Review video | 检查成片 | Replaces `质检` / `QA Review` in primary buttons |
+| Cut tool (B) | 切割 (B) | Avoid literal `Blade` / `剃刀` |
+| Check video & audio issues | 检测画面与音量问题 | Replaces vague `Review` / `检查成片` for automated QA checks |
+| Get pacing suggestions | 获取节奏优化建议 | Replaces `Review video` for AI creative feedback prompts |
 | Add marker | 添加标记 | |
 | Zoom in / Zoom out | 放大 / 缩小 | |
 | Play / Pause | 播放 / 暂停 | |
@@ -105,12 +110,12 @@
 
 | English (`en`) | 中文 (`zh-CN`) | Avoid / Notes |
 |---|---|---|
-| Assistant / Agent | AI 助手 | Replaces `ACP AI 剪辑师` in primary header |
+| Assistant / Agent | AI 助手 | Replaces `ACP Agent` / `ACP AI 剪辑师` in primary UI copy |
 | Editing session | 对话会话 | Avoid `ACP 持久会话` in primary labels |
 | New conversation | 新对话 | Replaces `↻ 新会话` |
 | Clear chat | 清空对话 | |
 | Allow editing | 允许编辑 | Replaces `🔓 工作区读写` |
-| Read-only review | 只读审阅 | Replaces `🔒 只读审片` |
+| Ask only (no edits) | 仅提问（不改片） | Replaces `Read-only review` / `只读审阅` |
 | Thinking… | 思考中… | Use `TaskProgress` with Cancel |
 | Stopped | 已停止 | |
 | Change summary | 修改摘要 | Header/context for `ChangeCard` |

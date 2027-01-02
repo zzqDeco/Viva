@@ -5,7 +5,6 @@ use super::state::PaletteAction;
 use super::view::{PaletteCallbacks, render_command_palette_overlay};
 use crate::ui::i18n::{AppLocale, current_locale};
 use crate::ui::shell::RightDockTab;
-use crate::ui::theme::{ThemeMode, VivaTheme};
 use crate::workbench::{LeftTab, VivaWorkbench};
 use gpui::{AnyElement, Context, Entity, Focusable, KeyDownEvent, Window, div, prelude::*};
 use gpui_component::input::{InputEvent, InputState};
@@ -339,35 +338,11 @@ impl VivaWorkbench {
     ) {
         match id {
             AppActionId::OpenCommandPalette => self.toggle_command_palette(window, cx),
+            AppActionId::OpenSettings => {
+                self.open_settings_modal(cx);
+            }
             AppActionId::OpenAgentManager => {
                 self.open_agent_manager_modal(window, cx);
-            }
-            AppActionId::SetThemeDark => {
-                VivaTheme::set_mode(Some(ThemeMode::Dark), Some(window), cx);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-            AppActionId::SetThemeLight => {
-                VivaTheme::set_mode(Some(ThemeMode::Light), Some(window), cx);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-            AppActionId::SetThemeSystem => {
-                VivaTheme::set_mode(None, Some(window), cx);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-            AppActionId::SetLocaleZhCn => {
-                crate::ui::i18n::set_locale(AppLocale::ZhCn);
-                cx.set_menus(crate::build_macos_menus());
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-            AppActionId::SetLocaleEn => {
-                crate::ui::i18n::set_locale(AppLocale::En);
-                cx.set_menus(crate::build_macos_menus());
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
             }
             AppActionId::NewProjectInFolder => {
                 self.trigger_new_project_in_folder(cx);

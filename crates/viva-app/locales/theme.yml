@@ -5,8 +5,11 @@ theme:
     app:
       en: "Viva"
       zh-CN: "Viva"
+    settings:
+      en: "Settings…"
+      zh-CN: "设置…"
     manage_agents:
-      en: "Manage ACP Agents…"
+      en: "Manage AI Assistants…"
       zh-CN: "管理 AI 助手…"
     appearance:
       en: "Appearance"
@@ -123,11 +126,11 @@ theme:
       en: "Timeline"
       zh-CN: "时间线"
     auto_close_gaps:
-      en: "Auto-Close Main Gaps"
-      zh-CN: "主轨磁吸对齐"
+      en: "Close Track Gaps"
+      zh-CN: "消除主轨空隙"
     review_video:
-      en: "Review Video"
-      zh-CN: "检查成片"
+      en: "Check Video & Audio Issues"
+      zh-CN: "检测画面与音量问题"
     new_portrait_sequence:
       en: "New 9:16 Portrait Sequence"
       zh-CN: "新建 9:16 竖屏序列"
@@ -156,8 +159,8 @@ theme:
       en: "Documents Drawer"
       zh-CN: "文档抽屉"
     compositions_drawer:
-      en: "Compositions Drawer"
-      zh-CN: "合成抽屉"
+      en: "Sequences Drawer"
+      zh-CN: "序列抽屉"
     effects_drawer:
       en: "Effects Drawer"
       zh-CN: "特效抽屉"
