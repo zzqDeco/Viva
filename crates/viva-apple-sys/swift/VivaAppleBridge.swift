@@ -1300,6 +1300,7 @@ private func vivaWebkitRenderRgbaImpl(
                        space: srgb,
                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                    ) {
+                    ctx.interpolationQuality = .high
                     ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
                     ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
                     drew = true
