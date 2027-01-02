@@ -467,6 +467,7 @@ impl VivaWorkbench {
                 cx.notify();
             }
             AppActionId::QuitApp => {
+                self.flush_all_persistent_state(Some(window), cx);
                 let _ = viva_apple_sys::audio_player_stop();
                 cx.quit();
             }

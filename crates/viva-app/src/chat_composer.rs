@@ -1233,24 +1233,38 @@ impl PersistentAcpBridge {
                                         existing.local_session_id != dispatch.local_session_id
                                             || existing.agent_id != dispatch.agent.id
                                             || existing.project_root != dispatch.project_root
+                                            || existing.session.permission_mode()
+                                                != dispatch.permission_mode
                                             || !existing.session.is_alive()
                                     }
                                     None => true,
                                 };
 
                                 if needs_respawn {
-                                    if let Some(mut old) = live.take() {
+                                    let inherited_remote_sid = if let Some(mut old) = live.take() {
+                                        let same_context = old.local_session_id
+                                            == dispatch.local_session_id
+                                            && old.agent_id == dispatch.agent.id
+                                            && old.project_root == dispatch.project_root
+                                            && !old.session.session_id().is_empty();
+                                        let sid = same_context
+                                            .then(|| old.session.session_id().to_string());
                                         let _ = old.session.shutdown().await;
-                                    }
+                                        sid
+                                    } else {
+                                        None
+                                    };
+                                    let resume_sid = dispatch
+                                        .resume_remote_session_id
+                                        .clone()
+                                        .or(inherited_remote_sid);
                                     let config = AcpSessionConfig::new(
                                         dispatch.agent.clone(),
                                         dispatch.project_root.clone(),
                                     )
                                     .with_viva_cli(dispatch.viva_cli.clone())
                                     .with_permission_mode(dispatch.permission_mode)
-                                    .with_resume_session_id(
-                                        dispatch.resume_remote_session_id.clone(),
-                                    )
+                                    .with_resume_session_id(resume_sid)
                                     .with_history_preamble(dispatch.history_preamble.clone());
 
                                     let ev_tx_connect = dispatch.event_tx.clone();
@@ -1385,22 +1399,38 @@ impl PersistentAcpBridge {
                                         existing.local_session_id != req.local_session_id
                                             || existing.agent_id != req.agent.id
                                             || existing.project_root != req.project_root
+                                            || existing.session.permission_mode()
+                                                != req.permission_mode
                                             || !existing.session.is_alive()
                                     }
                                     None => true,
                                 };
 
                                 if needs_respawn {
-                                    if let Some(mut old) = live.take() {
+                                    let inherited_remote_sid = if let Some(mut old) = live.take() {
+                                        let same_context = old.local_session_id
+                                            == req.local_session_id
+                                            && old.agent_id == req.agent.id
+                                            && old.project_root == req.project_root
+                                            && !old.session.session_id().is_empty();
+                                        let sid = same_context
+                                            .then(|| old.session.session_id().to_string());
                                         let _ = old.session.shutdown().await;
-                                    }
+                                        sid
+                                    } else {
+                                        None
+                                    };
+                                    let resume_sid = req
+                                        .resume_remote_session_id
+                                        .clone()
+                                        .or(inherited_remote_sid);
                                     let config = AcpSessionConfig::new(
                                         req.agent.clone(),
                                         req.project_root.clone(),
                                     )
                                     .with_viva_cli(req.viva_cli.clone())
                                     .with_permission_mode(req.permission_mode)
-                                    .with_resume_session_id(req.resume_remote_session_id.clone())
+                                    .with_resume_session_id(resume_sid)
                                     .with_history_preamble(req.history_preamble.clone());
 
                                     match AcpPersistentSession::connect_with_events(config, |_| {})
@@ -1443,22 +1473,38 @@ impl PersistentAcpBridge {
                                         existing.local_session_id != req.local_session_id
                                             || existing.agent_id != req.agent.id
                                             || existing.project_root != req.project_root
+                                            || existing.session.permission_mode()
+                                                != req.permission_mode
                                             || !existing.session.is_alive()
                                     }
                                     None => true,
                                 };
 
                                 if needs_respawn {
-                                    if let Some(mut old) = live.take() {
+                                    let inherited_remote_sid = if let Some(mut old) = live.take() {
+                                        let same_context = old.local_session_id
+                                            == req.local_session_id
+                                            && old.agent_id == req.agent.id
+                                            && old.project_root == req.project_root
+                                            && !old.session.session_id().is_empty();
+                                        let sid = same_context
+                                            .then(|| old.session.session_id().to_string());
                                         let _ = old.session.shutdown().await;
-                                    }
+                                        sid
+                                    } else {
+                                        None
+                                    };
+                                    let resume_sid = req
+                                        .resume_remote_session_id
+                                        .clone()
+                                        .or(inherited_remote_sid);
                                     let config = AcpSessionConfig::new(
                                         req.agent.clone(),
                                         req.project_root.clone(),
                                     )
                                     .with_viva_cli(req.viva_cli.clone())
                                     .with_permission_mode(req.permission_mode)
-                                    .with_resume_session_id(req.resume_remote_session_id.clone())
+                                    .with_resume_session_id(resume_sid)
                                     .with_history_preamble(req.history_preamble.clone());
 
                                     match AcpPersistentSession::connect_with_events(config, |_| {})
@@ -1809,6 +1855,8 @@ impl VivaWorkbench {
         self.chat_ui.pending_steer_cancel = false;
         self.chat_ui.queued_prompts.clear();
         self.chat_ui.pending_early_steers.clear();
+        self.chat_ui.active_in_flight_turn = None;
+        self.chat_ui.last_stream_persist_at = None;
         let aborted_connect = if let Some(abort) = self.chat_ui.active_connect_abort.take() {
             abort.abort();
             true
@@ -1827,6 +1875,7 @@ impl VivaWorkbench {
         } else {
             self.status_banner = t!("chat.status.cancel_waiting").into_owned();
         }
+        self.persist_active_chat_session();
         cx.notify();
     }
 
@@ -1841,9 +1890,12 @@ impl VivaWorkbench {
         drop(self.acp_bridge.reset_session());
         self.active_acp_session_id = None;
         self.acp_busy = false;
+        self.chat_ui.active_in_flight_turn = None;
+        self.chat_ui.last_stream_persist_at = None;
         let msg = t!("chat.status.session_reset").into_owned();
         self.chat.push_system(msg.clone());
         self.status_banner = msg;
+        self.persist_active_chat_session();
         cx.notify();
     }
 
@@ -1859,6 +1911,7 @@ impl VivaWorkbench {
         let msg = t!("chat.status.permission_changed", mode = label.as_str()).into_owned();
         self.status_banner = msg.clone();
         self.chat.push_system(msg);
+        self.persist_project_workbench_state(cx);
         cx.notify();
     }
 }

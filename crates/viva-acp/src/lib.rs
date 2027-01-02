@@ -19,6 +19,7 @@
 pub mod acp_host;
 pub mod editorial_tools;
 pub mod mcp_server;
+pub mod os_sandbox;
 pub mod registry;
 pub mod session_pool;
 pub mod telemetry;
@@ -34,6 +35,10 @@ pub use editorial_tools::{
 };
 pub use mcp_server::{
     McpToolSpec, VivaMcpDispatcher, handle_mcp_jsonrpc_message, run_mcp_stdio_server,
+};
+pub use os_sandbox::{
+    build_macos_seatbelt_profile, build_sandboxed_acp_command, is_macos_seatbelt_available,
+    prepare_project_scratch_dir,
 };
 pub use registry::{
     AGENTS_REGISTRY_VERSION, AcpAgentRegistryFile, build_child_env, default_agents_config_path,

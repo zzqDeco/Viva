@@ -640,6 +640,12 @@ chat:
     session_channel_closed:
       en: "Editing session closed unexpectedly"
       zh-CN: "对话会话意外中断"
+    auto_resuming_interrupted:
+      en: "Resuming interrupted assistant turn from before Viva closed…"
+      zh-CN: "检测到上次关闭前有未完成的 AI 任务，正在自动恢复并继续执行…"
+    auto_resume_skipped_limit:
+      en: "The previous assistant turn was interrupted again and was not restarted automatically. Send a message to continue."
+      zh-CN: "上次中断的 AI 任务已尝试自动恢复过一次，为避免循环已暂停自动续跑；如需继续请直接发送消息。"
   sessions:
     new_session:
       en: "New session"

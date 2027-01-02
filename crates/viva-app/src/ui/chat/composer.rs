@@ -273,10 +273,25 @@ impl VivaWorkbench {
                 },
             );
 
-            self.chat_ui.composer_state = Some(state);
+            self.chat_ui.composer_state = Some(state.clone());
             self.chat_ui.composer_subscriptions.push(sub);
             self.chat_ui.last_placeholder_key = Some((variant, placeholder_text));
+            if let Some(draft) = self.chat_ui.pending_restored_composer_draft.take()
+                && !draft.is_empty()
+            {
+                state.update(cx, |s, cx| {
+                    s.set_value(draft, window, cx);
+                });
+            }
             return;
+        }
+
+        if let Some(draft) = self.chat_ui.pending_restored_composer_draft.take()
+            && let Some(state) = self.chat_ui.composer_state.clone()
+        {
+            state.update(cx, |s, cx| {
+                s.set_value(draft, window, cx);
+            });
         }
 
         // Update placeholder cleanly when locale or variant changes.

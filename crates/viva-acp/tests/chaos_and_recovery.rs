@@ -119,7 +119,7 @@ async fn test_mid_stream_crash_returns_err_and_pool_auto_recovers_next_turn() {
     let dir = TempDirGuard::new("mid-stream-crash");
     let root = dir.path().join("workspace");
     std::fs::create_dir_all(&root).expect("create workspace");
-    let crash_marker = dir.path().join("crashed_once.flag");
+    let crash_marker = root.join(".crashed_once.flag");
 
     let script = r#"
 import json, os, sys

@@ -14,7 +14,9 @@ use crate::chat_composer::{
 
 use super::changes::{ChangeCardEntry, TimelineChangeHighlight};
 use super::mentions::{ActiveTrigger, ContextChipItem};
-use super::sessions::{SavedChatSession, new_local_session_id, now_epoch_sec};
+use super::sessions::{
+    PersistedInFlightTurn, SavedChatSession, new_local_session_id, now_epoch_sec,
+};
 use super::thread::{TurnTickItem, extract_turn_ticks};
 
 /// Maximum number of open session tabs kept simultaneously in the horizontal tab strip.
@@ -490,6 +492,13 @@ pub struct ChatUiState {
     pub pending_steer_cancel: bool,
     /// Model/config selections made while `acp_busy == true`, applied as soon as the turn finishes.
     pub pending_config_updates: Vec<(String, String)>,
+    /// Active turn checkpoint persisted to disk while `acp_busy` (or loaded from an interrupted
+    /// session before `maybe_auto_resume_interrupted_turn` dispatches its continuation).
+    pub active_in_flight_turn: Option<PersistedInFlightTurn>,
+    /// Last wall-clock timestamp when streaming progress was flushed to `.viva/sessions/<id>.json`.
+    pub last_stream_persist_at: Option<std::time::Instant>,
+    /// Restored unsent composer draft text waiting to be injected when `composer_state` mounts.
+    pub pending_restored_composer_draft: Option<String>,
     next_queued_prompt_id: usize,
     next_quick_msg_id: usize,
     next_card_id: usize,
@@ -573,6 +582,9 @@ impl ChatUiState {
             queued_prompts: Vec::new(),
             pending_steer_cancel: false,
             pending_config_updates: Vec::new(),
+            active_in_flight_turn: None,
+            last_stream_persist_at: None,
+            pending_restored_composer_draft: None,
             next_queued_prompt_id: 1,
             next_quick_msg_id: 1,
             next_card_id: 1,
@@ -789,6 +801,8 @@ impl ChatUiState {
         self.pending_early_steers.clear();
         self.pending_steer_cancel = false;
         self.active_connect_abort = None;
+        self.active_in_flight_turn = None;
+        self.last_stream_persist_at = None;
         self.visible_message_limit = DEFAULT_VISIBLE_CHAT_MESSAGES;
         self.turn_tick_cache.invalidate();
         self.pin_thread_to_bottom();
