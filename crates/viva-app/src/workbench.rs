@@ -1841,6 +1841,8 @@ impl VivaWorkbench {
         self.chat_ui.agents_registry_initialized = true;
         self.chat_ui.loaded_project_root = Some(self.workspace.root.clone());
         self.chat_ui.acp_config_options.clear();
+        self.chat_ui.active_steer_protocol = viva_acp::AcpSteerProtocol::None;
+        self.chat_ui.pending_early_steers.clear();
         self.chat_ui.queued_prompts.clear();
         self.chat_ui.pending_steer_cancel = false;
         self.chat_ui.pending_config_updates.clear();

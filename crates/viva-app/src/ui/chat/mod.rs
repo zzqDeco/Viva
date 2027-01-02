@@ -212,14 +212,15 @@ impl VivaWorkbench {
                     return;
                 }
                 match res {
-                    Ok((remote_sid, opts)) => {
+                    Ok((remote_sid, opts, steer_proto)) => {
+                        view.chat_ui.active_steer_protocol = steer_proto;
                         if !remote_sid.is_empty() && view.active_acp_session_id.is_none() {
                             view.active_acp_session_id = Some(remote_sid);
                         }
                         if !opts.is_empty() {
                             view.chat_ui.acp_config_options = opts;
-                            cx.notify();
                         }
+                        cx.notify();
                     }
                     Err(err) => {
                         tracing::debug!(
@@ -385,7 +386,8 @@ impl VivaWorkbench {
                     return;
                 }
                 match outcome {
-                    Ok((remote_sid, opts)) => {
+                    Ok((remote_sid, opts, steer_proto)) => {
+                        view.chat_ui.active_steer_protocol = steer_proto;
                         if !remote_sid.is_empty() && view.active_acp_session_id.is_none() {
                             view.active_acp_session_id = Some(remote_sid);
                         }
@@ -471,6 +473,51 @@ impl VivaWorkbench {
         }
     }
 
+    /// Attempts protocol-native lossless mid-turn steering (`_session/steering` or
+    /// `_meta.fx.steering`) directly into the active ACP turn without calling `session/cancel`.
+    ///
+    /// Returns `Ok(())` if injected over the wire (or buffered during the initial connect window
+    /// for a known steering-capable agent), or `Err((full_prompt, display_prompt))` if the active
+    /// agent is pure ACP v1 (`AcpSteerProtocol::None`) or the turn just closed.
+    fn try_inject_lossless_in_flight_steer(
+        &mut self,
+        full_prompt: String,
+        display_prompt: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (String, String)> {
+        if let Some(handle) = self.active_cancel_handle.clone() {
+            if handle.supports_in_flight_steer()
+                && handle.steer_in_flight(full_prompt.clone()).is_ok()
+            {
+                let agent_id = self
+                    .acp_agents
+                    .get(self.selected_acp_idx)
+                    .map(|a| a.id.clone())
+                    .unwrap_or_else(|| "agent".to_string());
+                self.chat
+                    .push_in_flight_user_steer(&agent_id, &display_prompt);
+                self.chat_ui.invalidate_turn_tick_cache();
+                self.persist_active_chat_session();
+                self.chat_ui.pin_thread_to_bottom();
+                self.status_banner = t!("chat.queue.steered_lossless_status").into_owned();
+                cx.notify();
+                return Ok(());
+            }
+            return Err((full_prompt, display_prompt));
+        }
+
+        if self.acp_busy && self.chat_ui.active_steer_protocol.is_supported() {
+            self.chat_ui
+                .pending_early_steers
+                .push((full_prompt, display_prompt));
+            self.status_banner = t!("chat.queue.steered_lossless_status").into_owned();
+            cx.notify();
+            return Ok(());
+        }
+
+        Err((full_prompt, display_prompt))
+    }
+
     /// Requests graceful ACP cancellation (`session/cancel`) so a steering prompt can run
     /// immediately on the exact same persistent `sessionId`.
     pub(crate) fn request_steer_interrupt_active_turn(&mut self, cx: &mut Context<Self>) {
@@ -489,15 +536,47 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Promotes a queued prompt to immediate steering and cancels the active ACP turn if running.
+    /// Injects a queued prompt losslessly when the active agent supports protocol-native steering,
+    /// or promotes it to an explicit hard-interrupt steer for pure ACP v1 agents.
     pub(crate) fn promote_queued_prompt_and_steer(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.acp_busy {
+            let can_steer_lossless = self
+                .active_cancel_handle
+                .as_ref()
+                .map_or(self.chat_ui.active_steer_protocol.is_supported(), |h| {
+                    h.supports_in_flight_steer()
+                });
+            if can_steer_lossless {
+                let Some(item) = self.chat_ui.take_queued_prompt(id) else {
+                    return;
+                };
+                if let Err((fp, dp)) = self.try_inject_lossless_in_flight_steer(
+                    item.full_prompt,
+                    item.display_prompt,
+                    cx,
+                ) {
+                    self.chat_ui.enqueue_prompt(fp, dp, false);
+                    cx.notify();
+                }
+                return;
+            }
+            if !self.chat_ui.promote_queued_prompt_to_steer(id) {
+                return;
+            }
+            self.request_steer_interrupt_active_turn(cx);
+            return;
+        }
+
         if !self.chat_ui.promote_queued_prompt_to_steer(id) {
             return;
         }
-        if self.acp_busy {
-            self.request_steer_interrupt_active_turn(cx);
-        } else if let Some(next_q) = self.chat_ui.pop_next_queued_prompt() {
-            self.dispatch_tracked_acp_prompt(next_q.full_prompt, next_q.display_prompt, cx);
+        if let Some(next_q) = self.chat_ui.pop_next_queued_prompt() {
+            self.dispatch_tracked_acp_prompt_inner(
+                next_q.full_prompt,
+                next_q.display_prompt,
+                next_q.user_bubble_already_rendered,
+                cx,
+            );
         }
     }
 
@@ -512,12 +591,13 @@ impl VivaWorkbench {
         cx.notify();
     }
 
-    /// Dispatches a prompt immediately when idle, or enqueues / steers mid-turn when `acp_busy`.
+    /// Dispatches a prompt immediately when idle, or performs lossless mid-turn steering / queueing
+    /// when `acp_busy` without ever sending `session/cancel` on `Enter`.
     pub(crate) fn enqueue_or_dispatch_prompt(
         &mut self,
         full_prompt: String,
         display_prompt: String,
-        steer_now: bool,
+        prefer_steer_now: bool,
         cx: &mut Context<Self>,
     ) {
         self.ensure_chat_registry_and_sessions_loaded();
@@ -538,18 +618,30 @@ impl VivaWorkbench {
         }
 
         if self.acp_busy {
-            self.chat_ui
-                .enqueue_prompt(full_prompt, display_prompt, steer_now);
-            if steer_now {
-                self.request_steer_interrupt_active_turn(cx);
-            } else {
-                self.status_banner = t!(
-                    "chat.queue.queued_status",
-                    count = self.chat_ui.queued_prompts.len()
-                )
-                .into_owned();
-                cx.notify();
+            if prefer_steer_now {
+                match self.try_inject_lossless_in_flight_steer(full_prompt, display_prompt, cx) {
+                    Ok(()) => return,
+                    Err((fp, dp)) => {
+                        // Pure ACP v1 agent (or turn-end race): queue losslessly without cancelling.
+                        self.chat_ui.enqueue_prompt(fp, dp, false);
+                        self.status_banner = t!(
+                            "chat.queue.queued_status",
+                            count = self.chat_ui.queued_prompts.len()
+                        )
+                        .into_owned();
+                        cx.notify();
+                        return;
+                    }
+                }
             }
+            self.chat_ui
+                .enqueue_prompt(full_prompt, display_prompt, false);
+            self.status_banner = t!(
+                "chat.queue.queued_status",
+                count = self.chat_ui.queued_prompts.len()
+            )
+            .into_owned();
+            cx.notify();
             return;
         }
 
@@ -572,6 +664,16 @@ impl VivaWorkbench {
         &mut self,
         prompt: String,
         display_prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_tracked_acp_prompt_inner(prompt, display_prompt, false, cx);
+    }
+
+    fn dispatch_tracked_acp_prompt_inner(
+        &mut self,
+        prompt: String,
+        display_prompt: String,
+        skip_push_user: bool,
         cx: &mut Context<Self>,
     ) {
         self.ensure_chat_registry_and_sessions_loaded();
@@ -659,7 +761,9 @@ impl VivaWorkbench {
                 self.chat_ui.active_session_title = derived;
             }
         }
-        self.chat.push_user(&agent.id, &display_prompt);
+        if !skip_push_user {
+            self.chat.push_user(&agent.id, &display_prompt);
+        }
         self.chat.begin_assistant_stream(&agent.display_name);
         let anchor_msg_id = self.chat.active_stream_msg_id.unwrap_or(0);
         self.chat_ui.pending_turn = Some(PendingTurnSnapshot {
@@ -677,11 +781,13 @@ impl VivaWorkbench {
         .into_owned();
         cx.notify();
 
-        // Capture live cancellation handle as soon as session starts
+        // Capture live cancellation/steering handle as soon as session starts
         cx.spawn(async move |this, cx| {
             if let Ok(handle) = cancel_handle_rx.await {
                 let sid = handle.session_id().to_string();
+                let steer_proto = handle.steer_protocol();
                 let _ = this.update(cx, |view, cx| {
+                    view.chat_ui.active_steer_protocol = steer_proto;
                     if view.acp_busy {
                         view.active_cancel_handle = Some(handle.clone());
                         view.active_acp_session_id = Some(sid);
@@ -690,6 +796,15 @@ impl VivaWorkbench {
                                 handle,
                                 "Interrupted by user steering input in Viva",
                             );
+                        } else if !view.chat_ui.pending_early_steers.is_empty() {
+                            let early = std::mem::take(&mut view.chat_ui.pending_early_steers);
+                            for (fp, dp) in early {
+                                if let Err((fp, dp)) =
+                                    view.try_inject_lossless_in_flight_steer(fp, dp, cx)
+                                {
+                                    view.chat_ui.enqueue_prompt(fp, dp, false);
+                                }
+                            }
                         }
                         cx.notify();
                     }
@@ -825,6 +940,12 @@ impl VivaWorkbench {
                         } else {
                             t!("chat.status.turn_completed").into_owned()
                         };
+
+                        if !rep.unconsumed_steers.is_empty() {
+                            for unconsumed in rep.unconsumed_steers.into_iter().rev() {
+                                view.chat_ui.prepend_unconsumed_steer_prompt(unconsumed);
+                            }
+                        }
                     }
                     Err(e) => {
                         view.chat.fail_assistant_stream(&e.to_string());
@@ -842,6 +963,12 @@ impl VivaWorkbench {
                         }
                     }
                 }
+                if !view.chat_ui.pending_early_steers.is_empty() {
+                    let early = std::mem::take(&mut view.chat_ui.pending_early_steers);
+                    for (fp, dp) in early {
+                        view.chat_ui.enqueue_prompt(fp, dp, false);
+                    }
+                }
                 view.chat_ui.thinking_stage = ThinkingStage::Thinking;
                 view.persist_active_chat_session();
                 view.chat_ui.follow_thread_bottom_if_pinned();
@@ -851,7 +978,12 @@ impl VivaWorkbench {
                     {
                         view.chat_ui.needs_remote_resume = true;
                     }
-                    view.dispatch_tracked_acp_prompt(next_q.full_prompt, next_q.display_prompt, cx);
+                    view.dispatch_tracked_acp_prompt_inner(
+                        next_q.full_prompt,
+                        next_q.display_prompt,
+                        next_q.user_bubble_already_rendered,
+                        cx,
+                    );
                 } else {
                     if !view.chat_ui.pending_config_updates.is_empty() {
                         view.apply_pending_config_updates(cx);
@@ -1627,6 +1759,13 @@ mod tests {
             "chat.thread.copy_code",
             "chat.thread.code_copied",
             "chat.thread.code_label",
+            "chat.composer.insert_lossless_tooltip",
+            "chat.composer.queue_enter_tooltip",
+            "chat.composer.hint_busy",
+            "chat.composer.hint_busy_queue",
+            "chat.queue.insert_now",
+            "chat.queue.interrupt_now",
+            "chat.queue.steered_lossless_status",
         ];
 
         for key in keys {

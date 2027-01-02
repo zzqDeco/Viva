@@ -313,18 +313,27 @@ chat:
     insert_tooltip:
       en: "Interrupt current step and insert immediately (Enter)"
       zh-CN: "立即打断当前步骤并插入指令（Enter）"
+    insert_lossless_tooltip:
+      en: "Inject into the current turn at the next step boundary without interrupting (Enter)"
+      zh-CN: "在下一步边界无损插入当前回合，不打断正在执行的工具（Enter）"
     queue:
       en: "Queue"
       zh-CN: "排队"
     queue_tooltip:
-      en: "Send automatically after the current step finishes (⌥Enter)"
-      zh-CN: "等待当前步骤完成后自动发送（⌥Enter）"
+      en: "Send automatically after the current turn finishes (⌥Enter)"
+      zh-CN: "等待当前回复完成后自动发送（⌥Enter）"
+    queue_enter_tooltip:
+      en: "Queue losslessly and send automatically after the current turn finishes (Enter)"
+      zh-CN: "无损排队，等待当前回复结束后自动发送（Enter）"
     hint_multiline:
       en: "Enter to send · Shift+Enter for new line"
       zh-CN: "Enter 发送 · Shift+Enter 换行"
     hint_busy:
-      en: "Enter to steer · ⌥Enter to queue · Shift+Enter for new line"
-      zh-CN: "Enter 插入打断 · ⌥Enter 排队 · Shift+Enter 换行"
+      en: "Enter to inject losslessly · ⌥Enter to queue · Shift+Enter for new line"
+      zh-CN: "Enter 步间无损插入 · ⌥Enter 排队 · Shift+Enter 换行"
+    hint_busy_queue:
+      en: "Enter to queue losslessly · Shift+Enter for new line"
+      zh-CN: "Enter 无损排队续发 · Shift+Enter 换行"
     add_mention:
       en: "Reference (@)"
       zh-CN: "引用 (@)"
@@ -530,12 +539,18 @@ chat:
     insert_now:
       en: "Steer now"
       zh-CN: "立即插入"
+    interrupt_now:
+      en: "Interrupt & send"
+      zh-CN: "打断发送"
     remove:
       en: "Remove from queue"
       zh-CN: "从队列移除"
     steering_status:
       en: "Interrupting current step to insert your message…"
       zh-CN: "正在打断当前步骤以插入新指令…"
+    steered_lossless_status:
+      en: "Message injected into active turn (no tools interrupted)"
+      zh-CN: "已无损插入当前回合，将在当前步骤结束后继续执行"
     queued_status:
       en: "Message queued (%{count} waiting)"
       zh-CN: "已加入发送队列（共 %{count} 条等待）"

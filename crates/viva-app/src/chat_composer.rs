@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use viva_acp::{
     AcpAgentDescriptor, AcpCancelHandle, AcpConfigOption, AcpPersistentSession, AcpPromptResult,
-    AcpSessionConfig, AcpStreamEvent, AcpStudioClient, AcpTurnResult, PermissionMode,
+    AcpSessionConfig, AcpSteerProtocol, AcpStreamEvent, AcpStudioClient, AcpTurnResult,
+    PermissionMode,
 };
 
 use crate::workbench::VivaWorkbench;
@@ -472,6 +473,7 @@ pub struct ChatComposerState {
     pub live_tool_activities: Vec<String>,
     current_turn_agent: Option<(String, Option<String>)>,
     current_turn_assistant_ids: Vec<usize>,
+    current_turn_start_idx: Option<usize>,
     next_msg_id: usize,
 }
 
@@ -483,6 +485,7 @@ impl ChatComposerState {
             live_tool_activities: Vec::new(),
             current_turn_agent: None,
             current_turn_assistant_ids: Vec::new(),
+            current_turn_start_idx: None,
             next_msg_id: 1,
         };
         for note in initial_notes {
@@ -503,10 +506,12 @@ impl ChatComposerState {
             self.messages.retain(|m| m.id == active_id);
             self.current_turn_assistant_ids
                 .retain(|&id| id == active_id);
+            self.current_turn_start_idx = Some(0);
         } else {
             self.messages.clear();
             self.current_turn_agent = None;
             self.current_turn_assistant_ids.clear();
+            self.current_turn_start_idx = None;
         }
         self.live_tool_activities.clear();
     }
@@ -520,20 +525,28 @@ impl ChatComposerState {
         self.live_tool_activities.clear();
         self.current_turn_agent = None;
         self.current_turn_assistant_ids.clear();
+        self.current_turn_start_idx = None;
         for msg in &mut messages {
             msg.header = msg.localized_header();
         }
         self.messages = messages;
     }
 
-    /// Returns the message ID of the last `Assistant` message after the most recent `User`
-    /// message (if any), used to anchor `ChangeCard` entries to the final turn response.
+    fn active_turn_start_idx(&self) -> usize {
+        self.current_turn_start_idx
+            .map(|idx| idx.min(self.messages.len()))
+            .unwrap_or_else(|| {
+                self.messages
+                    .iter()
+                    .rposition(|m| m.role == ChatMessageRole::User)
+                    .map_or(0, |idx| idx + 1)
+            })
+    }
+
+    /// Returns the message ID of the last `Assistant` message in the current/most-recent turn,
+    /// used to anchor `ChangeCard` entries to the final turn response.
     pub fn last_turn_assistant_msg_id(&self) -> Option<usize> {
-        let turn_start = self
-            .messages
-            .iter()
-            .rposition(|m| m.role == ChatMessageRole::User)
-            .map_or(0, |idx| idx + 1);
+        let turn_start = self.active_turn_start_idx();
         self.messages[turn_start..]
             .iter()
             .rev()
@@ -577,6 +590,7 @@ impl ChatComposerState {
         self.current_turn_agent = Some((agent_display.to_string(), None));
         self.current_turn_assistant_ids.clear();
         self.current_turn_assistant_ids.push(id);
+        self.current_turn_start_idx = Some(self.messages.len());
         self.active_stream_msg_id = Some(id);
         let mut msg = ChatMessage {
             id,
@@ -596,6 +610,15 @@ impl ChatComposerState {
         self.messages.push(msg);
     }
 
+    /// Records a user message injected mid-turn via protocol-native lossless steering
+    /// (`_session/steering` or `_meta.fx.steering`), chronologically sealing any preceding
+    /// streaming thought or assistant text segment without terminating the active turn.
+    pub fn push_in_flight_user_steer(&mut self, agent_id: &str, prompt: &str) {
+        self.close_trailing_thought();
+        self.seal_or_drop_active_assistant_segment();
+        self.push_user(agent_id, prompt);
+    }
+
     fn close_trailing_thought(&mut self) {
         if let Some(last) = self.messages.last_mut()
             && last.role == ChatMessageRole::Thought
@@ -607,11 +630,7 @@ impl ChatComposerState {
     }
 
     fn close_all_turn_thoughts(&mut self) {
-        let turn_start = self
-            .messages
-            .iter()
-            .rposition(|m| m.role == ChatMessageRole::User)
-            .map_or(0, |idx| idx + 1);
+        let turn_start = self.active_turn_start_idx();
         for msg in &mut self.messages[turn_start..] {
             if msg.role == ChatMessageRole::Thought && msg.streaming {
                 msg.streaming = false;
@@ -666,13 +685,10 @@ impl ChatComposerState {
             self.live_tool_activities.push(title.clone());
         }
 
-        // 1. In-place deduplication by `tool_call_id` within the current turn.
+        // 1. In-place deduplication by `tool_call_id` within the current turn (including across
+        //    mid-turn lossless steered `User` bubbles so pre-steer running tools still complete in-place).
         if !tool_call_id.is_empty() {
-            let turn_start = self
-                .messages
-                .iter()
-                .rposition(|m| m.role == ChatMessageRole::User)
-                .map_or(0, |i| i + 1);
+            let turn_start = self.active_turn_start_idx();
             if let Some(existing) = self.messages[turn_start..].iter_mut().rev().find(|m| {
                 m.role == ChatMessageRole::Tool
                     && matches!(
@@ -987,6 +1003,7 @@ impl ChatComposerState {
         self.active_stream_msg_id = None;
         self.current_turn_agent = None;
         self.current_turn_assistant_ids.clear();
+        self.current_turn_start_idx = None;
     }
 
     #[allow(dead_code)]
@@ -1038,6 +1055,7 @@ impl ChatComposerState {
         self.active_stream_msg_id = None;
         self.current_turn_agent = None;
         self.current_turn_assistant_ids.clear();
+        self.current_turn_start_idx = None;
     }
 
     fn active_stream_msg_mut(&mut self) -> Option<&mut ChatMessage> {
@@ -1106,9 +1124,11 @@ pub struct AcpTurnDispatch {
     pub connect_abort: AcpConnectAbortHandle,
 }
 
-/// Oneshot sender/receiver pair carrying `(session_id, config_options)` from the ACP worker.
-pub type AcpConfigResultTx = tokio::sync::oneshot::Sender<Result<(String, Vec<AcpConfigOption>)>>;
-pub type AcpConfigResultRx = tokio::sync::oneshot::Receiver<Result<(String, Vec<AcpConfigOption>)>>;
+/// Oneshot sender/receiver pair carrying `(session_id, config_options, steer_protocol)` from the ACP worker.
+pub type AcpConfigResultTx =
+    tokio::sync::oneshot::Sender<Result<(String, Vec<AcpConfigOption>, AcpSteerProtocol)>>;
+pub type AcpConfigResultRx =
+    tokio::sync::oneshot::Receiver<Result<(String, Vec<AcpConfigOption>, AcpSteerProtocol)>>;
 
 /// Request payload for pre-warming an ACP session's available model/config options.
 pub struct AcpWarmConfigRequest {
@@ -1255,6 +1275,7 @@ impl PersistentAcpBridge {
                                                 tool_calls: Vec::new(),
                                                 permission_decisions: Vec::new(),
                                                 cancelled: true,
+                                                unconsumed_steers: Vec::new(),
                                             }));
                                             continue;
                                         }
@@ -1316,6 +1337,7 @@ impl PersistentAcpBridge {
                                         tool_calls: Vec::new(),
                                         permission_decisions: Vec::new(),
                                         cancelled: true,
+                                        unconsumed_steers: Vec::new(),
                                     }));
                                     continue;
                                 }
@@ -1393,13 +1415,15 @@ impl PersistentAcpBridge {
                                             .await;
                                             let sid = session.session_id().to_string();
                                             let opts = session.config_options().to_vec();
+                                            let steer_proto = session.steer_protocol();
                                             live = Some(LivePersistentSession {
                                                 local_session_id: req.local_session_id,
                                                 agent_id: req.agent.id,
                                                 project_root: req.project_root,
                                                 session,
                                             });
-                                            let _ = req.result_tx.send(Ok((sid, opts)));
+                                            let _ =
+                                                req.result_tx.send(Ok((sid, opts, steer_proto)));
                                         }
                                         Err(err) => {
                                             let _ = req.result_tx.send(Err(err));
@@ -1409,7 +1433,8 @@ impl PersistentAcpBridge {
                                     existing.session.set_permission_mode(req.permission_mode);
                                     let sid = existing.session.session_id().to_string();
                                     let opts = existing.session.config_options().to_vec();
-                                    let _ = req.result_tx.send(Ok((sid, opts)));
+                                    let steer_proto = existing.session.steer_protocol();
+                                    let _ = req.result_tx.send(Ok((sid, opts, steer_proto)));
                                 }
                             }
                             AcpWorkerCommand::SetConfigOption(req) => {
@@ -1474,12 +1499,15 @@ impl PersistentAcpBridge {
                                     .set_config_option(&req.config_id, &req.value)
                                     .await;
                                 let sid = active.session.session_id().to_string();
+                                let steer_proto = active.session.steer_protocol();
                                 if !active.session.is_alive()
                                     && let Some(mut dead) = live.take()
                                 {
                                     let _ = dead.session.shutdown().await;
                                 }
-                                let _ = req.result_tx.send(set_res.map(|opts| (sid, opts)));
+                                let _ = req
+                                    .result_tx
+                                    .send(set_res.map(|opts| (sid, opts, steer_proto)));
                             }
                             AcpWorkerCommand::Reset { done_tx } => {
                                 if let Some(mut old) = live.take() {
@@ -1780,6 +1808,7 @@ impl VivaWorkbench {
         }
         self.chat_ui.pending_steer_cancel = false;
         self.chat_ui.queued_prompts.clear();
+        self.chat_ui.pending_early_steers.clear();
         let aborted_connect = if let Some(abort) = self.chat_ui.active_connect_abort.take() {
             abort.abort();
             true
@@ -1873,6 +1902,7 @@ mod tests {
             tool_calls: vec![],
             permission_decisions: vec![],
             cancelled: false,
+            unconsumed_steers: vec![],
         });
 
         // Cancelled turn with empty body
@@ -1887,6 +1917,7 @@ mod tests {
             tool_calls: vec![],
             permission_decisions: vec![],
             cancelled: true,
+            unconsumed_steers: vec![],
         });
 
         // Stream failure both with and without an active stream message
@@ -2085,6 +2116,7 @@ mod tests {
             tool_calls: vec![],
             permission_decisions: vec![],
             cancelled: false,
+            unconsumed_steers: vec![],
         });
 
         let roles: Vec<ChatMessageRole> = chat.messages.iter().map(|m| m.role).collect();
@@ -2270,5 +2302,86 @@ mod tests {
         let normalized = normalize_loaded_messages(loaded);
         let ids: Vec<usize> = normalized.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn in_flight_user_steer_interleaves_chronologically_and_updates_prior_tool_in_place() {
+        let mut chat = ChatComposerState::new(Vec::new());
+        chat.push_user("fx", "Analyze timeline");
+        chat.begin_assistant_stream("fx");
+        chat.apply_stream_event(AcpStreamEvent::AgentConnected {
+            name: "fx".into(),
+            version: "0.0.21".into(),
+        });
+        chat.apply_stream_event(AcpStreamEvent::ThoughtDelta("Inspecting clips...".into()));
+        chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "tc-pre-steer".into(),
+            title: "Running probe".into(),
+            kind: Some("execute".into()),
+            status: "in_progress".into(),
+            locations: vec![],
+        });
+
+        // User injects a lossless mid-turn steer while `tc-pre-steer` is still running
+        chat.push_in_flight_user_steer("fx", "Also keep intro under 3s");
+
+        // Pre-steer tool finishes AFTER the mid-turn user bubble was appended
+        chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "tc-pre-steer".into(),
+            title: "Ran probe".into(),
+            kind: Some("execute".into()),
+            status: "completed".into(),
+            locations: vec!["timeline.html".into()],
+        });
+
+        // Agent absorbs steered prompt at the next step boundary
+        chat.apply_stream_event(AcpStreamEvent::ThoughtDelta(
+            "Adjusting intro to 3s.".into(),
+        ));
+        chat.apply_stream_event(AcpStreamEvent::TextDelta("Done with 3s intro.".into()));
+        chat.finish_assistant_turn(&AcpTurnResult {
+            agent_name: "fx".into(),
+            agent_version: "0.0.21".into(),
+            session_id: "sess-steer".into(),
+            turn_index: 0,
+            reply_text: "Done with 3s intro.".into(),
+            stop_reason: "end_turn".into(),
+            tool_calls: vec![],
+            permission_decisions: vec![],
+            cancelled: false,
+            unconsumed_steers: vec![],
+        });
+
+        let roles: Vec<ChatMessageRole> = chat.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ChatMessageRole::User,
+                ChatMessageRole::Thought,
+                ChatMessageRole::Tool,
+                ChatMessageRole::User,
+                ChatMessageRole::Thought,
+                ChatMessageRole::Assistant,
+            ]
+        );
+        // Pre-steer tool must have been updated in-place at index 2 (NOT duplicated after User #2)
+        assert_eq!(chat.messages[2].body, "Ran probe");
+        assert!(matches!(
+            &chat.messages[2].meta,
+            ChatMessageMeta::Tool {
+                tool_call_id,
+                status,
+                repeat_count: 2,
+                locations,
+                ..
+            } if tool_call_id == "tc-pre-steer"
+                && status == "completed"
+                && locations == &["timeline.html"]
+        ));
+        assert_eq!(chat.messages[3].body, "Also keep intro under 3s");
+        assert!(!chat.messages[1].streaming);
+        assert!(!chat.messages[4].streaming);
+        assert_eq!(chat.messages[5].body, "Done with 3s intro.");
+        assert_eq!(chat.last_turn_assistant_msg_id(), Some(chat.messages[5].id));
     }
 }

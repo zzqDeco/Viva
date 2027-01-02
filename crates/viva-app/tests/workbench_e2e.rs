@@ -36,7 +36,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use viva_acp::{AcpConfigChoice, AcpConfigOption, AcpStreamEvent, AcpTurnResult, save_media_map};
+use viva_acp::{
+    AcpConfigChoice, AcpConfigOption, AcpSteerProtocol, AcpStreamEvent, AcpTurnResult,
+    save_media_map,
+};
 use viva_app::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use viva_app::timeline_view::is_clip_muted;
 use viva_app::ui::chat::{
@@ -1861,6 +1864,7 @@ fn e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics(
             tool_calls: Vec::new(),
             permission_decisions: Vec::new(),
             cancelled: false,
+            unconsumed_steers: Vec::new(),
         });
         cx.notify();
     });
@@ -2045,6 +2049,7 @@ fn e2e_12_agent_sticky_bottom_scroll_and_collapsed_activity_group(
                 tool_calls: Vec::new(),
                 permission_decisions: Vec::new(),
                 cancelled: false,
+                unconsumed_steers: Vec::new(),
             });
         }
 
@@ -2289,10 +2294,12 @@ fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
         "expected model switch to update active option and persist per agent (cur={model_val:?}, saved={persisted_model:?})"
     );
 
-    // 3. While an ACP turn is actively busy, submit a mid-turn Steer prompt (Enter / Steer)
-    //    and a second non-interrupting Queued prompt (Option+Enter / Queue).
+    // 3. Pure ACP v1 agent (`AcpSteerProtocol::None`): pressing Enter while busy MUST queue
+    //    losslessly (`steer_now == false`, `pending_steer_cancel == false`), reserving hard
+    //    cancellation strictly for explicit `[打断发送]` / `[■ 停止]` clicks.
     cx.update_window(h.handle, |_, window, cx| {
         h.view.update(cx, |wb, cx| {
+            wb.chat_ui.active_steer_protocol = AcpSteerProtocol::None;
             wb.test_set_acp_busy(true);
             if let Some(ref composer) = wb.chat_ui.composer_state {
                 composer.update(cx, |s, cx| {
@@ -2311,7 +2318,7 @@ fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
     })?;
     pump_frame(cx, h.handle)?;
 
-    let (draft_after_steer, pending_cancel, steer_count, first_is_steer) =
+    let (draft_after_enter, pending_cancel, queue_count, first_is_steer) =
         cx.read_entity(&h.view, |wb, cx| {
             let draft = wb
                 .chat_ui
@@ -2330,11 +2337,11 @@ fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
             )
         });
     ensure!(
-        draft_after_steer.is_empty() && pending_cancel && steer_count == 1 && first_is_steer,
-        "expected mid-turn steer to clear composer, set pending_steer_cancel, and enqueue steer item"
+        draft_after_enter.is_empty() && !pending_cancel && queue_count == 1 && !first_is_steer,
+        "expected Enter on pure ACP v1 agent to queue losslessly without session/cancel (draft={draft_after_enter:?}, pending_cancel={pending_cancel}, len={queue_count}, steer={first_is_steer})"
     );
 
-    // 4. Queue a second follow-up prompt behind the steer prompt using real Option+Enter keystroke.
+    // 4. Queue a second follow-up prompt using real Option+Enter keystroke.
     cx.update_window(h.handle, |_, window, cx| {
         h.view.update(cx, |wb, cx| {
             if let Some(ref composer) = wb.chat_ui.composer_state {
@@ -2390,13 +2397,26 @@ fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
         "expected mid-turn effort switch to queue pending_config_updates, got {pending_cfg:?}"
     );
 
-    // 6. Promote queued prompt -> steer, then remove both and confirm clean reset.
+    // 6. Explicit `[打断发送]` promote triggers hard-interrupt steering on pure ACP v1, then remove both.
     let first_id = cx.read_entity(&h.view, |wb, _| wb.chat_ui.queued_prompts[0].id);
     cx.update_entity(&h.view, |wb, cx| {
         wb.test_promote_queued_prompt_and_steer(second_id, cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let (promoted_cancel, promoted_head_id) = cx.read_entity(&h.view, |wb, _| {
+        (
+            wb.chat_ui.pending_steer_cancel,
+            wb.chat_ui.queued_prompts.first().map(|q| q.id),
+        )
+    });
+    ensure!(
+        promoted_cancel && promoted_head_id == Some(second_id),
+        "expected explicit interrupt promote on pure ACP v1 to set pending_steer_cancel and move item to head"
+    );
+
+    cx.update_entity(&h.view, |wb, cx| {
         wb.test_remove_queued_prompt_item(first_id, cx);
         wb.test_remove_queued_prompt_item(second_id, cx);
-        wb.test_set_acp_busy(false);
         cx.notify();
     });
     pump_frame(cx, h.handle)?;
@@ -2410,6 +2430,76 @@ fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
         final_queue_len == 0 && !final_pending_cancel,
         "expected removing all queued items to clear queue and reset pending_steer_cancel"
     );
+
+    // 7. Protocol-negotiated lossless steering (`_meta.fx.steering` / `_session/steering`):
+    //    Enter injects losslessly WITHOUT setting `pending_steer_cancel`, while Option+Enter
+    //    still queues cleanly and clicking `[立即插入]` injects losslessly without cancellation.
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.chat_ui.active_steer_protocol = AcpSteerProtocol::FxMetaPromptSteer;
+            if let Some(ref composer) = wb.chat_ui.composer_state {
+                composer.update(cx, |s, cx| {
+                    s.set_value("Keep total duration under 15 seconds", window, cx);
+                });
+            }
+            cx.notify();
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.test_submit_composer_with_mode(true, window, cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+    let (early_steers_len, fx_cancel, fx_queue_len) = cx.read_entity(&h.view, |wb, _| {
+        (
+            wb.chat_ui.pending_early_steers.len(),
+            wb.chat_ui.pending_steer_cancel,
+            wb.chat_ui.queued_prompts.len(),
+        )
+    });
+    ensure!(
+        early_steers_len == 1 && !fx_cancel && fx_queue_len == 0,
+        "expected lossless Enter on FxMetaPromptSteer to inject without session/cancel (early={early_steers_len}, cancel={fx_cancel}, queue={fx_queue_len})"
+    );
+
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            if let Some(ref composer) = wb.chat_ui.composer_state {
+                composer.update(cx, |s, cx| {
+                    s.set_value("Export at 1080p60 when done", window, cx);
+                });
+            }
+            wb.test_submit_composer_with_mode(false, window, cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+    let queued_fx_id = cx.read_entity(&h.view, |wb, _| wb.chat_ui.queued_prompts[0].id);
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_promote_queued_prompt_and_steer(queued_fx_id, cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let (early_after_promote, cancel_after_promote, queue_after_promote) =
+        cx.read_entity(&h.view, |wb, _| {
+            (
+                wb.chat_ui.pending_early_steers.len(),
+                wb.chat_ui.pending_steer_cancel,
+                wb.chat_ui.queued_prompts.len(),
+            )
+        });
+    ensure!(
+        early_after_promote == 2 && !cancel_after_promote && queue_after_promote == 0,
+        "expected promote on FxMetaPromptSteer to inject losslessly without session/cancel (early={early_after_promote}, cancel={cancel_after_promote}, queue={queue_after_promote})"
+    );
+
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.chat_ui.pending_early_steers.clear();
+        wb.chat_ui.active_steer_protocol = AcpSteerProtocol::None;
+        wb.test_set_acp_busy(false);
+        cx.notify();
+    });
+    pump_frame(cx, h.handle)?;
 
     Ok(())
 }

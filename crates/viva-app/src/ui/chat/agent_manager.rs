@@ -279,6 +279,8 @@ impl VivaWorkbench {
             drop(self.acp_bridge.reset_session());
             self.active_acp_session_id = None;
             self.chat_ui.acp_config_options.clear();
+            self.chat_ui.active_steer_protocol = viva_acp::AcpSteerProtocol::None;
+            self.chat_ui.pending_early_steers.clear();
             self.chat_ui.pending_config_updates.clear();
             let has_conv = self.chat.messages.iter().any(|m| {
                 matches!(
