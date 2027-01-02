@@ -442,8 +442,13 @@ impl VivaWorkbench {
             return;
         }
 
+        let effective_prompt = if trimmed == "/design" {
+            t!("palette.slash.design.prompt").into_owned()
+        } else {
+            trimmed.clone()
+        };
         let chips = self.active_context_chips();
-        let full_prompt = compose_prompt_with_context(&trimmed, &chips);
+        let full_prompt = compose_prompt_with_context(&effective_prompt, &chips);
         self.chat_ui.attached_chips.clear();
 
         self.enqueue_or_dispatch_prompt(full_prompt, trimmed, steer_now, cx);

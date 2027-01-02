@@ -187,14 +187,43 @@ pub fn format_doc_mention_token(rel_path: &str) -> String {
     format!("@doc:{normalized}")
 }
 
-/// Scans `<workspace_root>/{AGENTS.md, docs/*.md, skills/*.md}` (and immediate one-level
-/// subdirectories such as `skills/<name>/SKILL.md`) for `@doc:` autocomplete candidates.
+/// Scans `<workspace_root>/{DESIGN.md, AGENTS.md, *.md, docs/*.md, skills/*.md}` (and immediate
+/// one-level subdirectories such as `skills/<name>/SKILL.md`) for `@doc:` autocomplete candidates,
+/// keeping `DESIGN.md` at the very top when present.
 pub fn scan_project_markdown_docs(workspace_root: &Path) -> Vec<String> {
     let mut found = Vec::new();
+    let has_design = workspace_root
+        .join(viva_timeline::DESIGN_DOC_FILENAME)
+        .is_file();
 
-    let agents_md = workspace_root.join("AGENTS.md");
+    let agents_md = workspace_root.join(viva_timeline::AGENTS_DOC_FILENAME);
     if agents_md.is_file() {
-        found.push("AGENTS.md".to_string());
+        found.push(viva_timeline::AGENTS_DOC_FILENAME.to_string());
+    }
+
+    if let Ok(entries) = std::fs::read_dir(workspace_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name == viva_timeline::DESIGN_DOC_FILENAME
+                || name == viva_timeline::AGENTS_DOC_FILENAME
+            {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
+                found.push(name.to_string());
+            }
+        }
     }
 
     for folder in ["docs", "skills"] {
@@ -204,6 +233,9 @@ pub fn scan_project_markdown_docs(workspace_root: &Path) -> Vec<String> {
 
     found.sort();
     found.dedup();
+    if has_design {
+        found.insert(0, viva_timeline::DESIGN_DOC_FILENAME.to_string());
+    }
     found
 }
 
@@ -380,6 +412,11 @@ mod tests {
                 "skills/color/SKILL.md".to_string(),
             ]
         );
+
+        std::fs::write(root.join("DESIGN.md"), "# Blueprint\n").unwrap();
+        let with_design = scan_project_markdown_docs(&root);
+        assert_eq!(with_design.first().map(String::as_str), Some("DESIGN.md"));
+        assert!(with_design.contains(&"AGENTS.md".to_string()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

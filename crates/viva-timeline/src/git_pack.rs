@@ -828,4 +828,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_export_git_pack_roundtrips_design_md_when_present() {
+        let src_dir = unique_temp_dir("src-design-pack");
+        let dst_dir = unique_temp_dir("dst-design-pack");
+
+        let ws_src = ProjectWorkspace::init_or_open(&src_dir, "Blueprint Pack Project").unwrap();
+        let blueprint =
+            "# 剪辑设计蓝图 — Blueprint Pack Project\n\n## 2. 硬性创作约束\n- 禁止花哨转场\n";
+        crate::write_design_doc_atomic(&src_dir, blueprint).unwrap();
+
+        let pack = ws_src.export_git_pack("Include DESIGN.md").unwrap();
+        let ws_dst = ProjectWorkspace {
+            root: dst_dir.clone(),
+        };
+        let report = ws_dst.import_git_pack(&pack).unwrap();
+        assert!(
+            report.restored_files.iter().any(|p| p == "DESIGN.md"),
+            "expected DESIGN.md in restored pack files: {:?}",
+            report.restored_files
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("DESIGN.md")).unwrap(),
+            blueprint
+        );
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+    }
 }

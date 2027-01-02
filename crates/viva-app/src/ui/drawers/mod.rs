@@ -101,6 +101,11 @@ pub struct DrawersUiState {
     pub doc_editor_saved_snapshot: String,
     pub doc_editor_dirty: bool,
     pub doc_editor_status: Option<String>,
+    /// Deferred disk text loaded off-render when AI/external tools update the currently open doc
+    /// while the user has no unsaved edits (applied with `&mut Window` on the next render pass).
+    pub doc_editor_pending_reload_text: Option<String>,
+    /// `true` when the open document changed on disk while the user has unsaved manual edits.
+    pub doc_editor_disk_conflict: bool,
     pub doc_create_open: bool,
     pub doc_create_input: Option<Entity<InputState>>,
     pub doc_create_sub: Option<Subscription>,
@@ -165,6 +170,8 @@ impl Default for DrawersUiState {
             doc_editor_saved_snapshot: String::new(),
             doc_editor_dirty: false,
             doc_editor_status: None,
+            doc_editor_pending_reload_text: None,
+            doc_editor_disk_conflict: false,
             doc_create_open: false,
             doc_create_input: None,
             doc_create_sub: None,

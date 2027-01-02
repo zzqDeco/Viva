@@ -244,6 +244,12 @@ impl VivaMcpDispatcher {
                         .and_then(|raw| parse_archived_sequences_html(&raw).ok())
                         .unwrap_or_default();
                 let project_info = load_project_info(&self.workspace.root);
+                let design_path = self.workspace.root.join(viva_timeline::DESIGN_DOC_FILENAME);
+                let agents_path = self.workspace.root.join(viva_timeline::AGENTS_DOC_FILENAME);
+                let design_snap = viva_timeline::read_project_design_context(
+                    &self.workspace.root,
+                    viva_timeline::MAX_DESIGN_DOC_CONTEXT_CHARS,
+                );
                 let project_title = manifest
                     .as_ref()
                     .map(|m| m.title.clone())
@@ -260,7 +266,20 @@ impl VivaMcpDispatcher {
                         "project_root": self.workspace.root,
                         "source_root": self.workspace.root.join("source"),
                         "manifest_path": self.workspace.root.join("source/flova.html"),
-                        "active_timeline": self.workspace.active_timeline_path()
+                        "active_timeline": self.workspace.active_timeline_path(),
+                        "design_blueprint_path": design_path
+                    },
+                    "design_blueprint": {
+                        "path": design_path,
+                        "rel_path": viva_timeline::DESIGN_DOC_FILENAME,
+                        "exists": design_path.is_file(),
+                        "content": design_snap.design_md
+                    },
+                    "agents_rules": {
+                        "path": agents_path,
+                        "rel_path": viva_timeline::AGENTS_DOC_FILENAME,
+                        "exists": agents_path.is_file(),
+                        "content": design_snap.agents_md
                     },
                     "sequences": sequences,
                     "archived_sequences": archived_sequences,

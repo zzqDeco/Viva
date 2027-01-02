@@ -121,6 +121,7 @@ pub enum AppActionId {
     OpenCommandPalette,
     OpenSettings,
     OpenAgentManager,
+    OpenDesignBlueprint,
     NewProjectInFolder,
     OpenProjectFolder,
     UndoEdit,
@@ -151,6 +152,7 @@ impl AppActionId {
             Self::OpenCommandPalette => "open_command_palette",
             Self::OpenSettings => "open_settings",
             Self::OpenAgentManager => "open_agent_manager",
+            Self::OpenDesignBlueprint => "open_design_blueprint",
             Self::NewProjectInFolder => "new_project_in_folder",
             Self::OpenProjectFolder => "open_project_folder",
             Self::UndoEdit => "undo_edit",
@@ -197,6 +199,7 @@ pub enum SlashCommandId {
     SeparateSpeakers,
     DraftVoiceover,
     SummarizeTimeline,
+    SyncDesignBlueprint,
 }
 
 impl SlashCommandId {
@@ -219,6 +222,7 @@ impl SlashCommandId {
             Self::SeparateSpeakers => "speakers",
             Self::DraftVoiceover => "voiceover",
             Self::SummarizeTimeline => "summarize",
+            Self::SyncDesignBlueprint => "design",
         }
     }
 }
@@ -1460,6 +1464,23 @@ fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
             ],
         ),
         (
+            AppActionId::OpenDesignBlueprint,
+            "palette.app_action.open_design_blueprint.title",
+            "palette.app_action.open_design_blueprint.subtitle",
+            CatalogIcon::Wand,
+            None,
+            &[
+                "design",
+                "design.md",
+                "blueprint",
+                "editing logic",
+                "rules",
+                "剪辑蓝图",
+                "剪辑逻辑",
+                "设计文档",
+            ],
+        ),
+        (
             AppActionId::ExportMp4,
             "palette.app_action.export_mp4.title",
             "palette.app_action.export_mp4.subtitle",
@@ -1730,6 +1751,22 @@ fn build_slash_commands(locale: CatalogLocale) -> Vec<CatalogEntry> {
             "palette.slash.summarize.prompt",
             CatalogIcon::MessageSquare,
             &["summary", "review", "feedback", "总结", "检查成片", "审片"],
+        ),
+        (
+            SlashCommandId::SyncDesignBlueprint,
+            "palette.slash.design.title",
+            "palette.slash.design.subtitle",
+            "palette.slash.design.prompt",
+            CatalogIcon::Wand,
+            &[
+                "design",
+                "design.md",
+                "blueprint",
+                "editing logic",
+                "剪辑蓝图",
+                "剪辑逻辑",
+                "同步设计文档",
+            ],
         ),
     ];
 
@@ -3119,5 +3156,30 @@ mod tests {
                 .iter()
                 .any(|h| h.entry.payload == CatalogPayload::Action(AppActionId::ReviewTimelineQa))
         );
+    }
+
+    #[test]
+    fn design_blueprint_action_and_slash_command_are_searchable_in_en_and_zh() {
+        let project = ProjectContext::default();
+        for (locale, query) in [
+            (CatalogLocale::En, "blueprint"),
+            (CatalogLocale::ZhCn, "剪辑蓝图"),
+        ] {
+            let cat = StaticCatalog::build(locale);
+            assert!(
+                cat.search(query, PaletteFilter::Actions, &project, &[], 10)
+                    .iter()
+                    .any(|h| h.entry.payload
+                        == CatalogPayload::Action(AppActionId::OpenDesignBlueprint)),
+                "missing OpenDesignBlueprint for locale={locale:?} query={query:?}"
+            );
+            assert!(
+                cat.search("design", PaletteFilter::Commands, &project, &[], 10)
+                    .iter()
+                    .any(|h| h.entry.payload
+                        == CatalogPayload::SlashCommand(SlashCommandId::SyncDesignBlueprint)),
+                "missing /design slash command for locale={locale:?}"
+            );
+        }
     }
 }

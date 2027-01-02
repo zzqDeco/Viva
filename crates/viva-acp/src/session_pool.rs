@@ -285,6 +285,7 @@ pub struct AcpPersistentSession {
     pending_history_preamble: Option<String>,
     permission_mode: PermissionMode,
     include_viva_context_preamble: bool,
+    last_design_fingerprint: u64,
     cancel_grace_timeout: Duration,
     next_request_id: i64,
     turn_count: usize,
@@ -699,6 +700,7 @@ impl AcpPersistentSession {
             pending_history_preamble,
             permission_mode: config.permission_mode,
             include_viva_context_preamble: config.include_viva_context_preamble,
+            last_design_fingerprint: 0,
             cancel_grace_timeout: config.cancel_grace_timeout,
             next_request_id,
             turn_count: 0,
@@ -729,8 +731,24 @@ impl AcpPersistentSession {
         self.next_request_id += 1;
 
         let turn_index = self.turn_count;
-        let prompt = if turn_index == 0 && self.include_viva_context_preamble {
-            crate::acp_host::format_viva_context_preamble(&self.project_root, text)
+        let prompt = if self.include_viva_context_preamble {
+            let snap = viva_timeline::read_project_design_context(
+                &self.project_root,
+                viva_timeline::MAX_DESIGN_DOC_CONTEXT_CHARS,
+            );
+            if turn_index == 0 {
+                self.last_design_fingerprint = snap.fingerprint;
+                crate::acp_host::format_viva_context_preamble_with_mode(
+                    &self.project_root,
+                    text,
+                    self.permission_mode,
+                )
+            } else if snap.fingerprint != self.last_design_fingerprint {
+                self.last_design_fingerprint = snap.fingerprint;
+                crate::acp_host::format_updated_design_preamble(&snap, self.permission_mode, text)
+            } else {
+                text.to_string()
+            }
         } else {
             text.to_string()
         };
@@ -896,6 +914,13 @@ impl AcpPersistentSession {
         let cancelled = was_cancelled || stop_reason == "cancelled";
 
         self.turn_count += 1;
+        if self.include_viva_context_preamble {
+            self.last_design_fingerprint = viva_timeline::read_project_design_context(
+                &self.project_root,
+                viva_timeline::MAX_DESIGN_DOC_CONTEXT_CHARS,
+            )
+            .fingerprint;
+        }
         self.trace_history.extend(turn_traces.iter().cloned());
 
         tracing::info!(
@@ -5562,6 +5587,116 @@ for raw in sys.stdin:
         assert_eq!(fx_rep.tool_calls[0].status, "completed");
 
         fx_session.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&script_dir);
+    }
+
+    #[tokio::test]
+    async fn test_session_pool_design_md_injects_turn0_skips_ai_self_write_and_detects_human_edits()
+    {
+        let root = unique_temp_dir("design-delta-ws");
+        let script_dir = unique_temp_dir("design-delta-script");
+        let _ = crate::mcp_server::VivaMcpDispatcher::open(&root).expect("open workspace");
+        viva_timeline::write_design_doc_atomic(
+            &root,
+            "# 剪辑设计蓝图\n\n## 2. 硬性创作约束\n- 开场 3 秒内必须抛出痛点\n",
+        )
+        .unwrap();
+
+        let script_path = script_dir.join("design_delta_echo.py");
+        let script = format!(
+            r##"
+import json, pathlib, sys
+
+DESIGN = pathlib.Path({design_path:?})
+turn = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "design-mock", "version": "1.0"}}}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "sess-design-1"}}}})
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        if turn == 0:
+            # Simulate AI updating DESIGN.md itself during Turn 0
+            DESIGN.write_text("# 剪辑设计蓝图\n\n## 2. 硬性创作约束\n- 开场 3 秒内必须抛出痛点\n\n## 4. 决策记录\n- AI 已裁剪开场停顿\n", encoding="utf-8")
+        turn += 1
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "sess-design-1",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": prompt_text}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"##,
+            design_path = root.join("DESIGN.md").to_string_lossy().to_string()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let cfg = AcpSessionConfig::new(mock_agent_descriptor(&script_path), &root)
+            .with_permission_mode(PermissionMode::AutoApproveWorkspace)
+            .with_context_preamble(true);
+        let mut session = AcpPersistentSession::connect(cfg)
+            .await
+            .expect("connect design mock");
+
+        // Turn 0: embeds full DESIGN.md & bidirectional contract
+        let t0 = session
+            .prompt_turn("先精剪开场", |_| {})
+            .await
+            .expect("turn 0");
+        assert!(
+            t0.reply_text
+                .contains("<project_design_blueprint path=\"DESIGN.md\">")
+        );
+        assert!(t0.reply_text.contains("开场 3 秒内必须抛出痛点"));
+
+        // Turn 1: AI modified DESIGN.md during Turn 0 -> fingerprint refreshed at end of Turn 0,
+        // so Turn 1 does NOT waste tokens re-injecting AI's own write.
+        let t1 = session
+            .prompt_turn("继续处理 B-roll", |_| {})
+            .await
+            .expect("turn 1");
+        assert_eq!(t1.reply_text, "继续处理 B-roll");
+
+        // Between Turn 1 and Turn 2: human manually edits DESIGN.md on disk!
+        viva_timeline::write_design_doc_atomic(
+            &root,
+            "# 剪辑设计蓝图\n\n## 2. 硬性创作约束\n- 改为柔和电影感调色，严禁高饱和\n",
+        )
+        .unwrap();
+
+        // Turn 2: persistent session automatically detects disk edit and prepends delta notice.
+        let t2 = session
+            .prompt_turn("开始调色", |_| {})
+            .await
+            .expect("turn 2");
+        assert!(
+            t2.reply_text
+                .contains("[Viva Notice: Project Editing Blueprint Updated on Disk"),
+            "Expected updated blueprint notice on Turn 2, got: {}",
+            t2.reply_text
+        );
+        assert!(t2.reply_text.contains("改为柔和电影感调色，严禁高饱和"));
+        assert!(t2.reply_text.contains("User Request: 开始调色"));
+
+        session.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&script_dir);
     }

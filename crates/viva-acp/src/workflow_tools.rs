@@ -291,13 +291,13 @@ pub fn workflow_tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "write_project_information",
-            description: "Atomically write or update a project editorial rule, best_take favorite, or transcript_correction entry in .viva/project-info.json.",
+            description: "Atomically write or update a project editorial rule, best_take favorite, transcript_correction entry in .viva/project-info.json, or update the living editing blueprint DESIGN.md (kind=\"design_doc\"; key=\"full\" replaces DESIGN.md atomically, any other key appends a timestamped editorial decision note).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["rule", "best_take", "transcript_correction"]
+                        "enum": ["rule", "best_take", "transcript_correction", "design_doc"]
                     },
                     "key": { "type": "string" },
                     "value": {}
@@ -2028,8 +2028,9 @@ fn tool_write_project_information(
         "transcript_correction" | "transcript.correction" | "transcript-correction" => {
             "transcript_correction"
         }
+        "design_doc" | "design-doc" | "design_blueprint" | "design.md" | "design" => "design_doc",
         other => bail!(
-            "Unsupported project information kind '{other}' (expected rule|best_take|transcript_correction)"
+            "Unsupported project information kind '{other}' (expected rule|best_take|transcript_correction|design_doc)"
         ),
     };
 
@@ -2044,6 +2045,50 @@ fn tool_write_project_information(
         .get("value")
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Missing required 'value'"))?;
+
+    if canonical_kind == "design_doc" {
+        let markdown = value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "For kind='design_doc', 'value' must be a non-empty Markdown string"
+                )
+            })?;
+        let key_lower = key.to_ascii_lowercase();
+        let (persisted_to, final_bytes) = if matches!(
+            key_lower.as_str(),
+            "full" | "replace" | "design.md" | "blueprint"
+        ) {
+            let path =
+                viva_timeline::write_design_doc_atomic(&dispatcher.workspace.root, markdown)?;
+            (path, markdown.len())
+        } else {
+            let title = dispatcher
+                .workspace
+                .load_manifest()
+                .map(|m| m.title)
+                .unwrap_or_else(|_| "Viva Project".to_string());
+            let (path, _) = viva_timeline::ensure_design_doc_exists(
+                &dispatcher.workspace.root,
+                &title,
+                "zh-CN",
+            )?;
+            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let updated = format!("{}\n- **{key}**: {markdown}\n", existing.trim_end());
+            let saved =
+                viva_timeline::write_design_doc_atomic(&dispatcher.workspace.root, &updated)?;
+            (saved, updated.len())
+        };
+        return Ok(json!({
+            "ok": true,
+            "kind": "design_doc",
+            "key": key,
+            "persisted_to": persisted_to,
+            "bytes": final_bytes
+        }));
+    }
 
     let mut store = load_project_info(&dispatcher.workspace.root);
     match canonical_kind {
@@ -3186,11 +3231,43 @@ mod tests {
             }),
         )
         .expect("write transcript_correction");
+        mcp.call_tool(
+            "write_project_information",
+            &json!({
+                "kind": "design_doc",
+                "key": "full",
+                "value": "# 剪辑设计蓝图\n\n## 2. 硬性创作约束\n- 全片节奏干脆利落\n"
+            }),
+        )
+        .expect("write full DESIGN.md");
+        mcp.call_tool(
+            "write_project_information",
+            &json!({
+                "kind": "design_doc",
+                "key": "Act 1 调整",
+                "value": "开场精简至 3.2 秒并叠加高对比主标题"
+            }),
+        )
+        .expect("append decision note to DESIGN.md");
         assert!(project_info_path(&root).is_file());
+        assert!(root.join("DESIGN.md").is_file());
 
         let ctx = mcp
             .call_tool("get_project_context", &json!({}))
             .expect("get_project_context");
+        assert_eq!(ctx["design_blueprint"]["exists"], true);
+        assert!(
+            ctx["design_blueprint"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("全片节奏干脆利落")
+        );
+        assert!(
+            ctx["design_blueprint"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("开场精简至 3.2 秒并叠加高对比主标题")
+        );
         assert_eq!(ctx["sequences"].as_array().unwrap().len(), 3);
         assert!(ctx["asset_count"].as_u64().unwrap() >= 2);
         assert_eq!(

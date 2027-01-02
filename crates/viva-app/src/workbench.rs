@@ -1602,6 +1602,13 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut wb = Self::new_inner(project_root, start_empty, false, cx);
+        if wb.shell.persist_to_disk {
+            let _ = viva_timeline::ensure_design_doc_exists(
+                &wb.workspace.root,
+                &wb.doc.title,
+                &rust_i18n::locale(),
+            );
+        }
         wb.warm_active_agent_config(cx);
         wb
     }
@@ -1987,6 +1994,18 @@ impl VivaWorkbench {
         self.refresh_project_documents();
     }
 
+    pub fn test_open_or_create_design_blueprint(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_or_create_design_blueprint(window, cx);
+    }
+
+    pub fn test_sync_project_documents_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.sync_project_documents_from_disk(cx);
+    }
+
     pub fn test_attach_point_to_fix_chip(
         &mut self,
         image_path: PathBuf,
@@ -2210,6 +2229,13 @@ impl VivaWorkbench {
         }
 
         self.workspace = workspace;
+        if self.shell.persist_to_disk {
+            let _ = viva_timeline::ensure_design_doc_exists(
+                &self.workspace.root,
+                &fallback_title,
+                &rust_i18n::locale(),
+            );
+        }
         self.shell
             .layout
             .record_opened_project(&self.workspace.root);
@@ -2239,6 +2265,7 @@ impl VivaWorkbench {
         self.inspector_ui.string_inputs.clear();
         self.inspector_ui.string_input_subs.clear();
         self.active_acp_session_id = None;
+        self.refresh_project_documents();
         self.ensure_chat_registry_and_sessions_loaded();
         self.playhead_sec = 0.0;
         self.selected_clip_id = if start_empty {

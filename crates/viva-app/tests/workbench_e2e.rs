@@ -2504,6 +2504,125 @@ fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
     Ok(())
 }
 
+/// Scenario 14: Bidirectional living `DESIGN.md` editing blueprint — one-click open/create in
+/// `ProjectDocCategory::Design`, live disk hot-reload when clean after AI edits, and unsaved
+/// manual edit conflict preservation when dirty.
+fn e2e_14_design_blueprint_bidirectional_live_sync(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    // 1. Open/create DESIGN.md blueprint -> appears first in Documents drawer & opens in editor.
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.test_open_or_create_design_blueprint(window, cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let (first_rel, first_cat, active_surface, initial_body) = cx.read_entity(&h.view, |wb, cx| {
+        let first = wb.drawers_ui.doc_files.first();
+        let body = wb
+            .drawers_ui
+            .doc_editor_state
+            .as_ref()
+            .map(|s| s.read(cx).value().to_string())
+            .unwrap_or_default();
+        (
+            first.map(|d| d.rel_path.clone()),
+            first.map(|d| d.category),
+            wb.drawers_ui.active_center_surface.clone(),
+            body,
+        )
+    });
+    ensure!(
+        first_rel.as_deref() == Some("DESIGN.md")
+            && first_cat == Some(viva_app::ui::drawers::ProjectDocCategory::Design)
+            && active_surface
+                == CenterSurface::DocumentEditor {
+                    rel_path: "DESIGN.md".to_string()
+                }
+            && initial_body.contains("AI_CONTRACT:"),
+        "expected DESIGN.md created & opened as Design category row #0 (first={first_rel:?}/{first_cat:?}, surface={active_surface:?})"
+    );
+
+    // 2. Simulate AI updating DESIGN.md on disk while the editor is clean -> live hot-reload.
+    let ai_updated = "# Editing Blueprint\n\n## 2. Hard Creative Constraints\n- Keep intro under 3s\n\n## 4. Decision Log\n- AI tightened opening hook to 2.8s\n";
+    viva_timeline::write_design_doc_atomic(&h.project_root, ai_updated)?;
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_sync_project_documents_from_disk(cx);
+    });
+    pump_frame(cx, h.handle)?;
+
+    let (reloaded_body, dirty_after_reload, conflict_after_reload) =
+        cx.read_entity(&h.view, |wb, cx| {
+            let body = wb
+                .drawers_ui
+                .doc_editor_state
+                .as_ref()
+                .map(|s| s.read(cx).value().to_string())
+                .unwrap_or_default();
+            (
+                body,
+                wb.drawers_ui.doc_editor_dirty,
+                wb.drawers_ui.doc_editor_disk_conflict,
+            )
+        });
+    ensure!(
+        reloaded_body.contains("AI tightened opening hook to 2.8s")
+            && !dirty_after_reload
+            && !conflict_after_reload,
+        "expected clean DESIGN.md editor to hot-reload AI disk update (dirty={dirty_after_reload}, conflict={conflict_after_reload})"
+    );
+
+    // 3. Simulate user typing unsaved manual constraint, then AI writing on disk -> must NOT
+    //    clobber user's unsaved buffer and must flag `doc_editor_disk_conflict == true`.
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            if let Some(ref editor) = wb.drawers_ui.doc_editor_state {
+                editor.update(cx, |s, cx| {
+                    s.set_value(
+                        "# Manual Unsaved Constraint\n- Never cut speaker smile\n",
+                        window,
+                        cx,
+                    );
+                });
+            }
+            wb.drawers_ui.doc_editor_dirty = true;
+            cx.notify();
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    viva_timeline::write_design_doc_atomic(
+        &h.project_root,
+        "# External AI Update\n- Added B-roll beat sync\n",
+    )?;
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_sync_project_documents_from_disk(cx);
+    });
+    pump_frame(cx, h.handle)?;
+
+    let (preserved_body, still_dirty, has_conflict) = cx.read_entity(&h.view, |wb, cx| {
+        let body = wb
+            .drawers_ui
+            .doc_editor_state
+            .as_ref()
+            .map(|s| s.read(cx).value().to_string())
+            .unwrap_or_default();
+        (
+            body,
+            wb.drawers_ui.doc_editor_dirty,
+            wb.drawers_ui.doc_editor_disk_conflict,
+        )
+    });
+    ensure!(
+        preserved_body.contains("Never cut speaker smile") && still_dirty && has_conflict,
+        "expected dirty editor to preserve user draft and set doc_editor_disk_conflict=true (dirty={still_dirty}, conflict={has_conflict})"
+    );
+
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -2558,6 +2677,10 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_13_mid_turn_steer_queue_and_acp_model_selector",
         e2e_13_mid_turn_steer_queue_and_acp_model_selector,
+    ),
+    (
+        "e2e_14_design_blueprint_bidirectional_live_sync",
+        e2e_14_design_blueprint_bidirectional_live_sync,
     ),
 ];
 
