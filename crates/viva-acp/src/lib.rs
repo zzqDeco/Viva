@@ -25,8 +25,9 @@ pub mod telemetry;
 pub mod workflow_tools;
 
 pub use acp_host::{
-    AcpAgentDescriptor, AcpHandshakeReport, AcpPromptResult, AcpStreamEvent, AcpStudioClient,
-    discover_acp_agents,
+    AcpAgentDescriptor, AcpConfigChoice, AcpConfigOption, AcpHandshakeReport, AcpPromptResult,
+    AcpStreamEvent, AcpStudioClient, LEGACY_ACP_MODEL_CONFIG_ID, discover_acp_agents,
+    format_acp_rpc_error, parse_acp_config_options,
 };
 pub use editorial_tools::{
     ProjectArtifactEntry, artifacts_registry_path, load_media_map, media_map_path, save_media_map,

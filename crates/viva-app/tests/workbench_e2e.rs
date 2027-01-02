@@ -36,10 +36,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use viva_acp::{AcpStreamEvent, AcpTurnResult, save_media_map};
+use viva_acp::{AcpConfigChoice, AcpConfigOption, AcpStreamEvent, AcpTurnResult, save_media_map};
 use viva_app::chat_composer::{ChatMessage, ChatMessageMeta, ChatMessageRole};
 use viva_app::timeline_view::is_clip_muted;
-use viva_app::ui::chat::{ContextChipKind, compute_visible_window_start_turn_aware};
+use viva_app::ui::chat::{
+    ContextChipKind, compute_visible_window_start_turn_aware, scroll_distance_from_bottom_px,
+};
 use viva_app::ui::drawers::{
     AssetUiMeta, CenterSurface, create_project_document, generate_asset_thumbnail_frame,
     save_assets_meta,
@@ -2012,6 +2014,406 @@ fn e2e_11_settings_modal_theme_locale_and_creator_palette(
     Ok(())
 }
 
+/// Scenario 12: Smart sticky-to-bottom auto-scroll in `#chat-thread-scroll` + upward wheel unpin +
+/// re-pin, AND unified collapsed-by-default reasoning + tool `ActivityGroup` during live execution.
+fn e2e_12_agent_sticky_bottom_scroll_and_collapsed_activity_group(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    focus_workbench_root(cx, h.handle, &h.view)?;
+
+    // 1. Seed a tall multi-turn conversation + active streaming turn with interleaved thoughts & tools.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.chat.replace_messages(Vec::new());
+        wb.chat_ui.clear_thread_ui();
+        wb.test_set_acp_busy(true);
+
+        for i in 1..=8 {
+            wb.chat
+                .push_user("fx", &format!("Turn #{i}: analyze clip timing and audio levels."));
+            wb.chat.begin_assistant_stream("fx CLI (ACP Native)");
+            wb.chat.apply_stream_event(AcpStreamEvent::TextDelta(format!(
+                "Turn #{i} completed.\n\n- Checked main video track V1 and audio track A1\n- Verified loudness target at -14 LUFS\n- Ready for the next adjustment step.\n"
+            )));
+            wb.chat.finish_assistant_turn(&AcpTurnResult {
+                agent_name: "fx CLI (ACP Native)".into(),
+                agent_version: "0.0.21".into(),
+                session_id: "sess-sticky".into(),
+                turn_index: i,
+                reply_text: String::new(),
+                stop_reason: "end_turn".into(),
+                tool_calls: Vec::new(),
+                permission_decisions: Vec::new(),
+                cancelled: false,
+            });
+        }
+
+        // Start a live executing turn with interleaved Thought -> Tool -> Thought -> Tool.
+        wb.chat.push_user("fx", "Run full timeline polish now");
+        wb.chat.begin_assistant_stream("fx CLI (ACP Native)");
+        wb.chat.apply_stream_event(AcpStreamEvent::ThoughtDelta(
+            "Inspecting current timeline structure and silence gaps...\nPlanning 3 steps.".into(),
+        ));
+        wb.chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "call_info".into(),
+            title: "get_project_info".into(),
+            kind: Some("read".into()),
+            status: "completed".into(),
+            locations: vec![],
+        });
+        wb.chat.apply_stream_event(AcpStreamEvent::ThoughtDelta(
+            "Detected 4 pauses longer than 0.5s, trimming now...".into(),
+        ));
+        wb.chat.apply_stream_event(AcpStreamEvent::ToolCallUpdated {
+            tool_call_id: "call_cut".into(),
+            title: "cut_ranges".into(),
+            kind: Some("edit".into()),
+            status: "in_progress".into(),
+            locations: vec!["source/flova.html".into()],
+        });
+        wb.chat_ui.pin_thread_to_bottom();
+        cx.notify();
+    });
+
+    pump_frame(cx, h.handle)?;
+    pump_frame(cx, h.handle)?;
+
+    // 2. Verify collapsed-by-default activity group and automatic pin to bottom on overflow.
+    let (pinned, expanded_empty, offset_y, max_y, scroll_bounds) =
+        cx.read_entity(&h.view, |wb, _| {
+            (
+                wb.chat_ui.thread_stick_to_bottom,
+                wb.chat_ui.expanded_tool_groups.is_empty(),
+                f32::from(wb.chat_ui.thread_scroll.offset().y),
+                f32::from(wb.chat_ui.thread_scroll.max_offset().y),
+                wb.chat_ui.thread_scroll.bounds(),
+            )
+        });
+    ensure!(
+        expanded_empty,
+        "interleaved thoughts & tools must remain collapsed by default during execution"
+    );
+    ensure!(
+        max_y > 100.0,
+        "expected overflowing chat thread (max_y > 100px), got max_y={max_y}"
+    );
+    let dist_pinned = scroll_distance_from_bottom_px(offset_y, max_y);
+    ensure!(
+        pinned && dist_pinned <= 2.0,
+        "expected thread auto-pinned to bottom (pinned={pinned}, offset_y={offset_y}, max_y={max_y}, dist={dist_pinned})"
+    );
+
+    // 3. Upward wheel scroll over `#chat-thread-scroll` disengages stickiness and reveals jump pill.
+    cx.simulate_event(
+        h.handle,
+        ScrollEvent {
+            position: scroll_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(220.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        },
+    );
+    pump_frame(cx, h.handle)?;
+
+    let (pinned_after_up, offset_after_up, max_after_up) = cx.read_entity(&h.view, |wb, _| {
+        (
+            wb.chat_ui.thread_stick_to_bottom,
+            f32::from(wb.chat_ui.thread_scroll.offset().y),
+            f32::from(wb.chat_ui.thread_scroll.max_offset().y),
+        )
+    });
+    let dist_after_up = scroll_distance_from_bottom_px(offset_after_up, max_after_up);
+    ensure!(
+        !pinned_after_up && dist_after_up > 100.0,
+        "expected upward scroll to disengage sticky-bottom (pinned={pinned_after_up}, dist={dist_after_up})"
+    );
+
+    // 4. Subsequent streaming chunks MUST NOT yank the user back to bottom while unpinned.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.chat.apply_stream_event(AcpStreamEvent::TextDelta(
+            "Streaming reply line 1.\n\nStreaming reply line 2.\n\nStreaming reply line 3.\n"
+                .into(),
+        ));
+        wb.chat_ui.follow_thread_bottom_if_pinned();
+        cx.notify();
+    });
+    pump_frame(cx, h.handle)?;
+
+    let (pinned_while_reading, offset_while_reading, max_while_reading) =
+        cx.read_entity(&h.view, |wb, _| {
+            (
+                wb.chat_ui.thread_stick_to_bottom,
+                f32::from(wb.chat_ui.thread_scroll.offset().y),
+                f32::from(wb.chat_ui.thread_scroll.max_offset().y),
+            )
+        });
+    let dist_while_reading =
+        scroll_distance_from_bottom_px(offset_while_reading, max_while_reading);
+    ensure!(
+        !pinned_while_reading && dist_while_reading > 100.0,
+        "streaming must not yank user back to bottom after scrolling up (pinned={pinned_while_reading}, dist={dist_while_reading})"
+    );
+
+    // 5. Re-pinning snaps back to bottom and follows new output again.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_set_acp_busy(false);
+        wb.chat_ui.pin_thread_to_bottom();
+        cx.notify();
+    });
+    pump_frame(cx, h.handle)?;
+    let (pinned_restored, offset_restored, max_restored) = cx.read_entity(&h.view, |wb, _| {
+        (
+            wb.chat_ui.thread_stick_to_bottom,
+            f32::from(wb.chat_ui.thread_scroll.offset().y),
+            f32::from(wb.chat_ui.thread_scroll.max_offset().y),
+        )
+    });
+    let dist_restored = scroll_distance_from_bottom_px(offset_restored, max_restored);
+    ensure!(
+        pinned_restored && dist_restored <= 2.0,
+        "expected re-pinning to snap straight back to bottom (pinned={pinned_restored}, dist={dist_restored})"
+    );
+    Ok(())
+}
+
+/// Scenario 13: Mid-turn direct steering (`Enter`), non-interrupting queue (`⌥Enter`), queue
+/// strip promote/remove, and native ACP Model / Provider / Effort selector persistence.
+fn e2e_13_mid_turn_steer_queue_and_acp_model_selector(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    // 1. Seed realistic ACP configOptions (provider + grouped/flat model + thought_level).
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.shell.layout.right_dock_open = true;
+        wb.shell.layout.right_dock_tab = viva_app::ui::shell::RightDockTab::Assistant;
+        wb.chat_ui.acp_config_options = vec![
+            AcpConfigOption {
+                id: "provider".into(),
+                name: "Provider".into(),
+                category: Some("model_config".into()),
+                description: None,
+                current_value: "gateway".into(),
+                options: vec![
+                    AcpConfigChoice {
+                        value: "gateway".into(),
+                        name: "Gateway".into(),
+                        description: None,
+                        group: None,
+                    },
+                    AcpConfigChoice {
+                        value: "google".into(),
+                        name: "Google".into(),
+                        description: None,
+                        group: None,
+                    },
+                ],
+            },
+            AcpConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: Some("model".into()),
+                description: None,
+                current_value: "gemini-4-neon".into(),
+                options: vec![
+                    AcpConfigChoice {
+                        value: "gemini-4-neon".into(),
+                        name: "Gemini 4 Neon".into(),
+                        description: Some("Fast balanced reasoning".into()),
+                        group: Some("Google".into()),
+                    },
+                    AcpConfigChoice {
+                        value: "gemini-4-hydrogen".into(),
+                        name: "Gemini 4 Hydrogen".into(),
+                        description: Some("Deep creative planning".into()),
+                        group: Some("Google".into()),
+                    },
+                ],
+            },
+            AcpConfigOption {
+                id: "effort".into(),
+                name: "Effort".into(),
+                category: Some("thought_level".into()),
+                description: None,
+                current_value: "medium".into(),
+                options: vec![
+                    AcpConfigChoice {
+                        value: "low".into(),
+                        name: "Low".into(),
+                        description: None,
+                        group: None,
+                    },
+                    AcpConfigChoice {
+                        value: "medium".into(),
+                        name: "Medium".into(),
+                        description: None,
+                        group: None,
+                    },
+                    AcpConfigChoice {
+                        value: "high".into(),
+                        name: "High".into(),
+                        description: None,
+                        group: None,
+                    },
+                ],
+            },
+        ];
+        cx.notify();
+    });
+    pump_frame(cx, h.handle)?;
+
+    // 2. Select a different model while idle -> updates active value and persists in layout store.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_select_acp_config_option("model".into(), "gemini-4-hydrogen".into(), cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let (model_val, persisted_model) = cx.read_entity(&h.view, |wb, _| {
+        let cur = wb
+            .chat_ui
+            .acp_config_options
+            .iter()
+            .find(|o| o.id == "model")
+            .map(|o| o.current_value.clone());
+        let saved = wb
+            .shell
+            .layout
+            .preferred_agent_configs
+            .get("fx")
+            .and_then(|m| m.get("model"))
+            .cloned();
+        (cur, saved)
+    });
+    ensure!(
+        model_val.as_deref() == Some("gemini-4-hydrogen")
+            && persisted_model.as_deref() == Some("gemini-4-hydrogen"),
+        "expected model switch to update active option and persist per agent (cur={model_val:?}, saved={persisted_model:?})"
+    );
+
+    // 3. While an ACP turn is actively busy, submit a mid-turn Steer prompt (Enter / Steer)
+    //    and a second non-interrupting Queued prompt (Option+Enter / Queue).
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.test_set_acp_busy(true);
+            if let Some(ref composer) = wb.chat_ui.composer_state {
+                composer.update(cx, |s, cx| {
+                    s.set_value("Make the intro cut twice as snappy", window, cx);
+                });
+            }
+            cx.notify();
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            wb.test_submit_composer_with_mode(true, window, cx);
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+
+    let (draft_after_steer, pending_cancel, steer_count, first_is_steer) =
+        cx.read_entity(&h.view, |wb, cx| {
+            let draft = wb
+                .chat_ui
+                .composer_state
+                .as_ref()
+                .map(|s| s.read(cx).value().to_string())
+                .unwrap_or_default();
+            (
+                draft,
+                wb.chat_ui.pending_steer_cancel,
+                wb.chat_ui.queued_prompts.len(),
+                wb.chat_ui
+                    .queued_prompts
+                    .first()
+                    .is_some_and(|q| q.steer_now),
+            )
+        });
+    ensure!(
+        draft_after_steer.is_empty() && pending_cancel && steer_count == 1 && first_is_steer,
+        "expected mid-turn steer to clear composer, set pending_steer_cancel, and enqueue steer item"
+    );
+
+    // 4. Queue a second follow-up prompt behind the steer prompt using real Option+Enter keystroke.
+    cx.update_window(h.handle, |_, window, cx| {
+        h.view.update(cx, |wb, cx| {
+            if let Some(ref composer) = wb.chat_ui.composer_state {
+                composer.update(cx, |s, cx| {
+                    s.set_value("Also lower background music by 4dB", window, cx);
+                });
+                let fh = composer.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+            cx.notify();
+        });
+    })?;
+    pump_frame(cx, h.handle)?;
+    cx.simulate_event(
+        h.handle,
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                key: "enter".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        },
+    );
+    pump_frame(cx, h.handle)?;
+
+    let (queue_len, second_id, second_is_steer) = cx.read_entity(&h.view, |wb, _| {
+        let len = wb.chat_ui.queued_prompts.len();
+        let second = wb.chat_ui.queued_prompts.get(1);
+        (
+            len,
+            second.map(|q| q.id).unwrap_or(0),
+            second.is_some_and(|q| q.steer_now),
+        )
+    });
+    ensure!(
+        queue_len == 2 && second_id > 0 && !second_is_steer,
+        "expected Option+Enter while busy to append non-interrupting queued prompt (len={queue_len}, second_is_steer={second_is_steer})"
+    );
+
+    // 5. Mid-turn effort switch queues pending_config_updates cleanly without dropping the turn.
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_select_acp_config_option("effort".into(), "high".into(), cx);
+    });
+    pump_frame(cx, h.handle)?;
+    let pending_cfg = cx.read_entity(&h.view, |wb, _| wb.chat_ui.pending_config_updates.clone());
+    ensure!(
+        pending_cfg == vec![("effort".to_string(), "high".to_string())],
+        "expected mid-turn effort switch to queue pending_config_updates, got {pending_cfg:?}"
+    );
+
+    // 6. Promote queued prompt -> steer, then remove both and confirm clean reset.
+    let first_id = cx.read_entity(&h.view, |wb, _| wb.chat_ui.queued_prompts[0].id);
+    cx.update_entity(&h.view, |wb, cx| {
+        wb.test_promote_queued_prompt_and_steer(second_id, cx);
+        wb.test_remove_queued_prompt_item(first_id, cx);
+        wb.test_remove_queued_prompt_item(second_id, cx);
+        wb.test_set_acp_busy(false);
+        cx.notify();
+    });
+    pump_frame(cx, h.handle)?;
+    let (final_queue_len, final_pending_cancel) = cx.read_entity(&h.view, |wb, _| {
+        (
+            wb.chat_ui.queued_prompts.len(),
+            wb.chat_ui.pending_steer_cancel,
+        )
+    });
+    ensure!(
+        final_queue_len == 0 && !final_pending_cancel,
+        "expected removing all queued items to clear queue and reset pending_steer_cancel"
+    );
+
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -2058,6 +2460,14 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_11_settings_modal_theme_locale_and_creator_palette",
         e2e_11_settings_modal_theme_locale_and_creator_palette,
+    ),
+    (
+        "e2e_12_agent_sticky_bottom_scroll_and_collapsed_activity_group",
+        e2e_12_agent_sticky_bottom_scroll_and_collapsed_activity_group,
+    ),
+    (
+        "e2e_13_mid_turn_steer_queue_and_acp_model_selector",
+        e2e_13_mid_turn_steer_queue_and_acp_model_selector,
     ),
 ];
 

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use viva_acp::{
-    AcpAgentDescriptor, AcpCancelHandle, AcpPersistentSession, AcpPromptResult, AcpSessionConfig,
-    AcpStreamEvent, AcpStudioClient, AcpTurnResult, PermissionMode,
+    AcpAgentDescriptor, AcpCancelHandle, AcpConfigOption, AcpPersistentSession, AcpPromptResult,
+    AcpSessionConfig, AcpStreamEvent, AcpStudioClient, AcpTurnResult, PermissionMode,
 };
 
 use crate::workbench::VivaWorkbench;
@@ -325,6 +325,22 @@ pub fn normalize_loaded_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage>
     let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
 
     for mut msg in messages {
+        // Drop orphaned empty streaming placeholders left behind when the app closed before any
+        // token or error arrived for a newly dispatched turn.
+        if msg.role == ChatMessageRole::Assistant
+            && msg.body.trim().is_empty()
+            && matches!(
+                &msg.meta,
+                ChatMessageMeta::Assistant {
+                    turn_no: None,
+                    stop_reason: None,
+                    cancelled: false,
+                    ..
+                } | ChatMessageMeta::None
+            )
+        {
+            continue;
+        }
         if msg.role != ChatMessageRole::Tool {
             out.push(msg);
             continue;
@@ -802,6 +818,7 @@ impl ChatComposerState {
                     t!("chat.thread.session_connected", id = session_id.as_str()).into_owned(),
                 );
             }
+            AcpStreamEvent::ConfigOptionsUpdated(_) => {}
             AcpStreamEvent::ThoughtDelta(chunk) => {
                 if chunk.is_empty() {
                     return;
@@ -1029,11 +1046,46 @@ impl ChatComposerState {
     }
 }
 
+/// Cloneable pre-session abort handle enabling immediate `[Stop]` / steering cancellation
+/// while `AcpPersistentSession::connect_with_events` is still performing its initial handshake.
+#[derive(Clone, Default)]
+pub struct AcpConnectAbortHandle {
+    aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl AcpConnectAbortHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn abort(&self) {
+        self.aborted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub async fn waited(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_aborted() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Channels returned for a dispatched turn on [`PersistentAcpBridge`].
 pub struct AcpTurnChannels {
     pub event_rx: tokio::sync::mpsc::UnboundedReceiver<AcpStreamEvent>,
     pub cancel_handle_rx: tokio::sync::oneshot::Receiver<AcpCancelHandle>,
     pub result_rx: tokio::sync::oneshot::Receiver<Result<AcpTurnResult>>,
+    pub connect_abort: AcpConnectAbortHandle,
 }
 
 /// Request payload dispatched to the background persistent ACP session worker.
@@ -1046,13 +1098,50 @@ pub struct AcpTurnDispatch {
     pub local_session_id: String,
     pub resume_remote_session_id: Option<String>,
     pub history_preamble: Option<String>,
+    pub saved_overrides: Vec<(String, String)>,
+    pub pending_config_updates: Vec<(String, String)>,
     pub event_tx: tokio::sync::mpsc::UnboundedSender<AcpStreamEvent>,
     pub cancel_handle_tx: tokio::sync::oneshot::Sender<AcpCancelHandle>,
     pub result_tx: tokio::sync::oneshot::Sender<Result<AcpTurnResult>>,
+    pub connect_abort: AcpConnectAbortHandle,
+}
+
+/// Oneshot sender/receiver pair carrying `(session_id, config_options)` from the ACP worker.
+pub type AcpConfigResultTx = tokio::sync::oneshot::Sender<Result<(String, Vec<AcpConfigOption>)>>;
+pub type AcpConfigResultRx = tokio::sync::oneshot::Receiver<Result<(String, Vec<AcpConfigOption>)>>;
+
+/// Request payload for pre-warming an ACP session's available model/config options.
+pub struct AcpWarmConfigRequest {
+    pub agent: AcpAgentDescriptor,
+    pub project_root: PathBuf,
+    pub viva_cli: Option<PathBuf>,
+    pub permission_mode: PermissionMode,
+    pub local_session_id: String,
+    pub resume_remote_session_id: Option<String>,
+    pub history_preamble: Option<String>,
+    pub saved_overrides: Vec<(String, String)>,
+    pub result_tx: AcpConfigResultTx,
+}
+
+/// Request payload for updating a single ACP session config option (model, provider, effort).
+pub struct AcpSetConfigRequest {
+    pub agent: AcpAgentDescriptor,
+    pub project_root: PathBuf,
+    pub viva_cli: Option<PathBuf>,
+    pub permission_mode: PermissionMode,
+    pub local_session_id: String,
+    pub resume_remote_session_id: Option<String>,
+    pub history_preamble: Option<String>,
+    pub saved_overrides: Vec<(String, String)>,
+    pub config_id: String,
+    pub value: String,
+    pub result_tx: AcpConfigResultTx,
 }
 
 enum AcpWorkerCommand {
     Prompt(Box<AcpTurnDispatch>),
+    WarmConfig(Box<AcpWarmConfigRequest>),
+    SetConfigOption(Box<AcpSetConfigRequest>),
     Reset {
         done_tx: Option<tokio::sync::oneshot::Sender<()>>,
     },
@@ -1064,6 +1153,31 @@ struct LivePersistentSession {
     agent_id: String,
     project_root: PathBuf,
     session: AcpPersistentSession,
+}
+
+async fn apply_saved_overrides_best_effort(
+    session: &mut AcpPersistentSession,
+    saved_overrides: &[(String, String)],
+    skip_config_id: Option<&str>,
+) {
+    for (cfg_id, val) in saved_overrides {
+        if skip_config_id == Some(cfg_id.as_str()) {
+            continue;
+        }
+        let should_apply = session.config_options().iter().any(|opt| {
+            opt.id == *cfg_id
+                && opt.current_value != *val
+                && opt.options.iter().any(|choice| choice.value == *val)
+        });
+        if should_apply && let Err(err) = session.set_config_option(cfg_id, val).await {
+            tracing::debug!(
+                config_id = %cfg_id,
+                value = %val,
+                error = %err,
+                "Skipped applying saved ACP config override"
+            );
+        }
+    }
 }
 
 /// Background worker owning a dedicated `tokio` runtime thread that keeps one
@@ -1120,12 +1234,43 @@ impl PersistentAcpBridge {
                                     .with_history_preamble(dispatch.history_preamble.clone());
 
                                     let ev_tx_connect = dispatch.event_tx.clone();
-                                    match AcpPersistentSession::connect_with_events(config, |ev| {
-                                        let _ = ev_tx_connect.send(ev);
-                                    })
-                                    .await
-                                    {
-                                        Ok(session) => {
+                                    let connect_fut =
+                                        AcpPersistentSession::connect_with_events(config, |ev| {
+                                            let _ = ev_tx_connect.send(ev);
+                                        });
+                                    let connect_outcome = tokio::select! {
+                                        biased;
+                                        _ = dispatch.connect_abort.waited() => None,
+                                        res = connect_fut => Some(res),
+                                    };
+                                    match connect_outcome {
+                                        None => {
+                                            let _ = dispatch.result_tx.send(Ok(AcpTurnResult {
+                                                turn_index: 0,
+                                                agent_name: dispatch.agent.display_name.clone(),
+                                                agent_version: String::new(),
+                                                session_id: String::new(),
+                                                reply_text: String::new(),
+                                                stop_reason: "cancelled".to_string(),
+                                                tool_calls: Vec::new(),
+                                                permission_decisions: Vec::new(),
+                                                cancelled: true,
+                                            }));
+                                            continue;
+                                        }
+                                        Some(Ok(mut session)) => {
+                                            apply_saved_overrides_best_effort(
+                                                &mut session,
+                                                &dispatch.saved_overrides,
+                                                None,
+                                            )
+                                            .await;
+                                            let opts = session.config_options().to_vec();
+                                            if !opts.is_empty() {
+                                                let _ = dispatch.event_tx.send(
+                                                    AcpStreamEvent::ConfigOptionsUpdated(opts),
+                                                );
+                                            }
                                             live = Some(LivePersistentSession {
                                                 local_session_id: dispatch.local_session_id.clone(),
                                                 agent_id: dispatch.agent.id.clone(),
@@ -1133,7 +1278,7 @@ impl PersistentAcpBridge {
                                                 session,
                                             });
                                         }
-                                        Err(err) => {
+                                        Some(Err(err)) => {
                                             let _ = dispatch.result_tx.send(Err(err));
                                             continue;
                                         }
@@ -1144,6 +1289,12 @@ impl PersistentAcpBridge {
                                             name: existing.session.agent_name().to_string(),
                                             version: existing.session.agent_version().to_string(),
                                         });
+                                    let opts = existing.session.config_options().to_vec();
+                                    if !opts.is_empty() {
+                                        let _ = dispatch
+                                            .event_tx
+                                            .send(AcpStreamEvent::ConfigOptionsUpdated(opts));
+                                    }
                                 }
 
                                 let Some(active) = live.as_mut() else {
@@ -1153,6 +1304,36 @@ impl PersistentAcpBridge {
                                     )));
                                     continue;
                                 };
+
+                                if dispatch.connect_abort.is_aborted() {
+                                    let _ = dispatch.result_tx.send(Ok(AcpTurnResult {
+                                        turn_index: 0,
+                                        agent_name: active.session.agent_name().to_string(),
+                                        agent_version: active.session.agent_version().to_string(),
+                                        session_id: active.session.session_id().to_string(),
+                                        reply_text: String::new(),
+                                        stop_reason: "cancelled".to_string(),
+                                        tool_calls: Vec::new(),
+                                        permission_decisions: Vec::new(),
+                                        cancelled: true,
+                                    }));
+                                    continue;
+                                }
+
+                                if !dispatch.pending_config_updates.is_empty() {
+                                    apply_saved_overrides_best_effort(
+                                        &mut active.session,
+                                        &dispatch.pending_config_updates,
+                                        None,
+                                    )
+                                    .await;
+                                    let opts = active.session.config_options().to_vec();
+                                    if !opts.is_empty() {
+                                        let _ = dispatch
+                                            .event_tx
+                                            .send(AcpStreamEvent::ConfigOptionsUpdated(opts));
+                                    }
+                                }
 
                                 active.session.set_permission_mode(dispatch.permission_mode);
                                 let cancel_handle = active.session.cancel_handle();
@@ -1166,13 +1347,139 @@ impl PersistentAcpBridge {
                                     })
                                     .await;
 
-                                if (turn_res.is_err() || !active.session.is_alive())
+                                // Preserve live healthy sessions across recoverable `-32000` errors
+                                // (e.g. expired OAuth/provider auth), only evicting dead/poisoned ones.
+                                if !active.session.is_alive()
                                     && let Some(mut dead) = live.take()
                                 {
                                     let _ = dead.session.shutdown().await;
                                 }
 
                                 let _ = dispatch.result_tx.send(turn_res);
+                            }
+                            AcpWorkerCommand::WarmConfig(req) => {
+                                let needs_respawn = match live.as_mut() {
+                                    Some(existing) => {
+                                        existing.local_session_id != req.local_session_id
+                                            || existing.agent_id != req.agent.id
+                                            || existing.project_root != req.project_root
+                                            || !existing.session.is_alive()
+                                    }
+                                    None => true,
+                                };
+
+                                if needs_respawn {
+                                    if let Some(mut old) = live.take() {
+                                        let _ = old.session.shutdown().await;
+                                    }
+                                    let config = AcpSessionConfig::new(
+                                        req.agent.clone(),
+                                        req.project_root.clone(),
+                                    )
+                                    .with_viva_cli(req.viva_cli.clone())
+                                    .with_permission_mode(req.permission_mode)
+                                    .with_resume_session_id(req.resume_remote_session_id.clone())
+                                    .with_history_preamble(req.history_preamble.clone());
+
+                                    match AcpPersistentSession::connect_with_events(config, |_| {})
+                                        .await
+                                    {
+                                        Ok(mut session) => {
+                                            apply_saved_overrides_best_effort(
+                                                &mut session,
+                                                &req.saved_overrides,
+                                                None,
+                                            )
+                                            .await;
+                                            let sid = session.session_id().to_string();
+                                            let opts = session.config_options().to_vec();
+                                            live = Some(LivePersistentSession {
+                                                local_session_id: req.local_session_id,
+                                                agent_id: req.agent.id,
+                                                project_root: req.project_root,
+                                                session,
+                                            });
+                                            let _ = req.result_tx.send(Ok((sid, opts)));
+                                        }
+                                        Err(err) => {
+                                            let _ = req.result_tx.send(Err(err));
+                                        }
+                                    }
+                                } else if let Some(existing) = live.as_mut() {
+                                    existing.session.set_permission_mode(req.permission_mode);
+                                    let sid = existing.session.session_id().to_string();
+                                    let opts = existing.session.config_options().to_vec();
+                                    let _ = req.result_tx.send(Ok((sid, opts)));
+                                }
+                            }
+                            AcpWorkerCommand::SetConfigOption(req) => {
+                                let needs_respawn = match live.as_mut() {
+                                    Some(existing) => {
+                                        existing.local_session_id != req.local_session_id
+                                            || existing.agent_id != req.agent.id
+                                            || existing.project_root != req.project_root
+                                            || !existing.session.is_alive()
+                                    }
+                                    None => true,
+                                };
+
+                                if needs_respawn {
+                                    if let Some(mut old) = live.take() {
+                                        let _ = old.session.shutdown().await;
+                                    }
+                                    let config = AcpSessionConfig::new(
+                                        req.agent.clone(),
+                                        req.project_root.clone(),
+                                    )
+                                    .with_viva_cli(req.viva_cli.clone())
+                                    .with_permission_mode(req.permission_mode)
+                                    .with_resume_session_id(req.resume_remote_session_id.clone())
+                                    .with_history_preamble(req.history_preamble.clone());
+
+                                    match AcpPersistentSession::connect_with_events(config, |_| {})
+                                        .await
+                                    {
+                                        Ok(mut session) => {
+                                            apply_saved_overrides_best_effort(
+                                                &mut session,
+                                                &req.saved_overrides,
+                                                Some(req.config_id.as_str()),
+                                            )
+                                            .await;
+                                            live = Some(LivePersistentSession {
+                                                local_session_id: req.local_session_id,
+                                                agent_id: req.agent.id,
+                                                project_root: req.project_root,
+                                                session,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = req.result_tx.send(Err(err));
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                let Some(active) = live.as_mut() else {
+                                    let _ = req.result_tx.send(Err(anyhow!(
+                                        "{}",
+                                        t!("chat.status.session_not_initialized")
+                                    )));
+                                    continue;
+                                };
+
+                                active.session.set_permission_mode(req.permission_mode);
+                                let set_res = active
+                                    .session
+                                    .set_config_option(&req.config_id, &req.value)
+                                    .await;
+                                let sid = active.session.session_id().to_string();
+                                if !active.session.is_alive()
+                                    && let Some(mut dead) = live.take()
+                                {
+                                    let _ = dead.session.shutdown().await;
+                                }
+                                let _ = req.result_tx.send(set_res.map(|opts| (sid, opts)));
                             }
                             AcpWorkerCommand::Reset { done_tx } => {
                                 if let Some(mut old) = live.take() {
@@ -1225,6 +1532,8 @@ impl PersistentAcpBridge {
             "default".to_string(),
             None,
             None,
+            Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -1241,10 +1550,13 @@ impl PersistentAcpBridge {
         local_session_id: String,
         resume_remote_session_id: Option<String>,
         history_preamble: Option<String>,
+        saved_overrides: Vec<(String, String)>,
+        pending_config_updates: Vec<(String, String)>,
     ) -> Result<AcpTurnChannels> {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_handle_tx, cancel_handle_rx) = tokio::sync::oneshot::channel();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let connect_abort = AcpConnectAbortHandle::new();
 
         self.cmd_tx
             .send(AcpWorkerCommand::Prompt(Box::new(AcpTurnDispatch {
@@ -1256,9 +1568,12 @@ impl PersistentAcpBridge {
                 local_session_id,
                 resume_remote_session_id,
                 history_preamble,
+                saved_overrides,
+                pending_config_updates,
                 event_tx,
                 cancel_handle_tx,
                 result_tx,
+                connect_abort: connect_abort.clone(),
             })))
             .map_err(|_| anyhow!("{}", t!("chat.status.session_worker_closed")))?;
 
@@ -1266,7 +1581,77 @@ impl PersistentAcpBridge {
             event_rx,
             cancel_handle_rx,
             result_rx,
+            connect_abort,
         })
+    }
+
+    /// Pre-warms the persistent ACP session and queries its advertised model/config options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm_session_config(
+        &self,
+        agent: AcpAgentDescriptor,
+        project_root: PathBuf,
+        viva_cli: Option<PathBuf>,
+        permission_mode: PermissionMode,
+        local_session_id: String,
+        resume_remote_session_id: Option<String>,
+        history_preamble: Option<String>,
+        saved_overrides: Vec<(String, String)>,
+    ) -> Result<AcpConfigResultRx> {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(AcpWorkerCommand::WarmConfig(Box::new(
+                AcpWarmConfigRequest {
+                    agent,
+                    project_root,
+                    viva_cli,
+                    permission_mode,
+                    local_session_id,
+                    resume_remote_session_id,
+                    history_preamble,
+                    saved_overrides,
+                    result_tx,
+                },
+            )))
+            .map_err(|_| anyhow!("{}", t!("chat.status.session_worker_closed")))?;
+        Ok(result_rx)
+    }
+
+    /// Applies a single ACP `session/set_config_option` (or legacy `session/set_model`) change on
+    /// the persistent session, returning the updated list of session config options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_session_config_option(
+        &self,
+        agent: AcpAgentDescriptor,
+        project_root: PathBuf,
+        viva_cli: Option<PathBuf>,
+        permission_mode: PermissionMode,
+        local_session_id: String,
+        resume_remote_session_id: Option<String>,
+        history_preamble: Option<String>,
+        saved_overrides: Vec<(String, String)>,
+        config_id: String,
+        value: String,
+    ) -> Result<AcpConfigResultRx> {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(AcpWorkerCommand::SetConfigOption(Box::new(
+                AcpSetConfigRequest {
+                    agent,
+                    project_root,
+                    viva_cli,
+                    permission_mode,
+                    local_session_id,
+                    resume_remote_session_id,
+                    history_preamble,
+                    saved_overrides,
+                    config_id,
+                    value,
+                    result_tx,
+                },
+            )))
+            .map_err(|_| anyhow!("{}", t!("chat.status.session_worker_closed")))?;
+        Ok(result_rx)
     }
 
     /// Dispatches a strictly read-only prompt on an isolated quick-chat bridge.
@@ -1287,6 +1672,8 @@ impl PersistentAcpBridge {
             "quick-chat-readonly".to_string(),
             None,
             None,
+            Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -1295,6 +1682,14 @@ impl PersistentAcpBridge {
     pub fn cancel_with_handle(&self, handle: AcpCancelHandle) {
         self.rt_handle.spawn(async move {
             let _ = handle.cancel_active_turn().await;
+        });
+    }
+
+    /// Fires live ACP cancellation with an explicit steering/interruption reason.
+    pub fn cancel_with_reason(&self, handle: AcpCancelHandle, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.rt_handle.spawn(async move {
+            let _ = handle.cancel_with_reason(&reason).await;
         });
     }
 
@@ -1383,8 +1778,20 @@ impl VivaWorkbench {
         if !self.acp_busy {
             return;
         }
+        self.chat_ui.pending_steer_cancel = false;
+        self.chat_ui.queued_prompts.clear();
+        let aborted_connect = if let Some(abort) = self.chat_ui.active_connect_abort.take() {
+            abort.abort();
+            true
+        } else {
+            false
+        };
         if let Some(handle) = self.active_cancel_handle.clone() {
             self.acp_bridge.cancel_with_handle(handle);
+            let msg = t!("chat.status.cancel_requested").into_owned();
+            self.status_banner = msg.clone();
+            self.chat.push_system(msg);
+        } else if aborted_connect {
             let msg = t!("chat.status.cancel_requested").into_owned();
             self.status_banner = msg.clone();
             self.chat.push_system(msg);
@@ -1396,6 +1803,9 @@ impl VivaWorkbench {
 
     #[allow(dead_code)]
     pub(crate) fn reset_acp_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.chat_ui.active_connect_abort.take() {
+            abort.abort();
+        }
         if let Some(handle) = self.active_cancel_handle.take() {
             self.acp_bridge.cancel_with_handle(handle);
         }
@@ -1795,5 +2205,70 @@ mod tests {
             } if status == "completed"
         ));
         assert_eq!(normalized[4].role, ChatMessageRole::Assistant);
+    }
+
+    #[test]
+    fn normalize_loaded_messages_drops_orphaned_empty_interrupted_assistant_placeholders() {
+        let loaded = vec![
+            ChatMessage {
+                id: 1,
+                role: ChatMessageRole::User,
+                header: String::new(),
+                body: "Continue".into(),
+                streaming: false,
+                meta: ChatMessageMeta::User {
+                    agent_id: "gemini".into(),
+                },
+            },
+            // Orphaned empty placeholder left when app closed before handshake completed
+            ChatMessage {
+                id: 2,
+                role: ChatMessageRole::Assistant,
+                header: "Gemini CLI · 回复中…".into(),
+                body: String::new(),
+                streaming: false,
+                meta: ChatMessageMeta::Assistant {
+                    agent_name: "Gemini CLI".into(),
+                    agent_version: None,
+                    turn_no: None,
+                    stop_reason: None,
+                    cancelled: false,
+                },
+            },
+            // Valid completed assistant bubble must stay
+            ChatMessage {
+                id: 3,
+                role: ChatMessageRole::Assistant,
+                header: String::new(),
+                body: "Done!".into(),
+                streaming: false,
+                meta: ChatMessageMeta::Assistant {
+                    agent_name: "fx".into(),
+                    agent_version: Some("0.0.21".into()),
+                    turn_no: Some(1),
+                    stop_reason: Some("end_turn".into()),
+                    cancelled: false,
+                },
+            },
+            // Explicitly cancelled bubble must stay
+            ChatMessage {
+                id: 4,
+                role: ChatMessageRole::Assistant,
+                header: String::new(),
+                body: String::new(),
+                streaming: false,
+                meta: ChatMessageMeta::Assistant {
+                    agent_name: "fx".into(),
+                    agent_version: Some("0.0.21".into()),
+                    turn_no: Some(2),
+                    stop_reason: Some("cancelled".into()),
+                    cancelled: true,
+                },
+            },
+        ];
+
+        let normalized = normalize_loaded_messages(loaded);
+        let ids: Vec<usize> = normalized.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![1, 3, 4]);
     }
 }

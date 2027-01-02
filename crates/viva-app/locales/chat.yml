@@ -156,6 +156,24 @@ chat:
     open_link_tooltip:
       en: "Open %{url}"
       zh-CN: "打开 %{url}"
+    activity_running_one:
+      en: "Working · %{count} step"
+      zh-CN: "执行中 · %{count} 步"
+    activity_running_other:
+      en: "Working · %{count} steps"
+      zh-CN: "执行中 · %{count} 步"
+    activity_done_thought_one:
+      en: "Reasoned · %{count} step"
+      zh-CN: "已思考并执行 %{count} 步"
+    activity_done_thought_other:
+      en: "Reasoned · %{count} steps"
+      zh-CN: "已思考并执行 %{count} 步"
+    jump_to_bottom:
+      en: "Jump to bottom"
+      zh-CN: "回到底部"
+    jump_to_live:
+      en: "Follow live output"
+      zh-CN: "跟随最新输出"
   clear:
     confirm_prompt:
       en: "Clear conversation history?"
@@ -289,9 +307,24 @@ chat:
     stop:
       en: "Stop"
       zh-CN: "停止"
+    insert:
+      en: "Steer"
+      zh-CN: "插入"
+    insert_tooltip:
+      en: "Interrupt current step and insert immediately (Enter)"
+      zh-CN: "立即打断当前步骤并插入指令（Enter）"
+    queue:
+      en: "Queue"
+      zh-CN: "排队"
+    queue_tooltip:
+      en: "Send automatically after the current step finishes (⌥Enter)"
+      zh-CN: "等待当前步骤完成后自动发送（⌥Enter）"
     hint_multiline:
       en: "Enter to send · Shift+Enter for new line"
       zh-CN: "Enter 发送 · Shift+Enter 换行"
+    hint_busy:
+      en: "Enter to steer · ⌥Enter to queue · Shift+Enter for new line"
+      zh-CN: "Enter 插入打断 · ⌥Enter 排队 · Shift+Enter 换行"
     add_mention:
       en: "Reference (@)"
       zh-CN: "引用 (@)"
@@ -481,6 +514,59 @@ chat:
     frame_region:
       en: "Frame %{tc} [%{x}%,%{y}%,%{w}%×%{h}%]"
       zh-CN: "画面帧 %{tc} [%{x}%,%{y}%,%{w}%×%{h}%]"
+  queue:
+    header_one:
+      en: "%{count} pending message"
+      zh-CN: "%{count} 条待发送指令"
+    header_other:
+      en: "%{count} pending messages"
+      zh-CN: "%{count} 条待发送指令"
+    inserting_badge:
+      en: "Steering…"
+      zh-CN: "即将插入…"
+    queued_badge:
+      en: "Queued"
+      zh-CN: "排队中"
+    insert_now:
+      en: "Steer now"
+      zh-CN: "立即插入"
+    remove:
+      en: "Remove from queue"
+      zh-CN: "从队列移除"
+    steering_status:
+      en: "Interrupting current step to insert your message…"
+      zh-CN: "正在打断当前步骤以插入新指令…"
+    queued_status:
+      en: "Message queued (%{count} waiting)"
+      zh-CN: "已加入发送队列（共 %{count} 条等待）"
+  model:
+    selector_tooltip:
+      en: "Choose model & reasoning settings"
+      zh-CN: "选择模型与思考强度"
+    provider_section:
+      en: "Provider"
+      zh-CN: "模型通道"
+    model_section:
+      en: "Model"
+      zh-CN: "模型"
+    effort_section:
+      en: "Reasoning effort"
+      zh-CN: "思考强度"
+    applies_next_turn:
+      en: "Applies after current turn"
+      zh-CN: "当前回复结束后生效"
+    switching:
+      en: "Switching to %{name}…"
+      zh-CN: "正在切换为 %{name}…"
+    switched:
+      en: "Model set to %{name}"
+      zh-CN: "已切换为 %{name}"
+    queued_switch:
+      en: "Will switch to %{name} after current response"
+      zh-CN: "当前回复结束后将切换为 %{name}"
+    switch_failed:
+      en: "Could not switch model: %{error}"
+      zh-CN: "切换模型失败：%{error}"
   status:
     ready_models:
       en: "Ready · 328 effects · 46 AI tools (%{device})"

@@ -12,7 +12,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use rust_i18n::t;
 use std::path::Path;
-use viva_acp::PermissionMode;
+use viva_acp::{AcpConfigOption, PermissionMode};
 
 use crate::ui::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, ContextChip, Icon, IconButton,
@@ -430,11 +430,13 @@ impl VivaWorkbench {
     }
 
     /// Composes `raw_prompt` with all currently active context chips, clears manually attached
-    /// chips, and dispatches via the main tracked ACP turn path.
-    pub(crate) fn submit_chat_prompt_text(&mut self, raw_prompt: String, cx: &mut Context<Self>) {
-        if self.acp_busy {
-            return;
-        }
+    /// chips, and dispatches (or steers/queues mid-turn when `acp_busy`) via the main tracked ACP path.
+    pub(crate) fn submit_chat_prompt_text_with_mode(
+        &mut self,
+        raw_prompt: String,
+        steer_now: bool,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = raw_prompt.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -444,23 +446,22 @@ impl VivaWorkbench {
         let full_prompt = compose_prompt_with_context(&trimmed, &chips);
         self.chat_ui.attached_chips.clear();
 
-        if self.acp_agents.is_empty() {
-            self.chat.push_user("local", &trimmed);
-            self.chat
-                .push_system(t!("chat.status.no_agent_notice").into_owned());
-            self.status_banner = t!("chat.header.no_agent_detected").into_owned();
-            self.persist_active_chat_session();
-            cx.notify();
-            return;
-        }
-
-        self.dispatch_tracked_acp_prompt(full_prompt, trimmed, cx);
+        self.enqueue_or_dispatch_prompt(full_prompt, trimmed, steer_now, cx);
     }
 
-    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.acp_busy {
-            return;
-        }
+    /// Composes `raw_prompt` with active context chips and dispatches (or steers mid-turn).
+    pub(crate) fn submit_chat_prompt_text(&mut self, raw_prompt: String, cx: &mut Context<Self>) {
+        self.submit_chat_prompt_text_with_mode(raw_prompt, true, cx);
+    }
+
+    /// Submits the current composer buffer immediately when idle, or mid-turn as either a live
+    /// steering interruption (`steer_now = true`) or a non-interrupting queue item (`steer_now = false`).
+    pub(crate) fn submit_composer_with_mode(
+        &mut self,
+        steer_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let raw = self
             .chat_ui
             .composer_state
@@ -471,7 +472,7 @@ impl VivaWorkbench {
             return;
         }
 
-        // Clear composer buffer immediately
+        // Clear composer buffer immediately so the user can keep typing without delay.
         if let Some(state) = self.chat_ui.composer_state.clone() {
             state.update(cx, |s, cx| {
                 s.set_value(String::new(), window, cx);
@@ -480,7 +481,11 @@ impl VivaWorkbench {
         self.chat_ui.popup = None;
         self.chat_ui.popup_dismissed_at = None;
 
-        self.submit_chat_prompt_text(raw, cx);
+        self.submit_chat_prompt_text_with_mode(raw, steer_now, cx);
+    }
+
+    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_composer_with_mode(true, window, cx);
     }
 
     fn handle_composer_key_down(
@@ -489,10 +494,20 @@ impl VivaWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
         if self.chat_ui.popup.is_none() {
+            // Option+Enter queues a follow-up prompt without interrupting the active turn.
+            if key == "enter"
+                && event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.shift
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+            {
+                self.submit_composer_with_mode(false, window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
-        let key = event.keystroke.key.as_str();
         let suggestions_len = self.current_popup_suggestions().len();
         match key {
             "escape" => {
@@ -643,6 +658,13 @@ impl VivaWorkbench {
         };
 
         let agent_selector_el = self.render_composer_agent_selector(variant, &theme, cx);
+        let model_selector_el = self.render_composer_model_selector(variant, &theme, cx);
+        let has_model_selector = model_selector_el.is_some();
+        let has_draft = self
+            .chat_ui
+            .composer_state
+            .as_ref()
+            .is_some_and(|s| !s.read(cx).value().trim().is_empty());
 
         let perm_control: AnyElement = match variant {
             ComposerVariant::Compact => IconButton::new("chat-perm-toggle", perm_icon)
@@ -669,9 +691,13 @@ impl VivaWorkbench {
             .flex_1()
             .min_w_0()
             .flex()
+            .when(has_model_selector || (self.acp_busy && has_draft), |row| {
+                row.flex_wrap()
+            })
             .items_center()
             .gap(theme.spacing.xs)
             .child(agent_selector_el)
+            .children(model_selector_el)
             .child(
                 IconButton::new("chat-trigger-mention", IconName::AtSign)
                     .sm()
@@ -690,7 +716,44 @@ impl VivaWorkbench {
             )
             .child(perm_control);
 
-        let submit_btn = if self.acp_busy {
+        let submit_btn = if self.acp_busy && has_draft {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(theme.spacing.xs)
+                .child(
+                    Button::new("chat-composer-queue")
+                        .label(t!("chat.composer.queue").into_owned())
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .tooltip(t!("chat.composer.queue_tooltip").into_owned())
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                            this.submit_composer_with_mode(false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("chat-composer-steer")
+                        .label(t!("chat.composer.insert").into_owned())
+                        .icon(IconName::ArrowUp)
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Sm)
+                        .tooltip(t!("chat.composer.insert_tooltip").into_owned())
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                            this.submit_composer_with_mode(true, window, cx);
+                        })),
+                )
+                .child(
+                    IconButton::new("chat-composer-stop", IconName::Square)
+                        .sm()
+                        .variant(ButtonVariant::Danger)
+                        .tooltip(t!("chat.composer.stop").into_owned())
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                            this.cancel_active_acp_turn(cx);
+                        })),
+                )
+                .into_any_element()
+        } else if self.acp_busy {
             Button::new("chat-composer-stop")
                 .label(t!("chat.composer.stop").into_owned())
                 .icon(IconName::Square)
@@ -717,6 +780,9 @@ impl VivaWorkbench {
                 .px(theme.spacing.sm)
                 .pt(theme.spacing.xs)
                 .flex()
+                .when(has_model_selector || (self.acp_busy && has_draft), |row| {
+                    row.flex_wrap()
+                })
                 .items_center()
                 .justify_between()
                 .gap(theme.spacing.sm)
@@ -724,7 +790,12 @@ impl VivaWorkbench {
                 .child(submit_btn),
         );
 
+        let queued_strip_el = self.render_queued_prompts_strip(&theme, cx);
         let mut container = div().flex().flex_col().gap(theme.spacing.xs);
+
+        if let Some(strip) = queued_strip_el {
+            container = container.child(strip);
+        }
 
         if let Some(popup) = popup_state {
             let popup_el = self.render_autocomplete_popup(popup, suggestions, &theme, cx);
@@ -741,12 +812,17 @@ impl VivaWorkbench {
         }
 
         if variant == ComposerVariant::Compact {
+            let hint_text = if self.acp_busy {
+                t!("chat.composer.hint_busy").into_owned()
+            } else {
+                t!("chat.composer.hint_multiline").into_owned()
+            };
             container = container.child(
                 div()
                     .px(theme.spacing.xs)
                     .text_size(theme.typography.caption)
                     .text_color(theme.colors.text.tertiary)
-                    .child(t!("chat.composer.hint_multiline").into_owned()),
+                    .child(hint_text),
             );
         }
 
@@ -868,6 +944,396 @@ impl VivaWorkbench {
         }
 
         list
+    }
+
+    /// Renders the pending steering / queued prompts strip above the composer when prompts were
+    /// submitted mid-turn while an ACP turn is actively streaming.
+    fn render_queued_prompts_strip(
+        &self,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.chat_ui.queued_prompts.is_empty() {
+            return None;
+        }
+        let count = self.chat_ui.queued_prompts.len();
+        let header_label = if count == 1 {
+            t!("chat.queue.header_one", count = count).into_owned()
+        } else {
+            t!("chat.queue.header_other", count = count).into_owned()
+        };
+
+        let mut strip = div()
+            .id("chat-queued-prompts")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.xs)
+            .px(theme.spacing.sm)
+            .py(theme.spacing.xs)
+            .rounded(theme.radii.md)
+            .bg(theme.colors.bg.elevated)
+            .border_1()
+            .border_color(theme.colors.border.subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        Icon::new(IconName::Clock)
+                            .size(IconSize::Sm)
+                            .color(theme.colors.accent_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.typography.caption)
+                            .text_color(theme.colors.text.secondary)
+                            .child(SharedString::from(header_label)),
+                    ),
+            );
+
+        for item in &self.chat_ui.queued_prompts {
+            let item_id = item.id;
+            let preview: String = item
+                .display_prompt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let badge = if item.steer_now {
+                Badge::new(t!("chat.queue.inserting_badge").into_owned())
+                    .variant(BadgeVariant::Accent)
+            } else {
+                Badge::new(t!("chat.queue.queued_badge").into_owned())
+                    .variant(BadgeVariant::Neutral)
+            };
+
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("chat-queued-item-{item_id}")))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.spacing.xs)
+                    .px(theme.spacing.xs)
+                    .py(theme.spacing.xs * 0.5)
+                    .rounded(theme.radii.sm)
+                    .bg(theme.colors.bg.panel)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs)
+                            .child(badge)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme.typography.label)
+                                    .text_color(theme.colors.text.primary)
+                                    .child(SharedString::from(preview)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(theme.spacing.xs * 0.5)
+                            .when(!item.steer_now, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "chat-queue-steer-{item_id}"
+                                    )))
+                                    .label(t!("chat.queue.insert_now").into_owned())
+                                    .icon(IconName::ArrowUp)
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .on_click(cx.listener(
+                                        move |this, _: &gpui::ClickEvent, _, cx| {
+                                            this.promote_queued_prompt_and_steer(item_id, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("chat-queue-remove-{item_id}")),
+                                    IconName::X,
+                                )
+                                .sm()
+                                .tooltip(t!("chat.queue.remove").into_owned())
+                                .on_click(cx.listener(
+                                    move |this, _: &gpui::ClickEvent, _, cx| {
+                                        this.remove_queued_prompt_item(item_id, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        Some(strip.into_any_element())
+    }
+
+    /// Renders the native ACP Model / Provider / Reasoning Effort selector popover pill next to
+    /// the Agent selector whenever the active agent advertises `configOptions` (or legacy `models`).
+    fn render_composer_model_selector(
+        &self,
+        variant: ComposerVariant,
+        theme: &VivaTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let model_opt = self
+            .chat_ui
+            .acp_config_options
+            .iter()
+            .find(|o| o.is_model_selector())
+            .cloned()?;
+        let provider_opt = self
+            .chat_ui
+            .acp_config_options
+            .iter()
+            .find(|o| o.is_model_provider_selector())
+            .cloned();
+        let effort_opt = self
+            .chat_ui
+            .acp_config_options
+            .iter()
+            .find(|o| o.is_thought_level_selector())
+            .cloned();
+
+        let variant_tag = match variant {
+            ComposerVariant::Compact => "compact",
+            ComposerVariant::Centered => "centered",
+        };
+        let current_model_label = model_opt.current_display_name().to_string();
+        let pill_max_w = match variant {
+            ComposerVariant::Compact => theme.spacing.xxl * 4.5,
+            ComposerVariant::Centered => theme.spacing.xxl * 7.0,
+        };
+        let anchor = match variant {
+            ComposerVariant::Compact => Anchor::BottomLeft,
+            ComposerVariant::Centered => Anchor::TopLeft,
+        };
+        let wb_entity = cx.entity();
+        let pop_theme = theme.clone();
+        let is_busy = self.acp_busy;
+
+        let trigger = GpuiButton::new(SharedString::from(format!(
+            "chat-composer-model-trigger-{variant_tag}"
+        )))
+        .secondary()
+        .small()
+        .rounded(theme.radii.md)
+        .bg(theme.colors.bg.panel)
+        .border_1()
+        .border_color(theme.colors.border.subtle)
+        .text_size(theme.typography.label)
+        .gap(theme.spacing.xs)
+        .tooltip(t!("chat.model.selector_tooltip").into_owned())
+        .icon(
+            Icon::new(IconName::Cpu)
+                .size(IconSize::Sm)
+                .color(theme.colors.text.secondary)
+                .into_gpui_icon(theme),
+        )
+        .child(
+            div()
+                .max_w(pill_max_w)
+                .truncate()
+                .text_size(theme.typography.label)
+                .text_color(theme.colors.text.primary)
+                .child(SharedString::from(current_model_label)),
+        )
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .size(IconSize::Sm)
+                .color(theme.colors.text.tertiary),
+        );
+
+        Some(
+            Popover::new(SharedString::from(format!(
+                "chat-composer-model-popover-{variant_tag}"
+            )))
+            .anchor(anchor)
+            .trigger(trigger)
+            .content(move |_popover_state, _window, cx| {
+                let pop_entity = cx.entity();
+                let mut menu = div()
+                    .id(SharedString::from(format!(
+                        "composer-model-menu-{variant_tag}"
+                    )))
+                    .w(pop_theme.spacing.xxl * 12.0)
+                    .max_h(pop_theme.spacing.xxl * 15.0)
+                    .overflow_y_scroll()
+                    .p(pop_theme.spacing.xs)
+                    .flex()
+                    .flex_col()
+                    .gap(pop_theme.spacing.xs);
+
+                if let Some(ref prov) = provider_opt {
+                    menu = menu
+                        .child(render_config_pill_section(
+                            SharedString::from(format!("composer-provider-sec-{variant_tag}")),
+                            t!("chat.model.provider_section").into_owned(),
+                            prov,
+                            &pop_theme,
+                            wb_entity.clone(),
+                            pop_entity.clone(),
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(HAIRLINE_PX))
+                                .my(pop_theme.spacing.xs * 0.5)
+                                .bg(pop_theme.colors.border.subtle),
+                        );
+                }
+
+                // Model section header
+                menu = menu.child(
+                    div()
+                        .px(pop_theme.spacing.sm)
+                        .pt(pop_theme.spacing.xs * 0.5)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(pop_theme.spacing.xs)
+                        .child(
+                            div()
+                                .text_size(pop_theme.typography.caption)
+                                .text_color(pop_theme.colors.text.tertiary)
+                                .child(t!("chat.model.model_section").into_owned()),
+                        )
+                        .when(is_busy, |row| {
+                            row.child(
+                                div()
+                                    .text_size(pop_theme.typography.caption)
+                                    .text_color(pop_theme.colors.accent_text)
+                                    .child(t!("chat.model.applies_next_turn").into_owned()),
+                            )
+                        }),
+                );
+
+                // Flat or grouped model choices
+                let mut last_group: Option<String> = None;
+                for (idx, choice) in model_opt.options.iter().enumerate() {
+                    if let Some(ref group_label) = choice.group
+                        && last_group.as_deref() != Some(group_label.as_str())
+                    {
+                        last_group = Some(group_label.clone());
+                        menu = menu.child(
+                            div()
+                                .px(pop_theme.spacing.sm)
+                                .pt(pop_theme.spacing.xs)
+                                .text_size(pop_theme.typography.caption)
+                                .text_color(pop_theme.colors.text.tertiary)
+                                .child(SharedString::from(group_label.clone())),
+                        );
+                    }
+
+                    let is_active = choice.value == model_opt.current_value;
+                    let wb = wb_entity.clone();
+                    let st = pop_entity.clone();
+                    let cfg_id = model_opt.id.clone();
+                    let cfg_val = choice.value.clone();
+                    let hover_bg = pop_theme.colors.bg.hover;
+                    let base_bg = if is_active {
+                        pop_theme.colors.bg.selected
+                    } else {
+                        gpui::transparent_black()
+                    };
+
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "composer-model-opt-{variant_tag}-{idx}"
+                            )))
+                            .flex()
+                            .items_start()
+                            .gap(pop_theme.spacing.xs)
+                            .px(pop_theme.spacing.sm)
+                            .py(pop_theme.spacing.xs)
+                            .rounded(pop_theme.radii.sm)
+                            .cursor_pointer()
+                            .bg(base_bg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_: &MouseDownEvent, window, cx: &mut App| {
+                                    st.update(cx, |p, cx| p.dismiss(window, cx));
+                                    wb.update(cx, |this, cx| {
+                                        this.select_acp_config_option(
+                                            cfg_id.clone(),
+                                            cfg_val.clone(),
+                                            cx,
+                                        );
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .child(div().pt(pop_theme.spacing.xs * 0.5).child(if is_active {
+                                Icon::new(IconName::Check)
+                                    .size(IconSize::Sm)
+                                    .color(pop_theme.colors.accent_text)
+                                    .into_any_element()
+                            } else {
+                                div().w(pop_theme.icons.sm).into_any_element()
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(pop_theme.typography.label)
+                                            .text_color(pop_theme.colors.text.primary)
+                                            .child(SharedString::from(choice.name.clone())),
+                                    )
+                                    .when_some(choice.description.clone(), |col, desc| {
+                                        col.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(pop_theme.typography.caption)
+                                                .text_color(pop_theme.colors.text.tertiary)
+                                                .child(SharedString::from(desc)),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                if let Some(ref eff) = effort_opt {
+                    menu = menu
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(HAIRLINE_PX))
+                                .my(pop_theme.spacing.xs * 0.5)
+                                .bg(pop_theme.colors.border.subtle),
+                        )
+                        .child(render_config_pill_section(
+                            SharedString::from(format!("composer-effort-sec-{variant_tag}")),
+                            t!("chat.model.effort_section").into_owned(),
+                            eff,
+                            &pop_theme,
+                            wb_entity.clone(),
+                            pop_entity.clone(),
+                        ));
+                }
+
+                menu
+            })
+            .into_any_element(),
+        )
     }
 
     /// Always-visible composer agent selector: renders a Popover pill when agents are available
@@ -1100,6 +1566,84 @@ impl VivaWorkbench {
         })
         .into_any_element()
     }
+}
+
+fn render_config_pill_section(
+    section_id: SharedString,
+    title: String,
+    option: &AcpConfigOption,
+    theme: &VivaTheme,
+    wb_entity: gpui::Entity<VivaWorkbench>,
+    pop_entity: gpui::Entity<gpui_component::popover::PopoverState>,
+) -> impl IntoElement {
+    let mut pills = div()
+        .px(theme.spacing.sm)
+        .pb(theme.spacing.xs * 0.5)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(theme.spacing.xs);
+
+    for (idx, choice) in option.options.iter().enumerate() {
+        let is_active = choice.value == option.current_value;
+        let wb = wb_entity.clone();
+        let st = pop_entity.clone();
+        let cfg_id = option.id.clone();
+        let cfg_val = choice.value.clone();
+        let hover_bg = theme.colors.bg.hover;
+
+        pills = pills.child(
+            div()
+                .id(SharedString::from(format!("{section_id}-{idx}")))
+                .px(theme.spacing.sm)
+                .py(theme.spacing.xs * 0.5)
+                .rounded(theme.radii.sm)
+                .border_1()
+                .border_color(if is_active {
+                    theme.colors.border.focus
+                } else {
+                    theme.colors.border.subtle
+                })
+                .bg(if is_active {
+                    theme.colors.bg.selected
+                } else {
+                    theme.colors.bg.panel
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |_: &MouseDownEvent, window, cx: &mut App| {
+                        st.update(cx, |p, cx| p.dismiss(window, cx));
+                        wb.update(cx, |this, cx| {
+                            this.select_acp_config_option(cfg_id.clone(), cfg_val.clone(), cx);
+                        });
+                        cx.stop_propagation();
+                    },
+                )
+                .text_size(theme.typography.caption)
+                .text_color(if is_active {
+                    theme.colors.accent_text
+                } else {
+                    theme.colors.text.secondary
+                })
+                .child(SharedString::from(choice.name.clone())),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme.spacing.xs)
+        .child(
+            div()
+                .px(theme.spacing.sm)
+                .pt(theme.spacing.xs * 0.5)
+                .text_size(theme.typography.caption)
+                .text_color(theme.colors.text.tertiary)
+                .child(SharedString::from(title)),
+        )
+        .child(pills)
 }
 
 fn render_agent_popover_action(

@@ -7,8 +7,8 @@
 use anyhow::anyhow;
 use gpui::{
     AppContext, ClickEvent, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    KeyDownEvent, MouseButton, ParentElement, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use rust_i18n::t;
@@ -239,7 +239,7 @@ impl VivaWorkbench {
                 text: t!("chat.status.no_agent_notice").into_owned(),
                 frame_sec: None,
             });
-            self.chat_ui.quick_chat_scroll.scroll_to_bottom();
+            self.chat_ui.pin_quick_chat_to_bottom();
             cx.notify();
             return;
         }
@@ -275,7 +275,7 @@ impl VivaWorkbench {
                         text: t!("chat.quick.error_prefix", error = err.to_string()).into_owned(),
                         frame_sec: None,
                     });
-                    self.chat_ui.quick_chat_scroll.scroll_to_bottom();
+                    self.chat_ui.pin_quick_chat_to_bottom();
                     cx.notify();
                     return;
                 }
@@ -285,6 +285,7 @@ impl VivaWorkbench {
             mut event_rx,
             cancel_handle_rx,
             result_rx,
+            connect_abort: _,
         } = dispatched;
 
         let assistant_id = self.chat_ui.alloc_quick_msg_id();
@@ -296,7 +297,7 @@ impl VivaWorkbench {
         });
         self.chat_ui.quick_chat_busy = true;
         self.chat_ui.quick_chat_cancel = None;
-        self.chat_ui.quick_chat_scroll.scroll_to_bottom();
+        self.chat_ui.pin_quick_chat_to_bottom();
         cx.notify();
 
         // Capture live cancel handle for the isolated quick-chat bridge.
@@ -341,7 +342,7 @@ impl VivaWorkbench {
                             batch.clear();
                         }
                         if any_text {
-                            view.chat_ui.quick_chat_scroll.scroll_to_bottom();
+                            view.chat_ui.follow_quick_chat_bottom_if_pinned();
                             cx.notify();
                         }
                         true
@@ -395,7 +396,7 @@ impl VivaWorkbench {
                         }
                     }
                 }
-                view.chat_ui.quick_chat_scroll.scroll_to_bottom();
+                view.chat_ui.follow_quick_chat_bottom_if_pinned();
                 cx.notify();
             });
         })
@@ -477,6 +478,24 @@ impl VivaWorkbench {
         let mut msg_list = div()
             .id("quick-chat-scroll")
             .track_scroll(&self.chat_ui.quick_chat_scroll)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                let offset_y = f32::from(this.chat_ui.quick_chat_scroll.offset().y);
+                let max_y = f32::from(this.chat_ui.quick_chat_scroll.max_offset().y);
+                let next = super::state::next_sticky_bottom_after_wheel(
+                    this.chat_ui.quick_chat_stick_to_bottom,
+                    offset_y,
+                    max_y,
+                    delta_y,
+                );
+                if next != this.chat_ui.quick_chat_stick_to_bottom {
+                    this.chat_ui.quick_chat_stick_to_bottom = next;
+                    if next {
+                        this.chat_ui.quick_chat_scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                }
+            }))
             .flex()
             .flex_col()
             .gap(theme.spacing.xs)
