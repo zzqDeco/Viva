@@ -49,18 +49,18 @@ use crate::ui::export::{
     render_export_settings_modal,
 };
 use crate::ui::shell::{RightDockTab, ShellState, next_jkl_shuttle_rate};
-use crate::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme};
+use crate::ui::theme::{ActiveVivaTheme, ThemeMode};
 use crate::{
     AddMarker, AutoCloseGaps, ClearRecentProjects, DeleteClip, ExportFcpxml, ExportJianying,
     ExportMp4, ExportOtio, FocusAssistantTab, FocusEffectSearch, FocusInspectorTab, HideApp,
     HideOtherApps, ImportMedia, MinimizeWindow, NewEmptyProject, NewLandscapeSequence,
     NewPortraitSequence, NewProjectInFolder, OpenAgentManager, OpenCommandPalette, OpenLogsFolder,
     OpenProjectFolder, OpenRecentProject0, OpenRecentProject1, OpenRecentProject2,
-    OpenRecentProject3, OpenRecentProject4, OpenRecentProject5, RedoEdit, ReviewTimelineQa,
-    SaveProjectAsFolder, SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight, SetThemeSystem,
-    ShowAllApps, SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer, ToggleDocumentsDrawer,
-    ToggleFullScreen, TogglePlay, ToggleRightDock, ToggleSafeZones, ToggleTimelinePanel, UndoEdit,
-    ZoomInTimeline, ZoomOutTimeline, ZoomWindow,
+    OpenRecentProject3, OpenRecentProject4, OpenRecentProject5, OpenSettings, RedoEdit,
+    ReviewTimelineQa, SaveProjectAsFolder, SetLocaleEn, SetLocaleZhCn, SetThemeDark, SetThemeLight,
+    SetThemeSystem, ShowAllApps, SplitClip, ToggleAssetsDrawer, ToggleCompositionsDrawer,
+    ToggleDocumentsDrawer, ToggleFullScreen, TogglePlay, ToggleRightDock, ToggleSafeZones,
+    ToggleTimelinePanel, UndoEdit, ZoomInTimeline, ZoomOutTimeline, ZoomWindow,
 };
 use rust_i18n::t;
 
@@ -1780,6 +1780,7 @@ impl VivaWorkbench {
         };
         wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
         wb.timeline_ui.expanded = wb.shell.layout.bottom_expanded;
+        wb.timeline_ui.auto_ingest_enabled = wb.shell.layout.auto_ingest_enabled;
         wb.chat_ui.mounted_agent_modal_at_root = true;
         wb.ensure_chat_registry_and_sessions_loaded();
         if start_empty {
@@ -1808,6 +1809,7 @@ impl VivaWorkbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut wb = Self::new_inner(project_root, start_empty, true, cx);
+        wb.shell.persist_to_disk = false;
         wb.shell.layout = crate::ui::shell::ShellLayoutState::default();
         wb.shell.diagnostics.clear();
         wb.left_tab = LeftTab::from(wb.shell.layout.active_drawer);
@@ -1821,6 +1823,8 @@ impl VivaWorkbench {
     /// presence, and shell layout dimensions) to deterministic values so visual snapshot tests
     /// match across local Apple Silicon Macs and GitHub Actions macOS runners.
     pub fn apply_deterministic_snapshot_env(&mut self) {
+        self.shell.persist_to_disk = false;
+        self.shell.settings_open = false;
         self.hardware = None;
         self.acp_agents = vec![AcpAgentDescriptor {
             id: "fx".to_string(),
@@ -2171,8 +2175,10 @@ impl VivaWorkbench {
         self.shell
             .layout
             .record_opened_project(&self.workspace.root);
-        self.shell.layout.save_default();
-        cx.set_menus(crate::build_macos_menus());
+        self.shell.save_layout();
+        cx.set_menus(crate::build_macos_menus_with_appearance(
+            cx.viva_theme().appearance_override,
+        ));
         self.shell.project.renaming_title = false;
         self.export_ui.last_completed = None;
         self.doc = doc;
@@ -2261,8 +2267,10 @@ impl VivaWorkbench {
 
     pub(crate) fn clear_recent_projects_menu(&mut self, cx: &mut Context<Self>) {
         self.shell.layout.clear_recent_projects();
-        self.shell.layout.save_default();
-        cx.set_menus(crate::build_macos_menus());
+        self.shell.save_layout();
+        cx.set_menus(crate::build_macos_menus_with_appearance(
+            cx.viva_theme().appearance_override,
+        ));
         cx.notify();
     }
 
@@ -2365,6 +2373,7 @@ impl VivaWorkbench {
     /// prompt card, Quick HUD inline editor, chat modal, or palette currently owns keyboard focus.
     pub fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.palette_ui.is_open
+            || self.shell.settings_open
             || self.export_ui.is_open
             || self.shell.project.renaming_title
             || self
@@ -4386,6 +4395,7 @@ impl Render for VivaWorkbench {
         let palette_overlay = self.render_command_palette(window, cx);
         let agent_modal_overlay = self.render_agent_manager_modal(window, cx);
         let export_modal_overlay = self.render_export_modal_overlay(window, cx);
+        let settings_modal_overlay = self.render_settings_modal_overlay(window, cx);
 
         div()
             .id("viva-workbench-root")
@@ -4420,30 +4430,26 @@ impl Render for VivaWorkbench {
             .on_action(cx.listener(|this, _: &OpenLogsFolder, _, cx| {
                 this.open_logs_folder_in_finder(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.open_settings_modal(cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenAgentManager, window, cx| {
                 this.open_agent_manager_modal(window, cx);
             }))
-            .on_action(cx.listener(|_this, _: &SetThemeDark, window, cx| {
-                VivaTheme::set_mode(Some(ThemeMode::Dark), Some(window), cx);
-                cx.notify();
+            .on_action(cx.listener(|this, _: &SetThemeDark, window, cx| {
+                this.apply_appearance_preference(Some(ThemeMode::Dark), Some(window), cx);
             }))
-            .on_action(cx.listener(|_this, _: &SetThemeLight, window, cx| {
-                VivaTheme::set_mode(Some(ThemeMode::Light), Some(window), cx);
-                cx.notify();
+            .on_action(cx.listener(|this, _: &SetThemeLight, window, cx| {
+                this.apply_appearance_preference(Some(ThemeMode::Light), Some(window), cx);
             }))
-            .on_action(cx.listener(|_this, _: &SetThemeSystem, window, cx| {
-                VivaTheme::set_mode(None, Some(window), cx);
-                cx.notify();
+            .on_action(cx.listener(|this, _: &SetThemeSystem, window, cx| {
+                this.apply_appearance_preference(None, Some(window), cx);
             }))
-            .on_action(cx.listener(|_this, _: &SetLocaleZhCn, _, cx| {
-                crate::ui::i18n::set_locale(crate::ui::i18n::AppLocale::ZhCn);
-                cx.set_menus(crate::build_macos_menus());
-                cx.notify();
+            .on_action(cx.listener(|this, _: &SetLocaleZhCn, _, cx| {
+                this.apply_locale_preference(crate::ui::i18n::AppLocale::ZhCn, cx);
             }))
-            .on_action(cx.listener(|_this, _: &SetLocaleEn, _, cx| {
-                crate::ui::i18n::set_locale(crate::ui::i18n::AppLocale::En);
-                cx.set_menus(crate::build_macos_menus());
-                cx.notify();
+            .on_action(cx.listener(|this, _: &SetLocaleEn, _, cx| {
+                this.apply_locale_preference(crate::ui::i18n::AppLocale::En, cx);
             }))
             .on_action(cx.listener(|this, _: &NewProjectInFolder, _, cx| {
                 this.trigger_new_project_in_folder(cx);
@@ -4600,6 +4606,13 @@ impl Render for VivaWorkbench {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.shell.settings_open {
+                    if event.keystroke.key.as_str() == "escape" {
+                        this.close_settings_modal(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.export_ui.is_open {
                     if event.keystroke.key.as_str() == "escape" {
                         this.export_ui.close();
@@ -4654,6 +4667,7 @@ impl Render for VivaWorkbench {
             .child(palette_overlay)
             .children(agent_modal_overlay)
             .children(export_modal_overlay)
+            .children(settings_modal_overlay)
     }
 }
 
@@ -5877,7 +5891,7 @@ while True:
         );
         let keybindings = build_macos_keybindings();
         assert!(!keybindings.is_empty());
-        for combo in ["cmd-h", "cmd-alt-h", "ctrl-cmd-f"] {
+        for combo in ["cmd-h", "cmd-alt-h", "ctrl-cmd-f", "cmd-,"] {
             let parsed = gpui::Keystroke::parse(combo).expect("valid macOS keystroke");
             assert!(
                 keybindings
@@ -5886,6 +5900,46 @@ while True:
                 "missing macOS keybinding '{combo}'"
             );
         }
+        // `cmd-,` must bind to OpenSettings (standard macOS Settings shortcut), not OpenAgentManager.
+        let cmd_comma = gpui::Keystroke::parse("cmd-,").expect("valid cmd-, keystroke");
+        let comma_binding = keybindings
+            .iter()
+            .find(|b| {
+                b.match_keystrokes(std::slice::from_ref(&cmd_comma))
+                    .is_some()
+            })
+            .expect("cmd-, keybinding present");
+        assert!(
+            comma_binding.action().partial_eq(&OpenSettings),
+            "cmd-, must open native Settings modal"
+        );
+        // Appearance submenu items reflect the active appearance override checkmarks cleanly.
+        let light_menus = crate::build_macos_menus_with_appearance(Some(ThemeMode::Light));
+        let light_checked: Vec<bool> = match &light_menus[0].items[3] {
+            gpui::MenuItem::Submenu(sub) => sub
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    gpui::MenuItem::Action { checked, .. } => Some(*checked),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(light_checked, vec![false, false, true]);
+        let sys_menus = crate::build_macos_menus_with_appearance(None);
+        let sys_checked: Vec<bool> = match &sys_menus[0].items[3] {
+            gpui::MenuItem::Submenu(sub) => sub
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    gpui::MenuItem::Action { checked, .. } => Some(*checked),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(sys_checked, vec![true, false, false]);
         // Native clipboard actions must live in Edit menu OsAction items, not global keybindings
         // that would shadow Input/Textarea shortcuts.
         for combo in ["cmd-x", "cmd-c", "cmd-v", "cmd-a"] {

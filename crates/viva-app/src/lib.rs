@@ -28,6 +28,7 @@ actions!(
         HideApp,
         HideOtherApps,
         ShowAllApps,
+        OpenSettings,
         OpenAgentManager,
         SetThemeDark,
         SetThemeLight,
@@ -84,11 +85,18 @@ actions!(
 );
 
 pub fn build_macos_menus() -> Vec<Menu> {
+    build_macos_menus_with_appearance(Some(ui::theme::ThemeMode::Dark))
+}
+
+pub fn build_macos_menus_with_appearance(
+    appearance_override: Option<ui::theme::ThemeMode>,
+) -> Vec<Menu> {
     let active_locale = ui::i18n::current_locale();
     vec![
         Menu {
             name: t!("theme.menu.app").into_owned().into(),
             items: vec![
+                MenuItem::action(t!("theme.menu.settings").into_owned(), OpenSettings),
                 MenuItem::action(
                     t!("theme.menu.manage_agents").into_owned(),
                     OpenAgentManager,
@@ -97,12 +105,15 @@ pub fn build_macos_menus() -> Vec<Menu> {
                 MenuItem::submenu(Menu {
                     name: t!("theme.menu.appearance").into_owned().into(),
                     items: vec![
-                        MenuItem::action(t!("theme.menu.theme_dark").into_owned(), SetThemeDark),
-                        MenuItem::action(t!("theme.menu.theme_light").into_owned(), SetThemeLight),
                         MenuItem::action(
                             t!("theme.menu.theme_system").into_owned(),
                             SetThemeSystem,
-                        ),
+                        )
+                        .checked(appearance_override.is_none()),
+                        MenuItem::action(t!("theme.menu.theme_dark").into_owned(), SetThemeDark)
+                            .checked(appearance_override == Some(ui::theme::ThemeMode::Dark)),
+                        MenuItem::action(t!("theme.menu.theme_light").into_owned(), SetThemeLight)
+                            .checked(appearance_override == Some(ui::theme::ThemeMode::Light)),
                     ],
                     disabled: false,
                 }),
@@ -340,7 +351,7 @@ pub fn build_macos_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-alt-h", HideOtherApps, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
-        KeyBinding::new("cmd-,", OpenAgentManager, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-n", NewProjectInFolder, None),
         KeyBinding::new("cmd-n", NewEmptyProject, None),
         KeyBinding::new("cmd-o", OpenProjectFolder, None),
@@ -547,11 +558,21 @@ pub fn run_main() -> ExitCode {
         } => {
             viva_acp::init_viva_telemetry(viva_acp::VivaLogMode::GuiApp);
             viva_acp::install_panic_crash_hook("viva-app");
+            let saved_prefs = ui::shell::ShellLayoutState::load_default();
+            if std::env::var_os("VIVA_LOCALE").is_none()
+                && let Some(saved_locale) = saved_prefs.parsed_locale()
+            {
+                ui::i18n::set_locale(saved_locale);
+            }
+            let saved_theme_override = saved_prefs.parsed_theme_override();
             application()
                 .with_assets(gpui_kit_assets::AllAssets)
                 .run(move |cx: &mut App| {
                     gpui_component::init(cx);
                     ui::theme::VivaTheme::init(cx);
+                    if let Some(mode_override) = saved_theme_override {
+                        ui::theme::VivaTheme::set_mode(mode_override, None, cx);
+                    }
                     cx.on_action(|_: &QuitApp, cx| {
                         let _ = viva_apple_sys::audio_player_stop();
                         cx.quit();
@@ -566,7 +587,10 @@ pub fn run_main() -> ExitCode {
                         cx.unhide_other_apps();
                     });
                     cx.bind_keys(build_macos_keybindings());
-                    cx.set_menus(build_macos_menus());
+                    let active_override = cx
+                        .try_global::<ui::theme::VivaTheme>()
+                        .and_then(|t| t.appearance_override);
+                    cx.set_menus(build_macos_menus_with_appearance(active_override));
 
                     let bounds = Bounds::centered(
                         None,

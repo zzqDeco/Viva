@@ -44,23 +44,23 @@ timeline:
       en: "Split selected clip at playhead (⌘B)"
       zh-CN: "在播放头分割选中片段 (⌘B)"
     tool_select:
-      en: "Select A"
-      zh-CN: "指针 A"
+      en: "Select (A)"
+      zh-CN: "选择 (A)"
     tool_blade:
-      en: "Blade B"
-      zh-CN: "剃刀 B"
+      en: "Cut tool (B)"
+      zh-CN: "切割 (B)"
     tool_mode_label:
       en: "Timeline tool mode"
       zh-CN: "时间线工具模式"
     snap:
       en: "Snap"
-      zh-CN: "磁吸"
+      zh-CN: "吸附对齐"
     snap_tooltip:
-      en: "Toggle magnetic snap (hold Shift to bypass temporarily)"
-      zh-CN: "切换磁吸对齐（按住 Shift 临时关闭）"
+      en: "Snap clips to nearby cuts and playhead when dragging (hold Shift to turn off temporarily)"
+      zh-CN: "拖动片段时自动吸附到相邻切点与播放头（按住 Shift 临时关闭）"
     magnet_tooltip:
-      en: "Auto-close gaps on main track"
-      zh-CN: "主轨磁吸对齐"
+      en: "Close empty gaps between clips on the main track"
+      zh-CN: "自动拼接主轨道片段，消除中间空白间隙"
     nudge_start_earlier:
       en: "Move clip start earlier (-0.2s)"
       zh-CN: "将片段起点前移 (-0.2s)"
@@ -108,8 +108,8 @@ timeline:
       en: "Tracks (%{count})"
       zh-CN: "轨道（%{count}）"
     main_track_tooltip:
-      en: "Main track (automatically closes gaps on delete)"
-      zh-CN: "主轨道（删除片段时自动吸附空隙）"
+      en: "Main track (automatically closes gaps when deleting clips)"
+      zh-CN: "主轨道（删除片段时自动拼接空隙）"
     hide:
       en: "Hide track"
       zh-CN: "隐藏轨道"
@@ -163,8 +163,8 @@ timeline:
       en: "Prompt AI for this clip"
       zh-CN: "针对此片段指令 AI"
     smart_actions_title:
-      en: "Smart actions"
-      zh-CN: "智能动作"
+      en: "Quick AI tools"
+      zh-CN: "快捷 AI 处理"
     action_transcribe:
       en: "Transcribe captions"
       zh-CN: "转写字幕"
@@ -280,17 +280,17 @@ timeline:
       en: "No supported media files found in dropped items."
       zh-CN: "拖入的文件中没有受支持的媒体格式。"
     tool_select:
-      en: "Select tool active (A)"
-      zh-CN: "已切换至指针工具 (A)"
+      en: "Select tool (A)"
+      zh-CN: "已切换至选择工具 (A)"
     tool_blade:
-      en: "Blade tool active (B) — click any clip to split"
-      zh-CN: "已切换至剃刀工具 (B) — 单击片段即可切分"
+      en: "Cut tool (B) — click any clip to split"
+      zh-CN: "已切换至切割工具 (B) — 单击片段即可切开"
     snap_enabled:
-      en: "Magnetic snap enabled"
-      zh-CN: "已开启磁吸对齐"
+      en: "Clip snapping enabled"
+      zh-CN: "已开启吸附对齐"
     snap_disabled:
-      en: "Magnetic snap disabled"
-      zh-CN: "已关闭磁吸对齐"
+      en: "Clip snapping disabled"
+      zh-CN: "已关闭吸附对齐"
     blade_split_done:
       en: "Split clip %{clip} at %{time}"
       zh-CN: "已在 %{time} 切分片段 %{clip}"

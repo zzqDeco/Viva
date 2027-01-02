@@ -119,12 +119,8 @@ pub enum CatalogIcon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppActionId {
     OpenCommandPalette,
+    OpenSettings,
     OpenAgentManager,
-    SetThemeDark,
-    SetThemeLight,
-    SetThemeSystem,
-    SetLocaleZhCn,
-    SetLocaleEn,
     NewProjectInFolder,
     OpenProjectFolder,
     UndoEdit,
@@ -153,12 +149,8 @@ impl AppActionId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpenCommandPalette => "open_command_palette",
+            Self::OpenSettings => "open_settings",
             Self::OpenAgentManager => "open_agent_manager",
-            Self::SetThemeDark => "set_theme_dark",
-            Self::SetThemeLight => "set_theme_light",
-            Self::SetThemeSystem => "set_theme_system",
-            Self::SetLocaleZhCn => "set_locale_zh_cn",
-            Self::SetLocaleEn => "set_locale_en",
             Self::NewProjectInFolder => "new_project_in_folder",
             Self::OpenProjectFolder => "open_project_folder",
             Self::UndoEdit => "undo_edit",
@@ -1365,7 +1357,18 @@ fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
             "palette.app_action.auto_close_gaps.subtitle",
             CatalogIcon::Wand,
             None,
-            &["magnet", "gaps", "align", "磁吸", "对齐", "主轨"],
+            &[
+                "gaps",
+                "close gaps",
+                "pack",
+                "ripple",
+                "magnet",
+                "空隙",
+                "间隙",
+                "拼接",
+                "消除空隙",
+                "主轨",
+            ],
         ),
         (
             AppActionId::ReviewTimelineQa,
@@ -1373,7 +1376,22 @@ fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
             "palette.app_action.review_timeline_qa.subtitle",
             CatalogIcon::Sparkles,
             None,
-            &["review", "qa", "check", "quality", "检查", "成片", "审片"],
+            &[
+                "check",
+                "issues",
+                "health",
+                "black frame",
+                "freeze",
+                "loudness",
+                "qa",
+                "review",
+                "检测",
+                "问题",
+                "黑帧",
+                "爆音",
+                "画面",
+                "检查成片",
+            ],
         ),
         (
             AppActionId::ToggleRightDock,
@@ -1400,70 +1418,46 @@ fn build_app_actions(locale: CatalogLocale) -> Vec<CatalogEntry> {
             &["assistant", "chat", "ai", "助手", "对话"],
         ),
         (
+            AppActionId::OpenSettings,
+            "palette.app_action.open_settings.title",
+            "palette.app_action.open_settings.subtitle",
+            CatalogIcon::Sliders,
+            Some("⌘,"),
+            &[
+                "settings",
+                "preferences",
+                "appearance",
+                "theme",
+                "dark",
+                "light",
+                "language",
+                "locale",
+                "设置",
+                "偏好设置",
+                "外观",
+                "主题",
+                "深色",
+                "浅色",
+                "语言",
+            ],
+        ),
+        (
             AppActionId::OpenAgentManager,
             "palette.app_action.open_agent_manager.title",
             "palette.app_action.open_agent_manager.subtitle",
             CatalogIcon::Cpu,
-            Some("⌘,"),
-            &[
-                "agents", "acp", "manage", "settings", "助手", "管理", "设置",
-            ],
-        ),
-        (
-            AppActionId::SetThemeDark,
-            "palette.app_action.set_theme_dark.title",
-            "palette.app_action.set_theme_dark.subtitle",
-            CatalogIcon::Palette,
             None,
             &[
-                "theme",
-                "dark",
-                "appearance",
-                "深色",
-                "暗黑",
-                "主题",
-                "外观",
+                "agents",
+                "assistants",
+                "ai",
+                "manage",
+                "claude",
+                "codex",
+                "gemini",
+                "助手",
+                "管理",
             ],
-        ),
-        (
-            AppActionId::SetThemeLight,
-            "palette.app_action.set_theme_light.title",
-            "palette.app_action.set_theme_light.subtitle",
-            CatalogIcon::Palette,
-            None,
-            &[
-                "theme",
-                "light",
-                "appearance",
-                "浅色",
-                "亮色",
-                "主题",
-                "外观",
-            ],
-        ),
-        (
-            AppActionId::SetThemeSystem,
-            "palette.app_action.set_theme_system.title",
-            "palette.app_action.set_theme_system.subtitle",
-            CatalogIcon::Palette,
-            None,
-            &["theme", "system", "auto", "appearance", "跟随系统", "外观"],
-        ),
-        (
-            AppActionId::SetLocaleZhCn,
-            "palette.app_action.set_locale_zh_cn.title",
-            "palette.app_action.set_locale_zh_cn.subtitle",
-            CatalogIcon::ArrowLeftRight,
-            None,
-            &["language", "chinese", "zh", "中文", "简体中文", "语言"],
-        ),
-        (
-            AppActionId::SetLocaleEn,
-            "palette.app_action.set_locale_en.title",
-            "palette.app_action.set_locale_en.subtitle",
-            CatalogIcon::ArrowLeftRight,
-            None,
-            &["language", "english", "en", "英文", "语言"],
         ),
         (
             AppActionId::ExportMp4,
@@ -3071,5 +3065,59 @@ mod tests {
                 "missing ZoomWindow for locale={locale:?} query={zoom_query:?}"
             );
         }
+    }
+
+    #[test]
+    fn settings_action_replaces_raw_theme_and_locale_actions_in_palette() {
+        let project = ProjectContext::default();
+        for locale in [CatalogLocale::En, CatalogLocale::ZhCn] {
+            let cat = StaticCatalog::build(locale);
+            assert!(
+                !cat.entries()
+                    .iter()
+                    .any(|e| e.id.starts_with("action:set_theme_")
+                        || e.id.starts_with("action:set_locale_")),
+                "raw theme/locale rows must not pollute Command Palette in {locale:?}"
+            );
+
+            for query in ["theme", "language", "外观", "语言", "设置"] {
+                let hits = cat.search(query, PaletteFilter::Actions, &project, &[], 10);
+                assert!(
+                    hits.iter().any(|h| {
+                        h.entry.payload == CatalogPayload::Action(AppActionId::OpenSettings)
+                            && h.entry.shortcut.as_deref() == Some("⌘,")
+                    }),
+                    "expected OpenSettings (⌘,) for query={query:?} in {locale:?}"
+                );
+            }
+        }
+
+        let cat_en = StaticCatalog::build(CatalogLocale::En);
+        assert!(
+            cat_en
+                .search("close gaps", PaletteFilter::Actions, &project, &[], 10)
+                .iter()
+                .any(|h| h.entry.payload == CatalogPayload::Action(AppActionId::AutoCloseGaps))
+        );
+        assert!(
+            cat_en
+                .search("check issues", PaletteFilter::Actions, &project, &[], 10)
+                .iter()
+                .any(|h| h.entry.payload == CatalogPayload::Action(AppActionId::ReviewTimelineQa))
+        );
+
+        let cat_zh = StaticCatalog::build(CatalogLocale::ZhCn);
+        assert!(
+            cat_zh
+                .search("消除空隙", PaletteFilter::Actions, &project, &[], 10)
+                .iter()
+                .any(|h| h.entry.payload == CatalogPayload::Action(AppActionId::AutoCloseGaps))
+        );
+        assert!(
+            cat_zh
+                .search("检测画面", PaletteFilter::Actions, &project, &[], 10)
+                .iter()
+                .any(|h| h.entry.payload == CatalogPayload::Action(AppActionId::ReviewTimelineQa))
+        );
     }
 }

@@ -44,16 +44,20 @@ use viva_app::ui::drawers::{
     AssetUiMeta, CenterSurface, create_project_document, generate_asset_thumbnail_frame,
     save_assets_meta,
 };
-use viva_app::ui::i18n::{AppLocale, set_locale};
+use viva_app::ui::i18n::{AppLocale, current_locale, set_locale};
+use viva_app::ui::palette::{
+    AppActionId, CatalogLocale, CatalogPayload, PaletteFilter, ProjectContext, StaticCatalog,
+};
 use viva_app::ui::shell::{
     CanvasToolMode, DrawerKind, HudPopover, clip_canvas_rect_norm, compute_fitted_video_rect,
 };
-use viva_app::ui::theme::{ThemeMode, VivaTheme, fallback_accent};
+use viva_app::ui::theme::{ActiveVivaTheme, ThemeMode, VivaTheme, fallback_accent};
 use viva_app::ui::timeline::style::{LANE_HEIGHT_PX, LANE_ROW_HEIGHT_PX, RULER_HEIGHT_PX};
 use viva_app::ui::timeline::{TimelineToolMode, total_clip_count};
 use viva_app::workbench::{VivaWorkbench, preview_dimensions_for_doc, rgba_frame_to_gpui_image};
 use viva_app::{
-    ExportMp4, FocusInspectorTab, ToggleCompositionsDrawer, ToggleDocumentsDrawer, UndoEdit,
+    ExportMp4, FocusInspectorTab, OpenSettings, SetLocaleEn, SetLocaleZhCn, SetThemeDark,
+    SetThemeLight, SetThemeSystem, ToggleCompositionsDrawer, ToggleDocumentsDrawer, UndoEdit,
     build_macos_keybindings,
 };
 use viva_coreai::MediaAssetEntry;
@@ -1902,6 +1906,112 @@ fn e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics(
     Ok(())
 }
 
+/// Scenario 11: Native `Settings… (⌘,)` modal, live appearance/locale switching via Settings &
+/// macOS menu actions, Escape dismissal, and decluttered Command Palette (`⌘K`).
+fn e2e_11_settings_modal_theme_locale_and_creator_palette(
+    cx: &mut VisualTestAppContext,
+    h: &E2eHarness,
+) -> Result<()> {
+    focus_workbench_root(cx, h.handle, &h.view)?;
+
+    // 1. OpenSettings action opens the native Settings modal and shields stage hotkeys.
+    cx.dispatch_action(h.handle, OpenSettings);
+    pump_frame(cx, h.handle)?;
+
+    let (settings_open, shielded, persist_disabled) =
+        cx.update_window(h.handle, |_, win, cx| {
+            let wb = h.view.read(cx);
+            (
+                wb.shell.settings_open,
+                wb.is_any_text_input_focused(win, cx),
+                !wb.shell.persist_to_disk,
+            )
+        })?;
+    ensure!(
+        settings_open && shielded && persist_disabled,
+        "expected OpenSettings to open modal with hotkey shield and isolated test persistence (open={settings_open}, shielded={shielded}, isolated={persist_disabled})"
+    );
+
+    // 2. Switching appearance via Settings / menu actions updates VivaTheme & ShellLayoutState live.
+    cx.dispatch_action(h.handle, SetThemeLight);
+    pump_frame(cx, h.handle)?;
+    let (light_mode, light_pref) = cx.update_window(h.handle, |_, _, cx| {
+        (
+            cx.viva_theme().mode,
+            h.view.read(cx).shell.layout.preferred_theme.clone(),
+        )
+    })?;
+    ensure!(
+        light_mode == ThemeMode::Light && light_pref.as_deref() == Some("light"),
+        "expected SetThemeLight to switch to Light mode, got mode={light_mode:?}, pref={light_pref:?}"
+    );
+
+    cx.dispatch_action(h.handle, SetThemeSystem);
+    pump_frame(cx, h.handle)?;
+    let (sys_override, sys_pref) = cx.update_window(h.handle, |_, _, cx| {
+        (
+            cx.viva_theme().appearance_override,
+            h.view.read(cx).shell.layout.preferred_theme.clone(),
+        )
+    })?;
+    ensure!(
+        sys_override.is_none() && sys_pref.as_deref() == Some("system"),
+        "expected SetThemeSystem to clear appearance override, got override={sys_override:?}, pref={sys_pref:?}"
+    );
+
+    cx.dispatch_action(h.handle, SetThemeDark);
+    pump_frame(cx, h.handle)?;
+    let dark_mode = cx.update_window(h.handle, |_, _, cx| cx.viva_theme().mode)?;
+    ensure!(
+        dark_mode == ThemeMode::Dark,
+        "expected SetThemeDark to restore Dark mode, got {dark_mode:?}"
+    );
+
+    // 3. Switching language via Settings / menu actions updates locale and ShellLayoutState live.
+    cx.dispatch_action(h.handle, SetLocaleEn);
+    pump_frame(cx, h.handle)?;
+    let en_pref = cx.read_entity(&h.view, |wb, _| wb.shell.layout.preferred_locale.clone());
+    ensure!(
+        current_locale() == AppLocale::En && en_pref.as_deref() == Some("en"),
+        "expected SetLocaleEn to switch locale to en, got {:?} / {en_pref:?}",
+        current_locale()
+    );
+
+    cx.dispatch_action(h.handle, SetLocaleZhCn);
+    pump_frame(cx, h.handle)?;
+    let zh_pref = cx.read_entity(&h.view, |wb, _| wb.shell.layout.preferred_locale.clone());
+    ensure!(
+        current_locale() == AppLocale::ZhCn && zh_pref.as_deref() == Some("zh-CN"),
+        "expected SetLocaleZhCn to restore zh-CN, got {:?} / {zh_pref:?}",
+        current_locale()
+    );
+
+    // 4. Escape dismisses the Settings modal cleanly.
+    send_key_down(cx, h.handle, "escape")?;
+    pump_frame(cx, h.handle)?;
+    let still_open = cx.read_entity(&h.view, |wb, _| wb.shell.settings_open);
+    ensure!(!still_open, "expected Escape key to close Settings modal");
+
+    // 5. Command Palette catalog exposes OpenSettings (⌘,) and omits raw theme/locale rows.
+    let project = ProjectContext::default();
+    let cat_zh = StaticCatalog::build(CatalogLocale::ZhCn);
+    ensure!(
+        !cat_zh.entries().iter().any(
+            |e| e.id.starts_with("action:set_theme_") || e.id.starts_with("action:set_locale_")
+        ),
+        "Command Palette must not list raw SetTheme/SetLocale actions"
+    );
+    let hits = cat_zh.search("外观", PaletteFilter::Actions, &project, &[], 10);
+    ensure!(
+        hits.iter().any(|hit| {
+            hit.entry.payload == CatalogPayload::Action(AppActionId::OpenSettings)
+                && hit.entry.shortcut.as_deref() == Some("⌘,")
+        }),
+        "searching '外观' in Command Palette should route to OpenSettings (⌘,)"
+    );
+    Ok(())
+}
+
 type ScenarioFn = fn(&mut VisualTestAppContext, &E2eHarness) -> Result<()>;
 
 const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
@@ -1944,6 +2054,10 @@ const E2E_SCENARIOS: &[(&str, ScenarioFn)] = &[
     (
         "e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics",
         e2e_10_v051_agent_harness_gfm_retina_preview_and_diagnostics,
+    ),
+    (
+        "e2e_11_settings_modal_theme_locale_and_creator_palette",
+        e2e_11_settings_modal_theme_locale_and_creator_palette,
     ),
 ];
 

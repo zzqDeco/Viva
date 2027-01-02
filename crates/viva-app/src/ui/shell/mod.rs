@@ -13,6 +13,7 @@ pub mod layout_store;
 pub mod preview_stage;
 pub mod project_lifecycle;
 pub mod quick_hud;
+pub mod settings_modal;
 
 pub use canvas_interaction::{
     CanvasDragState, CanvasInteractionState, CanvasToolMode, FittedVideoRect, HudPopover,
@@ -51,6 +52,11 @@ pub struct ShellState {
     pub diagnostics: Vec<String>,
     /// Whether the Stage 2 `276px` slide-over contextual Inspector overlay is open on `#preview-stage`.
     pub inspector_overlay_open: bool,
+    /// Whether the native `Settings… (⌘,)` modal is currently open.
+    pub settings_open: bool,
+    /// Whether layout/preference updates should persist to `~/Library/Application Support/Viva/shell_layout.json`.
+    /// Disabled in isolated snapshot/E2E tests so test runs never overwrite the user's preferences.
+    pub persist_to_disk: bool,
     /// Interactive canvas mode, drag gestures, Point-to-Fix card, HUD popovers, and Hold-V compare.
     pub canvas: CanvasInteractionState,
     /// Inline titlebar project rename & Pro NLE J/K/L shuttle playback state.
@@ -65,6 +71,8 @@ impl ShellState {
             layout: ShellLayoutState::load_default(),
             diagnostics: Vec::new(),
             inspector_overlay_open: false,
+            settings_open: false,
+            persist_to_disk: true,
             canvas: CanvasInteractionState::default(),
             project: ProjectLifecycleState::default(),
         }
@@ -76,8 +84,17 @@ impl ShellState {
             layout: ShellLayoutState::load_default(),
             diagnostics,
             inspector_overlay_open: false,
+            settings_open: false,
+            persist_to_disk: true,
             canvas: CanvasInteractionState::default(),
             project: ProjectLifecycleState::default(),
+        }
+    }
+
+    /// Persists `self.layout` to disk when `self.persist_to_disk` is enabled.
+    pub fn save_layout(&self) {
+        if self.persist_to_disk {
+            self.layout.save_default();
         }
     }
 
@@ -127,25 +144,25 @@ impl VivaWorkbench {
     pub(crate) fn toggle_drawer(&mut self, kind: DrawerKind) {
         self.shell.toggle_drawer(kind);
         self.left_tab = LeftTab::from(self.shell.layout.active_drawer);
-        self.shell.layout.save_default();
+        self.shell.save_layout();
     }
 
     pub(crate) fn open_drawer(&mut self, tab: LeftTab) {
         self.left_tab = tab;
         self.shell.open_drawer(DrawerKind::from(tab));
-        self.shell.layout.save_default();
+        self.shell.save_layout();
     }
 
     pub(crate) fn toggle_bottom_panel(&mut self) {
         self.shell.toggle_bottom_panel();
         self.timeline_ui.expanded = self.shell.layout.bottom_expanded;
-        self.shell.layout.save_default();
+        self.shell.save_layout();
     }
 
     /// Toggles visibility of the dedicated Right Agent Column (`⌘L`).
     pub(crate) fn toggle_right_dock(&mut self, cx: &mut Context<Self>) {
         self.shell.layout.right_dock_open = !self.shell.layout.right_dock_open;
-        self.shell.layout.save_default();
+        self.shell.save_layout();
         cx.notify();
     }
 

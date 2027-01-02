@@ -87,6 +87,10 @@ impl RightDockTab {
 /// Maximum number of recent user project directories persisted in `ShellLayoutState`.
 pub const MAX_RECENT_PROJECTS: usize = 6;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Serializable layout state persisted under the user's Application Support directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +112,15 @@ pub struct ShellLayoutState {
     /// Most-recently-used user project folders (deduplicated, newest first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_projects: Vec<PathBuf>,
+    /// Persisted UI appearance preference (`"system"`, `"dark"`, or `"light"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_theme: Option<String>,
+    /// Persisted UI language preference (`"zh-CN"` or `"en"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_locale: Option<String>,
+    /// Whether newly imported audio/video clips run background speech transcription & silence detection.
+    #[serde(default = "default_true")]
+    pub auto_ingest_enabled: bool,
 }
 
 impl Default for ShellLayoutState {
@@ -126,6 +139,9 @@ impl Default for ShellLayoutState {
             bottom_height: DEFAULT_BOTTOM_HEIGHT_PX,
             last_project_dir: None,
             recent_projects: Vec::new(),
+            preferred_theme: None,
+            preferred_locale: None,
+            auto_ingest_enabled: true,
         }
     }
 }
@@ -227,6 +243,35 @@ impl ShellLayoutState {
     pub fn clear_recent_projects(&mut self) {
         self.recent_projects.clear();
     }
+
+    /// Parses the persisted `preferred_theme` string into an explicit `VivaTheme::set_mode` argument:
+    /// - `Some("system")` -> `Some(None)` (follow macOS appearance)
+    /// - `Some("dark")` -> `Some(Some(ThemeMode::Dark))`
+    /// - `Some("light")` -> `Some(Some(ThemeMode::Light))`
+    /// - `None` or unrecognized -> `None` (no saved override yet; keep default Pro Dark)
+    pub fn parsed_theme_override(&self) -> Option<Option<crate::ui::theme::ThemeMode>> {
+        match self
+            .preferred_theme
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("system") => Some(None),
+            Some("dark") => Some(Some(crate::ui::theme::ThemeMode::Dark)),
+            Some("light") => Some(Some(crate::ui::theme::ThemeMode::Light)),
+            _ => None,
+        }
+    }
+
+    /// Parses the persisted `preferred_locale` string into a supported [`AppLocale`].
+    pub fn parsed_locale(&self) -> Option<crate::ui::i18n::AppLocale> {
+        let raw = self.preferred_locale.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(crate::ui::i18n::AppLocale::from_code(raw))
+    }
 }
 
 fn sanitize_dim(value: f32, default: f32, min: f32, max: f32) -> f32 {
@@ -319,5 +364,45 @@ mod tests {
         let json = serde_json::to_string(&layout).expect("serialize layout");
         let restored: ShellLayoutState = serde_json::from_str(&json).expect("deserialize layout");
         assert!(restored.recent_projects.is_empty());
+    }
+
+    #[test]
+    fn user_preferences_roundtrip_and_backwards_compat_defaults() {
+        // Legacy JSON lacking preferred_theme / preferred_locale / auto_ingest_enabled
+        let legacy: ShellLayoutState =
+            serde_json::from_str(r#"{"drawer_open":false}"#).expect("parse legacy layout");
+        assert!(!legacy.drawer_open);
+        assert_eq!(legacy.preferred_theme, None);
+        assert_eq!(legacy.preferred_locale, None);
+        assert_eq!(legacy.parsed_theme_override(), None);
+        assert_eq!(legacy.parsed_locale(), None);
+        assert!(legacy.auto_ingest_enabled);
+
+        let mut custom = ShellLayoutState {
+            preferred_theme: Some("system".into()),
+            preferred_locale: Some("zh-CN".into()),
+            auto_ingest_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(custom.parsed_theme_override(), Some(None));
+        assert_eq!(
+            custom.parsed_locale(),
+            Some(crate::ui::i18n::AppLocale::ZhCn)
+        );
+
+        let json = serde_json::to_string(&custom).expect("serialize prefs");
+        let restored: ShellLayoutState = serde_json::from_str(&json).expect("deserialize prefs");
+        assert_eq!(restored, custom);
+
+        custom.preferred_theme = Some("light".into());
+        assert_eq!(
+            custom.parsed_theme_override(),
+            Some(Some(crate::ui::theme::ThemeMode::Light))
+        );
+        custom.preferred_theme = Some("dark".into());
+        assert_eq!(
+            custom.parsed_theme_override(),
+            Some(Some(crate::ui::theme::ThemeMode::Dark))
+        );
     }
 }

@@ -24,8 +24,8 @@ inspector:
       en: "Image"
       zh-CN: "图片"
     clip_kind_component:
-      en: "Motion graphic"
-      zh-CN: "动态组件"
+      en: "Title / Graphic"
+      zh-CN: "标题与图形"
 
   empty:
     title:
@@ -37,8 +37,8 @@ inspector:
 
   section:
     qa_report:
-      en: "Video review"
-      zh-CN: "成片检查报告"
+      en: "Issue check report"
+      zh-CN: "画面与音量检测报告"
     transform:
       en: "Transform"
       zh-CN: "画面变换"
@@ -52,8 +52,8 @@ inspector:
       en: "Effects"
       zh-CN: "特效"
     captions:
-      en: "Captions & Anchors"
-      zh-CN: "字幕与锚点"
+      en: "Captions"
+      zh-CN: "字幕"
     ai_analysis:
       en: "AI analysis"
       zh-CN: "AI 分析结果"
